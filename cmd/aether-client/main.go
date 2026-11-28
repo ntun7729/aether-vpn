@@ -321,7 +321,7 @@ func main() {
 	listen := flag.String("listen", "", "Local SOCKS5/HTTP proxy address (overrides config)")
 	serverURL := flag.String("server", "", "Primary server URL (e.g. wss://app.up.railway.app/ws/sync)")
 	fallbackURL := flag.String("fallback", "", "Optional fallback URL (e.g. Render or CF Worker)")
-	transport := flag.String("transport", "auto", "Carrier transport: auto, ws, xhttp, grpc, or h2")
+	transport := flag.String("transport", "auto", "Carrier transport: auto, ws, xhttp, grpc, h2, sse, or pulse")
 	cipherName := flag.String("cipher", "xchacha20-poly1305", "AEAD cipher: xchacha20-poly1305, aes-256-gcm, aes-128-gcm, chacha20-poly1305, or none")
 	fingerprint := flag.String("fingerprint", "chrome", "uTLS fingerprint: chrome, firefox, safari, ios, or randomized")
 	fragmentMode := flag.String("fragment", "off", "TLS ClientHello fragmentation: off, balanced, or strict")

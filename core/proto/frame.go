@@ -22,6 +22,7 @@ const (
 	FrameSessionAck    byte = 0x09 // Bidirectional: cumulative/selective frame sequence ACK for zero-drop failover
 	FrameWindowUpdate  byte = 0x0A // Bidirectional: per-stream receive window credit (Payload = uint32 delta)
 	FrameConfigSync    byte = 0x0B // Bidirectional: live encrypted JSON configuration sync (Server <-> Client)
+	FrameRekey         byte = 0x0C // Bidirectional: zero-drop forward-secret AEAD key rotation (Payload = 32-byte salt)
 )
 
 // Address types for StreamOpen and UDPPacket.

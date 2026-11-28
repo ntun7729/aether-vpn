@@ -478,12 +478,39 @@ func (m *ClientManager) watchdogLoop() {
 	pingTicker := time.NewTicker(15 * time.Second)
 	healTicker := time.NewTicker(5 * time.Second)
 	primaryProbeTicker := time.NewTicker(30 * time.Second)
+	rekeyTicker := time.NewTicker(10 * time.Minute)
+	sseRotateTicker := time.NewTicker(75 * time.Second)
 	defer pingTicker.Stop()
 	defer healTicker.Stop()
 	defer primaryProbeTicker.Stop()
+	defer rekeyTicker.Stop()
+	defer sseRotateTicker.Stop()
 
 	for {
 		select {
+		case <-rekeyTicker.C:
+			if s, err := m.Session(); err == nil {
+				_ = s.RotateKeys()
+			}
+		case <-sseRotateTicker.C:
+			// Anti-duration-throttle rotation for Aether-SSE: periodically rotate streams with zero dropped sessions!
+			m.mu.RLock()
+			s := m.sess
+			epIdx := m.epIndex
+			targetCarriers := m.cfg.Carriers
+			m.mu.RUnlock()
+			if s != nil && epIdx < len(m.cfg.Endpoints) && strings.EqualFold(m.cfg.Endpoints[epIdx].Transport, "sse") {
+				ep := m.cfg.Endpoints[epIdx]
+				go func() {
+					if firstNewID, err := m.attachExtraCarrierWithID(s, ep); err == nil {
+						s.ReplaceOldCarriers(firstNewID)
+						missing := targetCarriers - s.ActiveCarriers()
+						for k := 0; k < missing; k++ {
+							go func() { _, _ = m.attachExtraCarrierWithID(s, ep) }()
+						}
+					}
+				}()
+			}
 		case <-pingTicker.C:
 			if s, err := m.Session(); err == nil {
 				if m.idleMode.Load() {

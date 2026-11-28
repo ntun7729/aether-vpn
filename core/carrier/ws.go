@@ -2,6 +2,7 @@ package carrier
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -96,11 +97,25 @@ type ClientHello struct {
 	SessionID [16]byte
 	PubKey    [acrypto.KeySize]byte
 	Timestamp int64
+	AuthTag   [acrypto.AuthSize]byte // Verified HMAC-SHA256 tag (used by server ReplayGuard)
 }
 
-// EncodeClientHello serializes and authenticates a ClientHello with PSK.
+func randomPadLen(minLen, maxLen int) int {
+	if maxLen <= minLen {
+		return minLen
+	}
+	var b [1]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return minLen
+	}
+	return minLen + int(b[0])%(maxLen-minLen+1)
+}
+
+// EncodeClientHello serializes and authenticates a variable-length ClientHello (129..346 bytes)
+// with randomized anti-DPI padding tail (100% backward compatible with legacy 90-byte peers).
 func EncodeClientHello(h ClientHello, psk []byte) []byte {
-	buf := make([]byte, ClientHelloSize)
+	padLen := randomPadLen(38, 255)
+	buf := make([]byte, ClientHelloSize+1+padLen)
 	buf[0] = h.Version
 	buf[1] = (h.CipherID << 4) | (h.Mode & 0x0F)
 	copy(buf[2:18], h.SessionID[:])
@@ -108,13 +123,17 @@ func EncodeClientHello(h ClientHello, psk []byte) []byte {
 	binary.BigEndian.PutUint64(buf[50:58], uint64(h.Timestamp))
 	tag := acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), buf[:58])
 	copy(buf[58:90], tag[:])
+	buf[ClientHelloSize] = byte(padLen)
+	_, _ = rand.Read(buf[ClientHelloSize+1:])
 	return buf
 }
 
-// DecodeClientHello verifies PSK HMAC and timestamp window, then parses ClientHello.
+// DecodeClientHello verifies PSK HMAC and timestamp window for both legacy 90B and v2 variable-length ClientHello.
 func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 	if len(data) != ClientHelloSize {
-		return ClientHello{}, ErrHandshakeFail
+		if len(data) <= ClientHelloSize || len(data) != ClientHelloSize+1+int(data[ClientHelloSize]) {
+			return ClientHello{}, ErrHandshakeFail
+		}
 	}
 	expected := acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), data[:58])
 	if !acrypto.VerifyAuthTag(expected[:], data[58:90]) {
@@ -139,6 +158,7 @@ func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 	copy(h.SessionID[:], data[2:18])
 	copy(h.PubKey[:], data[18:50])
 	h.Timestamp = ts
+	copy(h.AuthTag[:], data[58:90])
 	return h, nil
 }
 
@@ -149,21 +169,26 @@ type ServerHello struct {
 	PubKey  [acrypto.KeySize]byte
 }
 
-// EncodeServerHello serializes and authenticates ServerHello with PSK + sessionID.
+// EncodeServerHello serializes and authenticates a variable-length ServerHello (91..287 bytes).
 func EncodeServerHello(h ServerHello, sessionID [16]byte, psk []byte) []byte {
-	buf := make([]byte, ServerHelloSize)
+	padLen := randomPadLen(24, 220)
+	buf := make([]byte, ServerHelloSize+1+padLen)
 	buf[0] = h.Version
 	buf[1] = h.Status
 	copy(buf[2:34], h.PubKey[:])
 	tag := acrypto.ComputeAuthTag(psk, []byte("aether-sh-v1"), sessionID[:], buf[:34])
 	copy(buf[34:66], tag[:])
+	buf[ServerHelloSize] = byte(padLen)
+	_, _ = rand.Read(buf[ServerHelloSize+1:])
 	return buf
 }
 
-// DecodeServerHello verifies PSK HMAC and parses ServerHello.
+// DecodeServerHello verifies PSK HMAC for both legacy 66B and v2 variable-length ServerHello.
 func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello, error) {
 	if len(data) != ServerHelloSize {
-		return ServerHello{}, ErrHandshakeFail
+		if len(data) <= ServerHelloSize || len(data) != ServerHelloSize+1+int(data[ServerHelloSize]) {
+			return ServerHello{}, ErrHandshakeFail
+		}
 	}
 	expected := acrypto.ComputeAuthTag(psk, []byte("aether-sh-v1"), sessionID[:], data[:34])
 	if !acrypto.VerifyAuthTag(expected[:], data[34:66]) {
@@ -332,7 +357,7 @@ func dialUTLS(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fr
 	return uConn, nil
 }
 
-// Dial connects a carrier using Endpoint.Transport ("auto", "ws", "xhttp", "grpc", or "h2").
+// Dial connects a carrier using Endpoint.Transport ("auto", "ws", "xhttp", "grpc", "h2", "sse", or "pulse").
 func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
 	switch strings.ToLower(strings.TrimSpace(ep.Transport)) {
 	case "xhttp":
@@ -341,9 +366,13 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		return DialGRPC(ctx, ep, timeout)
 	case "h2":
 		return DialH2(ctx, ep, timeout)
+	case "sse":
+		return DialSSE(ctx, ep, timeout)
+	case "pulse":
+		return DialPulse(ctx, ep, timeout)
 	case "ws":
 		return DialWS(ctx, ep, timeout)
-	default: // "auto": WS -> XHTTP (SplitHTTP) -> gRPC -> H2 (capped per-transport timeout so fallback isn't starved)
+	default: // "auto": WS -> XHTTP -> gRPC -> H2 -> SSE -> Pulse (capped per-transport timeout so fallback isn't starved)
 		perTry := timeout
 		if perTry > 4*time.Second {
 			perTry = 4 * time.Second
@@ -362,11 +391,17 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		if gc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialGRPC(c, e, t) }); err == nil {
 			return gc, nil
 		}
-		h2c, h2Err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH2(c, e, t) })
-		if h2Err == nil {
+		if h2c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH2(c, e, t) }); err == nil {
 			return h2c, nil
 		}
-		return nil, fmt.Errorf("all transports (ws, xhttp, grpc, h2) failed: %w", h2Err)
+		if ssec, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialSSE(c, e, t) }); err == nil {
+			return ssec, nil
+		}
+		pc, pErr := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialPulse(c, e, t) })
+		if pErr == nil {
+			return pc, nil
+		}
+		return nil, fmt.Errorf("all transports (ws, xhttp, grpc, h2, sse, pulse) failed: %w", pErr)
 	}
 }
 

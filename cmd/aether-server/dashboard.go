@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const serverVersion = "4.1.4"
+const serverVersion = "5.0.0"
 
 // handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.
@@ -1811,7 +1811,7 @@ const dashboardHTML = `<!doctype html>
         </svg>
       </div>
       <h1 class="brand-name">AetherVPN</h1>
-      <span class="pill pill-mono" id="verPill">v4.1.4</span>
+      <span class="pill pill-mono" id="verPill">v5.0.0</span>
       <span class="status-pill" id="statusPill" data-state="ok">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="statusText">OPERATIONAL</span>
@@ -1948,6 +1948,8 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill"><input type="radio" name="transport" value="xhttp" data-label="XHTTP">XHTTP</label>
               <label class="seg-pill"><input type="radio" name="transport" value="grpc" data-label="gRPC">gRPC</label>
               <label class="seg-pill"><input type="radio" name="transport" value="h2" data-label="HTTP/2">HTTP/2</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="sse" data-label="SSE AI-Stream">SSE</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="pulse" data-label="Pulse Burst">Pulse</label>
             </div>
           </fieldset>
 

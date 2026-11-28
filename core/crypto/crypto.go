@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
@@ -110,16 +112,26 @@ func VerifyAuthTag(expected, actual []byte) bool {
 
 // SessionCipher provides bidirectional AEAD (XChaCha20-Poly1305, AES-256-GCM, AES-128-GCM,
 // ChaCha20-Poly1305, or VLESS-style TLS-only passthrough) with monotonic counters mixed with
-// per-direction salts so nonces never repeat across carrier reconnects.
+// per-direction salts and zero-drop forward-secret key rotation across parallel carriers.
 type SessionCipher struct {
 	CipherID  byte
-	sendAEAD  cipher.AEAD
-	recvAEAD  cipher.AEAD
 	nonceSize int
 	tagSize   int
-	sendSalt  [16]byte
-	recvSalt  [16]byte
-	sendSeq   atomic.Uint64
+
+	sendMu   sync.RWMutex
+	sendKey  [KeySize]byte
+	sendAEAD cipher.AEAD
+	sendSalt [16]byte
+	sendSeq  atomic.Uint64
+
+	recvMu        sync.RWMutex
+	recvKey       [KeySize]byte
+	recvAEAD      cipher.AEAD
+	recvSalt      [16]byte
+	recvPrevAEAD  cipher.AEAD
+	recvPrevSalt  [16]byte
+	recvPrevUntil time.Time
+	rekeyCount    atomic.Uint64
 }
 
 // DeriveSessionCipher derives XChaCha20-Poly1305 session keys (default / backward compatible).
@@ -164,6 +176,8 @@ func DeriveSessionCipherWithID(psk []byte, localPriv, remotePub [KeySize]byte, s
 	}
 
 	sc := &SessionCipher{CipherID: cipherID}
+	copy(sc.sendKey[:], sendKey)
+	copy(sc.recvKey[:], recvKey)
 	copy(sc.sendSalt[:], sendSalt)
 	copy(sc.recvSalt[:], recvSalt)
 
@@ -173,34 +187,11 @@ func DeriveSessionCipherWithID(psk []byte, localPriv, remotePub [KeySize]byte, s
 		return sc, nil
 	}
 
-	buildAEAD := func(key []byte) (cipher.AEAD, error) {
-		switch cipherID {
-		case CipherXChaCha20:
-			return chacha20poly1305.NewX(key)
-		case CipherChaCha20:
-			return chacha20poly1305.New(key)
-		case CipherAES256GCM:
-			block, err := aes.NewCipher(key[:32])
-			if err != nil {
-				return nil, err
-			}
-			return cipher.NewGCM(block)
-		case CipherAES128GCM:
-			block, err := aes.NewCipher(key[:16])
-			if err != nil {
-				return nil, err
-			}
-			return cipher.NewGCM(block)
-		default:
-			return nil, fmt.Errorf("aether: unsupported cipher id %d", cipherID)
-		}
-	}
-
-	sendAEAD, err := buildAEAD(sendKey)
+	sendAEAD, err := buildAEADForID(cipherID, sendKey)
 	if err != nil {
 		return nil, err
 	}
-	recvAEAD, err := buildAEAD(recvKey)
+	recvAEAD, err := buildAEADForID(cipherID, recvKey)
 	if err != nil {
 		return nil, err
 	}
@@ -209,6 +200,93 @@ func DeriveSessionCipherWithID(psk []byte, localPriv, remotePub [KeySize]byte, s
 	sc.nonceSize = sendAEAD.NonceSize()
 	sc.tagSize = sendAEAD.Overhead()
 	return sc, nil
+}
+
+func buildAEADForID(cipherID byte, key []byte) (cipher.AEAD, error) {
+	switch cipherID {
+	case CipherXChaCha20:
+		return chacha20poly1305.NewX(key)
+	case CipherChaCha20:
+		return chacha20poly1305.New(key)
+	case CipherAES256GCM:
+		block, err := aes.NewCipher(key[:32])
+		if err != nil {
+			return nil, err
+		}
+		return cipher.NewGCM(block)
+	case CipherAES128GCM:
+		block, err := aes.NewCipher(key[:16])
+		if err != nil {
+			return nil, err
+		}
+		return cipher.NewGCM(block)
+	default:
+		return nil, fmt.Errorf("aether: unsupported cipher id %d", cipherID)
+	}
+}
+
+func deriveNextKeyMaterial(curKey [KeySize]byte, salt []byte) (newKey [KeySize]byte, newSalt [16]byte, err error) {
+	reader := hkdf.New(sha256.New, curKey[:], salt, []byte("aether-rekey-v2"))
+	var mat [KeySize + 16]byte
+	if _, err = io.ReadFull(reader, mat[:]); err != nil {
+		return
+	}
+	copy(newKey[:], mat[:KeySize])
+	copy(newSalt[:], mat[KeySize:])
+	return
+}
+
+// RekeyCount returns how many live key rotations have completed on this session.
+func (sc *SessionCipher) RekeyCount() uint64 {
+	return sc.rekeyCount.Load()
+}
+
+// RotateSendKey derives a fresh forward-secret send AEAD key from the given 32-byte salt.
+// Caller must send FrameRekey(salt) BEFORE calling RotateSendKey so the peer rotates recv cleanly.
+func (sc *SessionCipher) RotateSendKey(salt []byte) error {
+	if sc.CipherID == CipherNone || len(salt) < 16 {
+		return nil
+	}
+	sc.sendMu.Lock()
+	defer sc.sendMu.Unlock()
+	nk, ns, err := deriveNextKeyMaterial(sc.sendKey, salt)
+	if err != nil {
+		return err
+	}
+	aead, err := buildAEADForID(sc.CipherID, nk[:])
+	if err != nil {
+		return err
+	}
+	sc.sendKey = nk
+	sc.sendSalt = ns
+	sc.sendAEAD = aead
+	sc.rekeyCount.Add(1)
+	return nil
+}
+
+// RotateRecvKey derives a fresh recv AEAD key from salt while retaining the previous key for 12s
+// so in-flight packets on parallel carriers decrypt with zero packet loss.
+func (sc *SessionCipher) RotateRecvKey(salt []byte) error {
+	if sc.CipherID == CipherNone || len(salt) < 16 {
+		return nil
+	}
+	sc.recvMu.Lock()
+	defer sc.recvMu.Unlock()
+	nk, ns, err := deriveNextKeyMaterial(sc.recvKey, salt)
+	if err != nil {
+		return err
+	}
+	aead, err := buildAEADForID(sc.CipherID, nk[:])
+	if err != nil {
+		return err
+	}
+	sc.recvPrevAEAD = sc.recvAEAD
+	sc.recvPrevSalt = sc.recvSalt
+	sc.recvPrevUntil = time.Now().Add(12 * time.Second)
+	sc.recvKey = nk
+	sc.recvSalt = ns
+	sc.recvAEAD = aead
+	return nil
 }
 
 func fillNonce(dst []byte, salt [16]byte, seq uint64) {
@@ -220,22 +298,26 @@ func fillNonce(dst []byte, salt [16]byte, seq uint64) {
 }
 
 // Seal encrypts plaintext and prepends the 8-byte nonce counter.
-// Output format: [8-byte seq][ciphertext + tag] (or [8-byte seq][plaintext] for CipherNone).
 func (sc *SessionCipher) Seal(plaintext []byte) []byte {
 	seq := sc.sendSeq.Add(1)
-	if sc.sendAEAD == nil {
+	if sc.CipherID == CipherNone {
 		out := make([]byte, 8+len(plaintext))
 		binary.BigEndian.PutUint64(out[:8], seq)
 		copy(out[8:], plaintext)
 		return out
 	}
+	sc.sendMu.RLock()
+	aead := sc.sendAEAD
+	salt := sc.sendSalt
+	sc.sendMu.RUnlock()
+
 	var nonceBuf [24]byte
 	nonce := nonceBuf[:sc.nonceSize]
-	fillNonce(nonce, sc.sendSalt, seq)
+	fillNonce(nonce, salt, seq)
 
 	out := make([]byte, 8, 8+len(plaintext)+sc.tagSize)
 	binary.BigEndian.PutUint64(out[:8], seq)
-	return sc.sendAEAD.Seal(out, nonce, plaintext, nil)
+	return aead.Seal(out, nonce, plaintext, nil)
 }
 
 // SealInPlace encrypts plaintext already written at buf[8 : 8+plainLen] in-place.
@@ -243,13 +325,18 @@ func (sc *SessionCipher) Seal(plaintext []byte) []byte {
 func (sc *SessionCipher) SealInPlace(buf []byte, plainLen int) []byte {
 	seq := sc.sendSeq.Add(1)
 	binary.BigEndian.PutUint64(buf[:8], seq)
-	if sc.sendAEAD == nil {
+	if sc.CipherID == CipherNone {
 		return buf[:8+plainLen]
 	}
+	sc.sendMu.RLock()
+	aead := sc.sendAEAD
+	salt := sc.sendSalt
+	sc.sendMu.RUnlock()
+
 	var nonceBuf [24]byte
 	nonce := nonceBuf[:sc.nonceSize]
-	fillNonce(nonce, sc.sendSalt, seq)
-	return sc.sendAEAD.Seal(buf[:8], nonce, buf[8:8+plainLen], nil)
+	fillNonce(nonce, salt, seq)
+	return aead.Seal(buf[:8], nonce, buf[8:8+plainLen], nil)
 }
 
 // Open decrypts a sealed packet produced by Seal.
@@ -257,38 +344,71 @@ func (sc *SessionCipher) Open(packet []byte) ([]byte, error) {
 	if len(packet) < 8+sc.tagSize {
 		return nil, ErrShortMessage
 	}
-	if sc.recvAEAD == nil {
+	if sc.CipherID == CipherNone {
 		out := make([]byte, len(packet)-8)
 		copy(out, packet[8:])
 		return out, nil
 	}
 	seq := binary.BigEndian.Uint64(packet[:8])
+	sc.recvMu.RLock()
+	currAEAD, currSalt := sc.recvAEAD, sc.recvSalt
+	prevAEAD, prevSalt, prevUntil := sc.recvPrevAEAD, sc.recvPrevSalt, sc.recvPrevUntil
+	sc.recvMu.RUnlock()
+
 	var nonceBuf [24]byte
 	nonce := nonceBuf[:sc.nonceSize]
-	fillNonce(nonce, sc.recvSalt, seq)
-
-	plain, err := sc.recvAEAD.Open(nil, nonce, packet[8:], nil)
-	if err != nil {
-		return nil, ErrDecryptFailed
+	fillNonce(nonce, currSalt, seq)
+	if plain, err := currAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
+		return plain, nil
 	}
-	return plain, nil
+	if prevAEAD != nil && time.Now().Before(prevUntil) {
+		fillNonce(nonce, prevSalt, seq)
+		if plain, err := prevAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
+			return plain, nil
+		}
+	}
+	return nil, ErrDecryptFailed
 }
 
 // OpenInPlace decrypts a sealed packet in-place into packet[8:], returning the plaintext slice.
-// Zero heap allocations!
+// Zero heap allocations on the steady-state path; safely preserves ciphertext during rekey overlap!
 func (sc *SessionCipher) OpenInPlace(packet []byte) ([]byte, error) {
 	if len(packet) < 8+sc.tagSize {
 		return nil, ErrShortMessage
 	}
-	if sc.recvAEAD == nil {
+	if sc.CipherID == CipherNone {
 		return packet[8:], nil
 	}
 	seq := binary.BigEndian.Uint64(packet[:8])
+	sc.recvMu.RLock()
+	currAEAD, currSalt := sc.recvAEAD, sc.recvSalt
+	prevAEAD, prevSalt, prevUntil := sc.recvPrevAEAD, sc.recvPrevSalt, sc.recvPrevUntil
+	sc.recvMu.RUnlock()
+
 	var nonceBuf [24]byte
 	nonce := nonceBuf[:sc.nonceSize]
-	fillNonce(nonce, sc.recvSalt, seq)
+	fillNonce(nonce, currSalt, seq)
 
-	plain, err := sc.recvAEAD.Open(packet[8:8], nonce, packet[8:], nil)
+	if prevAEAD != nil {
+		if time.Now().Before(prevUntil) {
+			if plain, err := currAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
+				return plain, nil
+			}
+			fillNonce(nonce, prevSalt, seq)
+			if plain, err := prevAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
+				return plain, nil
+			}
+			return nil, ErrDecryptFailed
+		}
+		// Grace window expired — clear previous key for immediate forward secrecy & zero-alloc fast path
+		sc.recvMu.Lock()
+		if time.Now().After(sc.recvPrevUntil) {
+			sc.recvPrevAEAD = nil
+		}
+		sc.recvMu.Unlock()
+	}
+
+	plain, err := currAEAD.Open(packet[8:8], nonce, packet[8:], nil)
 	if err != nil {
 		return nil, ErrDecryptFailed
 	}

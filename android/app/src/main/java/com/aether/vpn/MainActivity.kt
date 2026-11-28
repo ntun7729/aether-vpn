@@ -315,6 +315,8 @@ private fun transportLabel(transport: String): String = when (transport.lowercas
     "xhttp" -> "XHTTP"
     "grpc" -> "gRPC"
     "h2" -> "HTTP/2"
+    "sse" -> "SSE"
+    "pulse" -> "Pulse"
     else -> "AUTO"
 }
 
@@ -1074,7 +1076,7 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "v4.1.4",
+                    text = "v5.0",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -2538,11 +2540,13 @@ private fun ProtocolSubScreen(
     )
 
     val transports = listOf(
-        Triple("auto", "AUTO", "Smart fallback (WS → XHTTP → gRPC → H2)"),
+        Triple("auto", "AUTO", "Smart fallback (WS → XHTTP → gRPC → H2 → SSE → Pulse)"),
         Triple("ws", "WebSocket", "Fastest primary on Railway & Cloudflare"),
-        Triple("xhttp", "XHTTP", "Xray-style SplitHTTP (bypasses strict WS blocks)"),
+        Triple("xhttp", "XHTTP", "SplitHTTP binary downlink + POST uplink"),
         Triple("grpc", "gRPC", "HTTP/2 gRPC binary stream disguise"),
-        Triple("h2", "HTTP/2", "Direct HTTP/2 duplex tunnel")
+        Triple("h2", "HTTP/2", "Multiplexed HTTP/2 binary tunnel"),
+        Triple("sse", "Aether-SSE", "AI-Stream text/event-stream + JSON POST (auto-rotating stealth)"),
+        Triple("pulse", "Aether-Pulse", "Stateless HTTP/2 binary micro-bursts (zero long-lived streams)")
     )
 
     val windows = listOf(
@@ -3485,7 +3489,7 @@ private fun AccessKeySubScreen(
                 "Camouflage Path" to normalizedPath(cfg.customPath),
                 "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · 60s Hedged",
                 "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v4.1.4 (19)"
+                "Build" to "v5.0.0 (20)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

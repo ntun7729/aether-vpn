@@ -566,7 +566,35 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 			cp := append([]byte(nil), f.Payload...)
 			go fn(cp)
 		}
+
+	case proto.FrameRekey:
+		if len(f.Payload) >= 16 {
+			_ = s.Cipher.RotateRecvKey(f.Payload)
+		}
 	}
+}
+
+// RotateKeys performs a zero-drop forward-secret AEAD key rotation on the send direction.
+// Sends FrameRekey(salt) encrypted with the current key, then immediately switches sendAEAD.
+func (s *Session) RotateKeys() error {
+	if s.closed.Load() || s.Cipher == nil || s.Cipher.CipherID == acrypto.CipherNone {
+		return nil
+	}
+	var salt [32]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return err
+	}
+	c := s.pickHealthyCarrier()
+	if c == nil {
+		return ErrNoCarriers
+	}
+	if err := s.sendOnCarrier(c, &proto.Frame{
+		Type:    proto.FrameRekey,
+		Payload: salt[:],
+	}, 0, true); err != nil {
+		return err
+	}
+	return s.Cipher.RotateSendKey(salt[:])
 }
 
 func (s *Session) sendWindowUpdate(st *Stream, delta uint32) {

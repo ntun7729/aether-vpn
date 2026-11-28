@@ -147,10 +147,13 @@ type Server struct {
 	liveDownBps  float64
 	liveUpBps    float64
 
-	// Active SplitHTTP (XHTTP / H2) and gRPC downlink carriers keyed by stream id
-	xhttpMu  sync.Mutex
-	xhttpMap map[string]*carrier.XHTTPServerCarrier
-	grpcMap  map[string]*carrier.GRPCServerCarrier
+	// Active SplitHTTP (XHTTP / H2), gRPC, SSE, and Pulse carriers keyed by stream id
+	xhttpMu     sync.Mutex
+	xhttpMap    map[string]*carrier.XHTTPServerCarrier
+	grpcMap     map[string]*carrier.GRPCServerCarrier
+	sseMap      map[string]*carrier.SSEServerCarrier
+	pulseMap    map[string]*carrier.PulseServerCarrier
+	replayGuard *carrier.ReplayGuard
 
 	// Telemetry counters
 	archivedTx      atomic.Uint64
@@ -225,9 +228,12 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 			EnableCompression: false,
 			CheckOrigin:       func(r *http.Request) bool { return true },
 		},
-		xhttpMap: make(map[string]*carrier.XHTTPServerCarrier),
-		grpcMap:  make(map[string]*carrier.GRPCServerCarrier),
-		sessions: make(map[[16]byte]*serverSession),
+		xhttpMap:    make(map[string]*carrier.XHTTPServerCarrier),
+		grpcMap:     make(map[string]*carrier.GRPCServerCarrier),
+		sseMap:      make(map[string]*carrier.SSEServerCarrier),
+		pulseMap:    make(map[string]*carrier.PulseServerCarrier),
+		replayGuard: carrier.NewReplayGuard(carrier.MaxClockSkew * 2),
+		sessions:    make(map[[16]byte]*serverSession),
 	}
 	go s.gcLoop()
 	go s.rateLoop()
@@ -410,7 +416,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	}
 	if patch.Transport != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.Transport)) {
-		case "auto", "ws", "xhttp", "grpc", "h2":
+		case "auto", "ws", "xhttp", "grpc", "h2", "sse", "pulse":
 			s.transport = strings.ToLower(strings.TrimSpace(patch.Transport))
 		}
 	}
@@ -486,7 +492,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	return s.getSyncConfig()
 }
 
-func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP bool) {
+func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isSSE, isPulse bool) {
 	s.cfgMu.RLock()
 	cp := s.customPath
 	s.cfgMu.RUnlock()
@@ -507,18 +513,22 @@ func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP bool) {
 		}
 		switch reqPath {
 		case b:
-			return true, false, false
+			return true, false, false, false, false
 		case b + "/h2":
-			return false, true, false
+			return false, true, false, false, false
 		case b + "/xhttp":
-			return false, false, true
+			return false, false, true, false, false
+		case b + "/sse":
+			return false, false, false, true, false
+		case b + "/pulse":
+			return false, false, false, false, true
 		}
 	}
-	return false, false, false
+	return false, false, false, false, false
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	isWSPath, isH2Path, isXHTTPPath := s.matchTunnelPaths(r.URL.Path)
+	isWSPath, isH2Path, isXHTTPPath, isSSEPath, isPulsePath := s.matchTunnelPaths(r.URL.Path)
 
 	switch {
 	case r.URL.Path == "/health":
@@ -709,6 +719,111 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusOK)
 		return
+
+	case isSSEPath && r.Method == http.MethodGet:
+		id := r.URL.Query().Get("id")
+		if len(id) < 8 || len(id) > 64 {
+			http.Error(w, "bad stream id", http.StatusBadRequest)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, ": connected\n\n")
+		flusher.Flush()
+
+		sc := carrier.NewSSEServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
+		s.xhttpMu.Lock()
+		prev := s.sseMap[id]
+		s.sseMap[id] = sc
+		s.xhttpMu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
+		}
+		defer func() {
+			s.xhttpMu.Lock()
+			if s.sseMap[id] == sc {
+				delete(s.sseMap, id)
+			}
+			s.xhttpMu.Unlock()
+			_ = sc.Close()
+		}()
+		s.serveCarrier(sc)
+		return
+
+	case isSSEPath && r.Method == http.MethodPost:
+		id := r.URL.Query().Get("id")
+		s.xhttpMu.Lock()
+		sc, ok := s.sseMap[id]
+		s.xhttpMu.Unlock()
+		if !ok {
+			http.Error(w, "unknown sse stream id", http.StatusGone)
+			return
+		}
+		if err := sc.FeedPostBody(r.Body); err != nil {
+			http.Error(w, "sse stream closed", http.StatusGone)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+		return
+
+	case isPulsePath && r.Method == http.MethodPost:
+		id := r.URL.Query().Get("id")
+		if len(id) < 8 || len(id) > 64 {
+			http.Error(w, "bad pulse id", http.StatusBadRequest)
+			return
+		}
+		mode := r.URL.Query().Get("m")
+		if mode == "init" {
+			pc := carrier.NewPulseServerCarrier(carrier.Endpoint{Name: r.RemoteAddr})
+			s.xhttpMu.Lock()
+			prev := s.pulseMap[id]
+			s.pulseMap[id] = pc
+			s.xhttpMu.Unlock()
+			if prev != nil {
+				_ = prev.Close()
+			}
+			go func() {
+				defer func() {
+					s.xhttpMu.Lock()
+					if s.pulseMap[id] == pc {
+						delete(s.pulseMap, id)
+					}
+					s.xhttpMu.Unlock()
+					_ = pc.Close()
+				}()
+				s.serveCarrier(pc)
+			}()
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		s.xhttpMu.Lock()
+		pc, ok := s.pulseMap[id]
+		s.xhttpMu.Unlock()
+		if !ok || pc.IsClosed() {
+			http.Error(w, "unknown pulse id", http.StatusGone)
+			return
+		}
+		if mode == "u" {
+			if err := pc.FeedPostBody(r.Body); err != nil {
+				http.Error(w, "pulse closed", http.StatusGone)
+				return
+			}
+			pc.WriteDownlinkBurst(r.Context(), w, false)
+			return
+		}
+		pc.WriteDownlinkBurst(r.Context(), w, true)
+		return
 	}
 
 	// Private admin dashboard (constant-time auth; wrong key falls through silently to decoy HTML!)
@@ -732,7 +847,7 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 		return
 	}
 	ch, err := carrier.DecodeClientHello(helloBytes, s.psk)
-	if err != nil {
+	if err != nil || !s.replayGuard.CheckAndRecord(ch.AuthTag) {
 		_ = c.WritePacket(carrier.EncodeServerHello(carrier.ServerHello{
 			Version: proto.Version,
 			Status:  carrier.StatusAuthFailed,
