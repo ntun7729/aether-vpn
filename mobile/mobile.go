@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -383,9 +382,6 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		_ = mgr.Close()
 		return errors.New("connection cancelled")
 	}
-	// Put TUN fd into non-blocking mode BEFORE os.NewFile so Go registers it with epoll
-	// and StopVPN()'s tunFile.Close() unblocks Read() immediately (zero hang / ANR!).
-	_ = syscall.SetNonblock(tunFd, true)
 	tunFile := os.NewFile(uintptr(tunFd), "aether-tun")
 	if tunFile == nil {
 		starting = false
@@ -456,6 +452,21 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	}()
 
 	return nil
+}
+
+// CancelConnect immediately cancels an in-progress StartVPN dial without touching an already active tunnel.
+func CancelConnect() {
+	instMu.Lock()
+	cancelDial := startCancel
+	if starting {
+		starting = false
+		startGen++
+		startCancel = nil
+	}
+	instMu.Unlock()
+	if cancelDial != nil {
+		cancelDial()
+	}
 }
 
 // StopVPN tears down the active tunnel (or immediately cancels an in-progress connect) and closes TUN.

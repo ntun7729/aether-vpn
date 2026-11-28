@@ -1063,7 +1063,7 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "v4.1.2",
+                    text = "v4.1.3",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -3474,7 +3474,7 @@ private fun AccessKeySubScreen(
                 "Camouflage Path" to normalizedPath(cfg.customPath),
                 "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · 60s Hedged",
                 "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v4.1.2 (17)"
+                "Build" to "v4.1.3 (18)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->
