@@ -166,8 +166,16 @@ func (u *UDPCache) Get(query []byte) ([]byte, bool) {
 }
 
 // Put stores a raw DNS wire response under the query's key.
+// Verifies Transaction ID match, NOERROR (RCODE=0), and non-truncated (TC=0) to prevent cache poisoning.
 func (u *UDPCache) Put(query, resp []byte) {
-	if len(resp) < 12 {
+	if len(query) < 12 || len(resp) < 12 {
+		return
+	}
+	if query[0] != resp[0] || query[1] != resp[1] {
+		return
+	}
+	// Reject error responses (SERVFAIL/NXDOMAIN/REFUSED) or truncated (TC=1) packets
+	if resp[3]&0x0F != 0 || resp[2]&0x02 != 0 {
 		return
 	}
 	key, ok := QueryKey(query)

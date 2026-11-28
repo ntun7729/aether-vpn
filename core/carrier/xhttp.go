@@ -128,9 +128,11 @@ func DialXHTTP(ctx context.Context, ep Endpoint, timeout time.Duration) (*XHTTPC
 
 	client := &http.Client{Transport: tr}
 
-	// Open persistent GET downlink stream
-	getReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, fullURL, nil)
+	// Open persistent GET downlink stream with cancellable context so dial timeouts never leak
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	getReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fullURL, nil)
 	if err != nil {
+		reqCancel()
 		return nil, err
 	}
 	getReq.Header.Set("User-Agent", defaultUserAgent)
@@ -151,19 +153,28 @@ func DialXHTTP(ctx context.Context, ep Endpoint, timeout time.Duration) (*XHTTPC
 	select {
 	case out := <-ch:
 		if out.err != nil {
+			reqCancel()
 			tr.CloseIdleConnections()
 			return nil, fmt.Errorf("xhttp dial %s failed: %w", rawURL, out.err)
 		}
 		resp = out.resp
 	case <-ctx.Done():
+		reqCancel()
 		tr.CloseIdleConnections()
 		return nil, ctx.Err()
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
+		reqCancel()
 		tr.CloseIdleConnections()
 		return nil, fmt.Errorf("xhttp dial %s returned HTTP %d", rawURL, resp.StatusCode)
+	}
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); !strings.HasPrefix(ct, "application/octet-stream") {
+		_ = resp.Body.Close()
+		reqCancel()
+		tr.CloseIdleConnections()
+		return nil, fmt.Errorf("xhttp dial %s unexpected content-type %q", rawURL, ct)
 	}
 
 	c := &XHTTPCarrier{
@@ -177,6 +188,11 @@ func DialXHTTP(ctx context.Context, ep Endpoint, timeout time.Duration) (*XHTTPC
 		bulkCh:   make(chan []byte, 48),
 		closeCh:  make(chan struct{}),
 	}
+	go func() {
+		<-c.closeCh
+		reqCancel()
+		tr.CloseIdleConnections()
+	}()
 	go c.writerLoop()
 	return c, nil
 }
@@ -320,21 +336,22 @@ func (c *XHTTPCarrier) Close() error {
 
 // XHTTPServerCarrier pairs a persistent GET response writer (downlink) with incoming POST packets (uplink).
 type XHTTPServerCarrier struct {
-	id        uint64
-	endpoint  Endpoint
-	w         http.ResponseWriter
-	flusher   http.Flusher
-	writeMu   sync.Mutex
-	inCh      chan []byte
-	onWritten atomic.Value // func(int)
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeCh   chan struct{}
+	id         uint64
+	endpoint   Endpoint
+	w          http.ResponseWriter
+	flusher    http.Flusher
+	writeMu    sync.Mutex
+	inCh       chan []byte
+	onWritten  atomic.Value // func(int)
+	gotFirst   atomic.Bool
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeCh    chan struct{}
 }
 
-// NewXHTTPServerCarrier creates a server-side SplitHTTP carrier for an incoming GET stream.
-func NewXHTTPServerCarrier(w http.ResponseWriter, flusher http.Flusher, ep Endpoint) *XHTTPServerCarrier {
-	return &XHTTPServerCarrier{
+// NewXHTTPServerCarrier creates a server-side SplitHTTP carrier bound to the request context.
+func NewXHTTPServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint) *XHTTPServerCarrier {
+	c := &XHTTPServerCarrier{
 		id:       nextCarrierID.Add(1),
 		endpoint: ep,
 		w:        w,
@@ -342,6 +359,16 @@ func NewXHTTPServerCarrier(w http.ResponseWriter, flusher http.Flusher, ep Endpo
 		inCh:     make(chan []byte, 256),
 		closeCh:  make(chan struct{}),
 	}
+	if ctx != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = c.Close()
+			case <-c.closeCh:
+			}
+		}()
+	}
+	return c
 }
 
 func (c *XHTTPServerCarrier) CarrierID() uint64     { return c.id }
@@ -413,11 +440,21 @@ func (c *XHTTPServerCarrier) FeedPostBody(r io.Reader) error {
 }
 
 func (c *XHTTPServerCarrier) ReadPacket() ([]byte, error) {
+	timeout := 90 * time.Second
+	if !c.gotFirst.Load() {
+		timeout = 12 * time.Second // Handshake deadline prevents unauthenticated GET probes from leaking goroutines
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case pkt := <-c.inCh:
+		c.gotFirst.Store(true)
 		return pkt, nil
 	case <-c.closeCh:
 		return nil, io.EOF
+	case <-timer.C:
+		_ = c.Close()
+		return nil, context.DeadlineExceeded
 	}
 }
 

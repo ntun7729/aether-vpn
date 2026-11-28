@@ -76,6 +76,10 @@ func resolveEndpointURL(rawURL, customPath string) string {
 	if !strings.HasPrefix(cp, "/") {
 		cp = "/" + cp
 	}
+	cp = strings.TrimSuffix(cp, "/")
+	if cp == "" || cp == "/health" {
+		return rawURL
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return rawURL
@@ -282,7 +286,7 @@ func (c *Carrier) writerLoop() {
 func dialUTLS(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fragmentMode string, alpn []string) (net.Conn, error) {
 	connForTLS := wrapTLSFragment(rawConn, fragmentMode)
 	var helloID utls.ClientHelloID
-	switch fingerprint {
+	switch strings.ToLower(strings.TrimSpace(fingerprint)) {
 	case "firefox":
 		helloID = utls.HelloFirefox_Auto
 	case "safari":
@@ -330,7 +334,7 @@ func dialUTLS(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fr
 
 // Dial connects a carrier using Endpoint.Transport ("auto", "ws", "xhttp", "grpc", or "h2").
 func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
-	switch ep.Transport {
+	switch strings.ToLower(strings.TrimSpace(ep.Transport)) {
 	case "xhttp":
 		return DialXHTTP(ctx, ep, timeout)
 	case "grpc":
@@ -339,17 +343,26 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		return DialH2(ctx, ep, timeout)
 	case "ws":
 		return DialWS(ctx, ep, timeout)
-	default: // "auto": WS -> XHTTP (SplitHTTP) -> gRPC -> H2
-		if c, err := DialWS(ctx, ep, timeout); err == nil {
+	default: // "auto": WS -> XHTTP (SplitHTTP) -> gRPC -> H2 (capped per-transport timeout so fallback isn't starved)
+		perTry := timeout
+		if perTry > 4*time.Second {
+			perTry = 4 * time.Second
+		}
+		tryOne := func(fn func(context.Context, Endpoint, time.Duration) (Conn, error)) (Conn, error) {
+			tctx, cancel := context.WithTimeout(ctx, perTry)
+			defer cancel()
+			return fn(tctx, ep, perTry)
+		}
+		if c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialWS(c, e, t) }); err == nil {
 			return c, nil
 		}
-		if xc, err := DialXHTTP(ctx, ep, timeout); err == nil {
+		if xc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialXHTTP(c, e, t) }); err == nil {
 			return xc, nil
 		}
-		if gc, err := DialGRPC(ctx, ep, timeout); err == nil {
+		if gc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialGRPC(c, e, t) }); err == nil {
 			return gc, nil
 		}
-		h2c, h2Err := DialH2(ctx, ep, timeout)
+		h2c, h2Err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH2(c, e, t) })
 		if h2Err == nil {
 			return h2c, nil
 		}

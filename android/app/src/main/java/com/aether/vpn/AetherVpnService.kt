@@ -7,22 +7,27 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.IpPrefix
 import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.net.InetAddress
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class AetherVpnService : VpnService() {
 
     companion object {
         const val ACTION_START = "com.aether.vpn.START"
         const val ACTION_STOP = "com.aether.vpn.STOP"
+        const val ACTION_RECONNECT = "com.aether.vpn.RECONNECT"
         private const val CHANNEL_ID = "aether_vpn_channel"
         private const val NOTIF_ID = 1001
         private const val MTU = 1500 // Full Ethernet MTU so 1350-1472B Google/Cloudflare QUIC packets never hit EMSGSIZE!
@@ -32,62 +37,154 @@ class AetherVpnService : VpnService() {
 
         @Volatile
         var isConnecting: Boolean = false
+
+        @Volatile
+        var connectedSinceElapsedMs: Long = 0L
+
+        @Volatile
+        var appliedBypassApps: String? = null
     }
 
+    // Single-threaded executor serializes all start/stop/reconnect operations so threads never race or clobber each other!
+    private val vpnExecutor = Executors.newSingleThreadExecutor()
+    private val sessionGen = AtomicLong(0L)
+
+    @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
+
+    @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    @Volatile
+    private var lastNetwork: Network? = null
+
+    private fun startForegroundCompat(text: String) {
+        val notif = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = intent?.action ?: ACTION_START
+        when (action) {
             ACTION_STOP -> {
+                val gen = sessionGen.incrementAndGet()
                 isConnecting = false
-                Thread {
-                    stopTunnel()
-                    stopSelf()
-                }.start()
+                lastError = null
+                connectedSinceElapsedMs = 0L
+                // Cancel any in-flight dial immediately without waiting behind executor queue
+                try {
+                    Aethermobile.stopVPN()
+                } catch (_: Throwable) {
+                }
+                vpnExecutor.execute {
+                    if (sessionGen.get() == gen) {
+                        stopTunnelInternal(removeForeground = true)
+                        stopSelf(startId)
+                    }
+                }
                 return START_NOT_STICKY
             }
-            ACTION_START -> {
-                if (isConnecting) return START_STICKY
+
+            ACTION_RECONNECT -> {
+                val gen = sessionGen.incrementAndGet()
                 isConnecting = true
                 lastError = null
-                startForeground(NOTIF_ID, buildNotification("Connecting to AetherVPN..."))
-                Thread { startTunnel() }.start()
+                connectedSinceElapsedMs = 0L
+                startForegroundCompat("Reconnecting AetherVPN...")
+                try {
+                    Aethermobile.stopVPN()
+                } catch (_: Throwable) {
+                }
+                vpnExecutor.execute {
+                    if (sessionGen.get() != gen) return@execute
+                    stopTunnelInternal(removeForeground = false)
+                    startTunnelInternal(gen, startId)
+                }
+                return START_STICKY
+            }
+
+            ACTION_START, VpnService.SERVICE_INTERFACE -> {
+                val gen = sessionGen.incrementAndGet()
+                isConnecting = true
+                lastError = null
+                startForegroundCompat("Connecting to AetherVPN...")
+                vpnExecutor.execute {
+                    if (sessionGen.get() != gen) return@execute
+                    val alreadyRunning = try {
+                        Aethermobile.isRunning()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (alreadyRunning) {
+                        isConnecting = false
+                        val cfg = ConfigStore.load(this)
+                        updateNotificationIfCurrent(gen, "AetherVPN Connected (${cfg.transport.uppercase()} · ${cfg.carriers} carriers)")
+                        refreshQuickTile()
+                        return@execute
+                    }
+                    startTunnelInternal(gen, startId)
+                }
                 return START_STICKY
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startTunnel() {
+    private fun startTunnelInternal(gen: Long, startId: Int) {
         var detachedFd = -1
         try {
+            if (sessionGen.get() != gen) return
             lastError = null
             val cfg = ConfigStore.load(this)
             val builder = Builder()
                 .setSession("AetherVPN")
                 .setMtu(MTU)
-                .addAddress("10.88.0.2", 30)
+                // CGNAT 100.64.0.2/30 stays outside 10.0.0.0/8 so excludeRoute(10.0.0.0/8) never overlaps TUN!
+                .addAddress("100.64.0.2", 30)
                 .addAddress("fd00:ae7e::2", 126)
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0)
-                .addDnsServer("94.140.14.14") // AdGuard DNS (ad/tracker blocking)
-                .addDnsServer("94.140.15.15")
                 .addDisallowedApplication(packageName)
+
+            when (cfg.dnsPreset.lowercase()) {
+                "cloudflare" -> {
+                    builder.addDnsServer("1.1.1.1")
+                    builder.addDnsServer("1.0.0.1")
+                }
+                "google" -> {
+                    builder.addDnsServer("8.8.8.8")
+                    builder.addDnsServer("8.8.4.4")
+                }
+                else -> {
+                    builder.addDnsServer("94.140.14.14")
+                    builder.addDnsServer("94.140.15.15")
+                }
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false) // Prevent Android from throttling background streaming/downloads
             }
 
-            // Split tunneling: exclude private LAN ranges on Android 13+ so local traffic stays direct
+            // Split tunneling: exclude private LAN & link-local ranges on Android 13+ so local traffic stays direct
             if (cfg.bypassLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                try {
-                    builder.excludeRoute(IpPrefix(InetAddress.getByName("10.0.0.0"), 8))
-                    builder.excludeRoute(IpPrefix(InetAddress.getByName("172.16.0.0"), 12))
-                    builder.excludeRoute(IpPrefix(InetAddress.getByName("192.168.0.0"), 16))
-                    builder.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7))
-                    builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10))
-                } catch (_: Exception) {
+                val lanExcludes = listOf(
+                    "10.0.0.0" to 8,
+                    "172.16.0.0" to 12,
+                    "192.168.0.0" to 16,
+                    "169.254.0.0" to 16,
+                    "224.0.0.0" to 4,
+                    "fc00::" to 7,
+                    "fe80::" to 10
+                )
+                for ((ip, prefix) in lanExcludes) {
+                    try {
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName(ip), prefix))
+                    } catch (_: Exception) {
+                    }
                 }
             }
 
@@ -109,36 +206,56 @@ class AetherVpnService : VpnService() {
 
             Aethermobile.startVPN(detachedFd.toLong(), MTU.toLong(), cfg.toCoreJson())
             detachedFd = -1 // Ownership now held by Go core
+
+            if (sessionGen.get() != gen) {
+                stopTunnelInternal(removeForeground = false)
+                return
+            }
+
             isConnecting = false
+            connectedSinceElapsedMs = SystemClock.elapsedRealtime()
+            appliedBypassApps = cfg.bypassApps
             registerRoamingCallback()
-            updateNotification("AetherVPN Connected (${cfg.transport.uppercase()} · ${cfg.carriers} carriers)")
+            updateNotificationIfCurrent(gen, "AetherVPN Connected (${cfg.transport.uppercase()} · ${cfg.carriers} carriers)")
             refreshQuickTile()
-        } catch (e: Exception) {
-            Log.e("AetherVPN", "Failed to start VPN", e)
-            isConnecting = false
-            lastError = e.message ?: e.toString()
+        } catch (t: Throwable) {
+            Log.e("AetherVPN", "Failed to start VPN", t)
             if (detachedFd >= 0) {
                 try {
                     ParcelFileDescriptor.adoptFd(detachedFd).close()
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
             }
-            stopTunnel()
-            stopSelf()
+            // Only record error & stop service if this attempt wasn't superseded by user cancel / reconnect
+            if (sessionGen.get() == gen) {
+                isConnecting = false
+                connectedSinceElapsedMs = 0L
+                val msg = t.message ?: t.toString()
+                if (!msg.contains("cancel", ignoreCase = true)) {
+                    lastError = msg
+                }
+                stopTunnelInternal(removeForeground = true)
+                stopSelf(startId)
+            }
         }
     }
 
     private fun registerRoamingCallback() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         unregisterRoamingCallback()
-        var firstCallback = true
+        lastNetwork = null
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (firstCallback) {
-                    firstCallback = false
+                val prev = lastNetwork
+                lastNetwork = network
+                try {
+                    setUnderlyingNetworks(arrayOf(network))
+                } catch (_: Throwable) {
+                }
+                if (prev == null || prev == network) {
                     return
                 }
-                // Wi-Fi <-> 5G switch: immediately attach fresh carriers on the new interface!
+                // Wi-Fi <-> 5G switch: proactively replace pre-roam carriers on the new interface!
                 try {
                     Aethermobile.onNetworkChanged()
                 } catch (_: Throwable) {
@@ -155,24 +272,31 @@ class AetherVpnService : VpnService() {
     private fun unregisterRoamingCallback() {
         val cb = networkCallback ?: return
         networkCallback = null
+        lastNetwork = null
         try {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
         } catch (_: Exception) {
         }
     }
 
-    private fun stopTunnel() {
+    private fun stopTunnelInternal(removeForeground: Boolean) {
         unregisterRoamingCallback()
         try {
             Aethermobile.stopVPN()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         try {
             tunInterface?.close()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         tunInterface = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        connectedSinceElapsedMs = 0L
+        if (removeForeground) {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Throwable) {
+            }
+        }
         refreshQuickTile()
     }
 
@@ -183,8 +307,26 @@ class AetherVpnService : VpnService() {
         }
     }
 
+    override fun onRevoke() {
+        sessionGen.incrementAndGet()
+        isConnecting = false
+        connectedSinceElapsedMs = 0L
+        vpnExecutor.execute {
+            stopTunnelInternal(removeForeground = true)
+            stopSelf()
+        }
+        super.onRevoke()
+    }
+
     override fun onDestroy() {
-        stopTunnel()
+        sessionGen.incrementAndGet()
+        isConnecting = false
+        connectedSinceElapsedMs = 0L
+        // Never block Android Main Thread with JNI StopVPN() inside onDestroy()
+        vpnExecutor.execute {
+            stopTunnelInternal(removeForeground = true)
+            vpnExecutor.shutdown()
+        }
         super.onDestroy()
     }
 
@@ -208,7 +350,8 @@ class AetherVpnService : VpnService() {
             .build()
     }
 
-    private fun updateNotification(text: String) {
+    private fun updateNotificationIfCurrent(gen: Long, text: String) {
+        if (sessionGen.get() != gen) return
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIF_ID, buildNotification(text))
     }

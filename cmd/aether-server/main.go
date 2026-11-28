@@ -387,10 +387,12 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 			s.dnsPreset = "google"
 			s.upstreamDNS = []string{"8.8.8.8:53", "8.8.4.4:53"}
 		case "custom":
-			if parsed := parseUpstreams(patch.CustomDNS); len(parsed) > 0 {
-				s.dnsPreset = "custom"
-				s.customDNS = strings.TrimSpace(patch.CustomDNS)
-				s.upstreamDNS = parsed
+			if strings.TrimSpace(patch.CustomDNS) != "" {
+				if parsed := parseUpstreams(patch.CustomDNS); len(parsed) > 0 {
+					s.dnsPreset = "custom"
+					s.customDNS = strings.TrimSpace(patch.CustomDNS)
+					s.upstreamDNS = parsed
+				}
 			}
 		}
 		s.udpDNSCache.Flush()
@@ -462,6 +464,19 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	if patch.FallbackURL != nil {
 		s.fallbackURL = strings.TrimSpace(*patch.FallbackURL)
 	}
+	// Recompute effective protocol_profile when individual knobs change without an explicit preset
+	if patch.ProtocolProfile == "" {
+		switch {
+		case s.cipherName == "none" && s.transport == "ws" && s.paddingMode == "off" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
+			s.protocolProfile = "fast"
+		case s.cipherName == "xchacha20-poly1305" && s.transport == "xhttp" && s.fingerprint == "randomized" && s.paddingMode == "stealth" && s.fragmentMode == "strict" && s.windowProfile == "balanced" && s.carriers == 4:
+			s.protocolProfile = "ghost"
+		case s.cipherName == "xchacha20-poly1305" && s.transport == "auto" && s.fingerprint == "chrome" && s.paddingMode == "balanced" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
+			s.protocolProfile = "mux"
+		default:
+			s.protocolProfile = "custom"
+		}
+	}
 	s.cfgUpdated = time.Now().UnixMilli()
 	s.cfgMu.Unlock()
 
@@ -473,11 +488,21 @@ func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP bool) {
 	s.cfgMu.RLock()
 	cp := s.customPath
 	s.cfgMu.RUnlock()
-	bases := []string{strings.TrimSuffix(s.path, "/")}
-	if cp != "" && cp != s.path {
+	// Always accept all built-in camouflage presets + TUNNEL_PATH + active customPath so
+	// Railway restarts or unsynced client path switches NEVER lock out a client!
+	bases := []string{
+		strings.TrimSuffix(s.path, "/"),
+		"/ws/sync",
+		"/api/v2/events",
+		"/cdn/assets/sync",
+	}
+	if cp != "" {
 		bases = append(bases, strings.TrimSuffix(cp, "/"))
 	}
 	for _, b := range bases {
+		if b == "" {
+			continue
+		}
 		switch reqPath {
 		case b:
 			return true, false, false
@@ -530,13 +555,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
 
-		hc := carrier.NewXHTTPServerCarrier(w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
+		hc := carrier.NewXHTTPServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
+		key := "h2:" + id
 		s.xhttpMu.Lock()
-		s.xhttpMap["h2:"+id] = hc
+		prev := s.xhttpMap[key]
+		s.xhttpMap[key] = hc
 		s.xhttpMu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
+		}
 		defer func() {
 			s.xhttpMu.Lock()
-			delete(s.xhttpMap, "h2:"+id)
+			if s.xhttpMap[key] == hc {
+				delete(s.xhttpMap, key)
+			}
 			s.xhttpMu.Unlock()
 			_ = hc.Close()
 		}()
@@ -589,13 +621,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
 
-		xc := carrier.NewXHTTPServerCarrier(w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
+		xc := carrier.NewXHTTPServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
 		s.xhttpMu.Lock()
+		prev := s.xhttpMap[id]
 		s.xhttpMap[id] = xc
 		s.xhttpMu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
+		}
 		defer func() {
 			s.xhttpMu.Lock()
-			delete(s.xhttpMap, id)
+			if s.xhttpMap[id] == xc {
+				delete(s.xhttpMap, id)
+			}
 			s.xhttpMu.Unlock()
 			_ = xc.Close()
 		}()
@@ -635,13 +673,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
 
-		gc := carrier.NewGRPCServerCarrier(w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
+		gc := carrier.NewGRPCServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
 		s.xhttpMu.Lock()
+		prev := s.grpcMap[id]
 		s.grpcMap[id] = gc
 		s.xhttpMu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
+		}
 		defer func() {
 			s.xhttpMu.Lock()
-			delete(s.grpcMap, id)
+			if s.grpcMap[id] == gc {
+				delete(s.grpcMap, id)
+			}
 			s.xhttpMu.Unlock()
 			_ = gc.Close()
 		}()

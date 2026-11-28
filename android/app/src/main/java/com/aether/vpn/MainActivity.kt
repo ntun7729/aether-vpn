@@ -1,6 +1,7 @@
 package com.aether.vpn
 
 import aethermobile.Aethermobile
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -10,9 +11,12 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.LruCache
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -79,6 +83,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -110,6 +115,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -160,6 +166,10 @@ private val AetherDarkScheme = darkColorScheme(
 
 class MainActivity : ComponentActivity() {
 
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
     private val vpnPermLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -184,6 +194,18 @@ class MainActivity : ComponentActivity() {
         startForegroundService(intent)
     }
 
+    private fun reconnectVpnService() {
+        val prepareIntent = VpnService.prepare(this)
+        if (prepareIntent != null) {
+            vpnPermLauncher.launch(prepareIntent)
+            return
+        }
+        val intent = Intent(this, AetherVpnService::class.java).apply {
+            action = AetherVpnService.ACTION_RECONNECT
+        }
+        startForegroundService(intent)
+    }
+
     private fun stopVpnService() {
         val intent = Intent(this, AetherVpnService::class.java).apply {
             action = AetherVpnService.ACTION_STOP
@@ -193,6 +215,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -206,6 +233,10 @@ class MainActivity : ComponentActivity() {
                         onConnect = { cfg ->
                             ConfigStore.save(this, cfg)
                             requestAndStartVpn()
+                        },
+                        onReconnect = { cfg ->
+                            ConfigStore.save(this, cfg)
+                            reconnectVpnService()
                         },
                         onDisconnect = { stopVpnService() }
                     )
@@ -349,8 +380,8 @@ private fun windowProfileDetail(profile: String): String = when (profile.lowerca
 }
 
 private fun normalizedPath(path: String): String {
-    val trimmed = path.trim()
-    if (trimmed.isEmpty()) return "/ws/sync"
+    val trimmed = path.trim().trimEnd('/')
+    if (trimmed.isEmpty() || trimmed.equals("/health", ignoreCase = true)) return "/ws/sync"
     return if (trimmed.startsWith("/")) trimmed else "/$trimmed"
 }
 
@@ -406,9 +437,9 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
     }
 }
 
-private fun postConfigOverHttps(cfg: AetherConfig): Boolean {
+private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Boolean {
     val candidates = listOf(cfg.primaryUrl, cfg.fallbackUrl).filter { it.isNotBlank() }
-    val payload = cfg.toSyncPatchJson().toByteArray(Charsets.UTF_8)
+    val payload = cfg.toSyncPatchJson(includeFallback = includeFallback).toByteArray(Charsets.UTF_8)
     for (ep in candidates) {
         val urlStr = buildAdminApiUrl(ep, cfg.psk, "/api/config") ?: continue
         var conn: HttpURLConnection? = null
@@ -423,8 +454,12 @@ private fun postConfigOverHttps(cfg: AetherConfig): Boolean {
             }
             conn.outputStream.use { it.write(payload) }
             val code = conn.responseCode
-            if (code in 200..299) {
-                return true
+            val ct = (conn.contentType ?: "").lowercase(Locale.US)
+            if (code in 200..299 && ct.contains("application/json")) {
+                val respBody = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                if (JSONObject(respBody).optBoolean("ok", false)) {
+                    return true
+                }
             }
         } catch (_: Throwable) {
         } finally {
@@ -450,8 +485,13 @@ private fun fetchSyncOverHttps(cfg: AetherConfig): String? {
                 setRequestProperty("Accept", "application/json")
             }
             val code = conn.responseCode
-            if (code in 200..299) {
-                return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val ct = (conn.contentType ?: "").lowercase(Locale.US)
+            if (code in 200..299 && ct.contains("application/json")) {
+                val respBody = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val parsed = JSONObject(respBody)
+                if (parsed.has("updated_at") || parsed.has("cipher")) {
+                    return respBody
+                }
             }
         } catch (_: Throwable) {
         } finally {
@@ -464,11 +504,14 @@ private fun fetchSyncOverHttps(cfg: AetherConfig): String? {
     return null
 }
 
+private val appIconCache = LruCache<String, ImageBitmap>(96)
+
 @Composable
 private fun AetherApp(
     initial: AetherConfig,
     onSave: (AetherConfig) -> Unit,
     onConnect: (AetherConfig) -> Unit,
+    onReconnect: (AetherConfig) -> Unit,
     onDisconnect: () -> Unit
 ) {
     val context = LocalContext.current
@@ -485,31 +528,20 @@ private fun AetherApp(
     var upHistory by remember { mutableStateOf(List(30) { 0f }) }
     var peakMbps by remember { mutableDoubleStateOf(0.0) }
     var errorText by remember { mutableStateOf<String?>(null) }
-    var isReconnecting by remember { mutableStateOf(false) }
+    var syncJob by remember { mutableStateOf<Job?>(null) }
 
     fun reconnectTunnel(nextCfg: AetherConfig) {
-        if (isReconnecting) return
-        isReconnecting = true
-        scope.launch {
-            try {
-                onSave(nextCfg)
-                onDisconnect()
-                delay(400)
-                onConnect(nextCfg)
-            } finally {
-                delay(300)
-                isReconnecting = false
-            }
-        }
+        onSave(nextCfg)
+        onReconnect(nextCfg)
     }
 
-    fun syncToRailway(newCfg: AetherConfig, reconnectIfNeeded: Boolean) {
+    fun syncToRailway(newCfg: AetherConfig, reconnectIfNeeded: Boolean, includeFallback: Boolean = true) {
         val stamped = newCfg.copy(configUpdatedAt = System.currentTimeMillis())
         cfg = stamped
         onSave(stamped)
 
-        val wasRunning = telemetry.running
-        scope.launch {
+        syncJob?.cancel()
+        syncJob = scope.launch {
             val synced = if (stamped.psk.isNotBlank()) {
                 withContext(Dispatchers.IO) {
                     val runningNow = try {
@@ -520,13 +552,21 @@ private fun AetherApp(
                     var pushed = false
                     if (runningNow) {
                         pushed = try {
-                            Aethermobile.pushConfigJSON(stamped.toSyncPatchJson())
+                            Aethermobile.pushConfigJSON(stamped.toSyncPatchJson(includeFallback = includeFallback))
                             true
                         } catch (_: Throwable) {
                             false
                         }
                     }
-                    if (pushed) true else postConfigOverHttps(stamped)
+                    if (pushed) {
+                        if (reconnectIfNeeded) {
+                            // Give carrier writerLoop time to flush FrameConfigSync before tearing down the socket
+                            delay(220L)
+                        }
+                        true
+                    } else {
+                        postConfigOverHttps(stamped, includeFallback = includeFallback)
+                    }
                 }
             } else {
                 false
@@ -538,15 +578,28 @@ private fun AetherApp(
                 Toast.LENGTH_SHORT
             ).show()
 
-            if (reconnectIfNeeded && wasRunning) {
-                reconnectTunnel(stamped)
+            if (reconnectIfNeeded) {
+                val stillRunning = withContext(Dispatchers.IO) {
+                    try {
+                        Aethermobile.isRunning()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                if (stillRunning || AetherVpnService.isConnecting) {
+                    reconnectTunnel(latestCfg)
+                }
             }
         }
     }
 
-    // System back inside a Menu sub-screen returns cleanly to the Menu Hub
-    BackHandler(enabled = tab == 1 && menuSubPage != null) {
-        menuSubPage = null
+    // System back inside Menu sub-screens returns to Menu Hub; from Menu Hub returns to Tunnel tab
+    BackHandler(enabled = tab == 1) {
+        if (menuSubPage != null) {
+            menuSubPage = null
+        } else {
+            tab = 0
+        }
     }
 
     // 1-second telemetry & live bidirectional Railway sync loop
@@ -572,7 +625,12 @@ private fun AetherApp(
 
             if (isRun) {
                 val nowMs = SystemClock.elapsedRealtime()
-                if (startElapsedMs == 0L) startElapsedMs = nowMs
+                val svcStart = AetherVpnService.connectedSinceElapsedMs
+                if (svcStart > 0L) {
+                    startElapsedMs = svcStart
+                } else if (startElapsedMs == 0L) {
+                    startElapsedMs = nowMs
+                }
 
                 try {
                     val statsRaw = withContext(Dispatchers.IO) {
@@ -642,13 +700,16 @@ private fun AetherApp(
                         }
                         if (rawSync.isNotBlank()) {
                             val (merged, needsReconnect) = current.mergeFromServerSync(rawSync)
-                            if (merged != current) {
+                            if (!merged.sameEffectiveSettings(current)) {
                                 cfg = merged
                                 onSave(merged)
                                 Toast.makeText(context, "Synced settings from Railway", Toast.LENGTH_SHORT).show()
                                 if (needsReconnect) {
                                     reconnectTunnel(merged)
                                 }
+                            } else if (merged.configUpdatedAt != current.configUpdatedAt) {
+                                cfg = merged
+                                onSave(merged)
                             }
                         }
                     }
@@ -806,7 +867,10 @@ private fun AetherApp(
                                         cfg = cfg,
                                         onImport = {
                                             val cm = context.getSystemService(ClipboardManager::class.java)
-                                            val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+                                            val primary = cm?.primaryClip
+                                            val clip = if (primary != null && primary.itemCount > 0) {
+                                                primary.getItemAt(0)?.text?.toString() ?: ""
+                                            } else ""
                                             val imported = AetherConfig.fromShareUri(clip, cfg)
                                             if (imported != null) {
                                                 val needsReconnect = imported.primaryUrl != cfg.primaryUrl ||
@@ -819,12 +883,7 @@ private fun AetherApp(
                                                     imported.customPath != cfg.customPath ||
                                                     imported.carriers != cfg.carriers ||
                                                     imported.psk != cfg.psk
-                                                cfg = imported
-                                                onSave(imported)
-                                                Toast.makeText(context, "Imported aether:// config", Toast.LENGTH_SHORT).show()
-                                                if (needsReconnect && telemetry.running) {
-                                                    reconnectTunnel(imported)
-                                                }
+                                                syncToRailway(imported, reconnectIfNeeded = needsReconnect)
                                             } else {
                                                 Toast.makeText(context, "Copy an aether:// link first", Toast.LENGTH_SHORT).show()
                                             }
@@ -836,7 +895,7 @@ private fun AetherApp(
                                             Toast.makeText(context, "Copied aether:// share link", Toast.LENGTH_SHORT).show()
                                         },
                                         onSwap = { swapped ->
-                                            syncToRailway(swapped, reconnectIfNeeded = true)
+                                            syncToRailway(swapped, reconnectIfNeeded = true, includeFallback = false)
                                         },
                                         onSaveAndSync = { updated ->
                                             val reconnect = updated.primaryUrl != cfg.primaryUrl ||
@@ -877,26 +936,29 @@ private fun AetherApp(
                                         },
                                         onPullFromRailway = { onDone ->
                                             scope.launch {
-                                                if (cfg.psk.isBlank()) {
-                                                    Toast.makeText(context, "Set AETHER_PSK first", Toast.LENGTH_SHORT).show()
-                                                    onDone()
-                                                    return@launch
-                                                }
-                                                val raw = withContext(Dispatchers.IO) {
-                                                    fetchSyncOverHttps(cfg)
-                                                }
-                                                if (raw != null && raw.isNotBlank()) {
-                                                    val (merged, needsReconnect) = cfg.mergeFromServerSync(raw)
-                                                    cfg = merged
-                                                    onSave(merged)
-                                                    Toast.makeText(context, "Pulled settings from Railway", Toast.LENGTH_SHORT).show()
-                                                    if (needsReconnect && telemetry.running) {
-                                                        reconnectTunnel(merged)
+                                                try {
+                                                    val current = latestCfg
+                                                    if (current.psk.isBlank()) {
+                                                        Toast.makeText(context, "Set AETHER_PSK first", Toast.LENGTH_SHORT).show()
+                                                        return@launch
                                                     }
-                                                } else {
-                                                    Toast.makeText(context, "Could not reach Railway (check URL & PSK)", Toast.LENGTH_SHORT).show()
+                                                    val raw = withContext(Dispatchers.IO) {
+                                                        fetchSyncOverHttps(current)
+                                                    }
+                                                    if (raw != null && raw.isNotBlank()) {
+                                                        val (merged, needsReconnect) = latestCfg.mergeFromServerSync(raw, force = true)
+                                                        cfg = merged
+                                                        onSave(merged)
+                                                        Toast.makeText(context, "Pulled settings from Railway", Toast.LENGTH_SHORT).show()
+                                                        if (needsReconnect && telemetry.running) {
+                                                            reconnectTunnel(merged)
+                                                        }
+                                                    } else {
+                                                        Toast.makeText(context, "Could not reach Railway (check URL & PSK)", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                } finally {
+                                                    onDone()
                                                 }
-                                                onDone()
                                             }
                                         }
                                     )
@@ -1001,7 +1063,7 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "v4.1.1",
+                    text = "v4.1.2",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -1284,7 +1346,7 @@ private fun TunnelTab(
             }
         }
 
-        // Inline Rose Error Banner (only when non-blank)
+        // Inline Rose Error Banner (only when non-blank; tap × to dismiss)
         if (!errorText.isNullOrBlank()) {
             Row(
                 modifier = Modifier
@@ -1292,6 +1354,7 @@ private fun TunnelTab(
                     .clip(RoundedCornerShape(12.dp))
                     .background(SignalRose.copy(alpha = 0.10f))
                     .border(1.dp, SignalRose.copy(alpha = 0.42f), RoundedCornerShape(12.dp))
+                    .clickable { AetherVpnService.lastError = null }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1306,7 +1369,14 @@ private fun TunnelTab(
                     text = errorText,
                     color = Color(0xFFFDA4AF),
                     fontSize = 11.5.sp,
-                    lineHeight = 16.sp
+                    lineHeight = 16.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "×",
+                    color = Color(0xFFFDA4AF),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }
@@ -2961,7 +3031,11 @@ private fun BypassAppsSubScreen(
     var showSystemApps by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
-    var dirtyWhileConnected by remember { mutableStateOf(false) }
+    var dirtyWhileConnected by remember(cfg.bypassApps, running) {
+        mutableStateOf(
+            running && AetherVpnService.appliedBypassApps != null && AetherVpnService.appliedBypassApps != cfg.bypassApps
+        )
+    }
 
     val bypassedSet = remember(cfg.bypassApps) { cfg.bypassSet() }
 
@@ -2970,7 +3044,7 @@ private fun BypassAppsSubScreen(
             val pm = context.packageManager
             val selfPkg = context.packageName
             val rawApps = try {
-                pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                pm.getInstalledApplications(0)
             } catch (_: Throwable) {
                 emptyList()
             }
@@ -2986,21 +3060,11 @@ private fun BypassAppsSubScreen(
                     }
                     val isSys = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
                         (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
-                    val iconBmp: ImageBitmap? = try {
-                        val drawable = pm.getApplicationIcon(appInfo)
-                        val bmp = Bitmap.createBitmap(72, 72, Bitmap.Config.ARGB_8888)
-                        val c = AndroidCanvas(bmp)
-                        drawable.setBounds(0, 0, 72, 72)
-                        drawable.draw(c)
-                        bmp.asImageBitmap()
-                    } catch (_: Throwable) {
-                        null
-                    }
                     InstalledAppItem(
                         packageName = appInfo.packageName,
                         label = label,
                         isSystem = isSys,
-                        icon = iconBmp
+                        icon = appIconCache.get(appInfo.packageName)
                     )
                 }
                 .toList()
@@ -3236,6 +3300,24 @@ private fun AppBypassRow(
     excluded: Boolean,
     onToggle: () -> Unit
 ) {
+    val context = LocalContext.current
+    val lazyIcon by produceState<ImageBitmap?>(initialValue = app.icon ?: appIconCache.get(app.packageName), key1 = app.packageName) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) {
+                appIconCache.get(app.packageName) ?: try {
+                    val drawable = context.packageManager.getApplicationIcon(app.packageName)
+                    val bmp = Bitmap.createBitmap(72, 72, Bitmap.Config.ARGB_8888)
+                    val c = AndroidCanvas(bmp)
+                    drawable.setBounds(0, 0, 72, 72)
+                    drawable.draw(c)
+                    bmp.asImageBitmap().also { appIconCache.put(app.packageName, it) }
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3251,9 +3333,9 @@ private fun AppBypassRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(11.dp)
     ) {
-        if (app.icon != null) {
+        if (lazyIcon != null) {
             Image(
-                bitmap = app.icon,
+                bitmap = lazyIcon!!,
                 contentDescription = app.label,
                 modifier = Modifier
                     .size(36.dp)
@@ -3392,7 +3474,7 @@ private fun AccessKeySubScreen(
                 "Camouflage Path" to normalizedPath(cfg.customPath),
                 "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · 60s Hedged",
                 "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v4.1.1 (16)"
+                "Build" to "v4.1.2 (17)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

@@ -18,3 +18,4 @@ android/app/libs/*.aar
 aether.local.json
 .env
 .wrangler/
+dist/

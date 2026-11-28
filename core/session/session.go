@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -218,7 +219,7 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 //   - "balanced": 32 KB chunks / 4 MB window
 //   - "max":      60 KB chunks / 8 MB window (highest throughput, default)
 func (s *Session) SetWindowProfile(profile string) {
-	switch profile {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
 	case "gaming", "low_latency":
 		s.chunkSize.Store(16 * 1024)
 		s.initWindow.Store(1 << 20)
@@ -758,7 +759,7 @@ type Stream struct {
 	reorderWaitSeq uint64
 	readDrained    int
 	readEOF        bool
-	readReset      bool
+	readReset      atomic.Bool
 
 	winMu      sync.Mutex
 	winCond    *sync.Cond
@@ -828,14 +829,14 @@ func (st *Stream) stopReorderTimerLocked() {
 func (st *Stream) checkReorderStall(expectedSeq uint64) {
 	st.readMu.Lock()
 	st.reorderTimer = nil
-	if st.readEOF || st.readReset {
+	if st.readEOF || st.readReset.Load() {
 		st.readMu.Unlock()
 		return
 	}
 	hasGap := len(st.reorderBuf) > 0 || (st.finSeq > 0 && st.nextRecvSeq < st.finSeq)
 	if hasGap && st.nextRecvSeq == expectedSeq {
 		// Missing frame was lost on a detached carrier — fail fast cleanly instead of hanging!
-		st.readReset = true
+		st.readReset.Store(true)
 		st.rb.reset()
 		st.reorderBuf = nil
 		st.reorderBytes = 0
@@ -854,7 +855,7 @@ func (st *Stream) checkReorderStall(expectedSeq uint64) {
 
 func (st *Stream) deliverData(seq uint64, data []byte) {
 	st.readMu.Lock()
-	if st.readEOF || st.readReset {
+	if st.readEOF || st.readReset.Load() {
 		st.readMu.Unlock()
 		return
 	}
@@ -935,7 +936,7 @@ func (st *Stream) deliverEOF(seq uint64) {
 
 func (st *Stream) deliverReset() {
 	st.readMu.Lock()
-	st.readReset = true
+	st.readReset.Store(true)
 	st.stopReorderTimerLocked()
 	st.rb.reset()
 	st.reorderBuf = nil
@@ -949,7 +950,7 @@ func (st *Stream) deliverReset() {
 
 func (st *Stream) Read(p []byte) (int, error) {
 	st.readMu.Lock()
-	for st.rb.len() == 0 && !st.readEOF && !st.readReset {
+	for st.rb.len() == 0 && !st.readEOF && !st.readReset.Load() {
 		st.readCond.Wait()
 	}
 	if st.rb.len() > 0 {
@@ -966,7 +967,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 		}
 		return n, nil
 	}
-	reset := st.readReset
+	reset := st.readReset.Load()
 	st.readMu.Unlock()
 	if reset {
 		return 0, ErrStreamReset
@@ -990,10 +991,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 		}
 
 		st.winMu.Lock()
-		for st.sendWindow <= 0 && !st.closed.Load() && !st.writeClosed.Load() && !st.readReset {
+		for st.sendWindow <= 0 && !st.closed.Load() && !st.writeClosed.Load() && !st.readReset.Load() {
 			st.winCond.Wait()
 		}
-		if st.closed.Load() || st.writeClosed.Load() || st.readReset {
+		if st.closed.Load() || st.writeClosed.Load() || st.readReset.Load() {
 			st.winMu.Unlock()
 			return total, net.ErrClosed
 		}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -55,6 +56,7 @@ type MobileConfig struct {
 	WindowProfile string             `json:"window_profile"`
 	QUICMode      string             `json:"quic_mode"`
 	IdlePower     bool               `json:"idle_power"`
+	AutoSync      *bool              `json:"auto_sync,omitempty"`
 	Endpoints     []carrier.Endpoint `json:"endpoints"`
 }
 
@@ -75,6 +77,7 @@ type vpnInstance struct {
 	udpFlows  map[uint32]*udpFlowEntry
 	nextFlow  atomic.Uint32
 	quicMode  atomic.Value // string: full | force_tcp | dns_only
+	autoSync  atomic.Bool
 	syncMu    sync.RWMutex
 	syncJSON  string
 	syncSeq   atomic.Int64
@@ -84,12 +87,16 @@ var (
 	instMu      sync.Mutex
 	active      *vpnInstance
 	starting    bool
+	startGen    uint64
 	startCancel context.CancelFunc
 )
 
 // StartVPN starts the Aether multi-path VPN tunnel over an Android VpnService TUN fd.
 // Never holds instMu across network dialing so IsRunning() / GetStatsJSON() NEVER block the UI thread!
 func StartVPN(tunFd int, mtu int, configJSON string) error {
+	if tunFd < 0 {
+		return errors.New("invalid TUN file descriptor")
+	}
 	if mtu <= 0 {
 		mtu = 1500
 	}
@@ -104,15 +111,19 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		return errors.New("aether vpn is already running or connecting")
 	}
 	starting = true
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	startGen++
+	myGen := startGen
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	startCancel = dialCancel
 	instMu.Unlock()
 
 	cleanupStart := func() {
 		dialCancel()
 		instMu.Lock()
-		starting = false
-		startCancel = nil
+		if startGen == myGen {
+			starting = false
+			startCancel = nil
+		}
 		instMu.Unlock()
 	}
 
@@ -124,7 +135,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		cfg.QUICMode = "full"
 	}
 	inst.quicMode.Store(cfg.QUICMode)
+	inst.autoSync.Store(cfg.AutoSync == nil || *cfg.AutoSync)
 
+	var mgrPtr atomic.Pointer[session.ClientManager]
 	mgr, err := session.NewClientManager(session.ClientConfig{
 		PSK:           cfg.PSK,
 		Endpoints:     cfg.Endpoints,
@@ -134,25 +147,32 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		WindowProfile: cfg.WindowProfile,
 		IdlePower:     cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
-			var p struct {
-				PaddingMode   string `json:"padding_mode"`
-				WindowProfile string `json:"window_profile"`
-				QUICMode      string `json:"quic_mode"`
-				IdlePower     *bool  `json:"idle_power"`
-			}
-			if json.Unmarshal(payload, &p) == nil {
-				if p.QUICMode != "" {
-					inst.quicMode.Store(p.QUICMode)
+			if inst.autoSync.Load() {
+				var p struct {
+					PaddingMode   string `json:"padding_mode"`
+					WindowProfile string `json:"window_profile"`
+					QUICMode      string `json:"quic_mode"`
+					DNSPreset     string `json:"dns_preset"`
+					CustomDNS     string `json:"custom_dns"`
+					IdlePower     *bool  `json:"idle_power"`
 				}
-				if inst.mgr != nil {
-					if p.PaddingMode != "" {
-						inst.mgr.SetPaddingMode(p.PaddingMode)
+				if json.Unmarshal(payload, &p) == nil {
+					if p.QUICMode != "" {
+						inst.quicMode.Store(p.QUICMode)
 					}
-					if p.WindowProfile != "" {
-						inst.mgr.SetWindowProfile(p.WindowProfile)
+					if p.DNSPreset != "" || p.CustomDNS != "" {
+						inst.dnsCache.Flush()
 					}
-					if p.IdlePower != nil {
-						inst.mgr.SetIdlePower(*p.IdlePower)
+					if m := mgrPtr.Load(); m != nil {
+						if p.PaddingMode != "" {
+							m.SetPaddingMode(p.PaddingMode)
+						}
+						if p.WindowProfile != "" {
+							m.SetWindowProfile(p.WindowProfile)
+						}
+						if p.IdlePower != nil {
+							m.SetIdlePower(*p.IdlePower)
+						}
 					}
 				}
 			}
@@ -181,6 +201,8 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		cleanupStart()
 		return err
 	}
+	mgrPtr.Store(mgr)
+	inst.mgr = mgr
 
 	// Network dial runs WITHOUT holding instMu so StopVPN() can cancel instantly and UI polling never blocks!
 	if err := mgr.Start(dialCtx); err != nil {
@@ -191,7 +213,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 
 	// Check if StopVPN() was called while we were connecting
 	instMu.Lock()
-	if !starting {
+	if !starting || startGen != myGen {
 		instMu.Unlock()
 		_ = mgr.Close()
 		return errors.New("connection cancelled")
@@ -340,6 +362,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					entry.lastQuery = qCopy
 					inst.udpMu.Unlock()
 				}
+				if !isDNS {
+					qm, _ := inst.quicMode.Load().(string)
+					if qm == "dns_only" || (qm == "force_tcp" && dstPort == 443) {
+						return
+					}
+				}
 				_ = mgr.SendUDP(flowID, dstHost, dstPort, pkt)
 			}
 		}()
@@ -348,14 +376,26 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
 
 	instMu.Lock()
-	if !starting {
+	if !starting || startGen != myGen {
 		instMu.Unlock()
 		linkEP.Close()
 		s.Close()
 		_ = mgr.Close()
 		return errors.New("connection cancelled")
 	}
+	// Put TUN fd into non-blocking mode BEFORE os.NewFile so Go registers it with epoll
+	// and StopVPN()'s tunFile.Close() unblocks Read() immediately (zero hang / ANR!).
+	_ = syscall.SetNonblock(tunFd, true)
 	tunFile := os.NewFile(uintptr(tunFd), "aether-tun")
+	if tunFile == nil {
+		starting = false
+		startCancel = nil
+		instMu.Unlock()
+		linkEP.Close()
+		s.Close()
+		_ = mgr.Close()
+		return errors.New("failed to adopt TUN fd")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	inst.mgr = mgr
@@ -424,6 +464,7 @@ func StopVPN() error {
 	inst := active
 	active = nil
 	starting = false
+	startGen++
 	cancelDial := startCancel
 	startCancel = nil
 	instMu.Unlock()
@@ -506,7 +547,10 @@ func PushConfigJSON(configJSON string) error {
 		PaddingMode   string `json:"padding_mode"`
 		WindowProfile string `json:"window_profile"`
 		QUICMode      string `json:"quic_mode"`
+		DNSPreset     string `json:"dns_preset"`
+		CustomDNS     string `json:"custom_dns"`
 		IdlePower     *bool  `json:"idle_power"`
+		AutoSync      *bool  `json:"auto_sync"`
 	}
 	if err := json.Unmarshal([]byte(configJSON), &p); err == nil {
 		if p.PaddingMode != "" {
@@ -518,8 +562,14 @@ func PushConfigJSON(configJSON string) error {
 		if p.QUICMode != "" {
 			inst.quicMode.Store(p.QUICMode)
 		}
+		if p.DNSPreset != "" || p.CustomDNS != "" {
+			inst.dnsCache.Flush()
+		}
 		if p.IdlePower != nil {
 			inst.mgr.SetIdlePower(*p.IdlePower)
+		}
+		if p.AutoSync != nil {
+			inst.autoSync.Store(*p.AutoSync)
 		}
 	}
 	return inst.mgr.SendConfigSync([]byte(configJSON))
@@ -531,8 +581,15 @@ func PingEndpoint(rawURL string) int64 {
 	if u == "" {
 		return -1
 	}
-	u = strings.Replace(u, "wss://", "https://", 1)
-	u = strings.Replace(u, "ws://", "http://", 1)
+	low := strings.ToLower(u)
+	switch {
+	case strings.HasPrefix(low, "wss://"):
+		u = "https://" + u[6:]
+	case strings.HasPrefix(low, "ws://"):
+		u = "http://" + u[5:]
+	case !strings.Contains(u, "://"):
+		u = "https://" + u
+	}
 	if idx := strings.Index(u, "://"); idx > 0 {
 		rest := u[idx+3:]
 		if slash := strings.IndexByte(rest, '/'); slash > 0 {
@@ -549,7 +606,7 @@ func PingEndpoint(rawURL string) int64 {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode >= 500 {
+	if resp.StatusCode != http.StatusOK {
 		return -1
 	}
 	return time.Since(t0).Milliseconds()

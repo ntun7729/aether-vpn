@@ -1,4 +1,4 @@
-// Lightweight edge sync gateway for real-time collaborative notes (WS, XHTTP, gRPC, H2, custom paths).
+// Lightweight edge sync gateway for real-time collaborative notes (WS, split/batch HTTP, RPC).
 
 export default {
   async fetch(request, env) {
@@ -25,6 +25,12 @@ export default {
         return new Response("Origin not configured", { status: 503 });
       }
 
+      // Buffer POST body only when multiple failover origins exist (single-use ReadableStream protection)
+      const bufferedBody =
+        request.method === "POST" && origins.length > 1
+          ? await request.arrayBuffer()
+          : undefined;
+
       let lastErr = null;
       for (const originBase of origins) {
         try {
@@ -34,7 +40,7 @@ export default {
           const resp = await fetch(target.toString(), {
             method: request.method,
             headers,
-            body: request.method === "POST" ? request.body : undefined,
+            body: request.method === "POST" ? (bufferedBody ?? request.body) : undefined,
           });
           if (isRealtime && resp.status === 101 && resp.webSocket) {
             return resp;
@@ -43,6 +49,11 @@ export default {
             return resp;
           }
           lastErr = `HTTP ${resp.status}`;
+          if (resp.body) {
+            try {
+              await resp.body.cancel();
+            } catch (_) {}
+          }
         } catch (err) {
           lastErr = String(err);
         }

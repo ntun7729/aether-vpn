@@ -27,12 +27,14 @@ import (
 )
 
 type Config struct {
-	Listen      string             `json:"listen"`       // e.g. 127.0.0.1:1080 (SOCKS5 + HTTP CONNECT auto-detect)
-	PSK         string             `json:"psk"`
-	Carriers    int                `json:"carriers"`     // Parallel carriers (default 4)
-	Cipher      string             `json:"cipher"`       // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
-	PaddingMode string             `json:"padding_mode"` // balanced | stealth | off
-	Endpoints   []carrier.Endpoint `json:"endpoints"`
+	Listen        string             `json:"listen"`         // e.g. 127.0.0.1:1080 (SOCKS5 + HTTP CONNECT auto-detect)
+	PSK           string             `json:"psk"`
+	Carriers      int                `json:"carriers"`       // Parallel carriers (default 4)
+	Cipher        string             `json:"cipher"`         // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
+	PaddingMode   string             `json:"padding_mode"`   // balanced | stealth | off
+	WindowProfile string             `json:"window_profile"` // max | balanced | gaming
+	IdlePower     bool               `json:"idle_power"`
+	Endpoints     []carrier.Endpoint `json:"endpoints"`
 }
 
 type udpAssociation struct {
@@ -371,9 +373,18 @@ func main() {
 
 	if *exportURI {
 		shareObj := map[string]any{
-			"psk":       cfg.PSK,
-			"carriers":  cfg.Carriers,
-			"transport": *transport,
+			"psk":            cfg.PSK,
+			"carriers":       cfg.Carriers,
+			"cipher":         cfg.Cipher,
+			"padding_mode":   cfg.PaddingMode,
+			"window_profile": *windowProfile,
+			"idle_power":     *idlePower,
+			"transport":      *transport,
+			"fingerprint":    *fingerprint,
+			"fragment_mode":  *fragmentMode,
+		}
+		if *customPath != "" {
+			shareObj["custom_path"] = *customPath
 		}
 		if len(cfg.Endpoints) > 0 {
 			shareObj["primary_url"] = cfg.Endpoints[0].URL
@@ -382,6 +393,15 @@ func main() {
 			}
 			if cfg.Endpoints[0].Transport != "" {
 				shareObj["transport"] = cfg.Endpoints[0].Transport
+			}
+			if cfg.Endpoints[0].Fingerprint != "" {
+				shareObj["fingerprint"] = cfg.Endpoints[0].Fingerprint
+			}
+			if cfg.Endpoints[0].FragmentMode != "" {
+				shareObj["fragment_mode"] = cfg.Endpoints[0].FragmentMode
+			}
+			if cfg.Endpoints[0].CustomPath != "" {
+				shareObj["custom_path"] = cfg.Endpoints[0].CustomPath
 			}
 		}
 		if len(cfg.Endpoints) > 1 {

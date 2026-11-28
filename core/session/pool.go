@@ -116,7 +116,7 @@ func (m *ClientManager) Start(ctx context.Context) error {
 }
 
 // TriggerRoaming is called on Android Wi-Fi <-> 5G network changes.
-// Probes existing carriers first so noisy Android network callbacks never kill healthy streams!
+// Proactively attaches fresh carriers on the new interface and retires stale pre-roam sockets.
 func (m *ClientManager) TriggerRoaming() {
 	if m.closed.Load() {
 		return
@@ -124,18 +124,25 @@ func (m *ClientManager) TriggerRoaming() {
 	m.mu.RLock()
 	s := m.sess
 	epIdx := m.epIndex
+	targetCarriers := m.cfg.Carriers
 	m.mu.RUnlock()
 	if s == nil {
 		return
 	}
 	ep := m.cfg.Endpoints[epIdx]
 	go func() {
-		// Probe existing carriers; any dead carrier will immediately fail write and detach.
-		_ = s.Ping()
-		time.Sleep(500 * time.Millisecond)
-		missing := m.cfg.Carriers - s.ActiveCarriers()
+		// Dial at least one fresh carrier on the new network first so live streams survive seamlessly.
+		firstNewID, err := m.attachExtraCarrierWithID(s, ep)
+		if err != nil {
+			// Fall back to probing existing carriers if the new network isn't ready yet.
+			_ = s.Ping()
+			return
+		}
+		// Immediately retire old sockets bound to the previous Wi-Fi/5G IP!
+		s.ReplaceOldCarriers(firstNewID)
+		missing := targetCarriers - s.ActiveCarriers()
 		for k := 0; k < missing; k++ {
-			_, _ = m.attachExtraCarrierWithID(s, ep)
+			go func() { _, _ = m.attachExtraCarrierWithID(s, ep) }()
 		}
 	}()
 }
@@ -183,9 +190,10 @@ func (m *ClientManager) SendUDP(flowID uint32, host string, port uint16, payload
 
 // SetWindowProfile updates chunk size & stream window profile live without reconnecting.
 func (m *ClientManager) SetWindowProfile(profile string) {
-	m.mu.RLock()
+	m.mu.Lock()
+	m.cfg.WindowProfile = profile
 	s := m.sess
-	m.mu.RUnlock()
+	m.mu.Unlock()
 	if s != nil {
 		s.SetWindowProfile(profile)
 	}
@@ -211,9 +219,10 @@ func (m *ClientManager) SendConfigSync(payload []byte) error {
 // SetPaddingMode updates anti-DPI padding live on the active session without reconnecting.
 func (m *ClientManager) SetPaddingMode(mode string) {
 	pad := paddingBytesForMode(mode, DefaultMaxPad)
-	m.mu.RLock()
+	m.mu.Lock()
+	m.cfg.PaddingMode = mode
 	s := m.sess
-	m.mu.RUnlock()
+	m.mu.Unlock()
 	if s != nil {
 		s.SetMaxPad(pad)
 	}
@@ -319,9 +328,14 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 		return nil, err
 	}
 
+	m.mu.RLock()
+	padMode := m.cfg.PaddingMode
+	winProf := m.cfg.WindowProfile
+	m.mu.RUnlock()
+
 	s := New(sessID, cipher, false, nil, m.onUDP)
-	s.SetMaxPad(paddingBytesForMode(m.cfg.PaddingMode, m.cfg.MaxPad))
-	s.SetWindowProfile(m.cfg.WindowProfile)
+	s.SetMaxPad(paddingBytesForMode(padMode, m.cfg.MaxPad))
+	s.SetWindowProfile(winProf)
 	if m.cfg.OnConfigSync != nil {
 		s.SetConfigSyncHandler(m.cfg.OnConfigSync)
 	}

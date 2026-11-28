@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const serverVersion = "4.1.1"
+const serverVersion = "4.1.2"
 
 // handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.
@@ -1811,7 +1811,7 @@ const dashboardHTML = `<!doctype html>
         </svg>
       </div>
       <h1 class="brand-name">AetherVPN</h1>
-      <span class="pill pill-mono" id="verPill">v4.1.0</span>
+      <span class="pill pill-mono" id="verPill">v4.1.2</span>
       <span class="status-pill" id="statusPill" data-state="ok">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="statusText">OPERATIONAL</span>
@@ -2848,6 +2848,7 @@ const dashboardHTML = `<!doctype html>
 
     rawAndroidUri = 'aether://' + b64url(JSON.stringify(obj));
 
+    function sq(v) { return "'" + String(v || '').replace(/'/g, "'\\''") + "'"; }
     var cliFlags = ' -carriers ' + carriers +
       ' -cipher ' + cipher +
       ' -transport ' + transport +
@@ -2855,11 +2856,11 @@ const dashboardHTML = `<!doctype html>
       ' -padding ' + paddingMode;
     if (fragmentMode && fragmentMode !== 'off') cliFlags += ' -fragment ' + fragmentMode;
     if (windowProfile && windowProfile !== 'max') cliFlags += ' -window ' + windowProfile;
-    if (customPath && customPath !== defaultPath) cliFlags += ' -path ' + customPath;
+    if (customPath && customPath !== defaultPath) cliFlags += ' -path ' + sq(customPath);
     if (idlePower) cliFlags += ' -idle-power';
-    if (fb) cliFlags += ' -fallback ' + fb;
+    if (fb) cliFlags += ' -fallback ' + sq(fb);
 
-    rawCliCmd = './aether-client -server ' + lastData.ws_url + ' -psk "' + lastData.psk + '"' + cliFlags;
+    rawCliCmd = './aether-client -server ' + sq(lastData.ws_url) + ' -psk ' + sq(lastData.psk) + cliFlags;
 
     var outEl = document.getElementById('provOutput');
     var wellEl = document.getElementById('provCodeWell');

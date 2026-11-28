@@ -140,6 +140,12 @@ func DialGRPC(ctx context.Context, ep Endpoint, timeout time.Duration) (*GRPCCar
 		tr.CloseIdleConnections()
 		return nil, fmt.Errorf("grpc dial %s returned HTTP %d", baseURL, resp.StatusCode)
 	}
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); !strings.HasPrefix(ct, "application/grpc") {
+		_ = resp.Body.Close()
+		reqCancel()
+		tr.CloseIdleConnections()
+		return nil, fmt.Errorf("grpc dial %s unexpected content-type %q", baseURL, ct)
+	}
 
 	c := &GRPCCarrier{
 		id:       nextCarrierID.Add(1),
@@ -325,14 +331,15 @@ type GRPCServerCarrier struct {
 	writeMu   sync.Mutex
 	inCh      chan []byte
 	onWritten atomic.Value // func(int)
+	gotFirst  atomic.Bool
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeCh   chan struct{}
 }
 
-// NewGRPCServerCarrier creates a server-side HTTP/2 gRPC carrier for an incoming GET downlink.
-func NewGRPCServerCarrier(w http.ResponseWriter, flusher http.Flusher, ep Endpoint) *GRPCServerCarrier {
-	return &GRPCServerCarrier{
+// NewGRPCServerCarrier creates a server-side HTTP/2 gRPC carrier bound to the request context.
+func NewGRPCServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint) *GRPCServerCarrier {
+	c := &GRPCServerCarrier{
 		id:       nextCarrierID.Add(1),
 		endpoint: ep,
 		w:        w,
@@ -340,6 +347,16 @@ func NewGRPCServerCarrier(w http.ResponseWriter, flusher http.Flusher, ep Endpoi
 		inCh:     make(chan []byte, 256),
 		closeCh:  make(chan struct{}),
 	}
+	if ctx != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = c.Close()
+			case <-c.closeCh:
+			}
+		}()
+	}
+	return c
 }
 
 func (c *GRPCServerCarrier) CarrierID() uint64     { return c.id }
@@ -411,11 +428,21 @@ func (c *GRPCServerCarrier) FeedPostBody(r io.Reader) error {
 }
 
 func (c *GRPCServerCarrier) ReadPacket() ([]byte, error) {
+	timeout := 90 * time.Second
+	if !c.gotFirst.Load() {
+		timeout = 12 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case pkt := <-c.inCh:
+		c.gotFirst.Store(true)
 		return pkt, nil
 	case <-c.closeCh:
 		return nil, io.EOF
+	case <-timer.C:
+		_ = c.Close()
+		return nil, context.DeadlineExceeded
 	}
 }
 

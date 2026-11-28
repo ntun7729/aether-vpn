@@ -134,6 +134,12 @@ func DialH2(ctx context.Context, ep Endpoint, timeout time.Duration) (*H2Carrier
 		tr.CloseIdleConnections()
 		return nil, fmt.Errorf("h2 dial %s returned HTTP %d", rawURL, resp.StatusCode)
 	}
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); !strings.HasPrefix(ct, "application/octet-stream") {
+		_ = resp.Body.Close()
+		reqCancel()
+		tr.CloseIdleConnections()
+		return nil, fmt.Errorf("h2 dial %s unexpected content-type %q", rawURL, ct)
+	}
 
 	c := &H2Carrier{
 		id:       nextCarrierID.Add(1),

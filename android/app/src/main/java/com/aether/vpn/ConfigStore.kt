@@ -35,6 +35,7 @@ data class AetherConfig(
             protocolProfile = "fast",
             cipher = "none",
             transport = "ws",
+            fingerprint = "chrome",
             paddingMode = "off",
             fragmentMode = "off",
             windowProfile = "max",
@@ -63,39 +64,51 @@ data class AetherConfig(
         else -> copy(protocolProfile = "custom")
     }
 
+    private fun hostLabel(rawUrl: String, fallbackLabel: String): String {
+        return try {
+            val host = java.net.URI(rawUrl.trim()).host
+            if (!host.isNullOrBlank()) host else fallbackLabel
+        } catch (_: Exception) {
+            fallbackLabel
+        }
+    }
+
     fun toCoreJson(): String {
         val endpoints = JSONArray()
         val fp = fingerprint.trim().ifBlank { "chrome" }
         val tr = transport.trim().ifBlank { "auto" }
         val fm = fragmentMode.trim().ifBlank { "off" }
-        val cp = customPath.trim().let { if (it.isNotBlank() && !it.startsWith("/")) "/$it" else it }
+        val cp = customPath.trim()
+            .let { if (it.isNotBlank() && !it.startsWith("/")) "/$it" else it }
+            .trimEnd('/')
+            .let { if (it == "/health") "" else it }
         if (primaryUrl.isNotBlank()) {
             val u = primaryUrl.trim()
             endpoints.put(JSONObject().apply {
-                put("name", "railway-primary")
+                put("name", hostLabel(u, "primary"))
                 put("url", u)
-                if (cfCleanIp.isNotBlank() && !u.contains("railway.app", ignoreCase = true)) {
+                if (cfCleanIp.isNotBlank() && !u.contains("railway.app", ignoreCase = true) && !u.contains("onrender.com", ignoreCase = true)) {
                     put("resolve_ip", cfCleanIp.trim())
                 }
                 put("transport", tr)
                 put("fingerprint", fp)
                 put("fragment_mode", fm)
-                if (cp.isNotBlank()) put("custom_path", cp)
+                if (cp.isNotBlank() && cp != "/ws/sync") put("custom_path", cp)
                 put("priority", 0)
             })
         }
         if (fallbackUrl.isNotBlank()) {
             val u = fallbackUrl.trim()
             endpoints.put(JSONObject().apply {
-                put("name", "cf-fallback")
+                put("name", hostLabel(u, "fallback"))
                 put("url", u)
-                if (cfCleanIp.isNotBlank() && !u.contains("railway.app", ignoreCase = true)) {
+                if (cfCleanIp.isNotBlank() && !u.contains("railway.app", ignoreCase = true) && !u.contains("onrender.com", ignoreCase = true)) {
                     put("resolve_ip", cfCleanIp.trim())
                 }
                 put("transport", tr)
                 put("fingerprint", fp)
                 put("fragment_mode", fm)
-                if (cp.isNotBlank()) put("custom_path", cp)
+                if (cp.isNotBlank() && cp != "/ws/sync") put("custom_path", cp)
                 put("priority", 1)
             })
         }
@@ -107,11 +120,12 @@ data class AetherConfig(
             put("window_profile", windowProfile.trim().ifBlank { "max" })
             put("quic_mode", quicMode.trim().ifBlank { "full" })
             put("idle_power", idlePower)
+            put("auto_sync", autoSync)
             put("endpoints", endpoints)
         }.toString()
     }
 
-    fun toSyncPatchJson(): String = JSONObject().apply {
+    fun toSyncPatchJson(includeFallback: Boolean = true): String = JSONObject().apply {
         put("protocol_profile", protocolProfile.ifBlank { "mux" })
         put("dns_preset", dnsPreset.ifBlank { "adguard" })
         if (customDns.isNotBlank()) put("custom_dns", customDns.trim())
@@ -124,16 +138,42 @@ data class AetherConfig(
         put("fragment_mode", fragmentMode.ifBlank { "off" })
         put("quic_mode", quicMode.ifBlank { "full" })
         put("window_profile", windowProfile.ifBlank { "max" })
-        put("custom_path", customPath.trim().ifBlank { "/ws/sync" })
+        val cleanPath = customPath.trim().trimEnd('/').let { if (it.isBlank() || it == "/health") "/ws/sync" else if (it.startsWith("/")) it else "/$it" }
+        put("custom_path", cleanPath)
         put("idle_power", idlePower)
+        put("auto_sync", autoSync)
         put("carriers", carriers.coerceIn(1, 6))
-        put("fallback_url", fallbackUrl.trim())
+        if (includeFallback && fallbackUrl.isNotBlank() && !fallbackUrl.contains("railway.app", ignoreCase = true)) {
+            put("fallback_url", fallbackUrl.trim())
+        }
     }.toString()
 
-    fun mergeFromServerSync(rawJson: String): Pair<AetherConfig, Boolean> {
+    fun sameEffectiveSettings(other: AetherConfig): Boolean =
+        protocolProfile == other.protocolProfile &&
+            cipher == other.cipher &&
+            transport == other.transport &&
+            fingerprint == other.fingerprint &&
+            paddingMode == other.paddingMode &&
+            fragmentMode == other.fragmentMode &&
+            quicMode == other.quicMode &&
+            windowProfile == other.windowProfile &&
+            customPath == other.customPath &&
+            idlePower == other.idlePower &&
+            carriers == other.carriers &&
+            dnsPreset == other.dnsPreset &&
+            customDns == other.customDns &&
+            blockDot == other.blockDot &&
+            adblockSni == other.adblockSni &&
+            fallbackUrl == other.fallbackUrl
+
+    fun mergeFromServerSync(rawJson: String, force: Boolean = false): Pair<AetherConfig, Boolean> {
         return try {
             val j = JSONObject(rawJson)
             val srvUpdated = j.optLong("updated_at", 0L)
+            // Don't let an older server timestamp overwrite newer local/imported edits unless user explicitly pulled
+            if (!force && srvUpdated > 0L && configUpdatedAt > 0L && srvUpdated <= configUpdatedAt) {
+                return this to false
+            }
             val nextProfile = j.optString("protocol_profile", protocolProfile).ifBlank { protocolProfile }
             val nextCipher = j.optString("cipher", cipher).ifBlank { cipher }
             val nextTransport = j.optString("transport", transport).ifBlank { transport }
@@ -142,15 +182,17 @@ data class AetherConfig(
             val nextFragment = j.optString("fragment_mode", fragmentMode).ifBlank { fragmentMode }
             val nextQuic = j.optString("quic_mode", quicMode).ifBlank { quicMode }
             val nextWindow = j.optString("window_profile", windowProfile).ifBlank { windowProfile }
-            val nextPath = j.optString("custom_path", customPath).ifBlank { customPath }
+            val nextPath = j.optString("custom_path", customPath).trim().trimEnd('/').ifBlank { customPath }
             val nextIdlePower = if (j.has("idle_power")) j.optBoolean("idle_power", idlePower) else idlePower
             val nextCarriers = j.optInt("carriers", carriers).coerceIn(1, 6)
             val nextDns = j.optString("dns_preset", dnsPreset).ifBlank { dnsPreset }
             val nextCustomDns = j.optString("custom_dns", customDns)
             val nextBlockDot = if (j.has("block_dot")) j.optBoolean("block_dot", blockDot) else blockDot
             val nextAdblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", adblockSni) else adblockSni
-            val nextFallback = if (j.has("fallback_url") && j.optString("fallback_url").isNotBlank()) {
-                j.optString("fallback_url")
+            val rawFb = if (j.has("fallback_url")) j.optString("fallback_url").trim() else ""
+            // Prevent duplicating primaryUrl into fallbackUrl when routes are swapped
+            val nextFallback = if (rawFb.isNotBlank() && !rawFb.equals(primaryUrl.trim(), ignoreCase = true)) {
+                rawFb
             } else fallbackUrl
 
             val needsReconnect = nextCipher != cipher ||
@@ -228,22 +270,24 @@ data class AetherConfig(
                     Charsets.UTF_8
                 )
                 val j = JSONObject(raw)
+                val importedPsk = j.optString("psk", "").trim()
                 current.copy(
-                    psk = j.optString("psk", current.psk),
-                    primaryUrl = j.optString("primary_url", current.primaryUrl),
+                    psk = if (importedPsk.isNotBlank()) importedPsk else current.psk,
+                    primaryUrl = j.optString("primary_url", current.primaryUrl).ifBlank { current.primaryUrl },
                     fallbackUrl = j.optString("fallback_url", current.fallbackUrl),
                     cfCleanIp = j.optString("cf_clean_ip", current.cfCleanIp),
-                    protocolProfile = j.optString("protocol_profile", current.protocolProfile),
-                    transport = j.optString("transport", current.transport),
-                    cipher = j.optString("cipher", current.cipher),
-                    fingerprint = j.optString("fingerprint", current.fingerprint),
-                    paddingMode = j.optString("padding_mode", current.paddingMode),
-                    fragmentMode = j.optString("fragment_mode", current.fragmentMode),
-                    quicMode = j.optString("quic_mode", current.quicMode),
-                    windowProfile = j.optString("window_profile", current.windowProfile),
-                    customPath = j.optString("custom_path", current.customPath),
+                    protocolProfile = j.optString("protocol_profile", current.protocolProfile).ifBlank { current.protocolProfile },
+                    transport = j.optString("transport", current.transport).ifBlank { current.transport },
+                    cipher = j.optString("cipher", current.cipher).ifBlank { current.cipher },
+                    fingerprint = j.optString("fingerprint", current.fingerprint).ifBlank { current.fingerprint },
+                    paddingMode = j.optString("padding_mode", current.paddingMode).ifBlank { current.paddingMode },
+                    fragmentMode = j.optString("fragment_mode", current.fragmentMode).ifBlank { current.fragmentMode },
+                    quicMode = j.optString("quic_mode", current.quicMode).ifBlank { current.quicMode },
+                    windowProfile = j.optString("window_profile", current.windowProfile).ifBlank { current.windowProfile },
+                    customPath = j.optString("custom_path", current.customPath).trim().trimEnd('/').ifBlank { current.customPath },
                     idlePower = j.optBoolean("idle_power", current.idlePower),
-                    carriers = j.optInt("carriers", current.carriers).coerceIn(1, 6)
+                    carriers = j.optInt("carriers", current.carriers).coerceIn(1, 6),
+                    configUpdatedAt = System.currentTimeMillis()
                 )
             } catch (_: Exception) {
                 null
