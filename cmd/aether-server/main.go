@@ -139,6 +139,7 @@ type Server struct {
 	carriers        int
 	fallbackURL     string
 	cfgUpdated      int64
+	cfgModified     bool
 
 	// Smooth 3-second rolling throughput meter (eliminates Envoy burst & browser poll jitter!)
 	rateMu       sync.RWMutex
@@ -478,6 +479,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 		}
 	}
 	s.cfgUpdated = time.Now().UnixMilli()
+	s.cfgModified = true
 	s.cfgMu.Unlock()
 
 	s.broadcastSyncConfig(excludeID, hasExclude)
@@ -837,9 +839,16 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 		s.touchSession(ch.SessionID)
 		close(done)
 	})
-	// Immediately sync current Railway settings down to the newly connected client!
+	// Push Railway settings down to newly connected client ONLY if settings were explicitly modified
+	// (prevents a cold Railway restart from overwriting the client's saved settings with boot defaults!).
 	go func() {
 		time.Sleep(150 * time.Millisecond)
+		s.cfgMu.RLock()
+		modified := s.cfgModified
+		s.cfgMu.RUnlock()
+		if !modified {
+			return
+		}
 		if raw, err := json.Marshal(s.getSyncConfig()); err == nil {
 			_ = sess.SendConfigSync(raw)
 		}

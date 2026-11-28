@@ -155,22 +155,12 @@ class AetherVpnService : VpnService() {
                 .addAddress("fd00:ae7e::2", 126)
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0)
+                // Virtual tunnel-local DNS IP (RFC 2544, outside LAN exclude ranges).
+                // Prevents Android Private DNS ("Automatic") from upgrading 1.1.1.1 / 8.8.8.8 to
+                // TCP port 853 DoT (which stalls against block_dot). Railway intercepts all UDP:53
+                // inside the tunnel and routes to AdGuard / Cloudflare / Google / Custom live!
+                .addDnsServer("198.18.0.1")
                 .addDisallowedApplication(packageName)
-
-            when (cfg.dnsPreset.lowercase()) {
-                "cloudflare" -> {
-                    builder.addDnsServer("1.1.1.1")
-                    builder.addDnsServer("1.0.0.1")
-                }
-                "google" -> {
-                    builder.addDnsServer("8.8.8.8")
-                    builder.addDnsServer("8.8.4.4")
-                }
-                else -> {
-                    builder.addDnsServer("94.140.14.14")
-                    builder.addDnsServer("94.140.15.15")
-                }
-            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false) // Prevent Android from throttling background streaming/downloads

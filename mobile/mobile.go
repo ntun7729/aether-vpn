@@ -252,6 +252,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	// Forward all TCP connections with TCP_NODELAY + 0-RTT OpenStream + 64 KB pooled buffers
 	tcpFwd := tcp.NewForwarder(s, 4<<20, 1024, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
+		// Instant local TCP RST for Android Private DNS ("Automatic") port-853 probe on virtual DNS IP
+		// so Android falls back to fast tunnel UDP:53 in 0.01ms instead of waiting for a DoT timeout!
+		if id.LocalPort == 853 && id.LocalAddress.String() == "198.18.0.1" {
+			r.Complete(true)
+			return
+		}
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {

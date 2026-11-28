@@ -437,7 +437,7 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
     }
 }
 
-private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Boolean {
+private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
     val candidates = listOf(cfg.primaryUrl, cfg.fallbackUrl).filter { it.isNotBlank() }
     val payload = cfg.toSyncPatchJson(includeFallback = includeFallback).toByteArray(Charsets.UTF_8)
     for (ep in candidates) {
@@ -457,8 +457,10 @@ private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = tr
             val ct = (conn.contentType ?: "").lowercase(Locale.US)
             if (code in 200..299 && ct.contains("application/json")) {
                 val respBody = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                if (JSONObject(respBody).optBoolean("ok", false)) {
-                    return true
+                val root = JSONObject(respBody)
+                if (root.optBoolean("ok", false)) {
+                    val srvTs = root.optJSONObject("sync_config")?.optLong("updated_at", 0L) ?: 0L
+                    return if (srvTs > 0L) srvTs else System.currentTimeMillis()
                 }
             }
         } catch (_: Throwable) {
@@ -469,7 +471,7 @@ private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = tr
             }
         }
     }
-    return false
+    return null
 }
 
 private fun fetchSyncOverHttps(cfg: AetherConfig): String? {
@@ -542,6 +544,7 @@ private fun AetherApp(
 
         syncJob?.cancel()
         syncJob = scope.launch {
+            var serverUpdatedAt: Long? = null
             val synced = if (stamped.psk.isNotBlank()) {
                 withContext(Dispatchers.IO) {
                     val runningNow = try {
@@ -565,11 +568,19 @@ private fun AetherApp(
                         }
                         true
                     } else {
-                        postConfigOverHttps(stamped, includeFallback = includeFallback)
+                        val ts = postConfigOverHttps(stamped, includeFallback = includeFallback)
+                        serverUpdatedAt = ts
+                        ts != null
                     }
                 }
             } else {
                 false
+            }
+
+            if (serverUpdatedAt != null && serverUpdatedAt!! > 0L) {
+                val withServerTs = latestCfg.copy(configUpdatedAt = serverUpdatedAt!!)
+                cfg = withServerTs
+                onSave(withServerTs)
             }
 
             Toast.makeText(
@@ -1063,7 +1074,7 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "v4.1.3",
+                    text = "v4.1.4",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -3474,7 +3485,7 @@ private fun AccessKeySubScreen(
                 "Camouflage Path" to normalizedPath(cfg.customPath),
                 "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · 60s Hedged",
                 "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v4.1.3 (18)"
+                "Build" to "v4.1.4 (19)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

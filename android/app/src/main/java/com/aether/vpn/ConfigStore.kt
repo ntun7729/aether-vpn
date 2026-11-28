@@ -170,8 +170,8 @@ data class AetherConfig(
         return try {
             val j = JSONObject(rawJson)
             val srvUpdated = j.optLong("updated_at", 0L)
-            // Don't let an older server timestamp overwrite newer local/imported edits unless user explicitly pulled
-            if (!force && srvUpdated > 0L && configUpdatedAt > 0L && srvUpdated <= configUpdatedAt) {
+            // Skip exact server revision already applied (avoids phone-vs-server clock skew bugs!)
+            if (!force && srvUpdated > 0L && srvUpdated == configUpdatedAt) {
                 return this to false
             }
             val nextProfile = j.optString("protocol_profile", protocolProfile).ifBlank { protocolProfile }
