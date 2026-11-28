@@ -319,18 +319,19 @@ func dialUTLS(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fr
 	case "ios":
 		helloID = utls.HelloIOS_Auto
 	case "randomized", "random":
-		helloID = utls.HelloRandomizedALPN
+		// Randomly rotate among 100%-valid real browser specs on every connection!
+		// Avoids utls.HelloRandomizedALPN's occasional invalid CurvePreferences handshake errors.
+		pool := []utls.ClientHelloID{
+			utls.HelloChrome_Auto,
+			utls.HelloFirefox_Auto,
+			utls.HelloSafari_Auto,
+			utls.HelloIOS_Auto,
+		}
+		var rb [1]byte
+		_, _ = rand.Read(rb[:])
+		helloID = pool[int(rb[0])%len(pool)]
 	default:
 		helloID = utls.HelloChrome_Auto
-	}
-
-	if helloID == utls.HelloRandomizedALPN {
-		uConn := utls.UClient(connForTLS, &utls.Config{ServerName: serverName, NextProtos: alpn}, helloID)
-		if err := uConn.HandshakeContext(ctx); err != nil {
-			_ = rawConn.Close()
-			return nil, err
-		}
-		return uConn, nil
 	}
 
 	spec, err := utls.UTLSIdToSpec(helloID)

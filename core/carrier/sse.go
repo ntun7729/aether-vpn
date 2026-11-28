@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/http2"
 )
 
 const (
@@ -39,7 +41,7 @@ type SSECarrier struct {
 	id        uint64
 	endpoint  Endpoint
 	postURL   string
-	client    *http.Client
+	tr        *http2.Transport
 	respBody  io.ReadCloser
 	br        *bufio.Reader
 	highCh    chan []byte
@@ -106,24 +108,12 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 	}
 	setDialerInterface(netDialer, ep.BindInterface)
 
-	tr := &http.Transport{
-		MaxIdleConns:        8,
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     90 * time.Second,
-		DisableCompression:  true,
-		ForceAttemptHTTP2:   false, // Explicit HTTP/1.1 ALPN avoids Envoy HTTP/2->1.1 streaming stalls
-		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			target := addr
-			if ep.ResolveIP != "" {
-				target = net.JoinHostPort(ep.ResolveIP, port)
-			}
-			conn, err := netDialer.DialContext(dctx, network, target)
-			if tc, ok := conn.(*net.TCPConn); ok {
-				_ = tc.SetNoDelay(true)
-			}
-			return conn, err
-		},
-		DialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+	tr := &http2.Transport{
+		AllowHTTP:          true,
+		DisableCompression: true,
+		ReadIdleTimeout:    30 * time.Second,
+		PingTimeout:        10 * time.Second,
+		DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 			target := addr
 			if ep.ResolveIP != "" {
 				target = net.JoinHostPort(ep.ResolveIP, port)
@@ -135,12 +125,12 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 			if tc, ok := rawConn.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)
 			}
-			return dialUTLS(dctx, rawConn, host, ep.Fingerprint, ep.FragmentMode, []string{"http/1.1"})
+			if u.Scheme == "http" {
+				return rawConn, nil
+			}
+			return dialUTLS(dctx, rawConn, host, ep.Fingerprint, ep.FragmentMode, []string{"h2"})
 		},
-		TLSClientConfig: &tls.Config{ServerName: host},
 	}
-
-	client := &http.Client{Transport: tr}
 
 	reqCtx, reqCancel := context.WithCancel(context.Background())
 	getReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fullURL, nil)
@@ -158,7 +148,7 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 	}
 	ch := make(chan resWrap, 1)
 	go func() {
-		r, e := client.Do(getReq)
+		r, e := tr.RoundTrip(getReq)
 		ch <- resWrap{r, e}
 	}()
 
@@ -194,7 +184,7 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 		id:       nextCarrierID.Add(1),
 		endpoint: ep,
 		postURL:  fullURL,
-		client:   client,
+		tr:       tr,
 		respBody: resp.Body,
 		br:       bufio.NewReaderSize(resp.Body, 256*1024),
 		highCh:   make(chan []byte, 256),
@@ -232,7 +222,7 @@ func (c *SSECarrier) writerLoop() {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", defaultUserAgent)
-		resp, err := c.client.Do(req)
+		resp, err := c.tr.RoundTrip(req)
 		cancel()
 		if err != nil {
 			_ = c.Close()
