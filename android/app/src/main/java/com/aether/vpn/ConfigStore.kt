@@ -100,7 +100,10 @@ data class AetherConfig(
     val fallbackUrl: String = "wss://sync.novv.tech/ws/sync",
     val cfCleanIp: String = "",
     val protocolProfile: String = "mux", // mux | fast | ghost | custom
-    val transport: String = "auto", // auto | ws | xhttp | grpc | h2 | h3 | sse | pulse | hybrid
+    val transport: String = "auto", // auto | ws | xhttp | grpc | h2 | h3 | sse | media | pulse | hybrid
+    val mediaProfile: String = "cdn_video", // cdn_video | google_video | video_call | live_stream
+    val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
+    val echDomain: String = "auto", // Third-party public ECH domain (auto | cloudflare-ech.com | steamdb.info | ...)
     val cipher: String = "xchacha20-poly1305", // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
     val fingerprint: String = "chrome", // chrome | firefox | safari | ios | randomized
     val paddingMode: String = "balanced", // balanced | stealth | off
@@ -221,6 +224,11 @@ data class AetherConfig(
                 if (effectiveSni.isNotBlank()) put("sni_host", effectiveSni)
                 if (effectiveHost.isNotBlank()) put("host_header", effectiveHost)
                 put("transport", effectiveTr)
+                put("media_profile", mediaProfile.trim().ifBlank { "cdn_video" })
+                if (echEnabled) {
+                    put("ech_enabled", true)
+                    put("ech_domain", echDomain.trim().ifBlank { "auto" })
+                }
                 put("fingerprint", effectiveFp)
                 put("fragment_mode", fm)
                 if (fragDelayMs > 0) put("frag_delay_ms", fragDelayMs)
@@ -269,6 +277,9 @@ data class AetherConfig(
         put("filter_aaaa", filterAaaa)
         put("cipher", cipher.ifBlank { "xchacha20-poly1305" })
         put("transport", transport.ifBlank { "auto" })
+        put("media_profile", mediaProfile.ifBlank { "cdn_video" })
+        put("ech_enabled", echEnabled)
+        put("ech_domain", echDomain.trim().ifBlank { "auto" })
         put("fingerprint", fingerprint.ifBlank { "chrome" })
         put("padding_mode", paddingMode.ifBlank { "balanced" })
         put("fragment_mode", fragmentMode.ifBlank { "off" })
@@ -304,6 +315,9 @@ data class AetherConfig(
         protocolProfile == other.protocolProfile &&
             cipher == other.cipher &&
             transport == other.transport &&
+            mediaProfile == other.mediaProfile &&
+            echEnabled == other.echEnabled &&
+            echDomain == other.echDomain &&
             fingerprint == other.fingerprint &&
             paddingMode == other.paddingMode &&
             fragmentMode == other.fragmentMode &&
@@ -345,6 +359,9 @@ data class AetherConfig(
             val nextProfile = j.optString("protocol_profile", protocolProfile).ifBlank { protocolProfile }
             val nextCipher = j.optString("cipher", cipher).ifBlank { cipher }
             val nextTransport = j.optString("transport", transport).ifBlank { transport }
+            val nextMediaProfile = j.optString("media_profile", mediaProfile).ifBlank { mediaProfile }
+            val nextEchEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", echEnabled) else echEnabled
+            val nextEchDomain = if (j.has("ech_domain")) j.optString("ech_domain", echDomain).trim().ifBlank { "auto" } else echDomain
             val nextFingerprint = j.optString("fingerprint", fingerprint).ifBlank { fingerprint }
             val nextPadding = j.optString("padding_mode", paddingMode).ifBlank { paddingMode }
             val nextFragment = j.optString("fragment_mode", fragmentMode).ifBlank { fragmentMode }
@@ -381,6 +398,9 @@ data class AetherConfig(
 
             val needsReconnect = nextCipher != cipher ||
                 nextTransport != transport ||
+                nextMediaProfile != mediaProfile ||
+                nextEchEnabled != echEnabled ||
+                nextEchDomain != echDomain ||
                 nextFingerprint != fingerprint ||
                 nextFragment != fragmentMode ||
                 nextFragDelay != fragDelayMs ||
@@ -399,6 +419,9 @@ data class AetherConfig(
                 protocolProfile = nextProfile,
                 cipher = nextCipher,
                 transport = nextTransport,
+                mediaProfile = nextMediaProfile,
+                echEnabled = nextEchEnabled,
+                echDomain = nextEchDomain,
                 fingerprint = nextFingerprint,
                 paddingMode = nextPadding,
                 fragmentMode = nextFragment,
@@ -445,6 +468,9 @@ data class AetherConfig(
             if (cfCleanIp.isNotBlank()) put("cf_clean_ip", cfCleanIp.trim())
             put("protocol_profile", protocolProfile)
             put("transport", transport)
+            put("media_profile", mediaProfile)
+            put("ech_enabled", echEnabled)
+            put("ech_domain", echDomain.trim().ifBlank { "auto" })
             put("cipher", cipher)
             put("fingerprint", fingerprint)
             put("padding_mode", paddingMode)
@@ -501,6 +527,9 @@ data class AetherConfig(
                     cfCleanIp = j.optString("cf_clean_ip", current.cfCleanIp),
                     protocolProfile = j.optString("protocol_profile", current.protocolProfile).ifBlank { current.protocolProfile },
                     transport = j.optString("transport", current.transport).ifBlank { current.transport },
+                    mediaProfile = j.optString("media_profile", current.mediaProfile).ifBlank { current.mediaProfile },
+                    echEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", current.echEnabled) else current.echEnabled,
+                    echDomain = if (j.has("ech_domain")) j.optString("ech_domain", current.echDomain).trim().ifBlank { "auto" } else current.echDomain,
                     cipher = j.optString("cipher", current.cipher).ifBlank { current.cipher },
                     fingerprint = j.optString("fingerprint", current.fingerprint).ifBlank { current.fingerprint },
                     paddingMode = j.optString("padding_mode", current.paddingMode).ifBlank { current.paddingMode },
@@ -549,6 +578,9 @@ object ConfigStore {
             cfCleanIp = cleanIp,
             protocolProfile = p.getString("protocol_profile", "mux") ?: "mux",
             transport = p.getString("transport", "auto") ?: "auto",
+            mediaProfile = p.getString("media_profile", "cdn_video") ?: "cdn_video",
+            echEnabled = p.getBoolean("ech_enabled", false),
+            echDomain = p.getString("ech_domain", "auto") ?: "auto",
             cipher = p.getString("cipher", "xchacha20-poly1305") ?: "xchacha20-poly1305",
             fingerprint = p.getString("fingerprint", "chrome") ?: "chrome",
             paddingMode = p.getString("padding_mode", "balanced") ?: "balanced",
@@ -599,6 +631,9 @@ object ConfigStore {
             .putString("cf_clean_ip", cfg.cfCleanIp)
             .putString("protocol_profile", cfg.protocolProfile)
             .putString("transport", cfg.transport)
+            .putString("media_profile", cfg.mediaProfile)
+            .putBoolean("ech_enabled", cfg.echEnabled)
+            .putString("ech_domain", cfg.echDomain.trim().ifBlank { "auto" })
             .putString("cipher", cfg.cipher)
             .putString("fingerprint", cfg.fingerprint)
             .putString("padding_mode", cfg.paddingMode)

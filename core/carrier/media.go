@@ -1,0 +1,1004 @@
+package carrier
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/net/http2"
+)
+
+const (
+	MaxMediaPacketSize = 256 * 1024
+	MaxMediaPostBytes  = 4 * 1024 * 1024
+	mediaUplinkWorkers = 6 // 6 pipelined HTTP/2 POST media ingest streams
+	mediaDownlinkLanes = 4 // 4 parallel HTTP/2 GET video segment streams on the SAME TCP connection
+	mediaMaxDownQueue  = 512
+	mediaPreambleLen   = 24
+)
+
+// MediaProfileSpec defines authentic wire headers, MIME types, and binary container preambles/box tags
+// for each media camouflage persona (CDN Video, Google Video, Video Call / Zoom-Meet, Live Stream / HLS).
+type MediaProfileSpec struct {
+	Key         string
+	ContentType string
+	QueryExtra  string
+	SecFetch    string
+	Preamble    [mediaPreambleLen]byte
+	BoxTag      [4]byte
+	KeepTag     [4]byte
+}
+
+var (
+	// Valid 24-byte ISO BMFF ftyp box: size=24, type="ftyp", major="isom", minor=512, compat=["isom","iso2"]
+	mp4IsomPreamble = [mediaPreambleLen]byte{
+		0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p',
+		'i', 's', 'o', 'm', 0x00, 0x00, 0x02, 0x00,
+		'i', 's', 'o', 'm', 'i', 's', 'o', '2',
+	}
+	// Valid 24-byte DASH fMP4 ftyp box (YouTube / Google Video style): major="dash", compat=["iso6","mp41"]
+	mp4DashPreamble = [mediaPreambleLen]byte{
+		0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p',
+		'd', 'a', 's', 'h', 0x00, 0x00, 0x00, 0x00,
+		'i', 's', 'o', '6', 'm', 'p', '4', '1',
+	}
+	// Valid 24-byte EBML/WebM Matroska header (Zoom / Google Meet / WebRTC video stream)
+	webmPreamble = [mediaPreambleLen]byte{
+		0x1A, 0x45, 0xDF, 0xA3, 0x93, 0x42, 0x86, 0x81,
+		0x01, 0x42, 0xF7, 0x81, 0x01, 0x42, 0xF2, 0x81,
+		0x04, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm',
+	}
+	// 24-byte MPEG-TS live stream sync header (Twitch / HLS video/mp2t)
+	mpegTSPreamble = [mediaPreambleLen]byte{
+		0x47, 0x40, 0x00, 0x10, 0x00, 0x00, 0xB0, 0x0D,
+		0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1,
+		0x00, 0x24, 0xAC, 0x48, 0x84, 0xFF, 0xFF, 0xFF,
+	}
+)
+
+// NormalizeMediaProfile returns a canonical media camouflage profile name.
+func NormalizeMediaProfile(profile string) string {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "google_video", "youtube", "googlevideo":
+		return "google_video"
+	case "video_call", "zoom", "meet", "rtc", "webrtc":
+		return "video_call"
+	case "live_stream", "live", "hls", "twitch":
+		return "live_stream"
+	default:
+		return "cdn_video"
+	}
+}
+
+// GetMediaProfileSpec returns the binary container spec and HTTP headers for a media camouflage persona.
+func GetMediaProfileSpec(profile string) MediaProfileSpec {
+	switch NormalizeMediaProfile(profile) {
+	case "google_video":
+		return MediaProfileSpec{
+			Key:         "google_video",
+			ContentType: "video/mp4",
+			QueryExtra:  "&itag=248&source=youtube&mime=video%2Fmp4&clen=16777216&p=google_video",
+			SecFetch:    "video",
+			Preamble:    mp4DashPreamble,
+			BoxTag:      [4]byte{'m', 'd', 'a', 't'},
+			KeepTag:     [4]byte{'f', 'r', 'e', 'e'},
+		}
+	case "video_call":
+		return MediaProfileSpec{
+			Key:         "video_call",
+			ContentType: "video/webm",
+			QueryExtra:  "&codec=vp9&rtc=1&fmt=webm&p=video_call",
+			SecFetch:    "empty",
+			Preamble:    webmPreamble,
+			BoxTag:      [4]byte{0x1F, 0x43, 0xB6, 0x75}, // Matroska Cluster ID
+			KeepTag:     [4]byte{'f', 'r', 'e', 'e'},
+		}
+	case "live_stream":
+		return MediaProfileSpec{
+			Key:         "live_stream",
+			ContentType: "video/mp2t",
+			QueryExtra:  "&live=1&fmt=ts&p=live_stream",
+			SecFetch:    "video",
+			Preamble:    mpegTSPreamble,
+			BoxTag:      [4]byte{0x47, 0x1F, 0xFF, 0x10}, // MPEG-TS sync header tag
+			KeepTag:     [4]byte{'f', 'r', 'e', 'e'},
+		}
+	default: // cdn_video
+		return MediaProfileSpec{
+			Key:         "cdn_video",
+			ContentType: "video/mp4",
+			QueryExtra:  "&itag=137&mime=video%2Fmp4&p=cdn_video",
+			SecFetch:    "video",
+			Preamble:    mp4IsomPreamble,
+			BoxTag:      [4]byte{'m', 'd', 'a', 't'},
+			KeepTag:     [4]byte{'f', 'r', 'e', 'e'},
+		}
+	}
+}
+
+type mediaSendJob struct {
+	seq          uint64
+	body         []byte
+	payloadBytes int
+}
+
+type mediaDownBatch struct {
+	wire         []byte
+	payloadBytes int
+}
+
+// MediaCarrier implements Aether-Media (CDN Video / Google Video / Zoom-Meet Call / HLS Live camouflage):
+//   - Downlink: 4x pipelined HTTP/2 GET video segment lanes on the SAME TCP connection (raw binary MP4/WebM/TS boxes, ZERO Base64 bloat!)
+//   - Uplink:   6x pipelined HTTP/2 POST media ingest streams with seq-ordered coalesced binary boxes
+// Supports genuine TLS 1.3 ECH, uTLS, TLS Fragmentation, CF Clean IPs, and works on both Railway Direct & Cloudflare Workers!
+type MediaCarrier struct {
+	id        uint64
+	endpoint  Endpoint
+	spec      MediaProfileSpec
+	baseURL   string
+	tr        *http2.Transport
+	highCh    chan []byte
+	bulkCh    chan []byte
+	jobsCh    chan mediaSendJob
+	onWritten atomic.Value // func(int)
+	degraded  atomic.Bool
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closeCh   chan struct{}
+
+	downMu      sync.Mutex
+	downCond    *sync.Cond
+	downReady   [][]byte
+	downHead    int
+	nextDownSeq uint64
+	pendingDown map[uint64][]byte
+	downErr     error
+	bodiesMu    sync.Mutex
+	bodies      []io.ReadCloser
+}
+
+func (c *MediaCarrier) CarrierID() uint64     { return c.id }
+func (c *MediaCarrier) GetEndpoint() Endpoint { return c.endpoint }
+func (c *MediaCarrier) IsClosed() bool        { return c.closed.Load() }
+func (c *MediaCarrier) Degraded() bool        { return c.degraded.Load() }
+func (c *MediaCarrier) QueueLen() int         { return len(c.bulkCh) }
+
+func (c *MediaCarrier) SetOnWritten(fn func(int)) {
+	if fn != nil {
+		c.onWritten.Store(fn)
+	}
+}
+
+func (c *MediaCarrier) notifyWritten(n int) {
+	if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
+		fn(n)
+	}
+}
+
+func (c *MediaCarrier) trackBody(rc io.ReadCloser) {
+	c.bodiesMu.Lock()
+	if c.closed.Load() {
+		c.bodiesMu.Unlock()
+		_ = rc.Close()
+		return
+	}
+	c.bodies = append(c.bodies, rc)
+	c.bodiesMu.Unlock()
+}
+
+// DialMedia opens an Aether-Media 4x-DL / 6x-UL binary video/RTC-camouflaged HTTP/2 carrier.
+func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaCarrier, error) {
+	spec := GetMediaProfileSpec(ep.MediaProfile)
+
+	rawURL := resolveEndpointURL(ep.URL, ep.CustomPath)
+	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
+	rawURL = strings.Replace(rawURL, "ws://", "http://", 1)
+	if !strings.HasSuffix(rawURL, "/media") {
+		rawURL = strings.TrimSuffix(rawURL, "/") + "/media"
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+
+	var idBytes [8]byte
+	_, _ = rand.Read(idBytes[:])
+	streamID := hex.EncodeToString(idBytes[:])
+	baseURL := u.String() + "?id=" + streamID + spec.QueryExtra
+
+	netDialer := &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 25 * time.Second,
+	}
+	setDialerInterface(netDialer, ep.BindInterface)
+
+	tr := &http2.Transport{
+		AllowHTTP:          true,
+		DisableCompression: true,
+		MaxReadFrameSize:   256 * 1024,
+		ReadIdleTimeout:    30 * time.Second,
+		PingTimeout:        10 * time.Second,
+		DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			target := addr
+			if ep.ResolveIP != "" {
+				target = net.JoinHostPort(ep.ResolveIP, port)
+			}
+			if u.Scheme == "http" {
+				rawConn, err := netDialer.DialContext(dctx, network, target)
+				if err != nil {
+					return nil, err
+				}
+				if tc, ok := rawConn.(*net.TCPConn); ok {
+					_ = tc.SetNoDelay(true)
+				}
+				return rawConn, nil
+			}
+			return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"h2"})
+		},
+	}
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	getReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL, nil)
+	if err != nil {
+		reqCancel()
+		return nil, err
+	}
+	applyHostHeader(getReq, ep)
+	applyStealthHeaders(getReq.Header, ep)
+	getReq.Header.Set("Accept", spec.ContentType+", */*;q=0.8")
+	getReq.Header.Set("Sec-Fetch-Dest", spec.SecFetch)
+	getReq.Header.Set("Sec-Fetch-Mode", "no-cors")
+
+	type resWrap struct {
+		resp *http.Response
+		err  error
+	}
+	ch := make(chan resWrap, 1)
+	go func() {
+		r, e := tr.RoundTrip(getReq)
+		ch <- resWrap{r, e}
+	}()
+
+	var resp *http.Response
+	select {
+	case out := <-ch:
+		if out.err != nil {
+			reqCancel()
+			tr.CloseIdleConnections()
+			return nil, fmt.Errorf("media dial %s failed: %w", rawURL, out.err)
+		}
+		resp = out.resp
+	case <-ctx.Done():
+		reqCancel()
+		tr.CloseIdleConnections()
+		return nil, ctx.Err()
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		reqCancel()
+		tr.CloseIdleConnections()
+		return nil, fmt.Errorf("media dial %s returned HTTP %d", rawURL, resp.StatusCode)
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.HasPrefix(ct, "video/") && !strings.HasPrefix(ct, "application/octet-stream") {
+		_ = resp.Body.Close()
+		reqCancel()
+		tr.CloseIdleConnections()
+		return nil, fmt.Errorf("media dial %s unexpected content-type %q", rawURL, ct)
+	}
+
+	serverLanes := 1
+	if hdr := strings.TrimSpace(resp.Header.Get("X-Media-Streams")); hdr != "" {
+		if n, err := strconv.Atoi(hdr); err == nil && n > 1 {
+			if n > mediaDownlinkLanes {
+				n = mediaDownlinkLanes
+			}
+			serverLanes = n
+		}
+	}
+
+	c := &MediaCarrier{
+		id:          nextCarrierID.Add(1),
+		endpoint:    ep,
+		spec:        spec,
+		baseURL:     baseURL,
+		tr:          tr,
+		highCh:      make(chan []byte, 256),
+		bulkCh:      make(chan []byte, 32),
+		jobsCh:      make(chan mediaSendJob),
+		closeCh:     make(chan struct{}),
+		nextDownSeq: 1,
+		pendingDown: make(map[uint64][]byte, 32),
+	}
+	c.downCond = sync.NewCond(&c.downMu)
+	c.trackBody(resp.Body)
+
+	go func() {
+		<-c.closeCh
+		reqCancel()
+		tr.CloseIdleConnections()
+	}()
+
+	go c.readLaneLoop(resp.Body)
+	for lane := 1; lane < serverLanes; lane++ {
+		go c.dialExtraDownlinkLane(reqCtx, lane)
+	}
+	for w := 0; w < mediaUplinkWorkers; w++ {
+		go c.uplinkWorker()
+	}
+	go c.batcherLoop()
+	return c, nil
+}
+
+func (c *MediaCarrier) dialExtraDownlinkLane(reqCtx context.Context, lane int) {
+	laneURL := c.baseURL + "&lane=" + strconv.Itoa(lane) + "&rn=" + strconv.Itoa(lane+1)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, laneURL, nil)
+	if err != nil {
+		return
+	}
+	applyHostHeader(req, c.endpoint)
+	applyStealthHeaders(req.Header, c.endpoint)
+	req.Header.Set("Accept", c.spec.ContentType+", */*;q=0.8")
+	req.Header.Set("Sec-Fetch-Dest", c.spec.SecFetch)
+	req.Header.Set("Sec-Fetch-Mode", "no-cors")
+
+	resp, err := c.tr.RoundTrip(req)
+	if err != nil {
+		return
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if resp.StatusCode != http.StatusOK || (!strings.HasPrefix(ct, "video/") && !strings.HasPrefix(ct, "application/octet-stream")) {
+		_ = resp.Body.Close()
+		return
+	}
+	c.trackBody(resp.Body)
+	c.readLaneLoop(resp.Body)
+}
+
+func (c *MediaCarrier) readLaneLoop(body io.ReadCloser) {
+	br := bufio.NewReaderSize(body, 256*1024)
+	// Consume the 24-byte authentic container init header (MP4 ftyp / WebM EBML / MPEG-TS sync)
+	var preamble [mediaPreambleLen]byte
+	if _, err := io.ReadFull(br, preamble[:]); err != nil {
+		c.failDownlink(err)
+		return
+	}
+
+	var hdr [16]byte // [4B totalBoxLen][4B boxTag][8B seq]
+	for {
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			c.failDownlink(err)
+			return
+		}
+		boxLen := binary.BigEndian.Uint32(hdr[0:4])
+		if boxLen < 16 || boxLen > 16+MaxMediaPacketSize {
+			c.failDownlink(errors.New("aether/media: invalid media box size"))
+			return
+		}
+		payloadLen := int(boxLen - 16)
+		seq := binary.BigEndian.Uint64(hdr[8:16])
+		// Keepalive box ("free") or 0-length padding box
+		if payloadLen == 0 || (hdr[4] == 'f' && hdr[5] == 'r' && hdr[6] == 'e' && hdr[7] == 'e') {
+			if payloadLen > 0 {
+				if _, err := io.CopyN(io.Discard, br, int64(payloadLen)); err != nil {
+					c.failDownlink(err)
+					return
+				}
+			}
+			continue
+		}
+		pkt := make([]byte, payloadLen)
+		if _, err := io.ReadFull(br, pkt); err != nil {
+			c.failDownlink(err)
+			return
+		}
+		if !c.deliverDownlink(seq, pkt) {
+			return
+		}
+	}
+}
+
+func (c *MediaCarrier) failDownlink(err error) {
+	if err == nil {
+		err = io.EOF
+	}
+	c.downMu.Lock()
+	if c.downErr == nil {
+		c.downErr = err
+	}
+	c.downCond.Broadcast()
+	c.downMu.Unlock()
+	_ = c.Close()
+}
+
+func (c *MediaCarrier) deliverDownlink(seq uint64, pkt []byte) bool {
+	c.downMu.Lock()
+	for (len(c.downReady)-c.downHead)+len(c.pendingDown) >= mediaMaxDownQueue && !c.closed.Load() && c.downErr == nil {
+		c.downCond.Wait()
+	}
+	if c.closed.Load() || c.downErr != nil {
+		c.downMu.Unlock()
+		return false
+	}
+
+	if seq == 0 {
+		c.downReady = append(c.downReady, pkt)
+		c.downCond.Signal()
+		c.downMu.Unlock()
+		return true
+	}
+	if seq < c.nextDownSeq {
+		c.downMu.Unlock()
+		return true
+	}
+	if seq == c.nextDownSeq {
+		c.downReady = append(c.downReady, pkt)
+		c.nextDownSeq++
+		for len(c.pendingDown) > 0 {
+			next, ok := c.pendingDown[c.nextDownSeq]
+			if !ok {
+				break
+			}
+			delete(c.pendingDown, c.nextDownSeq)
+			c.downReady = append(c.downReady, next)
+			c.nextDownSeq++
+		}
+		c.downCond.Signal()
+	} else {
+		c.pendingDown[seq] = pkt
+	}
+	c.downMu.Unlock()
+	return true
+}
+
+func (c *MediaCarrier) uplinkWorker() {
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case job := <-c.jobsCh:
+			t0 := time.Now()
+			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
+			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
+			if err != nil {
+				cancel()
+				_ = c.Close()
+				return
+			}
+			applyHostHeader(req, c.endpoint)
+			req.Header.Set("Content-Type", c.spec.ContentType)
+			req.Header.Set("Accept", "*/*")
+			req.Header.Set("Sec-Fetch-Dest", c.spec.SecFetch)
+			req.Header.Set("Sec-Fetch-Mode", "no-cors")
+			applyStealthHeaders(req.Header, c.endpoint)
+			resp, err := c.tr.RoundTrip(req)
+			cancel()
+			if err != nil {
+				_ = c.Close()
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+				_ = c.Close()
+				return
+			}
+			c.degraded.Store(time.Since(t0) > 1200*time.Millisecond)
+			c.notifyWritten(job.payloadBytes)
+		}
+	}
+}
+
+func (c *MediaCarrier) batcherLoop() {
+	var pkts [][]byte
+	var seq uint64
+
+	for {
+		pkts = pkts[:0]
+		payloadBytes := 0
+		hasHigh := false
+
+		select {
+		case <-c.closeCh:
+			return
+		case pkt := <-c.highCh:
+			pkts = append(pkts, pkt)
+			payloadBytes += len(pkt)
+			hasHigh = true
+		default:
+			select {
+			case <-c.closeCh:
+				return
+			case pkt := <-c.highCh:
+				pkts = append(pkts, pkt)
+				payloadBytes += len(pkt)
+				hasHigh = true
+			case pkt := <-c.bulkCh:
+				pkts = append(pkts, pkt)
+				payloadBytes += len(pkt)
+			}
+		}
+
+		drainReady := func() {
+			for payloadBytes < 512*1024 && len(pkts) < 64 {
+				select {
+				case pkt := <-c.highCh:
+					pkts = append(pkts, pkt)
+					payloadBytes += len(pkt)
+					hasHigh = true
+					continue
+				default:
+				}
+				select {
+				case pkt := <-c.bulkCh:
+					pkts = append(pkts, pkt)
+					payloadBytes += len(pkt)
+					continue
+				default:
+				}
+				break
+			}
+		}
+		drainReady()
+
+		if !hasHigh && payloadBytes < 192*1024 && len(pkts) < 64 {
+			timer := time.NewTimer(1500 * time.Microsecond)
+		coalesceWait:
+			for payloadBytes < 192*1024 && len(pkts) < 64 {
+				select {
+				case <-c.closeCh:
+					timer.Stop()
+					return
+				case pkt := <-c.highCh:
+					pkts = append(pkts, pkt)
+					payloadBytes += len(pkt)
+					hasHigh = true
+					drainReady()
+					break coalesceWait
+				case pkt := <-c.bulkCh:
+					pkts = append(pkts, pkt)
+					payloadBytes += len(pkt)
+					drainReady()
+				case <-timer.C:
+					break coalesceWait
+				}
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+
+		seq++
+		// Authentic binary media segment: [24B container preamble] + N * ([4B boxLen][4B boxTag][payload])
+		totalSize := mediaPreambleLen + payloadBytes + len(pkts)*8
+		body := make([]byte, totalSize)
+		copy(body[:mediaPreambleLen], c.spec.Preamble[:])
+		off := mediaPreambleLen
+		for _, pkt := range pkts {
+			binary.BigEndian.PutUint32(body[off:off+4], uint32(8+len(pkt)))
+			copy(body[off+4:off+8], c.spec.BoxTag[:])
+			copy(body[off+8:off+8+len(pkt)], pkt)
+			off += 8 + len(pkt)
+		}
+
+		select {
+		case c.jobsCh <- mediaSendJob{seq: seq, body: body, payloadBytes: payloadBytes}:
+		case <-c.closeCh:
+			return
+		}
+	}
+}
+
+func (c *MediaCarrier) WritePacket(data []byte) error {
+	return c.WritePacketPriority(data, true)
+}
+
+func (c *MediaCarrier) WritePacketPriority(data []byte, high bool) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	if high {
+		select {
+		case c.highCh <- data:
+			return nil
+		case <-c.closeCh:
+			return net.ErrClosed
+		}
+	}
+	select {
+	case c.bulkCh <- data:
+		return nil
+	case <-c.closeCh:
+		return net.ErrClosed
+	}
+}
+
+func (c *MediaCarrier) ReadPacket() ([]byte, error) {
+	c.downMu.Lock()
+	for len(c.downReady) == c.downHead && !c.closed.Load() && c.downErr == nil {
+		c.downCond.Wait()
+	}
+	if len(c.downReady) > c.downHead {
+		pkt := c.downReady[c.downHead]
+		c.downReady[c.downHead] = nil
+		c.downHead++
+		if c.downHead == len(c.downReady) {
+			c.downReady = c.downReady[:0]
+			c.downHead = 0
+		} else if c.downHead >= 128 && c.downHead*2 >= len(c.downReady) {
+			n := copy(c.downReady, c.downReady[c.downHead:])
+			for i := n; i < len(c.downReady); i++ {
+				c.downReady[i] = nil
+			}
+			c.downReady = c.downReady[:n]
+			c.downHead = 0
+		}
+		c.downCond.Broadcast()
+		c.downMu.Unlock()
+		return pkt, nil
+	}
+	err := c.downErr
+	c.downMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return nil, io.EOF
+}
+
+func (c *MediaCarrier) Close() error {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		close(c.closeCh)
+		c.downMu.Lock()
+		c.downCond.Broadcast()
+		c.downMu.Unlock()
+		c.bodiesMu.Lock()
+		bodies := c.bodies
+		c.bodies = nil
+		c.bodiesMu.Unlock()
+		for _, rc := range bodies {
+			if rc != nil {
+				_ = rc.Close()
+			}
+		}
+	})
+	return nil
+}
+
+// MediaServerCarrier pairs a 1..4-lane pipelined binary video/RTC GET downlink with 6x pipelined POST media ingest.
+type MediaServerCarrier struct {
+	id            uint64
+	endpoint      Endpoint
+	spec          MediaProfileSpec
+	highCh        chan []byte
+	bulkCh        chan []byte
+	downlinkJobCh chan mediaDownBatch
+	inCh          chan []byte
+	onWritten     atomic.Value // func(int)
+	gotFirst      atomic.Bool
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	closeCh       chan struct{}
+	writerDone    chan struct{}
+
+	seqMu      sync.Mutex
+	nextSeq    uint64
+	pendingSeq map[uint64][][]byte
+}
+
+// NewMediaServerCarrier creates a server-side Aether-Media carrier with 4x-lane binary container downlink.
+func NewMediaServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint, profile string) *MediaServerCarrier {
+	spec := GetMediaProfileSpec(profile)
+	c := &MediaServerCarrier{
+		id:            nextCarrierID.Add(1),
+		endpoint:      ep,
+		spec:          spec,
+		highCh:        make(chan []byte, 256),
+		bulkCh:        make(chan []byte, 32),
+		downlinkJobCh: make(chan mediaDownBatch),
+		inCh:          make(chan []byte, 512),
+		closeCh:       make(chan struct{}),
+		writerDone:    make(chan struct{}),
+		nextSeq:       1,
+		pendingSeq:    make(map[uint64][][]byte, 16),
+	}
+	if ctx != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = c.Close()
+			case <-c.closeCh:
+			}
+		}()
+	}
+	go c.downlinkBatcherLoop()
+	go func() {
+		defer close(c.writerDone)
+		c.serveDownlinkLane(ctx, w, flusher)
+	}()
+	return c
+}
+
+// Spec returns the active MediaProfileSpec for extra lane HTTP headers & preamble.
+func (c *MediaServerCarrier) Spec() MediaProfileSpec { return c.spec }
+
+// ServeExtraDownlink attaches an additional HTTP/2 GET video segment lane (lane=1..3).
+func (c *MediaServerCarrier) ServeExtraDownlink(ctx context.Context, w http.ResponseWriter, flusher http.Flusher) {
+	c.serveDownlinkLane(ctx, w, flusher)
+}
+
+// WaitWriter waits for the primary downlink lane goroutine to finish before the HTTP handler returns.
+func (c *MediaServerCarrier) WaitWriter() {
+	_ = c.Close()
+	select {
+	case <-c.writerDone:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func (c *MediaServerCarrier) serveDownlinkLane(ctx context.Context, w http.ResponseWriter, flusher http.Flusher) {
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	var freeBox [16]byte
+	binary.BigEndian.PutUint32(freeBox[0:4], 16)
+	copy(freeBox[4:8], c.spec.KeepTag[:])
+
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case <-ctxDone:
+			return
+		case <-keepalive.C:
+			if _, err := w.Write(freeBox[:]); err != nil {
+				_ = c.Close()
+				return
+			}
+			flusher.Flush()
+		case batch := <-c.downlinkJobCh:
+			if _, err := w.Write(batch.wire); err != nil {
+				_ = c.Close()
+				return
+			}
+			flusher.Flush()
+			if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
+				fn(batch.payloadBytes)
+			}
+		}
+	}
+}
+
+func (c *MediaServerCarrier) downlinkBatcherLoop() {
+	var seq uint64
+	var hdr [16]byte
+	copy(hdr[4:8], c.spec.BoxTag[:])
+
+	appendBox := func(buf *bytes.Buffer, data []byte) {
+		seq++
+		binary.BigEndian.PutUint32(hdr[0:4], uint32(16+len(data)))
+		binary.BigEndian.PutUint64(hdr[8:16], seq)
+		buf.Write(hdr[:])
+		buf.Write(data)
+	}
+
+	for {
+		var outBuf bytes.Buffer
+		outBuf.Grow(96 * 1024)
+		payloadBytes := 0
+
+		select {
+		case <-c.closeCh:
+			return
+		case pkt := <-c.highCh:
+			appendBox(&outBuf, pkt)
+			payloadBytes += len(pkt)
+		default:
+			select {
+			case <-c.closeCh:
+				return
+			case pkt := <-c.highCh:
+				appendBox(&outBuf, pkt)
+				payloadBytes += len(pkt)
+			case pkt := <-c.bulkCh:
+				appendBox(&outBuf, pkt)
+				payloadBytes += len(pkt)
+			}
+		}
+
+		for outBuf.Len() < 256*1024 {
+			select {
+			case pkt := <-c.highCh:
+				appendBox(&outBuf, pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
+			}
+			select {
+			case pkt := <-c.bulkCh:
+				appendBox(&outBuf, pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
+			}
+			break
+		}
+
+		select {
+		case c.downlinkJobCh <- mediaDownBatch{wire: outBuf.Bytes(), payloadBytes: payloadBytes}:
+		case <-c.closeCh:
+			return
+		}
+	}
+}
+
+func (c *MediaServerCarrier) CarrierID() uint64     { return c.id }
+func (c *MediaServerCarrier) GetEndpoint() Endpoint { return c.endpoint }
+func (c *MediaServerCarrier) IsClosed() bool        { return c.closed.Load() }
+func (c *MediaServerCarrier) Degraded() bool        { return false }
+func (c *MediaServerCarrier) QueueLen() int         { return len(c.bulkCh) }
+
+func (c *MediaServerCarrier) SetOnWritten(fn func(int)) {
+	if fn != nil {
+		c.onWritten.Store(fn)
+	}
+}
+
+func (c *MediaServerCarrier) WritePacket(data []byte) error {
+	return c.WritePacketPriority(data, true)
+}
+
+func (c *MediaServerCarrier) WritePacketPriority(data []byte, high bool) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	if high {
+		select {
+		case c.highCh <- data:
+			return nil
+		case <-c.closeCh:
+			return net.ErrClosed
+		}
+	}
+	select {
+	case c.bulkCh <- data:
+		return nil
+	case <-c.closeCh:
+		return net.ErrClosed
+	}
+}
+
+// FeedPostBody parses a binary media ingest segment ([24B preamble] + N * [4B boxLen][4B tag][payload])
+// and delivers packets strictly ordered by batchSeq.
+func (c *MediaServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
+	lr := io.LimitReader(r, MaxMediaPostBytes)
+	br := bufio.NewReaderSize(lr, 64*1024)
+	var preamble [mediaPreambleLen]byte
+	if _, err := io.ReadFull(br, preamble[:]); err != nil {
+		return err
+	}
+	var pkts [][]byte
+	var hdr [8]byte
+	for {
+		_, err := io.ReadFull(br, hdr[:])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		boxLen := binary.BigEndian.Uint32(hdr[0:4])
+		if boxLen < 8 || boxLen > 8+MaxMediaPacketSize {
+			return errors.New("aether/media: invalid uplink box size")
+		}
+		n := int(boxLen - 8)
+		if n == 0 {
+			continue
+		}
+		pkt := make([]byte, n)
+		if _, err := io.ReadFull(br, pkt); err != nil {
+			return err
+		}
+		pkts = append(pkts, pkt)
+	}
+
+	if batchSeq == 0 {
+		for _, pkt := range pkts {
+			select {
+			case c.inCh <- pkt:
+			case <-c.closeCh:
+				return net.ErrClosed
+			}
+		}
+		return nil
+	}
+
+	c.seqMu.Lock()
+	var toDeliver [][]byte
+	if batchSeq == c.nextSeq {
+		toDeliver = append(toDeliver, pkts...)
+		c.nextSeq++
+		for {
+			nextPkts, ok := c.pendingSeq[c.nextSeq]
+			if !ok {
+				break
+			}
+			delete(c.pendingSeq, c.nextSeq)
+			toDeliver = append(toDeliver, nextPkts...)
+			c.nextSeq++
+		}
+	} else if batchSeq > c.nextSeq && len(c.pendingSeq) < 64 {
+		c.pendingSeq[batchSeq] = pkts
+	}
+	c.seqMu.Unlock()
+
+	for _, pkt := range toDeliver {
+		select {
+		case c.inCh <- pkt:
+		case <-c.closeCh:
+			return net.ErrClosed
+		}
+	}
+	return nil
+}
+
+func (c *MediaServerCarrier) ReadPacket() ([]byte, error) {
+	timeout := 90 * time.Second
+	if !c.gotFirst.Load() {
+		timeout = 12 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case pkt := <-c.inCh:
+		c.gotFirst.Store(true)
+		return pkt, nil
+	case <-c.closeCh:
+		return nil, io.EOF
+	case <-timer.C:
+		_ = c.Close()
+		return nil, context.DeadlineExceeded
+	}
+}
+
+func (c *MediaServerCarrier) Close() error {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		close(c.closeCh)
+	})
+	return nil
+}

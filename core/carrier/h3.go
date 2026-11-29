@@ -113,6 +113,13 @@ func DialH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, erro
 		MinVersion: tls.VersionTLS13,
 		NextProtos: []string{http3.NextProtoH3},
 	}
+	if ep.ECHEnabled {
+		if echList, _, eerr := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(echList) >= 16 {
+			tlsCfg.EncryptedClientHelloConfigList = echList
+		} else if eerr != nil {
+			log.Printf("[aether/h3] ECH config lookup failed (%v) — continuing QUIC without ECH", eerr)
+		}
+	}
 	quicCfg := &quic.Config{
 		HandshakeIdleTimeout: hsTimeout,
 		MaxIdleTimeout:       90 * time.Second,

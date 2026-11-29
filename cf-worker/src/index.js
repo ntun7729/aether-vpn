@@ -14,12 +14,13 @@ export default {
     const isBatch = (url.pathname.endsWith("/h2") || url.pathname.endsWith("/h3")) && (request.method === "GET" || request.method === "POST");
     const isSplit = url.pathname.endsWith("/xhttp") && (request.method === "GET" || request.method === "POST");
     const isStream = url.pathname.endsWith("/sse") && (request.method === "GET" || request.method === "POST");
+    const isMedia = url.pathname.endsWith("/media") && (request.method === "GET" || request.method === "POST");
     const isPoll = url.pathname.endsWith("/pulse") && request.method === "POST";
     const isRpc =
       (url.pathname === "/aether.v1.SyncService/Tunnel" || url.pathname.endsWith("/grpc")) &&
       (request.method === "GET" || request.method === "POST");
 
-    if ((url.pathname !== "/" && isRealtime) || isBatch || isSplit || isStream || isPoll || isRpc) {
+    if ((url.pathname !== "/" && isRealtime) || isBatch || isSplit || isStream || isMedia || isPoll || isRpc) {
       const origins = (env.ORIGIN_POOL || "")
         .split(",")
         .map((s) => s.trim())

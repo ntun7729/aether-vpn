@@ -421,9 +421,17 @@ private fun transportLabel(transport: String): String = when (transport.lowercas
     "h2" -> "HTTP/2"
     "h3", "quic" -> "H3 QUIC"
     "sse" -> "SSE"
+    "media", "video", "stream" -> "Media"
     "pulse" -> "Pulse"
     "hybrid" -> "Hybrid"
     else -> "AUTO"
+}
+
+private fun mediaProfileLabel(profile: String): String = when (profile.lowercase(Locale.US)) {
+    "google_video" -> "Google Video"
+    "video_call" -> "Video Call"
+    "live_stream" -> "Live HLS"
+    else -> "CDN Video"
 }
 
 private fun stripedLabel(mode: String): String = when (mode.lowercase(Locale.US)) {
@@ -1126,6 +1134,9 @@ private fun AetherApp(
                                                             imported.cfCleanIp != cfg.cfCleanIp ||
                                                             imported.cipher != cfg.cipher ||
                                                             imported.transport != cfg.transport ||
+                                                            imported.mediaProfile != cfg.mediaProfile ||
+                                                            imported.echEnabled != cfg.echEnabled ||
+                                                            imported.echDomain != cfg.echDomain ||
                                                             imported.fingerprint != cfg.fingerprint ||
                                                             imported.fragmentMode != cfg.fragmentMode ||
                                                             imported.fragDelayMs != cfg.fragDelayMs ||
@@ -1172,6 +1183,7 @@ private fun AetherApp(
                                                 cfg = cfg,
                                                 onApplyAndSync = { updated ->
                                                     val reconnect = updated.transport != cfg.transport ||
+                                                        updated.mediaProfile != cfg.mediaProfile ||
                                                         updated.carriers != cfg.carriers ||
                                                         updated.cipher != cfg.cipher ||
                                                         updated.fingerprint != cfg.fingerprint ||
@@ -1186,6 +1198,8 @@ private fun AetherApp(
                                                 cfg = cfg,
                                                 onApplyAndSync = { updated ->
                                                     val reconnect = updated.cipher != cfg.cipher ||
+                                                        updated.echEnabled != cfg.echEnabled ||
+                                                        updated.echDomain != cfg.echDomain ||
                                                         updated.fingerprint != cfg.fingerprint ||
                                                         updated.fragmentMode != cfg.fragmentMode ||
                                                         updated.fragDelayMs != cfg.fragDelayMs ||
@@ -1408,7 +1422,7 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "v5.3",
+                    text = "v5.4",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -2592,7 +2606,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Encryption & Stealth",
-            subtitle = "${shortCipherName(cfg.cipher)} · ${fingerprintLabel(cfg.fingerprint)} · UA ${uaProfileLabel(cfg.uaProfile)} · Rekey ${rekeyLabel(cfg.rekeyIntervalMin)}",
+            subtitle = "${shortCipherName(cfg.cipher)} · ${if (cfg.echEnabled) "ECH ON" else "uTLS ${fingerprintLabel(cfg.fingerprint)}"} · UA ${uaProfileLabel(cfg.uaProfile)} · Rekey ${rekeyLabel(cfg.rekeyIntervalMin)}",
             icon = { ShieldLockIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ENCRYPTION) }
         )
@@ -2610,7 +2624,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Access Key & Appearance",
-            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v5.3",
+            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v5.4",
             icon = { KeyIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ACCESS_KEY) }
         )
@@ -3188,7 +3202,7 @@ private fun RoutesSubScreen(
                     )
                     listOf(
                         listOf("" to "Inherit", "ws" to "WS", "grpc" to "gRPC", "h3" to "H3"),
-                        listOf("xhttp" to "XHTTP", "sse" to "SSE", "hybrid" to "Hybrid")
+                        listOf("media" to "Media", "xhttp" to "XHTTP", "sse" to "SSE", "hybrid" to "Hybrid")
                     ).forEach { row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -3818,6 +3832,7 @@ private fun ProtocolSubScreen(
 ) {
     val activeProfile = cfg.protocolProfile.ifBlank { "mux" }
     var selectedTransport by remember(cfg.transport) { mutableStateOf(cfg.transport.ifBlank { "auto" }) }
+    var selectedMediaProfile by remember(cfg.mediaProfile) { mutableStateOf(cfg.mediaProfile.ifBlank { "cdn_video" }) }
     var selectedCarriers by remember(cfg.carriers) { mutableIntStateOf(cfg.carriers.coerceIn(1, 8)) }
     var selectedWindow by remember(cfg.windowProfile) { mutableStateOf(cfg.windowProfile.ifBlank { "max" }) }
     var selectedStriped by remember(cfg.stripedMode) { mutableStateOf(cfg.stripedMode.ifBlank { "pinned" }) }
@@ -3832,6 +3847,7 @@ private fun ProtocolSubScreen(
     ): AetherConfig {
         val next = cfg.copy(
             transport = selectedTransport,
+            mediaProfile = selectedMediaProfile,
             carriers = selectedCarriers.coerceIn(1, 8),
             windowProfile = selectedWindow,
             stripedMode = overrideStriped,
@@ -3843,6 +3859,7 @@ private fun ProtocolSubScreen(
     }
 
     val isDirty = !selectedTransport.equals(cfg.transport.ifBlank { "auto" }, ignoreCase = true) ||
+        !selectedMediaProfile.equals(cfg.mediaProfile.ifBlank { "cdn_video" }, ignoreCase = true) ||
         selectedCarriers != cfg.carriers.coerceIn(1, 8) ||
         !selectedWindow.equals(cfg.windowProfile.ifBlank { "max" }, ignoreCase = true) ||
         !selectedStriped.equals(cfg.stripedMode.ifBlank { "pinned" }, ignoreCase = true) ||
@@ -3851,7 +3868,7 @@ private fun ProtocolSubScreen(
         idlePower != cfg.idlePower
 
     LaunchedEffect(
-        isDirty, selectedTransport, selectedCarriers, selectedWindow,
+        isDirty, selectedTransport, selectedMediaProfile, selectedCarriers, selectedWindow,
         selectedStriped, selectedConnRotate, selectedPingSec, idlePower, cfg
     ) {
         onFloatingSave(
@@ -3872,8 +3889,9 @@ private fun ProtocolSubScreen(
 
     data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
-        TransportBento("auto", "AUTO", "SMART", "WS → XHTTP → gRPC → H2 → SSE → Pulse"),
+        TransportBento("auto", "AUTO", "SMART", "WS → XHTTP → gRPC → H2 → H3 → SSE → Pulse"),
         TransportBento("ws", "WebSocket", "FASTEST", "Primary on Railway & CF"),
+        TransportBento("media", "Aether-Media", "VIDEO-CDN", "4×DL/6×UL fMP4·WebM·RTC"),
         TransportBento("grpc", "gRPC", "H2-RPC", "HTTP/2 binary stream"),
         TransportBento("h3", "H3 / QUIC", "UDP-443", "QUIC on CF · H2 fallback"),
         TransportBento("hybrid", "Aether-Hybrid", "4-IN-1", "WS+gRPC+H3/XHTTP+SSE"),
@@ -3881,6 +3899,13 @@ private fun ProtocolSubScreen(
         TransportBento("h2", "HTTP/2", "BINARY", "Multiplexed H2 tunnel"),
         TransportBento("sse", "Aether-SSE", "AI-STREAM", "v4 Turbo (4×DL / 6×UL)"),
         TransportBento("pulse", "Aether-Pulse", "STATELESS", "Short H2 micro-bursts")
+    )
+
+    val mediaPersonas = listOf(
+        Triple("cdn_video", "CDN Video", "fMP4 / ISO"),
+        Triple("google_video", "Google Video", "YouTube DASH"),
+        Triple("video_call", "Video Call", "Zoom/Meet WebM"),
+        Triple("live_stream", "Live Stream", "HLS MPEG-TS")
     )
 
     val windows = listOf(
@@ -3978,6 +4003,48 @@ private fun ProtocolSubScreen(
                     }
                     if (pair.size == 1) {
                         Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
+        // Aether-Media Streaming / Video Call / Google Video / CDN Video Persona
+        SectionCard(
+            title = "AETHER-MEDIA STREAMING PERSONA",
+            trailing = {
+                Text(
+                    text = mediaProfileLabel(selectedMediaProfile),
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SignalEmeraldBright
+                )
+            }
+        ) {
+            Text(
+                text = "Binary video/RTC container framing (zero Base64 bloat, 4×DL / 6×UL HTTP/2). Mimics MP4 CDN segments, Google Video DASH, Zoom/Meet WebM calls, or HLS live streams.",
+                fontSize = 10.5.sp,
+                lineHeight = 14.5.sp,
+                color = TextSecondary
+            )
+            mediaPersonas.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { (key, title, sub) ->
+                        SegmentedChipWithSub(
+                            label = title,
+                            sublabel = sub,
+                            selected = selectedMediaProfile.equals(key, ignoreCase = true),
+                            onClick = {
+                                selectedMediaProfile = key
+                                if (!selectedTransport.equals("media", ignoreCase = true)) {
+                                    selectedTransport = "media"
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
@@ -4196,7 +4263,12 @@ private fun EncryptionSubScreen(
     onApplyAndSync: (AetherConfig) -> Unit,
     onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     var selectedCipher by remember(cfg.cipher) { mutableStateOf(cfg.cipher.ifBlank { "xchacha20-poly1305" }) }
+    var echEnabled by remember(cfg.echEnabled) { mutableStateOf(cfg.echEnabled) }
+    var echDomainDraft by remember(cfg.echDomain) { mutableStateOf(cfg.echDomain.ifBlank { "auto" }) }
+    var probingEch by remember { mutableStateOf(false) }
+    var echProbeHint by remember { mutableStateOf<String?>(null) }
     var selectedFingerprint by remember(cfg.fingerprint) { mutableStateOf(cfg.fingerprint.ifBlank { "chrome" }) }
     var selectedPadding by remember(cfg.paddingMode) { mutableStateOf(cfg.paddingMode.ifBlank { "balanced" }) }
     var selectedFragment by remember(cfg.fragmentMode) { mutableStateOf(cfg.fragmentMode.ifBlank { "off" }) }
@@ -4217,6 +4289,8 @@ private fun EncryptionSubScreen(
     ): AetherConfig {
         val next = cfg.copy(
             cipher = selectedCipher,
+            echEnabled = echEnabled,
+            echDomain = echDomainDraft.trim().ifBlank { "auto" },
             fingerprint = selectedFingerprint,
             paddingMode = selectedPadding,
             fragmentMode = selectedFragment,
@@ -4235,6 +4309,8 @@ private fun EncryptionSubScreen(
     }
 
     val isDirty = !selectedCipher.equals(cfg.cipher.ifBlank { "xchacha20-poly1305" }, ignoreCase = true) ||
+        echEnabled != cfg.echEnabled ||
+        !echDomainDraft.trim().ifBlank { "auto" }.equals(cfg.echDomain.ifBlank { "auto" }, ignoreCase = true) ||
         !selectedFingerprint.equals(cfg.fingerprint.ifBlank { "chrome" }, ignoreCase = true) ||
         !selectedPadding.equals(cfg.paddingMode.ifBlank { "balanced" }, ignoreCase = true) ||
         !selectedFragment.equals(cfg.fragmentMode.ifBlank { "off" }, ignoreCase = true) ||
@@ -4250,7 +4326,7 @@ private fun EncryptionSubScreen(
         hostHeaderDraft.trim() != cfg.hostHeader.trim()
 
     LaunchedEffect(
-        isDirty, selectedCipher, selectedFingerprint, selectedPadding,
+        isDirty, selectedCipher, echEnabled, echDomainDraft, selectedFingerprint, selectedPadding,
         selectedFragment, selectedFragDelay, selectedUa, customRefererDraft, selectedAlpn, selectedRekeyMin,
         selectedChaff, rotatePaths, customPathDraft, sniHostDraft, hostHeaderDraft, cfg
     ) {
@@ -4263,6 +4339,12 @@ private fun EncryptionSubScreen(
         )
     }
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
+
+    val echDomainPresets = listOf(
+        listOf("auto" to "Auto", "cloudflare-ech.com" to "cf-ech.com", "crypto.cloudflare.com" to "crypto.cf"),
+        listOf("steamdb.info" to "steamdb.info", "pcpartpicker.com" to "pcpartpicker", "comick.io" to "comick.io"),
+        listOf("research.cloudflare.com" to "research.cf", "ifconfig.co" to "ifconfig.co", "sub.to" to "sub.to")
+    )
 
     data class CipherBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val ciphers = listOf(
@@ -4377,6 +4459,115 @@ private fun EncryptionSubScreen(
                         modifier = Modifier.weight(1f)
                     )
                 }
+            }
+        }
+
+        // Genuine TLS 1.3 Encrypted Client Hello (ECH) with Third-Party Public Domains
+        SectionCard(
+            title = "TLS 1.3 ECH (ENCRYPTED CLIENT HELLO)",
+            trailing = {
+                Text(
+                    text = if (echEnabled) "ECH ACTIVE" else "OFF",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = if (echEnabled) SignalEmeraldBright else TextDim
+                )
+            }
+        ) {
+            SwitchSettingRow(
+                title = "Enable TLS 1.3 ECH",
+                subtitle = "Encrypts your real SNI inside HPKE using a third-party public ECH domain (Cloudflare Edge + Clean IPs; auto-falls back on non-ECH servers)",
+                checked = echEnabled,
+                onCheckedChange = { echEnabled = it }
+            )
+
+            Text(
+                text = "PUBLIC THIRD-PARTY ECH DOMAIN (NEVER QUERIES OUR DOMAIN)",
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.7.sp,
+                color = TextDim
+            )
+
+            echDomainPresets.forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    row.forEach { (dom, label) ->
+                        SelectableChip(
+                            label = label,
+                            selected = echDomainDraft.trim().equals(dom, ignoreCase = true),
+                            onClick = { echDomainDraft = dom },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            AetherTextField(
+                value = echDomainDraft,
+                onValueChange = { echDomainDraft = it },
+                label = "Custom Public ECH Domain",
+                placeholder = "auto or any ECH-enabled domain (e.g. steamdb.info)"
+            )
+
+            OutlinedButton(
+                enabled = !probingEch,
+                onClick = {
+                    probingEch = true
+                    val target = echDomainDraft.trim().ifBlank { "auto" }
+                    echProbeHint = "Fetching live DNS HTTPS ECH record from $target..."
+                    scope.launch {
+                        val raw = withContext(Dispatchers.IO) {
+                            try {
+                                Aethermobile.probeECHDomain(target)
+                            } catch (t: Throwable) {
+                                "{\"ok\":false,\"error\":\"${t.message}\"}"
+                            }
+                        }
+                        echProbeHint = try {
+                            val j = JSONObject(raw)
+                            if (j.optBoolean("ok", false)) {
+                                "OK · ${j.optString("domain")} → outer SNI ${j.optString("public_name")} (${j.optInt("bytes")} B · ${j.optLong("rtt_ms")} ms)"
+                            } else {
+                                "Failed: ${j.optString("error", "no ECH HTTPS record")}"
+                            }
+                        } catch (_: Exception) {
+                            "Failed to parse ECH probe response"
+                        }
+                        probingEch = false
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(38.dp),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.45f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = SignalEmerald.copy(alpha = 0.10f),
+                    contentColor = SignalEmeraldBright
+                )
+            ) {
+                PulseIcon(color = SignalEmeraldBright, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (probingEch) "Verifying ECH DNS..." else "Test ECH Domain Live",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SignalEmeraldBright
+                )
+            }
+
+            if (!echProbeHint.isNullOrBlank()) {
+                Text(
+                    text = echProbeHint!!,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (echProbeHint!!.startsWith("OK")) SignalEmeraldBright else TextSecondary
+                )
             }
         }
 
@@ -5425,16 +5616,18 @@ private fun AccessKeySubScreen(
 
         SectionCard(title = "ENGINE SPECIFICATION") {
             val specs = listOf(
-                "Protocol" to "Aether v5.3 · ${protocolProfileLabel(cfg.protocolProfile)}",
+                "Protocol" to "Aether v5.4 · ${protocolProfileLabel(cfg.protocolProfile)}",
                 "Active Cipher" to "${fullCipherName(cfg.cipher)} · Rekey ${rekeyLabel(cfg.rekeyIntervalMin)}",
                 "Transport" to "${transportLabel(cfg.transport)} · ${cfg.carriers}C · ${stripedLabel(cfg.stripedMode)}",
+                "Media Persona" to "${mediaProfileLabel(cfg.mediaProfile)} · 4×DL / 6×UL Binary",
+                "TLS 1.3 ECH" to if (cfg.echEnabled) "ON (${cfg.echDomain.ifBlank { "auto" }})" else "OFF (uTLS ${fingerprintLabel(cfg.fingerprint)})",
                 "Rotation & Ping" to "Rotate ${connRotateLabel(cfg.connRotateSec)} · Ping ${cfg.pingIntervalSec}s · Dial ${cfg.dialTimeoutSec}s",
                 "Window & Power" to "${windowProfileShort(cfg.windowProfile)} (${windowProfileDetail(cfg.windowProfile)}) · ${if (cfg.idlePower) "Idle Save" else "Full Pool"}",
-                "Stealth uTLS" to "${fingerprintLabel(cfg.fingerprint)} · ALPN ${alpnModeLabel(cfg.alpnMode)} · UA ${uaProfileLabel(cfg.uaProfile)}",
+                "Stealth & ALPN" to "ALPN ${alpnModeLabel(cfg.alpnMode)} · UA ${uaProfileLabel(cfg.uaProfile)}",
                 "Camouflage Path" to if (cfg.rotatePaths) "Rotating (5 paths)" else normalizedPath(cfg.customPath),
                 "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.filterAaaa) "AAAA Filtered" else "Dual-Stack"}",
                 "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v5.3.2 (25)"
+                "Build" to "v5.4.0 (26)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

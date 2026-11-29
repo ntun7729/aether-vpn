@@ -979,4 +979,14 @@ func ScanCloudflareCIDRs(hostOrURL, customCIDRs string, count int) string {
 	return string(b)
 }
 
+// ProbeECHDomain performs a live DNS HTTPS (type 65) ECH lookup against a third-party public ECH domain
+// (never our own tunnel domain) and returns JSON: {"ok":true,"domain":"...","public_name":"...","bytes":71,"rtt_ms":42}.
+func ProbeECHDomain(domain string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	res := carrier.ProbeECHDomain(ctx, domain, "")
+	b, _ := json.Marshal(res)
+	return string(b)
+}
+
 var _ net.Conn

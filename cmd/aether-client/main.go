@@ -323,7 +323,10 @@ func main() {
 	listen := flag.String("listen", "", "Local SOCKS5/HTTP proxy address (overrides config)")
 	serverURL := flag.String("server", "", "Primary server URL (e.g. wss://app.up.railway.app/ws/sync)")
 	fallbackURL := flag.String("fallback", "", "Optional fallback URL (e.g. Render or CF Worker)")
-	transport := flag.String("transport", "auto", "Carrier transport: auto, ws, xhttp, grpc, h2, h3, sse, pulse, or hybrid")
+	transport := flag.String("transport", "auto", "Carrier transport: auto, ws, xhttp, grpc, h2, h3, sse, pulse, media, or hybrid")
+	mediaProfile := flag.String("media-profile", "cdn_video", "Aether-Media persona: cdn_video, google_video, video_call, or live_stream")
+	echEnabled := flag.Bool("ech", false, "Enable genuine TLS 1.3 Encrypted Client Hello (ECH)")
+	echDomain := flag.String("ech-domain", "auto", "Third-party public ECH domain (auto, cloudflare-ech.com, steamdb.info, etc.)")
 	cipherName := flag.String("cipher", "xchacha20-poly1305", "AEAD cipher: xchacha20-poly1305, aes-256-gcm, aes-128-gcm, chacha20-poly1305, or none")
 	fingerprint := flag.String("fingerprint", "chrome", "uTLS fingerprint: chrome, firefox, safari, ios, or randomized")
 	fragmentMode := flag.String("fragment", "off", "TLS ClientHello fragmentation: off, balanced, or strict")
@@ -374,10 +377,10 @@ func main() {
 			RotatePaths: *rotatePaths,
 		}
 		if *serverURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
 		}
 		if *fallbackURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
 		}
 	}
 	if *bindIface != "" {

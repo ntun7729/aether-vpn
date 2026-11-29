@@ -114,14 +114,7 @@ func DialXHTTP(ctx context.Context, ep Endpoint, timeout time.Duration) (*XHTTPC
 			if ep.ResolveIP != "" {
 				target = net.JoinHostPort(ep.ResolveIP, port)
 			}
-			rawConn, err := netDialer.DialContext(dctx, network, target)
-			if err != nil {
-				return nil, err
-			}
-			if tc, ok := rawConn.(*net.TCPConn); ok {
-				_ = tc.SetNoDelay(true)
-			}
-			return dialUTLSEndpoint(dctx, rawConn, effectiveSNI(ep, host), ep, []string{"http/1.1"})
+			return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"http/1.1"})
 		},
 		TLSClientConfig: &tls.Config{ServerName: effectiveSNI(ep, host)},
 	}

@@ -63,7 +63,10 @@ type Endpoint struct {
 	ResolveIP     string `json:"resolve_ip,omitempty"`      // Optional Cloudflare clean IP override
 	SNIHost       string `json:"sni_host,omitempty"`        // Optional custom TLS ClientHello SNI override
 	HostHeader    string `json:"host_header,omitempty"`     // Optional custom HTTP Host header override
-	Transport     string `json:"transport,omitempty"`       // "auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", "hybrid"
+	Transport     string `json:"transport,omitempty"`       // "auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", "media", "hybrid"
+	MediaProfile  string `json:"media_profile,omitempty"`   // "cdn_video" (default), "google_video", "video_call", "live_stream"
+	ECHEnabled    bool   `json:"ech_enabled,omitempty"`     // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
+	ECHDomain     string `json:"ech_domain,omitempty"`      // Third-party public ECH domain ("auto" or e.g. "cloudflare-ech.com", "steamdb.info")
 	Fingerprint   string `json:"fingerprint,omitempty"`     // "chrome" (default), "firefox", "safari", "ios", "randomized"
 	FragmentMode  string `json:"fragment_mode,omitempty"`   // "off" (default), "balanced", "strict"
 	FragDelayMs   int    `json:"frag_delay_ms,omitempty"`   // Optional micro-delay (0/5/20ms) between TLS fragment chunks
@@ -452,6 +455,8 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		return DialSSE(ctx, ep, timeout)
 	case "pulse":
 		return DialPulse(ctx, ep, timeout)
+	case "media", "video", "stream":
+		return DialMedia(ctx, ep, timeout)
 	case "ws":
 		return DialWS(ctx, ep, timeout)
 	default: // "auto": WS -> XHTTP -> gRPC -> H2 -> H3 -> SSE -> Pulse (capped per-transport timeout so fallback isn't starved)
@@ -534,14 +539,7 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 			if ep.ResolveIP != "" {
 				target = net.JoinHostPort(ep.ResolveIP, port)
 			}
-			rawConn, err := netDialer.DialContext(dctx, network, target)
-			if err != nil {
-				return nil, err
-			}
-			if tc, ok := rawConn.(*net.TCPConn); ok {
-				_ = tc.SetNoDelay(true)
-			}
-			return dialUTLSEndpoint(dctx, rawConn, effectiveSNI(ep, host), ep, []string{"http/1.1"})
+			return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"http/1.1"})
 		},
 	}
 

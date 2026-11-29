@@ -115,17 +115,17 @@ func DialPulse(ctx context.Context, ep Endpoint, timeout time.Duration) (*PulseC
 			if ep.ResolveIP != "" {
 				target = net.JoinHostPort(ep.ResolveIP, port)
 			}
-			rawConn, err := netDialer.DialContext(dctx, network, target)
-			if err != nil {
-				return nil, err
-			}
-			if tc, ok := rawConn.(*net.TCPConn); ok {
-				_ = tc.SetNoDelay(true)
-			}
 			if u.Scheme == "http" {
+				rawConn, err := netDialer.DialContext(dctx, network, target)
+				if err != nil {
+					return nil, err
+				}
+				if tc, ok := rawConn.(*net.TCPConn); ok {
+					_ = tc.SetNoDelay(true)
+				}
 				return rawConn, nil
 			}
-			return dialUTLSEndpoint(dctx, rawConn, effectiveSNI(ep, host), ep, []string{"h2"})
+			return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"h2"})
 		},
 	}
 

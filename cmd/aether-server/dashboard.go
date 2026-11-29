@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const serverVersion = "5.3.2"
+const serverVersion = "5.4.0"
 
 // handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.
@@ -1967,8 +1967,15 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill"><input type="radio" name="transport" value="h2" data-label="HTTP/2">HTTP/2</label>
               <label class="seg-pill"><input type="radio" name="transport" value="h3" data-label="HTTP/3 QUIC">H3 QUIC</label>
               <label class="seg-pill"><input type="radio" name="transport" value="sse" data-label="SSE AI-Stream">SSE</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="media" data-label="Media Video/Call">Media</label>
               <label class="seg-pill"><input type="radio" name="transport" value="pulse" data-label="Pulse Burst">Pulse</label>
               <label class="seg-pill"><input type="radio" name="transport" value="hybrid" data-label="Hybrid 4-in-1">Hybrid</label>
+            </div>
+            <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="Media camouflage persona">
+              <label class="seg-pill"><input type="radio" name="media_profile" value="cdn_video" data-label="CDN Video" checked>CDN Video</label>
+              <label class="seg-pill"><input type="radio" name="media_profile" value="google_video" data-label="Google Video">Google Video</label>
+              <label class="seg-pill"><input type="radio" name="media_profile" value="video_call" data-label="Video Call">Video Call</label>
+              <label class="seg-pill"><input type="radio" name="media_profile" value="live_stream" data-label="Live Stream">Live HLS</label>
             </div>
           </fieldset>
 
@@ -2085,6 +2092,20 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill mono"><input type="radio" name="alpn_mode" value="h2" data-label="h2">h2</label>
               <label class="seg-pill mono"><input type="radio" name="alpn_mode" value="http/1.1" data-label="http/1.1">http/1.1</label>
             </div>
+            <div class="toggle-row" style="margin-top:8px">
+              <span class="toggle-copy">
+                <span class="toggle-title">TLS 1.3 ECH (Encrypted Client Hello)</span>
+                <span class="toggle-desc">Encrypts SNI via third-party public ECH domains (CF Edge)</span>
+              </span>
+              <label class="switch" aria-label="Enable TLS 1.3 ECH">
+                <input type="checkbox" id="chkEchEnabled">
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <form id="echDomainForm" style="display:flex;gap:6px;margin-top:6px">
+              <input id="echDomainInput" class="input mono" type="text" placeholder="auto (cloudflare-ech.com, steamdb.info...)" value="auto" style="flex:1">
+              <button type="submit" class="btn btn-sm">Set ECH</button>
+            </form>
           </fieldset>
 
           <div class="sync-col-3">
@@ -2946,6 +2967,7 @@ const dashboardHTML = `<!doctype html>
     if (sc.protocol_profile) setRadioGroup('protocol_profile', sc.protocol_profile);
     if (sc.cipher) setRadioGroup('cipher', sc.cipher);
     if (sc.transport) setRadioGroup('transport', sc.transport);
+    if (sc.media_profile) setRadioGroup('media_profile', sc.media_profile);
     if (sc.fingerprint) setRadioGroup('fingerprint', sc.fingerprint);
     if (sc.padding_mode) setRadioGroup('padding_mode', sc.padding_mode);
     if (sc.fragment_mode) setRadioGroup('fragment_mode', sc.fragment_mode);
@@ -2977,6 +2999,14 @@ const dashboardHTML = `<!doctype html>
     var retChk = document.getElementById('chkAutoReturn');
     if (retChk && typeof sc.auto_return_primary === 'boolean') {
       retChk.checked = sc.auto_return_primary;
+    }
+    var echChk = document.getElementById('chkEchEnabled');
+    if (echChk && typeof sc.ech_enabled === 'boolean') {
+      echChk.checked = sc.ech_enabled;
+    }
+    var echInp = document.getElementById('echDomainInput');
+    if (echInp && typeof sc.ech_domain === 'string' && document.activeElement !== echInp) {
+      echInp.value = sc.ech_domain || 'auto';
     }
     var pathInp = document.getElementById('customPathInput');
     if (pathInp && sc.custom_path && document.activeElement !== pathInp) {
@@ -3011,6 +3041,11 @@ const dashboardHTML = `<!doctype html>
     var protocolProfile = sc.protocol_profile || getCheckedVal('protocol_profile', 'mux');
     var cipher = sc.cipher || getCheckedVal('cipher', 'xchacha20-poly1305');
     var transport = sc.transport || getCheckedVal('transport', 'auto');
+    var mediaProfile = sc.media_profile || getCheckedVal('media_profile', 'cdn_video');
+    var echChk = document.getElementById('chkEchEnabled');
+    var echEnabled = typeof sc.ech_enabled === 'boolean' ? sc.ech_enabled : Boolean(echChk && echChk.checked);
+    var echInp = document.getElementById('echDomainInput');
+    var echDomain = (typeof sc.ech_domain === 'string' ? sc.ech_domain : (echInp ? echInp.value.trim() : '')).trim() || 'auto';
     var fingerprint = sc.fingerprint || getCheckedVal('fingerprint', 'chrome');
     var paddingMode = sc.padding_mode || getCheckedVal('padding_mode', 'balanced');
     var fragmentMode = sc.fragment_mode || getCheckedVal('fragment_mode', 'off');
@@ -3068,6 +3103,9 @@ const dashboardHTML = `<!doctype html>
       carriers: carriers,
       cipher: cipher,
       transport: transport,
+      media_profile: mediaProfile,
+      ech_enabled: echEnabled,
+      ech_domain: echDomain,
       fingerprint: fingerprint,
       padding_mode: paddingMode,
       fragment_mode: fragmentMode,
@@ -3104,6 +3142,8 @@ const dashboardHTML = `<!doctype html>
     if (fragDelayMs > 0) cliFlags += ' -frag-delay ' + fragDelayMs;
     if (uaProfile && uaProfile !== 'auto') cliFlags += ' -ua ' + uaProfile;
     if (alpnMode && alpnMode !== 'auto') cliFlags += ' -alpn ' + alpnMode;
+    if (mediaProfile && mediaProfile !== 'cdn_video') cliFlags += ' -media-profile ' + mediaProfile;
+    if (echEnabled) cliFlags += ' -ech -ech-domain ' + sq(echDomain);
     if (windowProfile && windowProfile !== 'max') cliFlags += ' -window ' + windowProfile;
     if (stripedMode && stripedMode !== 'pinned') cliFlags += ' -striped ' + stripedMode;
     if (customPath && customPath !== defaultPath) cliFlags += ' -path ' + sq(customPath);
@@ -3465,6 +3505,9 @@ const dashboardHTML = `<!doctype html>
           sc.protocol_profile || '',
           sc.cipher || '',
           sc.transport || '',
+          sc.media_profile || '',
+          sc.ech_enabled ? '1' : '0',
+          sc.ech_domain || '',
           sc.fingerprint || '',
           sc.padding_mode || '',
           sc.fragment_mode || '',
@@ -3564,6 +3607,7 @@ const dashboardHTML = `<!doctype html>
     { name: 'protocol_profile', title: 'Protocol Profile' },
     { name: 'cipher', title: 'Cipher' },
     { name: 'transport', title: 'Transport' },
+    { name: 'media_profile', title: 'Media Persona' },
     { name: 'fingerprint', title: 'Fingerprint' },
     { name: 'padding_mode', title: 'Padding' },
     { name: 'fragment_mode', title: 'TLS Fragmentation' },
@@ -3608,6 +3652,16 @@ const dashboardHTML = `<!doctype html>
 
   document.getElementById('chkAutoReturn').addEventListener('change', function (ev) {
     setSyncField('auto_return_primary', ev.target.checked, 'Auto-Return Primary (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkEchEnabled').addEventListener('change', function (ev) {
+    setSyncField('ech_enabled', ev.target.checked, 'TLS 1.3 ECH (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('echDomainForm').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var val = (document.getElementById('echDomainInput').value || '').trim() || 'auto';
+    setSyncField('ech_domain', val, 'ECH Domain (' + val + ')');
   });
 
   document.getElementById('sniHostForm').addEventListener('submit', async function (ev) {

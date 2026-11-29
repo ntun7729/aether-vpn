@@ -73,6 +73,9 @@ type SyncConfig struct {
 	FilterAAAA        bool     `json:"filter_aaaa"`
 	Cipher            string   `json:"cipher"`
 	Transport         string   `json:"transport"`
+	MediaProfile      string   `json:"media_profile"`   // cdn_video | google_video | video_call | live_stream
+	ECHEnabled        bool     `json:"ech_enabled"`     // Genuine TLS 1.3 ECH
+	ECHDomain         string   `json:"ech_domain"`      // auto | cloudflare-ech.com | steamdb.info | ...
 	Fingerprint       string   `json:"fingerprint"`
 	PaddingMode       string   `json:"padding_mode"`
 	FragmentMode      string   `json:"fragment_mode"`   // off | balanced | strict
@@ -109,6 +112,9 @@ type SyncPatch struct {
 	FilterAAAA        *bool   `json:"filter_aaaa"`
 	Cipher            string  `json:"cipher"`
 	Transport         string  `json:"transport"`
+	MediaProfile      string  `json:"media_profile"`
+	ECHEnabled        *bool   `json:"ech_enabled"`
+	ECHDomain         *string `json:"ech_domain"`
 	Fingerprint       string  `json:"fingerprint"`
 	PaddingMode       string  `json:"padding_mode"`
 	FragmentMode      string  `json:"fragment_mode"`
@@ -167,6 +173,9 @@ type Server struct {
 	protocolProfile   string
 	cipherName        string
 	transport         string
+	mediaProfile      string
+	echEnabled        bool
+	echDomain         string
 	fingerprint       string
 	paddingMode       string
 	fragmentMode      string
@@ -201,11 +210,12 @@ type Server struct {
 	liveDownBps  float64
 	liveUpBps    float64
 
-	// Active SplitHTTP (XHTTP / H2), gRPC, SSE, and Pulse carriers keyed by stream id
+	// Active SplitHTTP (XHTTP / H2), gRPC, SSE, Media, and Pulse carriers keyed by stream id
 	xhttpMu     sync.Mutex
 	xhttpMap    map[string]*carrier.XHTTPServerCarrier
 	grpcMap     map[string]*carrier.GRPCServerCarrier
 	sseMap      map[string]*carrier.SSEServerCarrier
+	mediaMap    map[string]*carrier.MediaServerCarrier
 	pulseMap    map[string]*carrier.PulseServerCarrier
 	replayGuard *carrier.ReplayGuard
 
@@ -274,6 +284,9 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		protocolProfile:   "mux",
 		cipherName:        "xchacha20-poly1305",
 		transport:         "auto",
+		mediaProfile:      "cdn_video",
+		echEnabled:        false,
+		echDomain:         "auto",
 		fingerprint:       "chrome",
 		paddingMode:       "balanced",
 		fragmentMode:      "off",
@@ -306,6 +319,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		xhttpMap:    make(map[string]*carrier.XHTTPServerCarrier),
 		grpcMap:     make(map[string]*carrier.GRPCServerCarrier),
 		sseMap:      make(map[string]*carrier.SSEServerCarrier),
+		mediaMap:    make(map[string]*carrier.MediaServerCarrier),
 		pulseMap:    make(map[string]*carrier.PulseServerCarrier),
 		replayGuard: carrier.NewReplayGuard(carrier.MaxClockSkew * 2),
 		sessions:    make(map[[16]byte]*serverSession),
@@ -365,6 +379,9 @@ func (s *Server) getSyncConfig() SyncConfig {
 		FilterAAAA:        s.filterAAAA,
 		Cipher:            s.cipherName,
 		Transport:         s.transport,
+		MediaProfile:      s.mediaProfile,
+		ECHEnabled:        s.echEnabled,
+		ECHDomain:         s.echDomain,
 		Fingerprint:       s.fingerprint,
 		PaddingMode:       s.paddingMode,
 		FragmentMode:      s.fragmentMode,
@@ -512,9 +529,22 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	}
 	if patch.Transport != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.Transport)) {
-		case "auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", "hybrid":
+		case "auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", "media", "hybrid":
 			s.transport = strings.ToLower(strings.TrimSpace(patch.Transport))
 		}
+	}
+	if patch.MediaProfile != "" {
+		s.mediaProfile = carrier.NormalizeMediaProfile(patch.MediaProfile)
+	}
+	if patch.ECHEnabled != nil {
+		s.echEnabled = *patch.ECHEnabled
+	}
+	if patch.ECHDomain != nil {
+		dom := strings.TrimSpace(*patch.ECHDomain)
+		if dom == "" {
+			dom = "auto"
+		}
+		s.echDomain = dom
 	}
 	if patch.Fingerprint != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.Fingerprint)) {
@@ -692,9 +722,9 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	return s.getSyncConfig()
 }
 
-func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isGRPC, isSSE, isPulse bool) {
+func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isGRPC, isSSE, isPulse, isMedia bool) {
 	if reqPath == carrier.GRPCPath {
-		return false, false, false, true, false, false
+		return false, false, false, true, false, false, false
 	}
 	s.cfgMu.RLock()
 	cp := s.customPath
@@ -718,24 +748,26 @@ func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isGRPC, 
 		}
 		switch reqPath {
 		case b:
-			return true, false, false, false, false, false
+			return true, false, false, false, false, false, false
 		case b + "/h2", b + "/h3":
-			return false, true, false, false, false, false
+			return false, true, false, false, false, false, false
 		case b + "/xhttp":
-			return false, false, true, false, false, false
+			return false, false, true, false, false, false, false
 		case b + "/grpc":
-			return false, false, false, true, false, false
+			return false, false, false, true, false, false, false
 		case b + "/sse":
-			return false, false, false, false, true, false
+			return false, false, false, false, true, false, false
 		case b + "/pulse":
-			return false, false, false, false, false, true
+			return false, false, false, false, false, true, false
+		case b + "/media":
+			return false, false, false, false, false, false, true
 		}
 	}
-	return false, false, false, false, false, false
+	return false, false, false, false, false, false, false
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	isWSPath, isH2Path, isXHTTPPath, isGRPCPath, isSSEPath, isPulsePath := s.matchTunnelPaths(r.URL.Path)
+	isWSPath, isH2Path, isXHTTPPath, isGRPCPath, isSSEPath, isPulsePath, isMediaPath := s.matchTunnelPaths(r.URL.Path)
 
 	switch {
 	case r.URL.Path == "/health":
@@ -999,6 +1031,85 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, `{"ok":true}`)
+		return
+
+	case isMediaPath && r.Method == http.MethodGet:
+		id := r.URL.Query().Get("id")
+		if len(id) < 8 || len(id) > 64 {
+			http.Error(w, "bad media stream id", http.StatusBadRequest)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		if r.URL.Query().Get("lane") != "" {
+			s.xhttpMu.Lock()
+			mc, exists := s.mediaMap[id]
+			s.xhttpMu.Unlock()
+			if !exists {
+				http.Error(w, "unknown media stream id", http.StatusGone)
+				return
+			}
+			spec := mc.Spec()
+			w.Header().Set("Content-Type", spec.ContentType)
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Cache-Control", "no-cache, no-transform")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(spec.Preamble[:])
+			flusher.Flush()
+			mc.ServeExtraDownlink(r.Context(), w, flusher)
+			return
+		}
+
+		profile := r.URL.Query().Get("p")
+		spec := carrier.GetMediaProfileSpec(profile)
+		w.Header().Set("Content-Type", spec.ContentType)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Set("X-Media-Streams", "4")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(spec.Preamble[:])
+		flusher.Flush()
+
+		mc := carrier.NewMediaServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr}, profile)
+		s.xhttpMu.Lock()
+		prev := s.mediaMap[id]
+		s.mediaMap[id] = mc
+		s.xhttpMu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
+		}
+		defer func() {
+			s.xhttpMu.Lock()
+			if s.mediaMap[id] == mc {
+				delete(s.mediaMap, id)
+			}
+			s.xhttpMu.Unlock()
+			mc.WaitWriter()
+		}()
+		s.serveCarrier(mc)
+		return
+
+	case isMediaPath && r.Method == http.MethodPost:
+		id := r.URL.Query().Get("id")
+		s.xhttpMu.Lock()
+		mc, ok := s.mediaMap[id]
+		s.xhttpMu.Unlock()
+		if !ok {
+			http.Error(w, "unknown media stream id", http.StatusGone)
+			return
+		}
+		batchSeq, _ := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
+		if err := mc.FeedPostBody(r.Body, batchSeq); err != nil {
+			http.Error(w, "media stream closed", http.StatusGone)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
 		return
 
 	case isPulsePath && r.Method == http.MethodPost:
