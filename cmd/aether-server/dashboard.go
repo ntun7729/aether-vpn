@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const serverVersion = "5.0.0"
+const serverVersion = "5.1.0"
 
 // handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.
@@ -180,6 +180,10 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"quic_mode":        sc.QUICMode,
 			"window_profile":   sc.WindowProfile,
 			"custom_path":      sc.CustomPath,
+			"sni_host":         sc.SNIHost,
+			"host_header":      sc.HostHeader,
+			"rotate_paths":     sc.RotatePaths,
+			"chaff_mode":       sc.ChaffMode,
 			"idle_power":       sc.IdlePower,
 			"carriers":         sc.Carriers,
 			"dns_preset":       sc.DNSPreset,
@@ -1811,7 +1815,7 @@ const dashboardHTML = `<!doctype html>
         </svg>
       </div>
       <h1 class="brand-name">AetherVPN</h1>
-      <span class="pill pill-mono" id="verPill">v5.0.0</span>
+      <span class="pill pill-mono" id="verPill">v5.1.0</span>
       <span class="status-pill" id="statusPill" data-state="ok">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="statusText">OPERATIONAL</span>
@@ -2029,12 +2033,23 @@ const dashboardHTML = `<!doctype html>
               <button type="button" class="btn btn-ghost btn-xs mono is-active" data-path-preset="/ws/sync" aria-pressed="true">/ws/sync</button>
               <button type="button" class="btn btn-ghost btn-xs mono" data-path-preset="/api/v2/events" aria-pressed="false">/api/v2/events</button>
               <button type="button" class="btn btn-ghost btn-xs mono" data-path-preset="/cdn/assets/sync" aria-pressed="false">/cdn/assets/sync</button>
+              <button type="button" class="btn btn-ghost btn-xs mono" data-path-preset="/v1/telemetry/batch" aria-pressed="false">/v1/telemetry/batch</button>
+              <button type="button" class="btn btn-ghost btn-xs mono" data-path-preset="/v1/chat/stream" aria-pressed="false">/v1/chat/stream</button>
             </div>
           </div>
 
+          <fieldset class="sync-col-3">
+            <legend class="field-label">Traffic Shaping / Chaff Mode</legend>
+            <div class="seg-group seg-wrap" role="radiogroup" aria-label="Traffic shaping chaff mode">
+              <label class="seg-pill"><input type="radio" name="chaff_mode" value="off" data-label="Off" checked>Off</label>
+              <label class="seg-pill"><input type="radio" name="chaff_mode" value="light" data-label="Light">Light</label>
+              <label class="seg-pill"><input type="radio" name="chaff_mode" value="heavy" data-label="Heavy">Heavy</label>
+            </div>
+          </fieldset>
+
           <div class="sync-col-3">
-            <span class="field-label">Power Scaling</span>
-            <div class="switch-list" role="group" aria-label="Idle power scaling">
+            <span class="field-label">Power &amp; Path Rotation</span>
+            <div class="switch-list" role="group" aria-label="Power scaling and rotating camouflage paths">
               <label class="switch-row" for="chkIdlePower">
                 <span class="switch-copy">
                   <span class="switch-title">Idle Power Mode</span>
@@ -2042,7 +2057,37 @@ const dashboardHTML = `<!doctype html>
                 </span>
                 <input type="checkbox" role="switch" id="chkIdlePower" class="toggle-switch">
               </label>
+              <label class="switch-row" for="chkRotatePaths">
+                <span class="switch-copy">
+                  <span class="switch-title">Rotate Camouflage Paths</span>
+                  <span class="switch-desc">Cycle 5 realistic HTTPS paths per carrier</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkRotatePaths" class="toggle-switch">
+              </label>
             </div>
+          </div>
+
+          <div class="sync-col-3">
+            <label class="field-label" for="sniHostInput">Custom SNI &amp; Host Header (Optional)</label>
+            <form id="sniHostForm" class="inline-form" novalidate>
+              <input
+                type="text"
+                id="sniHostInput"
+                class="text-input"
+                placeholder="Custom SNI (blank = auto)"
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <input
+                type="text"
+                id="hostHeaderInput"
+                class="text-input"
+                placeholder="HTTP Host (blank = auto)"
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button type="submit" class="btn" id="btnApplySniHost">Apply</button>
+            </form>
           </div>
         </div>
       </div>
@@ -2777,14 +2822,27 @@ const dashboardHTML = `<!doctype html>
     if (sc.fragment_mode) setRadioGroup('fragment_mode', sc.fragment_mode);
     if (sc.quic_mode) setRadioGroup('quic_mode', sc.quic_mode);
     if (sc.window_profile) setRadioGroup('window_profile', sc.window_profile);
+    if (sc.chaff_mode) setRadioGroup('chaff_mode', sc.chaff_mode);
     if (sc.carriers) setRadioGroup('carriers', sc.carriers);
     var idleChk = document.getElementById('chkIdlePower');
     if (idleChk && typeof sc.idle_power === 'boolean') {
       idleChk.checked = sc.idle_power;
     }
+    var rotChk = document.getElementById('chkRotatePaths');
+    if (rotChk && typeof sc.rotate_paths === 'boolean') {
+      rotChk.checked = sc.rotate_paths;
+    }
     var pathInp = document.getElementById('customPathInput');
     if (pathInp && sc.custom_path && document.activeElement !== pathInp) {
       pathInp.value = sc.custom_path;
+    }
+    var sniInp = document.getElementById('sniHostInput');
+    if (sniInp && typeof sc.sni_host === 'string' && document.activeElement !== sniInp) {
+      sniInp.value = sc.sni_host;
+    }
+    var hostInp = document.getElementById('hostHeaderInput');
+    if (hostInp && typeof sc.host_header === 'string' && document.activeElement !== hostInp) {
+      hostInp.value = sc.host_header;
     }
     if (sc.custom_path) {
       updatePathPresetHighlights(sc.custom_path);
@@ -2804,9 +2862,16 @@ const dashboardHTML = `<!doctype html>
     var fragmentMode = sc.fragment_mode || getCheckedVal('fragment_mode', 'off');
     var quicMode = sc.quic_mode || getCheckedVal('quic_mode', 'full');
     var windowProfile = sc.window_profile || getCheckedVal('window_profile', 'max');
+    var chaffMode = sc.chaff_mode || getCheckedVal('chaff_mode', 'off');
     var defaultPath = (lastData.config && lastData.config.tunnel_path) || '/ws/sync';
     var pathInp = document.getElementById('customPathInput');
     var customPath = sc.custom_path || (pathInp ? pathInp.value.trim() : '') || defaultPath;
+    var sniInp = document.getElementById('sniHostInput');
+    var sniHost = (typeof sc.sni_host === 'string' ? sc.sni_host : (sniInp ? sniInp.value.trim() : '')).trim();
+    var hostInp = document.getElementById('hostHeaderInput');
+    var hostHeader = (typeof sc.host_header === 'string' ? sc.host_header : (hostInp ? hostInp.value.trim() : '')).trim();
+    var rotChk = document.getElementById('chkRotatePaths');
+    var rotatePaths = typeof sc.rotate_paths === 'boolean' ? sc.rotate_paths : Boolean(rotChk && rotChk.checked);
     var idleChk = document.getElementById('chkIdlePower');
     var idlePower = typeof sc.idle_power === 'boolean' ? sc.idle_power : Boolean(idleChk && idleChk.checked);
     var carriers = (Number.isFinite(sc.carriers) && sc.carriers > 0) ? sc.carriers : getSelectedCarriers();
@@ -2823,6 +2888,8 @@ const dashboardHTML = `<!doctype html>
       'win:' + windowProfile,
       carriers + 'c'
     ];
+    if (chaffMode && chaffMode !== 'off') summaryParts.push('chaff:' + chaffMode);
+    if (rotatePaths) summaryParts.push('rot-path');
     if (idlePower) summaryParts.push('idle-pwr');
 
     var summaryEl = document.getElementById('provProfileSummary');
@@ -2843,8 +2910,12 @@ const dashboardHTML = `<!doctype html>
       quic_mode: quicMode,
       window_profile: windowProfile,
       custom_path: customPath,
+      chaff_mode: chaffMode,
+      rotate_paths: rotatePaths,
       idle_power: idlePower
     };
+    if (sniHost) obj.sni_host = sniHost;
+    if (hostHeader) obj.host_header = hostHeader;
     if (fb) obj.fallback_url = fb;
     if (cip) obj.cf_clean_ip = cip;
 
@@ -2859,6 +2930,10 @@ const dashboardHTML = `<!doctype html>
     if (fragmentMode && fragmentMode !== 'off') cliFlags += ' -fragment ' + fragmentMode;
     if (windowProfile && windowProfile !== 'max') cliFlags += ' -window ' + windowProfile;
     if (customPath && customPath !== defaultPath) cliFlags += ' -path ' + sq(customPath);
+    if (sniHost) cliFlags += ' -sni ' + sq(sniHost);
+    if (hostHeader) cliFlags += ' -host ' + sq(hostHeader);
+    if (rotatePaths) cliFlags += ' -rotate-paths';
+    if (chaffMode && chaffMode !== 'off') cliFlags += ' -chaff ' + chaffMode;
     if (idlePower) cliFlags += ' -idle-power';
     if (fb) cliFlags += ' -fallback ' + sq(fb);
 
@@ -2886,7 +2961,9 @@ const dashboardHTML = `<!doctype html>
   // ── API Actions ─────────────────────────────────────────────────────────
   async function setSyncField(field, rawVal, settingLabel) {
     lastLocalMutationAt = Date.now();
-    var val = field === 'carriers' ? parseInt(rawVal, 10) : (field === 'idle_power' ? Boolean(rawVal) : rawVal);
+    var val = field === 'carriers'
+      ? parseInt(rawVal, 10)
+      : ((field === 'idle_power' || field === 'rotate_paths') ? Boolean(rawVal) : rawVal);
     var payload = {};
     payload[field] = val;
 
@@ -3196,6 +3273,10 @@ const dashboardHTML = `<!doctype html>
           sc.quic_mode || '',
           sc.window_profile || '',
           sc.custom_path || '',
+          sc.sni_host || '',
+          sc.host_header || '',
+          sc.rotate_paths ? '1' : '0',
+          sc.chaff_mode || '',
           sc.idle_power ? '1' : '0',
           sc.carriers || '',
           d.fallback_default || ''
@@ -3277,6 +3358,7 @@ const dashboardHTML = `<!doctype html>
     { name: 'fragment_mode', title: 'TLS Fragmentation' },
     { name: 'quic_mode', title: 'QUIC / UDP' },
     { name: 'window_profile', title: 'Chunk & Window' },
+    { name: 'chaff_mode', title: 'Chaff Mode' },
     { name: 'carriers', title: 'Carriers' }
   ];
   for (var sg = 0; sg < syncGroups.length; sg++) {
@@ -3294,6 +3376,38 @@ const dashboardHTML = `<!doctype html>
 
   document.getElementById('chkIdlePower').addEventListener('change', function (ev) {
     setSyncField('idle_power', ev.target.checked, 'Idle Power (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkRotatePaths').addEventListener('change', function (ev) {
+    setSyncField('rotate_paths', ev.target.checked, 'Rotate Paths (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('sniHostForm').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    lastLocalMutationAt = Date.now();
+    var sniVal = (document.getElementById('sniHostInput').value || '').trim();
+    var hostVal = (document.getElementById('hostHeaderInput').value || '').trim();
+    try {
+      var r = await fetch(base + '/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sni_host: sniVal, host_header: hostVal })
+      });
+      if (!r.ok) {
+        toast('Failed to sync SNI / Host header', 'error');
+        return;
+      }
+      var res = await r.json();
+      if (lastData && res && res.sync_config) {
+        lastData.sync_config = res.sync_config;
+        syncProfileControls(res.sync_config);
+        renderLinks();
+      }
+      toast('Synced SNI & Host Header to server & clients', 'ok');
+      poll(false);
+    } catch (e) {
+      toast('Network error syncing SNI / Host header', 'error');
+    }
   });
 
   function applyCustomPath(raw) {

@@ -117,10 +117,12 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URI
@@ -894,6 +896,9 @@ private fun AetherApp(
                                                     imported.fingerprint != cfg.fingerprint ||
                                                     imported.fragmentMode != cfg.fragmentMode ||
                                                     imported.customPath != cfg.customPath ||
+                                                    imported.sniHost != cfg.sniHost ||
+                                                    imported.hostHeader != cfg.hostHeader ||
+                                                    imported.rotatePaths != cfg.rotatePaths ||
                                                     imported.carriers != cfg.carriers ||
                                                     imported.psk != cfg.psk
                                                 syncToRailway(imported, reconnectIfNeeded = needsReconnect)
@@ -937,7 +942,10 @@ private fun AetherApp(
                                             val reconnect = updated.cipher != cfg.cipher ||
                                                 updated.fingerprint != cfg.fingerprint ||
                                                 updated.fragmentMode != cfg.fragmentMode ||
-                                                updated.customPath != cfg.customPath
+                                                updated.customPath != cfg.customPath ||
+                                                updated.sniHost != cfg.sniHost ||
+                                                updated.hostHeader != cfg.hostHeader ||
+                                                updated.rotatePaths != cfg.rotatePaths
                                             syncToRailway(updated, reconnectIfNeeded = reconnect)
                                         }
                                     )
@@ -1076,7 +1084,7 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "v5.0",
+                    text = "v5.1",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -2120,7 +2128,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Encryption & Stealth",
-            subtitle = "${shortCipherName(cfg.cipher)} · ${fingerprintLabel(cfg.fingerprint)} · Frag ${fragmentLabel(cfg.fragmentMode)} · ${normalizedPath(cfg.customPath)}",
+            subtitle = "${shortCipherName(cfg.cipher)} · ${fingerprintLabel(cfg.fingerprint)} · Chaff ${cfg.chaffMode.replaceFirstChar { it.uppercase() }}${if (cfg.rotatePaths) " · RotPath" else ""}",
             icon = { ShieldLockIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ENCRYPTION) }
         )
@@ -2138,7 +2146,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Access Key & Engine",
-            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · Aether v4.1",
+            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · Aether v5.1",
             icon = { KeyIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ACCESS_KEY) }
         )
@@ -2210,14 +2218,34 @@ private fun RoutesSubScreen(
     onSwap: (AetherConfig) -> Unit,
     onSaveAndSync: (AetherConfig) -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var primaryUrl by remember(cfg.primaryUrl) { mutableStateOf(cfg.primaryUrl) }
     var fallbackUrl by remember(cfg.fallbackUrl) { mutableStateOf(cfg.fallbackUrl) }
     var cfCleanIp by remember(cfg.cfCleanIp) { mutableStateOf(cfg.cfCleanIp) }
+    var nodes by remember(cfg.savedNodes) { mutableStateOf(cfg.savedNodes) }
 
     var pinging by remember { mutableStateOf(false) }
     var primaryPingMs by remember { mutableStateOf<Long?>(null) }
     var fallbackPingMs by remember { mutableStateOf<Long?>(null) }
+
+    var racing by remember { mutableStateOf(false) }
+    var nodePings by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var showAddNode by remember { mutableStateOf(false) }
+    var newNodeName by remember { mutableStateOf("") }
+    var newNodeUrl by remember { mutableStateOf("") }
+    var newNodeCleanIp by remember { mutableStateOf("") }
+
+    var scanningCf by remember { mutableStateOf(false) }
+    var cfScanResults by remember { mutableStateOf<List<Pair<String, Long>>>(emptyList()) }
+    var cfScanHint by remember { mutableStateOf<String?>(null) }
+
+    fun cfScanHost(): String {
+        val candidate = listOf(fallbackUrl, primaryUrl).firstOrNull {
+            it.isNotBlank() && !it.contains("railway.app", ignoreCase = true) && !it.contains("onrender.com", ignoreCase = true)
+        } ?: "sync.novv.tech"
+        return extractHost(candidate).ifBlank { "sync.novv.tech" }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         // 1-Tap Provisioning Row
@@ -2376,7 +2404,8 @@ private fun RoutesSubScreen(
                             cfg.copy(
                                 primaryUrl = primaryUrl,
                                 fallbackUrl = fallbackUrl,
-                                cfCleanIp = cfCleanIp
+                                cfCleanIp = cfCleanIp,
+                                savedNodes = nodes
                             )
                         )
                     },
@@ -2406,18 +2435,20 @@ private fun RoutesSubScreen(
                     onClick = {
                         pinging = true
                         scope.launch {
+                            val pIp = if (!primaryUrl.contains("railway.app", ignoreCase = true)) cfCleanIp.trim() else ""
+                            val fIp = if (!fallbackUrl.contains("railway.app", ignoreCase = true)) cfCleanIp.trim() else ""
                             val (pMs, fMs) = withContext(Dispatchers.IO) {
                                 coroutineScope {
                                     val d1 = async {
                                         try {
-                                            Aethermobile.pingEndpoint(primaryUrl)
+                                            Aethermobile.pingEndpointWithIP(primaryUrl, pIp, cfg.sniHost)
                                         } catch (_: Throwable) {
                                             -1L
                                         }
                                     }
                                     val d2 = async {
                                         try {
-                                            Aethermobile.pingEndpoint(fallbackUrl)
+                                            Aethermobile.pingEndpointWithIP(fallbackUrl, fIp, cfg.sniHost)
                                         } catch (_: Throwable) {
                                             -1L
                                         }
@@ -2454,8 +2485,546 @@ private fun RoutesSubScreen(
             }
         }
 
+        // Feature #1: Multi-Node Profiles + 1-Tap Auto-Fastest Race
+        SectionCard(
+            title = "SAVED SERVER NODES",
+            trailing = {
+                Text(
+                    text = "${nodes.size} saved",
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = SignalEmeraldBright
+                )
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    enabled = !racing && nodes.isNotEmpty(),
+                    onClick = {
+                        racing = true
+                        scope.launch {
+                            val measured = withContext(Dispatchers.IO) {
+                                coroutineScope {
+                                    nodes.map { node ->
+                                        async {
+                                            val useIp = if (!node.url.contains("railway.app", ignoreCase = true) &&
+                                                !node.url.contains("onrender.com", ignoreCase = true)
+                                            ) {
+                                                node.cfCleanIp.ifBlank { cfCleanIp }.trim()
+                                            } else ""
+                                            val rtt = try {
+                                                Aethermobile.pingEndpointWithIP(
+                                                    node.url,
+                                                    useIp,
+                                                    node.sniHost.ifBlank { cfg.sniHost }
+                                                )
+                                            } catch (_: Throwable) {
+                                                -1L
+                                            }
+                                            node to rtt
+                                        }
+                                    }.awaitAll()
+                                }
+                            }
+                            nodePings = measured.associate { (n, ms) -> n.id to ms }
+                            val ranked = measured.filter { it.second >= 0L }.sortedBy { it.second }
+                            if (ranked.isNotEmpty()) {
+                                val best = ranked[0]
+                                val second = ranked.getOrNull(1)
+                                primaryUrl = best.first.url
+                                primaryPingMs = best.second
+                                if (second != null) {
+                                    fallbackUrl = second.first.url
+                                    fallbackPingMs = second.second
+                                }
+                                if (best.first.cfCleanIp.isNotBlank()) {
+                                    cfCleanIp = best.first.cfCleanIp
+                                }
+                                onSaveAndSync(
+                                    cfg.copy(
+                                        primaryUrl = primaryUrl,
+                                        fallbackUrl = fallbackUrl,
+                                        cfCleanIp = cfCleanIp,
+                                        savedNodes = nodes
+                                    )
+                                )
+                                Toast.makeText(
+                                    context,
+                                    "Auto-Fastest: ${best.first.name} (${best.second} ms)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                Toast.makeText(context, "No reachable nodes during race", Toast.LENGTH_SHORT).show()
+                            }
+                            racing = false
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1.3f)
+                        .height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SignalEmerald,
+                        contentColor = OnEmeraldDark
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp)
+                ) {
+                    PulseIcon(color = OnEmeraldDark, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (racing) "Racing..." else "Auto-Fastest Race",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = OnEmeraldDark,
+                        maxLines = 1
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { showAddNode = !showAddNode },
+                    modifier = Modifier
+                        .weight(0.7f)
+                        .height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, BorderHairline),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SurfaceElevated,
+                        contentColor = TextPrimary
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp)
+                ) {
+                    Text(
+                        text = if (showAddNode) "Cancel" else "+ Add Node",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            if (showAddNode) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceRecessed)
+                        .border(1.dp, SignalEmerald.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                        .padding(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AetherTextField(
+                        value = newNodeName,
+                        onValueChange = { newNodeName = it },
+                        label = "Node Label",
+                        placeholder = "e.g. Singapore CF Edge"
+                    )
+                    AetherTextField(
+                        value = newNodeUrl,
+                        onValueChange = { newNodeUrl = it },
+                        label = "Endpoint URL",
+                        placeholder = "wss://example.workers.dev/ws/sync"
+                    )
+                    AetherTextField(
+                        value = newNodeCleanIp,
+                        onValueChange = { newNodeCleanIp = it },
+                        label = "Optional Clean IP",
+                        placeholder = "e.g. 104.16.132.229"
+                    )
+                    Button(
+                        onClick = {
+                            val u = newNodeUrl.trim()
+                            if (u.isBlank()) {
+                                Toast.makeText(context, "Enter an endpoint URL", Toast.LENGTH_SHORT).show()
+                                return@Button
+                            }
+                            val label = newNodeName.trim().ifBlank { extractHost(u) }
+                            val added = ServerNode(
+                                id = "node_${System.currentTimeMillis()}",
+                                name = label,
+                                url = u,
+                                cfCleanIp = newNodeCleanIp.trim()
+                            )
+                            val updatedNodes = nodes + added
+                            nodes = updatedNodes
+                            newNodeName = ""
+                            newNodeUrl = ""
+                            newNodeCleanIp = ""
+                            showAddNode = false
+                            onSaveAndSync(
+                                cfg.copy(
+                                    primaryUrl = primaryUrl.trim(),
+                                    fallbackUrl = fallbackUrl.trim(),
+                                    cfCleanIp = cfCleanIp.trim(),
+                                    savedNodes = updatedNodes
+                                )
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = TextPrimary,
+                            contentColor = BgCarbon
+                        )
+                    ) {
+                        Text(
+                            text = "Save Node",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BgCarbon
+                        )
+                    }
+                }
+            }
+
+            nodes.forEach { node ->
+                val isPrimary = node.url.trim().equals(primaryUrl.trim(), ignoreCase = true)
+                val isFallback = node.url.trim().equals(fallbackUrl.trim(), ignoreCase = true)
+                val rttMs = nodePings[node.id]
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isPrimary) SignalEmerald.copy(alpha = 0.08f) else SurfaceRecessed)
+                        .border(
+                            1.dp,
+                            if (isPrimary) SignalEmerald.copy(alpha = 0.45f) else BorderHairline,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = node.name,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (isPrimary) {
+                                    Text(
+                                        text = "PRIMARY",
+                                        fontSize = 8.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SignalEmeraldBright
+                                    )
+                                } else if (isFallback) {
+                                    Text(
+                                        text = "FALLBACK",
+                                        fontSize = 8.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextSecondary
+                                    )
+                                }
+                            }
+                            Text(
+                                text = extractHost(node.url) + if (node.cfCleanIp.isNotBlank()) " · IP ${node.cfCleanIp}" else "",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = TextDim,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        PingBadge(ms = rttMs, pinging = racing)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isPrimary) SignalEmerald.copy(alpha = 0.16f) else SurfaceElevated)
+                                .border(1.dp, if (isPrimary) SignalEmerald else BorderHairline, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    primaryUrl = node.url
+                                    if (node.cfCleanIp.isNotBlank()) cfCleanIp = node.cfCleanIp
+                                    onSaveAndSync(
+                                        cfg.copy(
+                                            primaryUrl = node.url,
+                                            fallbackUrl = fallbackUrl.trim(),
+                                            cfCleanIp = cfCleanIp.trim(),
+                                            savedNodes = nodes
+                                        )
+                                    )
+                                }
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Use Primary",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isPrimary) SignalEmeraldBright else TextSecondary
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isFallback) SignalEmerald.copy(alpha = 0.12f) else SurfaceElevated)
+                                .border(1.dp, if (isFallback) SignalEmerald.copy(alpha = 0.5f) else BorderHairline, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    fallbackUrl = node.url
+                                    onSaveAndSync(
+                                        cfg.copy(
+                                            primaryUrl = primaryUrl.trim(),
+                                            fallbackUrl = node.url,
+                                            cfCleanIp = cfCleanIp.trim(),
+                                            savedNodes = nodes
+                                        )
+                                    )
+                                }
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Use Fallback",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isFallback) SignalEmeraldBright else TextSecondary
+                            )
+                        }
+                        if (nodes.size > 1) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(SignalRose.copy(alpha = 0.10f))
+                                    .border(1.dp, SignalRose.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        val nextNodes = nodes.filterNot { it.id == node.id }
+                                        nodes = nextNodes
+                                        onSaveAndSync(
+                                            cfg.copy(
+                                                primaryUrl = primaryUrl.trim(),
+                                                fallbackUrl = fallbackUrl.trim(),
+                                                cfCleanIp = cfCleanIp.trim(),
+                                                savedNodes = nextNodes
+                                            )
+                                        )
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Del",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFFDA4AF)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Feature #1: Built-in Cloudflare Clean IP Scanner
+        SectionCard(
+            title = "CLOUDFLARE CLEAN IP SCANNER",
+            trailing = {
+                Text(
+                    text = cfScanHost(),
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = TextDim
+                )
+            }
+        ) {
+            Text(
+                text = "Probes 20 Cloudflare Anycast IPs over real TLS SNI + /health directly from your phone. Tap any result to apply instantly.",
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = TextSecondary
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    enabled = !scanningCf,
+                    onClick = {
+                        scanningCf = true
+                        cfScanHint = "Scanning 20 Cloudflare Anycast IPs..."
+                        scope.launch {
+                            val targetHost = cfScanHost()
+                            val raw = withContext(Dispatchers.IO) {
+                                try {
+                                    Aethermobile.scanCloudflareIPs(targetHost)
+                                } catch (_: Throwable) {
+                                    "[]"
+                                }
+                            }
+                            val parsed = mutableListOf<Pair<String, Long>>()
+                            try {
+                                val arr = JSONArray(raw)
+                                for (i in 0 until arr.length()) {
+                                    val o = arr.optJSONObject(i) ?: continue
+                                    val ip = o.optString("ip", "").trim()
+                                    val rtt = o.optLong("rtt_ms", -1L)
+                                    if (ip.isNotBlank() && rtt >= 0L) parsed.add(ip to rtt)
+                                }
+                            } catch (_: Exception) {
+                            }
+                            cfScanResults = parsed
+                            cfScanHint = if (parsed.isEmpty()) {
+                                "No clean IPs responded (check Wi-Fi/5G or turn off VPN while scanning)"
+                            } else {
+                                "Found ${parsed.size} verified Clean IPs · tap one to apply"
+                            }
+                            scanningCf = false
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.45f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SignalEmerald.copy(alpha = 0.12f),
+                        contentColor = SignalEmeraldBright
+                    )
+                ) {
+                    PulseIcon(color = SignalEmeraldBright, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (scanningCf) "Scanning 20 IPs..." else "Scan Clean IPs",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SignalEmeraldBright
+                    )
+                }
+
+                if (cfCleanIp.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            cfCleanIp = ""
+                            val updatedNodes = nodes.map {
+                                if (!it.url.contains("railway.app", ignoreCase = true)) it.copy(cfCleanIp = "") else it
+                            }
+                            nodes = updatedNodes
+                            onSaveAndSync(
+                                cfg.copy(
+                                    primaryUrl = primaryUrl.trim(),
+                                    fallbackUrl = fallbackUrl.trim(),
+                                    cfCleanIp = "",
+                                    savedNodes = updatedNodes
+                                )
+                            )
+                        },
+                        modifier = Modifier.height(40.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BorderHairline),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = SurfaceElevated,
+                            contentColor = TextSecondary
+                        )
+                    ) {
+                        Text(
+                            text = "Clear IP",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            }
+
+            if (!cfScanHint.isNullOrBlank()) {
+                Text(
+                    text = cfScanHint!!,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (cfScanResults.isNotEmpty()) SignalEmeraldBright else TextDim
+                )
+            }
+
+            if (cfScanResults.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    cfScanResults.take(6).forEach { (ip, rtt) ->
+                        val activeIp = cfCleanIp.trim() == ip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (activeIp) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
+                                .border(
+                                    1.dp,
+                                    if (activeIp) SignalEmerald else BorderHairline,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable {
+                                    cfCleanIp = ip
+                                    val updatedNodes = nodes.map { n ->
+                                        if (!n.url.contains("railway.app", ignoreCase = true) &&
+                                            !n.url.contains("onrender.com", ignoreCase = true)
+                                        ) n.copy(cfCleanIp = ip) else n
+                                    }
+                                    nodes = updatedNodes
+                                    onSaveAndSync(
+                                        cfg.copy(
+                                            primaryUrl = primaryUrl.trim(),
+                                            fallbackUrl = fallbackUrl.trim(),
+                                            cfCleanIp = ip,
+                                            savedNodes = updatedNodes
+                                        )
+                                    )
+                                    Toast.makeText(context, "Applied CF Clean IP $ip ($rtt ms)", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 11.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = ip,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (activeIp) FontWeight.Bold else FontWeight.Medium,
+                                color = if (activeIp) SignalEmeraldBright else TextPrimary
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                PingBadge(ms = rtt, pinging = false)
+                                Text(
+                                    text = if (activeIp) "APPLIED" else "APPLY",
+                                    fontSize = 9.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (activeIp) SignalEmeraldBright else TextSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Endpoints Editor Card
-        SectionCard(title = "ENDPOINTS") {
+        SectionCard(title = "MANUAL ENDPOINTS") {
             AetherTextField(
                 value = primaryUrl,
                 onValueChange = { primaryUrl = it },
@@ -2483,7 +3052,8 @@ private fun RoutesSubScreen(
                     cfg.copy(
                         primaryUrl = primaryUrl.trim(),
                         fallbackUrl = fallbackUrl.trim(),
-                        cfCleanIp = cfCleanIp.trim()
+                        cfCleanIp = cfCleanIp.trim(),
+                        savedNodes = nodes
                     )
                 )
             }
@@ -2716,7 +3286,11 @@ private fun EncryptionSubScreen(
     var selectedFingerprint by remember(cfg.fingerprint) { mutableStateOf(cfg.fingerprint.ifBlank { "chrome" }) }
     var selectedPadding by remember(cfg.paddingMode) { mutableStateOf(cfg.paddingMode.ifBlank { "balanced" }) }
     var selectedFragment by remember(cfg.fragmentMode) { mutableStateOf(cfg.fragmentMode.ifBlank { "off" }) }
+    var selectedChaff by remember(cfg.chaffMode) { mutableStateOf(cfg.chaffMode.ifBlank { "off" }) }
+    var rotatePaths by remember(cfg.rotatePaths) { mutableStateOf(cfg.rotatePaths) }
     var customPathDraft by remember(cfg.customPath) { mutableStateOf(normalizedPath(cfg.customPath)) }
+    var sniHostDraft by remember(cfg.sniHost) { mutableStateOf(cfg.sniHost) }
+    var hostHeaderDraft by remember(cfg.hostHeader) { mutableStateOf(cfg.hostHeader) }
 
     val ciphers = listOf(
         Triple("xchacha20-poly1305", "XChaCha20-Poly1305", "Default, balanced ARM64 speed"),
@@ -2732,7 +3306,14 @@ private fun EncryptionSubScreen(
         Triple("strict", "Strict", "10–30B")
     )
 
-    val pathPresets = listOf("/ws/sync", "/api/v2/events", "/cdn/assets/sync")
+    val chaffModes = listOf(
+        Triple("off", "Off", "Zero overhead"),
+        Triple("light", "Light", "1.5–4s jitter"),
+        Triple("heavy", "Heavy", "0.35–1.2s decoy")
+    )
+
+    val pathPresetsRow1 = listOf("/ws/sync", "/api/v2/events", "/cdn/assets/sync")
+    val pathPresetsRow2 = listOf("/v1/telemetry/batch", "/v1/chat/stream")
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         SectionCard(title = "CIPHER SUITE") {
@@ -2812,13 +3393,64 @@ private fun EncryptionSubScreen(
             }
         }
 
-        SectionCard(title = "CUSTOM CAMOUFLAGE PATH") {
+        // Feature #3: Traffic Shaping / Chaff Mode (Live No-Restart)
+        SectionCard(
+            title = "TRAFFIC SHAPING / CHAFF MODE",
+            trailing = {
+                Text(
+                    text = "LIVE · NO RESTART",
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SignalEmeraldBright
+                )
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                chaffModes.forEach { (key, label, sub) ->
+                    SegmentedChipWithSub(
+                        label = label,
+                        sublabel = sub,
+                        selected = selectedChaff.equals(key, ignoreCase = true),
+                        onClick = {
+                            selectedChaff = key
+                            val next = cfg.copy(
+                                cipher = selectedCipher,
+                                fingerprint = selectedFingerprint,
+                                paddingMode = selectedPadding,
+                                fragmentMode = selectedFragment,
+                                chaffMode = key,
+                                rotatePaths = rotatePaths,
+                                customPath = normalizedPath(customPathDraft),
+                                sniHost = sniHostDraft.trim(),
+                                hostHeader = hostHeaderDraft.trim()
+                            )
+                            onApplyAndSync(next.copy(protocolProfile = inferProtocolProfile(next)))
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // Feature #3: 5 Camouflage Path Presets + Rotating Paths per Carrier (incl. gRPC)
+        SectionCard(title = "CAMOUFLAGE PATH & ROTATION") {
+            SwitchSettingRow(
+                title = "Rotate Path per Carrier",
+                subtitle = "Cycle 5 realistic HTTPS paths across parallel carriers (works on WS, XHTTP, gRPC, H2, SSE & Pulse)",
+                checked = rotatePaths,
+                onCheckedChange = { rotatePaths = it }
+            )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                pathPresets.forEach { preset ->
-                    val sel = normalizedPath(customPathDraft).equals(preset, ignoreCase = true)
+                pathPresetsRow1.forEach { preset ->
+                    val sel = !rotatePaths && normalizedPath(customPathDraft).equals(preset, ignoreCase = true)
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -2829,13 +3461,52 @@ private fun EncryptionSubScreen(
                                 color = if (sel) SignalEmerald else BorderHairline,
                                 shape = RoundedCornerShape(10.dp)
                             )
-                            .clickable { customPathDraft = preset }
+                            .clickable {
+                                rotatePaths = false
+                                customPathDraft = preset
+                            }
                             .padding(horizontal = 6.dp, vertical = 9.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = preset,
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                            color = if (sel) SignalEmeraldBright else TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                pathPresetsRow2.forEach { preset ->
+                    val sel = !rotatePaths && normalizedPath(customPathDraft).equals(preset, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (sel) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
+                            .border(
+                                width = 1.dp,
+                                color = if (sel) SignalEmerald else BorderHairline,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable {
+                                rotatePaths = false
+                                customPathDraft = preset
+                            }
+                            .padding(horizontal = 6.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = preset,
+                            fontSize = 9.5.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
                             color = if (sel) SignalEmeraldBright else TextSecondary,
@@ -2854,6 +3525,22 @@ private fun EncryptionSubScreen(
             )
         }
 
+        // Feature #3: Custom TLS SNI & HTTP Host Header
+        SectionCard(title = "CUSTOM SNI & HTTP HOST HEADER") {
+            AetherTextField(
+                value = sniHostDraft,
+                onValueChange = { sniHostDraft = it },
+                label = "Custom TLS SNI (Optional)",
+                placeholder = "Leave blank for automatic URL host"
+            )
+            AetherTextField(
+                value = hostHeaderDraft,
+                onValueChange = { hostHeaderDraft = it },
+                label = "Custom HTTP Host Header (Optional)",
+                placeholder = "Leave blank for automatic URL host"
+            )
+        }
+
         PrimaryActionButton(
             label = "Apply & Sync",
             onClick = {
@@ -2862,7 +3549,11 @@ private fun EncryptionSubScreen(
                     fingerprint = selectedFingerprint,
                     paddingMode = selectedPadding,
                     fragmentMode = selectedFragment,
-                    customPath = normalizedPath(customPathDraft)
+                    chaffMode = selectedChaff,
+                    rotatePaths = rotatePaths,
+                    customPath = normalizedPath(customPathDraft),
+                    sniHost = sniHostDraft.trim(),
+                    hostHeader = hostHeaderDraft.trim()
                 )
                 onApplyAndSync(next.copy(protocolProfile = inferProtocolProfile(next)))
             }
@@ -3481,15 +4172,15 @@ private fun AccessKeySubScreen(
 
         SectionCard(title = "ENGINE SPECIFICATION") {
             val specs = listOf(
-                "Protocol" to "Aether v4.1 · ${protocolProfileLabel(cfg.protocolProfile)}",
+                "Protocol" to "Aether v5.1 · ${protocolProfileLabel(cfg.protocolProfile)}",
                 "Active Cipher" to fullCipherName(cfg.cipher),
                 "Transport" to "${transportLabel(cfg.transport)} · ${cfg.carriers} Carriers",
                 "Window & Power" to "${windowProfileShort(cfg.windowProfile)} (${windowProfileDetail(cfg.windowProfile)}) · ${if (cfg.idlePower) "Idle Save" else "Full Pool"}",
-                "Stealth uTLS" to "${fingerprintLabel(cfg.fingerprint)} · ${paddingLabel(cfg.paddingMode)} · Frag ${fragmentLabel(cfg.fragmentMode)}",
-                "Camouflage Path" to normalizedPath(cfg.customPath),
+                "Stealth uTLS" to "${fingerprintLabel(cfg.fingerprint)} · ${paddingLabel(cfg.paddingMode)} · Chaff ${cfg.chaffMode.replaceFirstChar { it.uppercase() }}",
+                "Camouflage Path" to if (cfg.rotatePaths) "Rotating (5 paths)" else normalizedPath(cfg.customPath),
                 "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · 60s Hedged",
                 "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v5.0.0 (20)"
+                "Build" to "v5.1.0 (21)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

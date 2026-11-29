@@ -284,3 +284,75 @@ func TestOrderedStripingOutOfOrderAnd4MB(t *testing.T) {
 		t.Fatalf("4MB striped data mismatch: got %d bytes, want %d bytes", len(echoed), len(payload))
 	}
 }
+
+func TestChaffShapingAndExpressLane(t *testing.T) {
+	psk := "chaff-test-psk"
+	srv, kill := startMockServer(t, psk)
+	defer kill()
+
+	mgr, err := NewClientManager(ClientConfig{
+		PSK:       psk,
+		Carriers:  3,
+		ChaffMode: "heavy",
+		Endpoints: []carrier.Endpoint{
+			{Name: "primary", URL: "ws" + strings.TrimPrefix(srv.URL, "http"), Priority: 0},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	defer mgr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	sess, err := mgr.Session()
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		if err := sess.SendChaff(64, 512); err != nil {
+			t.Fatalf("SendChaff #%d: %v", i, err)
+		}
+	}
+	mgr.SetChaffMode("light")
+	mgr.SetChaffMode("off")
+
+	// Burst 24 concurrent streams (simulating manhua image tiles) while chaff frames are interleaved
+	errCh := make(chan error, 24)
+	for i := 0; i < 24; i++ {
+		go func(idx int) {
+			st, err := mgr.OpenStream(ctx, "manhua.cdn", 443)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			msg := make([]byte, 16*1024)
+			for j := range msg {
+				msg[j] = byte((idx + j) & 0xff)
+			}
+			go func() {
+				_, _ = st.Write(msg)
+				_ = st.CloseWrite()
+			}()
+			got, err := io.ReadAll(st)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if !bytes.Equal(got, msg) {
+				errCh <- io.ErrShortWrite
+				return
+			}
+			errCh <- nil
+		}(i)
+	}
+	for i := 0; i < 24; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent stream #%d failed: %v", i, err)
+		}
+	}
+}

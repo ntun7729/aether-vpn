@@ -124,7 +124,7 @@ func DialPulse(ctx context.Context, ep Endpoint, timeout time.Duration) (*PulseC
 			if u.Scheme == "http" {
 				return rawConn, nil
 			}
-			return dialUTLS(dctx, rawConn, host, ep.Fingerprint, ep.FragmentMode, []string{"h2"})
+			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"h2"})
 		},
 	}
 
@@ -133,6 +133,7 @@ func DialPulse(ctx context.Context, ep Endpoint, timeout time.Duration) (*PulseC
 	if err != nil {
 		return nil, err
 	}
+	applyHostHeader(initReq, ep)
 	initReq.Header.Set("Content-Type", "application/octet-stream")
 	initReq.Header.Set("User-Agent", defaultUserAgent)
 
@@ -158,7 +159,7 @@ func DialPulse(ctx context.Context, ep Endpoint, timeout time.Duration) (*PulseC
 		baseURL:  baseURL,
 		tr:       tr,
 		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 48),
+		bulkCh:   make(chan []byte, 16),
 		inCh:     make(chan []byte, 256),
 		closeCh:  make(chan struct{}),
 	}
@@ -218,6 +219,7 @@ func (c *PulseCarrier) writerLoop() {
 			_ = c.Close()
 			return false
 		}
+		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("User-Agent", defaultUserAgent)
 		resp, err := c.tr.RoundTrip(req)
@@ -306,6 +308,7 @@ func (c *PulseCarrier) pollLoop() {
 			_ = c.Close()
 			return
 		}
+		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("User-Agent", defaultUserAgent)
 

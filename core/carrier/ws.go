@@ -61,12 +61,27 @@ type Endpoint struct {
 	Name          string `json:"name"`
 	URL           string `json:"url"`                      // e.g. wss://my-app.up.railway.app/ws/sync
 	ResolveIP     string `json:"resolve_ip,omitempty"`     // Optional Cloudflare clean IP override
-	Transport     string `json:"transport,omitempty"`      // "auto" (default), "ws", "xhttp", "grpc", or "h2"
+	SNIHost       string `json:"sni_host,omitempty"`       // Optional custom TLS ClientHello SNI override
+	HostHeader    string `json:"host_header,omitempty"`    // Optional custom HTTP Host header override
+	Transport     string `json:"transport,omitempty"`      // "auto", "ws", "xhttp", "grpc", "h2", "sse", or "pulse"
 	Fingerprint   string `json:"fingerprint,omitempty"`    // "chrome" (default), "firefox", "safari", "ios", "randomized"
 	FragmentMode  string `json:"fragment_mode,omitempty"`  // "off" (default), "balanced", "strict"
 	CustomPath    string `json:"custom_path,omitempty"`    // Optional custom camouflage path (e.g. "/api/v2/events")
 	Priority      int    `json:"priority,omitempty"`       // Lower = preferred (0=primary, 1=fallback)
 	BindInterface string `json:"bind_interface,omitempty"` // Optional Linux interface (e.g. "eth0") to bypass local TUN
+}
+
+func effectiveSNI(ep Endpoint, fallbackHost string) string {
+	if s := strings.TrimSpace(ep.SNIHost); s != "" {
+		return s
+	}
+	return fallbackHost
+}
+
+func applyHostHeader(req *http.Request, ep Endpoint) {
+	if h := strings.TrimSpace(ep.HostHeader); h != "" {
+		req.Host = h
+	}
 }
 
 func resolveEndpointURL(rawURL, customPath string) string {
@@ -241,7 +256,7 @@ func WrapConn(conn *websocket.Conn, ep Endpoint) *Carrier {
 		Endpoint: ep,
 		conn:     conn,
 		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 48),
+		bulkCh:   make(chan []byte, 16),
 		pongCh:   make(chan struct{}, 1),
 		closeCh:  make(chan struct{}),
 	}
@@ -457,13 +472,16 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 			if tc, ok := rawConn.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)
 			}
-			return dialUTLS(dctx, rawConn, host, ep.Fingerprint, ep.FragmentMode, []string{"http/1.1"})
+			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"http/1.1"})
 		},
 	}
 
 	headers := http.Header{
 		"User-Agent":      []string{defaultUserAgent},
 		"Accept-Language": []string{"en-US,en;q=0.9"},
+	}
+	if hh := strings.TrimSpace(ep.HostHeader); hh != "" {
+		headers.Set("Host", hh)
 	}
 
 	conn, resp, err := dialer.DialContext(ctx, dialURL, headers)

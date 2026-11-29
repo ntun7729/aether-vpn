@@ -121,9 +121,9 @@ func DialXHTTP(ctx context.Context, ep Endpoint, timeout time.Duration) (*XHTTPC
 			if tc, ok := rawConn.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)
 			}
-			return dialUTLS(dctx, rawConn, host, ep.Fingerprint, ep.FragmentMode, []string{"http/1.1"})
+			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"http/1.1"})
 		},
-		TLSClientConfig: &tls.Config{ServerName: host},
+		TLSClientConfig: &tls.Config{ServerName: effectiveSNI(ep, host)},
 	}
 
 	client := &http.Client{Transport: tr}
@@ -135,6 +135,7 @@ func DialXHTTP(ctx context.Context, ep Endpoint, timeout time.Duration) (*XHTTPC
 		reqCancel()
 		return nil, err
 	}
+	applyHostHeader(getReq, ep)
 	getReq.Header.Set("User-Agent", defaultUserAgent)
 	getReq.Header.Set("Accept", "text/event-stream, application/octet-stream")
 	getReq.Header.Set("Cache-Control", "no-cache")
@@ -185,7 +186,7 @@ func DialXHTTP(ctx context.Context, ep Endpoint, timeout time.Duration) (*XHTTPC
 		respBody: resp.Body,
 		br:       bufio.NewReaderSize(resp.Body, 256*1024),
 		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 48),
+		bulkCh:   make(chan []byte, 16),
 		closeCh:  make(chan struct{}),
 	}
 	go func() {
@@ -215,6 +216,7 @@ func (c *XHTTPCarrier) writerLoop() {
 			_ = c.Close()
 			return false
 		}
+		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("User-Agent", defaultUserAgent)
 		resp, err := c.client.Do(req)
@@ -334,30 +336,35 @@ func (c *XHTTPCarrier) Close() error {
 	return nil
 }
 
-// XHTTPServerCarrier pairs a persistent GET response writer (downlink) with incoming POST packets (uplink).
+// XHTTPServerCarrier pairs an async priority-coalesced GET downlink with incoming POST packets (uplink).
 type XHTTPServerCarrier struct {
 	id         uint64
 	endpoint   Endpoint
 	w          http.ResponseWriter
 	flusher    http.Flusher
-	writeMu    sync.Mutex
+	highCh     chan []byte
+	bulkCh     chan []byte
 	inCh       chan []byte
 	onWritten  atomic.Value // func(int)
 	gotFirst   atomic.Bool
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
+	writerDone chan struct{}
 }
 
-// NewXHTTPServerCarrier creates a server-side SplitHTTP carrier bound to the request context.
+// NewXHTTPServerCarrier creates a server-side SplitHTTP carrier with async coalesced downlink writer.
 func NewXHTTPServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint) *XHTTPServerCarrier {
 	c := &XHTTPServerCarrier{
-		id:       nextCarrierID.Add(1),
-		endpoint: ep,
-		w:        w,
-		flusher:  flusher,
-		inCh:     make(chan []byte, 256),
-		closeCh:  make(chan struct{}),
+		id:         nextCarrierID.Add(1),
+		endpoint:   ep,
+		w:          w,
+		flusher:    flusher,
+		highCh:     make(chan []byte, 256),
+		bulkCh:     make(chan []byte, 16),
+		inCh:       make(chan []byte, 256),
+		closeCh:    make(chan struct{}),
+		writerDone: make(chan struct{}),
 	}
 	if ctx != nil {
 		go func() {
@@ -368,14 +375,86 @@ func NewXHTTPServerCarrier(ctx context.Context, w http.ResponseWriter, flusher h
 			}
 		}()
 	}
+	go c.downlinkWriterLoop()
 	return c
+}
+
+// WaitWriter waits for the async downlink goroutine to finish before the HTTP handler returns.
+func (c *XHTTPServerCarrier) WaitWriter() {
+	_ = c.Close()
+	select {
+	case <-c.writerDone:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func (c *XHTTPServerCarrier) downlinkWriterLoop() {
+	defer close(c.writerDone)
+	var outBuf bytes.Buffer
+	outBuf.Grow(128 * 1024)
+	var lb [4]byte
+	appendPkt := func(data []byte) {
+		binary.BigEndian.PutUint32(lb[:], uint32(len(data)))
+		outBuf.Write(lb[:])
+		outBuf.Write(data)
+	}
+
+	for {
+		outBuf.Reset()
+		payloadBytes := 0
+		select {
+		case <-c.closeCh:
+			return
+		case pkt := <-c.highCh:
+			appendPkt(pkt)
+			payloadBytes += len(pkt)
+		default:
+			select {
+			case <-c.closeCh:
+				return
+			case pkt := <-c.highCh:
+				appendPkt(pkt)
+				payloadBytes += len(pkt)
+			case pkt := <-c.bulkCh:
+				appendPkt(pkt)
+				payloadBytes += len(pkt)
+			}
+		}
+
+		for outBuf.Len() < 256*1024 {
+			select {
+			case pkt := <-c.highCh:
+				appendPkt(pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
+			}
+			select {
+			case pkt := <-c.bulkCh:
+				appendPkt(pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
+			}
+			break
+		}
+
+		if _, err := c.w.Write(outBuf.Bytes()); err != nil {
+			_ = c.Close()
+			return
+		}
+		c.flusher.Flush()
+		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
+			fn(payloadBytes)
+		}
+	}
 }
 
 func (c *XHTTPServerCarrier) CarrierID() uint64     { return c.id }
 func (c *XHTTPServerCarrier) GetEndpoint() Endpoint { return c.endpoint }
 func (c *XHTTPServerCarrier) IsClosed() bool        { return c.closed.Load() }
 func (c *XHTTPServerCarrier) Degraded() bool        { return false }
-func (c *XHTTPServerCarrier) QueueLen() int         { return 0 }
+func (c *XHTTPServerCarrier) QueueLen() int         { return len(c.bulkCh) }
 func (c *XHTTPServerCarrier) Done() <-chan struct{} { return c.closeCh }
 
 func (c *XHTTPServerCarrier) SetOnWritten(fn func(int)) {
@@ -384,31 +463,28 @@ func (c *XHTTPServerCarrier) SetOnWritten(fn func(int)) {
 	}
 }
 
-func (c *XHTTPServerCarrier) WritePacketPriority(data []byte, _ bool) error {
-	return c.WritePacket(data)
+func (c *XHTTPServerCarrier) WritePacket(data []byte) error {
+	return c.WritePacketPriority(data, true)
 }
 
-func (c *XHTTPServerCarrier) WritePacket(data []byte) error {
+func (c *XHTTPServerCarrier) WritePacketPriority(data []byte, high bool) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	var lb [4]byte
-	binary.BigEndian.PutUint32(lb[:], uint32(len(data)))
-	if _, err := c.w.Write(lb[:]); err != nil {
-		_ = c.Close()
-		return err
+	if high {
+		select {
+		case c.highCh <- data:
+			return nil
+		case <-c.closeCh:
+			return net.ErrClosed
+		}
 	}
-	if _, err := c.w.Write(data); err != nil {
-		_ = c.Close()
-		return err
+	select {
+	case c.bulkCh <- data:
+		return nil
+	case <-c.closeCh:
+		return net.ErrClosed
 	}
-	c.flusher.Flush()
-	if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
-		fn(len(data))
-	}
-	return nil
 }
 
 // FeedPostBody parses length-prefixed packets from a client POST request and delivers them to ReadPacket.

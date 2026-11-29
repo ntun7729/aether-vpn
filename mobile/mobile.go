@@ -2,6 +2,7 @@ package aethermobile
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +57,8 @@ type MobileConfig struct {
 	PaddingMode   string             `json:"padding_mode"`
 	WindowProfile string             `json:"window_profile"`
 	QUICMode      string             `json:"quic_mode"`
+	ChaffMode     string             `json:"chaff_mode"`
+	RotatePaths   bool               `json:"rotate_paths"`
 	IdlePower     bool               `json:"idle_power"`
 	AutoSync      *bool              `json:"auto_sync,omitempty"`
 	Endpoints     []carrier.Endpoint `json:"endpoints"`
@@ -144,12 +149,15 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		Cipher:        cfg.Cipher,
 		PaddingMode:   cfg.PaddingMode,
 		WindowProfile: cfg.WindowProfile,
+		ChaffMode:     cfg.ChaffMode,
+		RotatePaths:   cfg.RotatePaths,
 		IdlePower:     cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
 			if inst.autoSync.Load() {
 				var p struct {
 					PaddingMode   string `json:"padding_mode"`
 					WindowProfile string `json:"window_profile"`
+					ChaffMode     string `json:"chaff_mode"`
 					QUICMode      string `json:"quic_mode"`
 					DNSPreset     string `json:"dns_preset"`
 					CustomDNS     string `json:"custom_dns"`
@@ -168,6 +176,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 						}
 						if p.WindowProfile != "" {
 							m.SetWindowProfile(p.WindowProfile)
+						}
+						if p.ChaffMode != "" {
+							m.SetChaffMode(p.ChaffMode)
 						}
 						if p.IdlePower != nil {
 							m.SetIdlePower(*p.IdlePower)
@@ -563,6 +574,7 @@ func PushConfigJSON(configJSON string) error {
 	var p struct {
 		PaddingMode   string `json:"padding_mode"`
 		WindowProfile string `json:"window_profile"`
+		ChaffMode     string `json:"chaff_mode"`
 		QUICMode      string `json:"quic_mode"`
 		DNSPreset     string `json:"dns_preset"`
 		CustomDNS     string `json:"custom_dns"`
@@ -575,6 +587,9 @@ func PushConfigJSON(configJSON string) error {
 		}
 		if p.WindowProfile != "" {
 			inst.mgr.SetWindowProfile(p.WindowProfile)
+		}
+		if p.ChaffMode != "" {
+			inst.mgr.SetChaffMode(p.ChaffMode)
 		}
 		if p.QUICMode != "" {
 			inst.quicMode.Store(p.QUICMode)
@@ -594,6 +609,12 @@ func PushConfigJSON(configJSON string) error {
 
 // PingEndpoint probes an endpoint's /health URL and returns RTT in milliseconds (or -1 on error).
 func PingEndpoint(rawURL string) int64 {
+	return PingEndpointWithIP(rawURL, "", "")
+}
+
+// PingEndpointWithIP probes an endpoint's /health URL using an optional ResolveIP (e.g. CF Clean IP)
+// and optional custom TLS SNI hostname, returning RTT in milliseconds (or -1 on error).
+func PingEndpointWithIP(rawURL, resolveIP, sniHost string) int64 {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return -1
@@ -607,17 +628,50 @@ func PingEndpoint(rawURL string) int64 {
 	case !strings.Contains(u, "://"):
 		u = "https://" + u
 	}
-	if idx := strings.Index(u, "://"); idx > 0 {
-		rest := u[idx+3:]
-		if slash := strings.IndexByte(rest, '/'); slash > 0 {
-			u = u[:idx+3+slash] + "/health"
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return -1
+	}
+	healthURL := parsed.Scheme + "://" + parsed.Host + "/health"
+	dialHost := parsed.Hostname()
+	dialPort := parsed.Port()
+	if dialPort == "" {
+		if parsed.Scheme == "http" {
+			dialPort = "80"
 		} else {
-			u += "/health"
+			dialPort = "443"
 		}
 	}
-	hc := &http.Client{Timeout: 5 * time.Second}
+	sni := strings.TrimSpace(sniHost)
+	if sni == "" {
+		sni = dialHost
+	}
+	targetIP := strings.TrimSpace(resolveIP)
+
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig: &tls.Config{
+			ServerName: sni,
+			MinVersion: tls.VersionTLS12,
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 3500 * time.Millisecond}
+			if targetIP != "" {
+				return d.DialContext(ctx, "tcp4", net.JoinHostPort(targetIP, dialPort))
+			}
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	hc := &http.Client{Timeout: 4500 * time.Millisecond, Transport: tr}
+	req, err := http.NewRequest(http.MethodGet, healthURL, nil)
+	if err != nil {
+		return -1
+	}
+	req.Host = parsed.Host
 	t0 := time.Now()
-	resp, err := hc.Get(u)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return -1
 	}
@@ -627,6 +681,86 @@ func PingEndpoint(rawURL string) int64 {
 		return -1
 	}
 	return time.Since(t0).Milliseconds()
+}
+
+var cfCleanCandidates = []string{
+	"104.16.132.229",
+	"104.16.133.229",
+	"104.16.51.111",
+	"104.17.2.81",
+	"104.17.3.81",
+	"104.18.2.161",
+	"104.18.3.161",
+	"104.18.26.120",
+	"104.18.27.120",
+	"104.21.16.1",
+	"104.21.48.1",
+	"104.21.64.1",
+	"172.67.130.1",
+	"172.67.160.1",
+	"172.67.182.1",
+	"162.159.135.42",
+	"162.159.136.42",
+	"162.159.137.42",
+	"188.114.96.3",
+	"198.41.200.13",
+}
+
+type cfScanResult struct {
+	IP    string `json:"ip"`
+	RTTMs int64  `json:"rtt_ms"`
+}
+
+// ScanCloudflareIPs probes 20 diverse Cloudflare Anycast IPs concurrently with real TLS SNI +
+// HTTP /health verification against the user's Cloudflare Worker host (e.g. "sync.novv.tech"),
+// returning a JSON array sorted from fastest to slowest: [{"ip":"...","rtt_ms":42}, ...].
+func ScanCloudflareIPs(hostOrURL string) string {
+	host := strings.TrimSpace(hostOrURL)
+	if host == "" {
+		host = "sync.novv.tech"
+	}
+	if strings.Contains(host, "://") {
+		if u, err := url.Parse(host); err == nil && u.Hostname() != "" {
+			host = u.Hostname()
+		}
+	} else if slash := strings.IndexByte(host, '/'); slash > 0 {
+		host = host[:slash]
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	probeURL := "https://" + host + "/health"
+
+	var (
+		mu      sync.Mutex
+		results = make([]cfScanResult, 0, len(cfCleanCandidates))
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, 8)
+	)
+	for _, candidate := range cfCleanCandidates {
+		wg.Add(1)
+		go func(ip string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			rtt := PingEndpointWithIP(probeURL, ip, host)
+			if rtt >= 0 {
+				mu.Lock()
+				results = append(results, cfScanResult{IP: ip, RTTMs: rtt})
+				mu.Unlock()
+			}
+		}(candidate)
+	}
+	wg.Wait()
+
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].RTTMs < results[j].RTTMs
+	})
+	if len(results) > 8 {
+		results = results[:8]
+	}
+	b, _ := json.Marshal(results)
+	return string(b)
 }
 
 var _ net.Conn

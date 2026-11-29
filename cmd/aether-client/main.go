@@ -33,6 +33,8 @@ type Config struct {
 	Cipher        string             `json:"cipher"`         // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
 	PaddingMode   string             `json:"padding_mode"`   // balanced | stealth | off
 	WindowProfile string             `json:"window_profile"` // max | balanced | gaming
+	ChaffMode     string             `json:"chaff_mode"`     // off | light | heavy
+	RotatePaths   bool               `json:"rotate_paths"`
 	IdlePower     bool               `json:"idle_power"`
 	Endpoints     []carrier.Endpoint `json:"endpoints"`
 }
@@ -328,6 +330,10 @@ func main() {
 	paddingMode := flag.String("padding", "balanced", "Anti-DPI padding: balanced, stealth, or off")
 	windowProfile := flag.String("window", "max", "Chunk/window profile: max, balanced, or gaming")
 	customPath := flag.String("path", "", "Optional custom camouflage tunnel path (e.g. /api/v2/events)")
+	sniHost := flag.String("sni", "", "Optional custom TLS SNI hostname")
+	hostHeader := flag.String("host", "", "Optional custom HTTP Host header")
+	rotatePaths := flag.Bool("rotate-paths", false, "Rotate camouflage endpoint path per carrier")
+	chaffMode := flag.String("chaff", "off", "Traffic-shaping chaff mode: off, light, or heavy")
 	idlePower := flag.Bool("idle-power", false, "Auto-scale carriers down to 1 when idle >60s")
 	psk := flag.String("psk", "", "Pre-shared secret key")
 	carriers := flag.Int("carriers", 4, "Number of parallel carriers")
@@ -354,12 +360,14 @@ func main() {
 			Carriers:    *carriers,
 			Cipher:      *cipherName,
 			PaddingMode: *paddingMode,
+			ChaffMode:   *chaffMode,
+			RotatePaths: *rotatePaths,
 		}
 		if *serverURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, CustomPath: *customPath, Priority: 0})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
 		}
 		if *fallbackURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, CustomPath: *customPath, Priority: 1})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
 		}
 	}
 	if *bindIface != "" {
@@ -378,6 +386,8 @@ func main() {
 			"cipher":         cfg.Cipher,
 			"padding_mode":   cfg.PaddingMode,
 			"window_profile": *windowProfile,
+			"chaff_mode":     cfg.ChaffMode,
+			"rotate_paths":   cfg.RotatePaths,
 			"idle_power":     *idlePower,
 			"transport":      *transport,
 			"fingerprint":    *fingerprint,
@@ -385,6 +395,12 @@ func main() {
 		}
 		if *customPath != "" {
 			shareObj["custom_path"] = *customPath
+		}
+		if *sniHost != "" {
+			shareObj["sni_host"] = *sniHost
+		}
+		if *hostHeader != "" {
+			shareObj["host_header"] = *hostHeader
 		}
 		if len(cfg.Endpoints) > 0 {
 			shareObj["primary_url"] = cfg.Endpoints[0].URL
@@ -402,6 +418,12 @@ func main() {
 			}
 			if cfg.Endpoints[0].CustomPath != "" {
 				shareObj["custom_path"] = cfg.Endpoints[0].CustomPath
+			}
+			if cfg.Endpoints[0].SNIHost != "" {
+				shareObj["sni_host"] = cfg.Endpoints[0].SNIHost
+			}
+			if cfg.Endpoints[0].HostHeader != "" {
+				shareObj["host_header"] = cfg.Endpoints[0].HostHeader
 			}
 		}
 		if len(cfg.Endpoints) > 1 {
@@ -421,11 +443,14 @@ func main() {
 		Cipher:        cfg.Cipher,
 		PaddingMode:   cfg.PaddingMode,
 		WindowProfile: *windowProfile,
+		ChaffMode:     cfg.ChaffMode,
+		RotatePaths:   cfg.RotatePaths,
 		IdlePower:     *idlePower,
 		OnConfigSync: func(payload []byte) {
 			var sc struct {
 				PaddingMode   string `json:"padding_mode"`
 				WindowProfile string `json:"window_profile"`
+				ChaffMode     string `json:"chaff_mode"`
 				DNSPreset     string `json:"dns_preset"`
 				Cipher        string `json:"cipher"`
 				IdlePower     *bool  `json:"idle_power"`
@@ -438,11 +463,14 @@ func main() {
 					if sc.WindowProfile != "" {
 						mgr.SetWindowProfile(sc.WindowProfile)
 					}
+					if sc.ChaffMode != "" {
+						mgr.SetChaffMode(sc.ChaffMode)
+					}
 					if sc.IdlePower != nil {
 						mgr.SetIdlePower(*sc.IdlePower)
 					}
 				}
-				log.Printf("[aether] synced server config (dns=%s cipher=%s padding=%s window=%s)", sc.DNSPreset, sc.Cipher, sc.PaddingMode, sc.WindowProfile)
+				log.Printf("[aether] synced server config (dns=%s cipher=%s padding=%s window=%s chaff=%s)", sc.DNSPreset, sc.Cipher, sc.PaddingMode, sc.WindowProfile, sc.ChaffMode)
 			}
 		},
 	}, func(flowID uint32, addr proto.Address, payload []byte) {

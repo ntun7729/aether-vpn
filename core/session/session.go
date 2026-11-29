@@ -571,7 +571,39 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 		if len(f.Payload) >= 16 {
 			_ = s.Cipher.RotateRecvKey(f.Payload)
 		}
+
+	case proto.FrameChaff:
+		// Anti-DPI traffic shaping decoy frame: authenticate & discard silently!
 	}
+}
+
+// SendChaff sends a randomized-size encrypted decoy frame to flatten packet-timing/size histograms.
+func (s *Session) SendChaff(minBytes, maxBytes int) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	if minBytes < 16 {
+		minBytes = 16
+	}
+	if maxBytes < minBytes {
+		maxBytes = minBytes
+	}
+	if maxBytes > 1400 {
+		maxBytes = 1400
+	}
+	var rb [2]byte
+	_, _ = rand.Read(rb[:])
+	sz := minBytes + (int(rb[0])<<8|int(rb[1]))%(maxBytes-minBytes+1)
+	buf := make([]byte, sz)
+	_, _ = rand.Read(buf)
+	c := s.pickHealthyCarrier()
+	if c == nil {
+		return ErrNoCarriers
+	}
+	return s.sendOnCarrier(c, &proto.Frame{
+		Type:    proto.FrameChaff,
+		Payload: buf,
+	}, 0, false)
 }
 
 // RotateKeys performs a zero-drop forward-secret AEAD key rotation on the send direction.
@@ -673,7 +705,7 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 		StreamID: id,
 		Seq:      0,
 		Payload:  proto.EncodeAddress(host, port),
-	}, s.getMaxPad(), false)
+	}, s.getMaxPad(), true) // High-priority express lane: strictly precedes seq=1 data on highCh & never stalls behind bulk downloads!
 	if err != nil {
 		s.removeStream(id)
 		return nil, err
@@ -1045,12 +1077,15 @@ func (st *Stream) Write(p []byte) (int, error) {
 		if len(chunk) >= 1024 {
 			pad = 0
 		}
+		// Express Lane: send initial TLS handshakes & HTTP GET/response headers (seq <= 2 && <= 8 KB)
+		// on highCh so concurrent image bursts (e.g. 60+ manhua panels) NEVER stall behind bulk downloads!
+		highPrio := seq <= 2 && len(chunk) <= 8192
 		err := st.sess.sendOnCarrier(c, &proto.Frame{
 			Type:     proto.FrameStreamData,
 			StreamID: st.ID,
 			Seq:      seq,
 			Payload:  chunk,
-		}, pad, false)
+		}, pad, highPrio)
 		if err != nil {
 			return total, err
 		}

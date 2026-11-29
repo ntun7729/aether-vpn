@@ -24,19 +24,27 @@ import (
 )
 
 const (
-	MaxSSEPacketSize = 256 * 1024
-	MaxSSEPostBytes  = 2 * 1024 * 1024
+	MaxSSEPacketSize  = 256 * 1024
+	MaxSSEPostBytes   = 2 * 1024 * 1024
+	sseUplinkWorkers  = 3 // 3 pipelined HTTP/2 POSTs eliminate RTT stop-and-wait on uploads!
 )
 
 type sseUplinkBatch struct {
 	V      int      `json:"v"`
+	Seq    uint64   `json:"seq,omitempty"`
 	Chunks []string `json:"chunks"`
 }
 
-// SSECarrier implements Aether-SSE ("AI-Stream Camouflage"):
-//   - Downlink: persistent HTTP GET returning genuine text/event-stream ("event: delta\ndata: <b64>\n\n")
-//   - Uplink:   coalesced JSON POST ("application/json" -> {"v":1,"chunks":[...]})
-// Indistinguishable on the wire from ChatGPT / Claude live streaming; works on Railway & Cloudflare Workers.
+type sseSendJob struct {
+	seq          uint64
+	body         []byte
+	payloadBytes int
+}
+
+// SSECarrier implements Aether-SSE ("AI-Stream Camouflage") v2 Turbo:
+//   - Downlink: HTTP/2 GET returning coalesced genuine text/event-stream ("event: delta\ndata: <b64>\n\n")
+//   - Uplink:   3x pipelined seq-ordered JSON POSTs ("application/json" -> {"v":2,"seq":N,"chunks":[...]})
+// Indistinguishable on the wire from ChatGPT / Claude live streaming, with high full-duplex throughput!
 type SSECarrier struct {
 	id        uint64
 	endpoint  Endpoint
@@ -46,6 +54,7 @@ type SSECarrier struct {
 	br        *bufio.Reader
 	highCh    chan []byte
 	bulkCh    chan []byte
+	jobsCh    chan sseSendJob
 	onWritten atomic.Value // func(int)
 	degraded  atomic.Bool
 	closed    atomic.Bool
@@ -71,7 +80,7 @@ func (c *SSECarrier) notifyWritten(n int) {
 	}
 }
 
-// DialSSE opens an Aether-SSE AI-Stream camouflage carrier (text/event-stream GET + JSON POST).
+// DialSSE opens a pipelined HTTP/2-multiplexed Aether-SSE AI-Stream camouflage carrier.
 func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarrier, error) {
 	rawURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
@@ -128,7 +137,7 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 			if u.Scheme == "http" {
 				return rawConn, nil
 			}
-			return dialUTLS(dctx, rawConn, host, ep.Fingerprint, ep.FragmentMode, []string{"h2"})
+			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"h2"})
 		},
 	}
 
@@ -138,6 +147,7 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 		reqCancel()
 		return nil, err
 	}
+	applyHostHeader(getReq, ep)
 	getReq.Header.Set("User-Agent", defaultUserAgent)
 	getReq.Header.Set("Accept", "text/event-stream")
 	getReq.Header.Set("Cache-Control", "no-cache")
@@ -188,7 +198,8 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 		respBody: resp.Body,
 		br:       bufio.NewReaderSize(resp.Body, 256*1024),
 		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 48),
+		bulkCh:   make(chan []byte, 16),
+		jobsCh:   make(chan sseSendJob, sseUplinkWorkers*2),
 		closeCh:  make(chan struct{}),
 	}
 	go func() {
@@ -196,48 +207,52 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 		reqCancel()
 		tr.CloseIdleConnections()
 	}()
-	go c.writerLoop()
+	for w := 0; w < sseUplinkWorkers; w++ {
+		go c.uplinkWorker()
+	}
+	go c.batcherLoop()
 	return c, nil
 }
 
-func (c *SSECarrier) writerLoop() {
-	var chunks []string
-	var bodyBuf bytes.Buffer
-
-	flushBatch := func(payloadBytes int) bool {
-		t0 := time.Now()
-		bodyBuf.Reset()
-		enc := json.NewEncoder(&bodyBuf)
-		if err := enc.Encode(sseUplinkBatch{V: 1, Chunks: chunks}); err != nil {
-			_ = c.Close()
-			return false
-		}
-		pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		req, err := http.NewRequestWithContext(pctx, http.MethodPost, c.postURL, bytes.NewReader(bodyBuf.Bytes()))
-		if err != nil {
+func (c *SSECarrier) uplinkWorker() {
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case job := <-c.jobsCh:
+			t0 := time.Now()
+			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			req, err := http.NewRequestWithContext(pctx, http.MethodPost, c.postURL, bytes.NewReader(job.body))
+			if err != nil {
+				cancel()
+				_ = c.Close()
+				return
+			}
+			applyHostHeader(req, c.endpoint)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json")
+			req.Header.Set("User-Agent", defaultUserAgent)
+			resp, err := c.tr.RoundTrip(req)
 			cancel()
-			_ = c.Close()
-			return false
+			if err != nil {
+				_ = c.Close()
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				_ = c.Close()
+				return
+			}
+			c.degraded.Store(time.Since(t0) > 1200*time.Millisecond)
+			c.notifyWritten(job.payloadBytes)
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", defaultUserAgent)
-		resp, err := c.tr.RoundTrip(req)
-		cancel()
-		if err != nil {
-			_ = c.Close()
-			return false
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			_ = c.Close()
-			return false
-		}
-		c.degraded.Store(time.Since(t0) > 1200*time.Millisecond)
-		c.notifyWritten(payloadBytes)
-		return true
 	}
+}
+
+func (c *SSECarrier) batcherLoop() {
+	var chunks []string
+	var seq uint64
 
 	for {
 		chunks = chunks[:0]
@@ -262,8 +277,8 @@ func (c *SSECarrier) writerLoop() {
 			}
 		}
 
-		// Coalesce immediately available packets up to 160 KB raw per JSON POST
-		for payloadBytes < 160*1024 && len(chunks) < 64 {
+		// Coalesce immediately available packets up to 192 KB raw per JSON POST
+		for payloadBytes < 192*1024 && len(chunks) < 64 {
 			select {
 			case pkt := <-c.highCh:
 				chunks = append(chunks, base64.RawURLEncoding.EncodeToString(pkt))
@@ -281,7 +296,15 @@ func (c *SSECarrier) writerLoop() {
 			break
 		}
 
-		if !flushBatch(payloadBytes) {
+		seq++
+		body, err := json.Marshal(sseUplinkBatch{V: 2, Seq: seq, Chunks: chunks})
+		if err != nil {
+			_ = c.Close()
+			return
+		}
+		select {
+		case c.jobsCh <- sseSendJob{seq: seq, body: body, payloadBytes: payloadBytes}:
+		case <-c.closeCh:
 			return
 		}
 	}
@@ -344,30 +367,42 @@ func (c *SSECarrier) Close() error {
 	return nil
 }
 
-// SSEServerCarrier pairs a text/event-stream GET downlink with incoming JSON POST uplink batches.
+// SSEServerCarrier pairs a coalesced async text/event-stream GET downlink with pipelined JSON POST uplinks.
 type SSEServerCarrier struct {
 	id        uint64
 	endpoint  Endpoint
 	w         http.ResponseWriter
 	flusher   http.Flusher
-	writeMu   sync.Mutex
+	highCh    chan []byte
+	bulkCh    chan []byte
 	inCh      chan []byte
 	onWritten atomic.Value // func(int)
 	gotFirst  atomic.Bool
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeCh   chan struct{}
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeCh    chan struct{}
+	writerDone chan struct{}
+
+	// Reorder buffer for pipelined seq-ordered client POST batches
+	seqMu      sync.Mutex
+	nextSeq    uint64
+	pendingSeq map[uint64][][]byte
 }
 
-// NewSSEServerCarrier creates a server-side Aether-SSE carrier bound to r.Context().
+// NewSSEServerCarrier creates a server-side Aether-SSE carrier with async coalesced downlink writer.
 func NewSSEServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint) *SSEServerCarrier {
 	c := &SSEServerCarrier{
-		id:       nextCarrierID.Add(1),
-		endpoint: ep,
-		w:        w,
-		flusher:  flusher,
-		inCh:     make(chan []byte, 256),
-		closeCh:  make(chan struct{}),
+		id:         nextCarrierID.Add(1),
+		endpoint:   ep,
+		w:          w,
+		flusher:    flusher,
+		highCh:     make(chan []byte, 256),
+		bulkCh:     make(chan []byte, 16),
+		inCh:       make(chan []byte, 256),
+		closeCh:    make(chan struct{}),
+		writerDone: make(chan struct{}),
+		nextSeq:    1,
+		pendingSeq: make(map[uint64][][]byte, 8),
 	}
 	if ctx != nil {
 		go func() {
@@ -378,39 +413,112 @@ func NewSSEServerCarrier(ctx context.Context, w http.ResponseWriter, flusher htt
 			}
 		}()
 	}
-	// Periodic SSE comment keepalive keeps mobile NAT, Railway Envoy, and Cloudflare alive
-	go func() {
-		ticker := time.NewTicker(20 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				if c.closed.Load() {
-					return
-				}
-				c.writeMu.Lock()
-				if !c.closed.Load() {
-					if _, err := io.WriteString(c.w, ": keepalive\n\n"); err != nil {
-						c.writeMu.Unlock()
-						_ = c.Close()
-						return
-					}
-					c.flusher.Flush()
-				}
-				c.writeMu.Unlock()
-			case <-c.closeCh:
+	go c.downlinkWriterLoop()
+	return c
+}
+
+// WaitWriter waits for the async downlink goroutine to finish before the HTTP handler returns.
+func (c *SSEServerCarrier) WaitWriter() {
+	_ = c.Close()
+	select {
+	case <-c.writerDone:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func (c *SSEServerCarrier) downlinkWriterLoop() {
+	defer close(c.writerDone)
+	var outBuf bytes.Buffer
+	outBuf.Grow(128 * 1024)
+	var b64Scratch []byte
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+
+	appendEvent := func(data []byte) {
+		outBuf.WriteString("event: delta\ndata: ")
+		b64Len := base64.RawURLEncoding.EncodedLen(len(data))
+		if cap(b64Scratch) < b64Len {
+			b64Scratch = make([]byte, b64Len)
+		} else {
+			b64Scratch = b64Scratch[:b64Len]
+		}
+		base64.RawURLEncoding.Encode(b64Scratch, data)
+		outBuf.Write(b64Scratch)
+		outBuf.WriteString("\n\n")
+	}
+
+	for {
+		outBuf.Reset()
+		payloadBytes := 0
+
+		select {
+		case <-c.closeCh:
+			return
+		case <-keepalive.C:
+			if _, err := io.WriteString(c.w, ": keepalive\n\n"); err != nil {
+				_ = c.Close()
 				return
 			}
+			c.flusher.Flush()
+			continue
+		case pkt := <-c.highCh:
+			appendEvent(pkt)
+			payloadBytes += len(pkt)
+		default:
+			select {
+			case <-c.closeCh:
+				return
+			case <-keepalive.C:
+				if _, err := io.WriteString(c.w, ": keepalive\n\n"); err != nil {
+					_ = c.Close()
+					return
+				}
+				c.flusher.Flush()
+				continue
+			case pkt := <-c.highCh:
+				appendEvent(pkt)
+				payloadBytes += len(pkt)
+			case pkt := <-c.bulkCh:
+				appendEvent(pkt)
+				payloadBytes += len(pkt)
+			}
 		}
-	}()
-	return c
+
+		// Coalesce immediately available queued SSE events into ONE write + ONE Flush!
+		for outBuf.Len() < 256*1024 {
+			select {
+			case pkt := <-c.highCh:
+				appendEvent(pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
+			}
+			select {
+			case pkt := <-c.bulkCh:
+				appendEvent(pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
+			}
+			break
+		}
+
+		if _, err := c.w.Write(outBuf.Bytes()); err != nil {
+			_ = c.Close()
+			return
+		}
+		c.flusher.Flush()
+		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
+			fn(payloadBytes)
+		}
+	}
 }
 
 func (c *SSEServerCarrier) CarrierID() uint64     { return c.id }
 func (c *SSEServerCarrier) GetEndpoint() Endpoint { return c.endpoint }
 func (c *SSEServerCarrier) IsClosed() bool        { return c.closed.Load() }
 func (c *SSEServerCarrier) Degraded() bool        { return false }
-func (c *SSEServerCarrier) QueueLen() int         { return 0 }
+func (c *SSEServerCarrier) QueueLen() int         { return len(c.bulkCh) }
 
 func (c *SSEServerCarrier) SetOnWritten(fn func(int)) {
 	if fn != nil {
@@ -418,49 +526,77 @@ func (c *SSEServerCarrier) SetOnWritten(fn func(int)) {
 	}
 }
 
-func (c *SSEServerCarrier) WritePacketPriority(data []byte, _ bool) error {
-	return c.WritePacket(data)
-}
-
 func (c *SSEServerCarrier) WritePacket(data []byte) error {
-	if c.closed.Load() {
-		return net.ErrClosed
-	}
-	b64Len := base64.RawURLEncoding.EncodedLen(len(data))
-	buf := make([]byte, 0, 20+b64Len+2)
-	buf = append(buf, "event: delta\ndata: "...)
-	start := len(buf)
-	buf = buf[:start+b64Len]
-	base64.RawURLEncoding.Encode(buf[start:], data)
-	buf = append(buf, '\n', '\n')
-
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.closed.Load() {
-		return net.ErrClosed
-	}
-	if _, err := c.w.Write(buf); err != nil {
-		_ = c.Close()
-		return err
-	}
-	c.flusher.Flush()
-	if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
-		fn(len(data))
-	}
-	return nil
+	return c.WritePacketPriority(data, true)
 }
 
-// FeedPostBody parses a JSON batch {"v":1,"chunks":["<b64>",...]} and delivers packets to ReadPacket.
+func (c *SSEServerCarrier) WritePacketPriority(data []byte, high bool) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	cp := append([]byte(nil), data...)
+	if high {
+		select {
+		case c.highCh <- cp:
+			return nil
+		case <-c.closeCh:
+			return net.ErrClosed
+		}
+	}
+	select {
+	case c.bulkCh <- cp:
+		return nil
+	case <-c.closeCh:
+		return net.ErrClosed
+	}
+}
+
+// FeedPostBody parses a JSON batch {"v":2,"seq":N,"chunks":["<b64>",...]} and delivers packets in order.
 func (c *SSEServerCarrier) FeedPostBody(r io.Reader) error {
 	var batch sseUplinkBatch
 	if err := json.NewDecoder(io.LimitReader(r, MaxSSEPostBytes)).Decode(&batch); err != nil {
 		return err
 	}
+	pkts := make([][]byte, 0, len(batch.Chunks))
 	for _, ch := range batch.Chunks {
 		pkt, err := base64.RawURLEncoding.DecodeString(ch)
 		if err != nil || len(pkt) == 0 || len(pkt) > MaxSSEPacketSize {
 			return errors.New("aether/sse: invalid uplink chunk")
 		}
+		pkts = append(pkts, pkt)
+	}
+	if batch.Seq == 0 {
+		// Legacy unsequenced v1 client: deliver immediately
+		for _, pkt := range pkts {
+			select {
+			case c.inCh <- pkt:
+			case <-c.closeCh:
+				return net.ErrClosed
+			}
+		}
+		return nil
+	}
+
+	c.seqMu.Lock()
+	var toDeliver [][]byte
+	if batch.Seq == c.nextSeq {
+		toDeliver = append(toDeliver, pkts...)
+		c.nextSeq++
+		for {
+			nextPkts, ok := c.pendingSeq[c.nextSeq]
+			if !ok {
+				break
+			}
+			delete(c.pendingSeq, c.nextSeq)
+			toDeliver = append(toDeliver, nextPkts...)
+			c.nextSeq++
+		}
+	} else if batch.Seq > c.nextSeq && len(c.pendingSeq) < 32 {
+		c.pendingSeq[batch.Seq] = pkts
+	}
+	c.seqMu.Unlock()
+
+	for _, pkt := range toDeliver {
 		select {
 		case c.inCh <- pkt:
 		case <-c.closeCh:

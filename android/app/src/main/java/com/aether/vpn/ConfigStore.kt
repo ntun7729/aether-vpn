@@ -5,13 +5,93 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class ServerNode(
+    val id: String,
+    val name: String,
+    val url: String,
+    val cfCleanIp: String = "",
+    val sniHost: String = "",
+    val hostHeader: String = ""
+)
+
+fun defaultSavedNodes(
+    primaryUrl: String = "wss://aether-server-production.up.railway.app/ws/sync",
+    fallbackUrl: String = "wss://sync.novv.tech/ws/sync",
+    cfCleanIp: String = ""
+): List<ServerNode> {
+    val list = mutableListOf<ServerNode>()
+    if (primaryUrl.isNotBlank()) {
+        list.add(
+            ServerNode(
+                id = "node_primary",
+                name = if (primaryUrl.contains("railway.app", ignoreCase = true)) "Railway Direct" else "Primary Node",
+                url = primaryUrl.trim()
+            )
+        )
+    }
+    if (fallbackUrl.isNotBlank() && !fallbackUrl.trim().equals(primaryUrl.trim(), ignoreCase = true)) {
+        list.add(
+            ServerNode(
+                id = "node_cf",
+                name = if (fallbackUrl.contains("novv.tech", ignoreCase = true)) "Cloudflare Edge" else "Fallback Node",
+                url = fallbackUrl.trim(),
+                cfCleanIp = cfCleanIp.trim()
+            )
+        )
+    }
+    return list
+}
+
+fun encodeSavedNodes(nodes: List<ServerNode>): String {
+    val arr = JSONArray()
+    nodes.forEach { n ->
+        if (n.url.isNotBlank()) {
+            arr.put(JSONObject().apply {
+                put("id", n.id.ifBlank { "node_${n.url.hashCode()}" })
+                put("name", n.name.ifBlank { n.url })
+                put("url", n.url.trim())
+                if (n.cfCleanIp.isNotBlank()) put("cf_clean_ip", n.cfCleanIp.trim())
+                if (n.sniHost.isNotBlank()) put("sni_host", n.sniHost.trim())
+                if (n.hostHeader.isNotBlank()) put("host_header", n.hostHeader.trim())
+            })
+        }
+    }
+    return arr.toString()
+}
+
+fun decodeSavedNodes(raw: String?, primaryUrl: String, fallbackUrl: String, cfCleanIp: String): List<ServerNode> {
+    if (raw.isNullOrBlank()) return defaultSavedNodes(primaryUrl, fallbackUrl, cfCleanIp)
+    return try {
+        val arr = JSONArray(raw)
+        val out = mutableListOf<ServerNode>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val u = o.optString("url", "").trim()
+            if (u.isBlank()) continue
+            out.add(
+                ServerNode(
+                    id = o.optString("id", "node_$i").ifBlank { "node_$i" },
+                    name = o.optString("name", u).ifBlank { u },
+                    url = u,
+                    cfCleanIp = o.optString("cf_clean_ip", "").trim(),
+                    sniHost = o.optString("sni_host", "").trim(),
+                    hostHeader = o.optString("host_header", "").trim()
+                )
+            )
+        }
+        if (out.isEmpty()) defaultSavedNodes(primaryUrl, fallbackUrl, cfCleanIp) else out
+    } catch (_: Exception) {
+        defaultSavedNodes(primaryUrl, fallbackUrl, cfCleanIp)
+    }
+}
+
 data class AetherConfig(
     val psk: String = "",
     val primaryUrl: String = "wss://aether-server-production.up.railway.app/ws/sync",
     val fallbackUrl: String = "wss://sync.novv.tech/ws/sync",
     val cfCleanIp: String = "",
     val protocolProfile: String = "mux", // mux | fast | ghost | custom
-    val transport: String = "auto", // auto | ws | xhttp | grpc | h2
+    val transport: String = "auto", // auto | ws | xhttp | grpc | h2 | sse | pulse
     val cipher: String = "xchacha20-poly1305", // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
     val fingerprint: String = "chrome", // chrome | firefox | safari | ios | randomized
     val paddingMode: String = "balanced", // balanced | stealth | off
@@ -19,6 +99,10 @@ data class AetherConfig(
     val quicMode: String = "full", // full | force_tcp | dns_only
     val windowProfile: String = "max", // max | balanced | gaming
     val customPath: String = "/ws/sync", // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
+    val sniHost: String = "", // optional custom TLS SNI hostname
+    val hostHeader: String = "", // optional custom HTTP Host header
+    val rotatePaths: Boolean = false, // cycle 5 realistic HTTPS camouflage paths per carrier
+    val chaffMode: String = "off", // off | light | heavy
     val idlePower: Boolean = false,
     val carriers: Int = 4,
     val dnsPreset: String = "adguard", // adguard | cloudflare | google | custom
@@ -28,7 +112,8 @@ data class AetherConfig(
     val autoSync: Boolean = true,
     val configUpdatedAt: Long = 0L,
     val bypassLan: Boolean = true,
-    val bypassApps: String = "" // comma-separated Android package names
+    val bypassApps: String = "", // comma-separated Android package names
+    val savedNodes: List<ServerNode> = defaultSavedNodes()
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
         "fast" -> copy(
@@ -82,35 +167,36 @@ data class AetherConfig(
             .let { if (it.isNotBlank() && !it.startsWith("/")) "/$it" else it }
             .trimEnd('/')
             .let { if (it == "/health") "" else it }
-        if (primaryUrl.isNotBlank()) {
-            val u = primaryUrl.trim()
-            endpoints.put(JSONObject().apply {
-                put("name", hostLabel(u, "primary"))
+        val globalSni = sniHost.trim()
+        val globalHost = hostHeader.trim()
+
+        fun buildEndpoint(rawUrl: String, fallbackLabel: String, priority: Int): JSONObject {
+            val u = rawUrl.trim()
+            val matchedNode = savedNodes.firstOrNull { it.url.trim().equals(u, ignoreCase = true) }
+            val effectiveCleanIp = (matchedNode?.cfCleanIp?.ifBlank { cfCleanIp } ?: cfCleanIp).trim()
+            val effectiveSni = (matchedNode?.sniHost?.ifBlank { globalSni } ?: globalSni).trim()
+            val effectiveHost = (matchedNode?.hostHeader?.ifBlank { globalHost } ?: globalHost).trim()
+            return JSONObject().apply {
+                put("name", matchedNode?.name?.ifBlank { hostLabel(u, fallbackLabel) } ?: hostLabel(u, fallbackLabel))
                 put("url", u)
-                if (cfCleanIp.isNotBlank() && !u.contains("railway.app", ignoreCase = true) && !u.contains("onrender.com", ignoreCase = true)) {
-                    put("resolve_ip", cfCleanIp.trim())
+                if (effectiveCleanIp.isNotBlank() && !u.contains("railway.app", ignoreCase = true) && !u.contains("onrender.com", ignoreCase = true)) {
+                    put("resolve_ip", effectiveCleanIp)
                 }
+                if (effectiveSni.isNotBlank()) put("sni_host", effectiveSni)
+                if (effectiveHost.isNotBlank()) put("host_header", effectiveHost)
                 put("transport", tr)
                 put("fingerprint", fp)
                 put("fragment_mode", fm)
                 if (cp.isNotBlank() && cp != "/ws/sync") put("custom_path", cp)
-                put("priority", 0)
-            })
+                put("priority", priority)
+            }
+        }
+
+        if (primaryUrl.isNotBlank()) {
+            endpoints.put(buildEndpoint(primaryUrl, "primary", 0))
         }
         if (fallbackUrl.isNotBlank()) {
-            val u = fallbackUrl.trim()
-            endpoints.put(JSONObject().apply {
-                put("name", hostLabel(u, "fallback"))
-                put("url", u)
-                if (cfCleanIp.isNotBlank() && !u.contains("railway.app", ignoreCase = true) && !u.contains("onrender.com", ignoreCase = true)) {
-                    put("resolve_ip", cfCleanIp.trim())
-                }
-                put("transport", tr)
-                put("fingerprint", fp)
-                put("fragment_mode", fm)
-                if (cp.isNotBlank() && cp != "/ws/sync") put("custom_path", cp)
-                put("priority", 1)
-            })
+            endpoints.put(buildEndpoint(fallbackUrl, "fallback", 1))
         }
         return JSONObject().apply {
             put("psk", psk.trim())
@@ -119,6 +205,8 @@ data class AetherConfig(
             put("padding_mode", paddingMode.trim().ifBlank { "balanced" })
             put("window_profile", windowProfile.trim().ifBlank { "max" })
             put("quic_mode", quicMode.trim().ifBlank { "full" })
+            put("chaff_mode", chaffMode.trim().ifBlank { "off" })
+            put("rotate_paths", rotatePaths)
             put("idle_power", idlePower)
             put("auto_sync", autoSync)
             put("endpoints", endpoints)
@@ -140,6 +228,10 @@ data class AetherConfig(
         put("window_profile", windowProfile.ifBlank { "max" })
         val cleanPath = customPath.trim().trimEnd('/').let { if (it.isBlank() || it == "/health") "/ws/sync" else if (it.startsWith("/")) it else "/$it" }
         put("custom_path", cleanPath)
+        put("sni_host", sniHost.trim())
+        put("host_header", hostHeader.trim())
+        put("rotate_paths", rotatePaths)
+        put("chaff_mode", chaffMode.ifBlank { "off" })
         put("idle_power", idlePower)
         put("auto_sync", autoSync)
         put("carriers", carriers.coerceIn(1, 6))
@@ -158,6 +250,10 @@ data class AetherConfig(
             quicMode == other.quicMode &&
             windowProfile == other.windowProfile &&
             customPath == other.customPath &&
+            sniHost == other.sniHost &&
+            hostHeader == other.hostHeader &&
+            rotatePaths == other.rotatePaths &&
+            chaffMode == other.chaffMode &&
             idlePower == other.idlePower &&
             carriers == other.carriers &&
             dnsPreset == other.dnsPreset &&
@@ -183,6 +279,10 @@ data class AetherConfig(
             val nextQuic = j.optString("quic_mode", quicMode).ifBlank { quicMode }
             val nextWindow = j.optString("window_profile", windowProfile).ifBlank { windowProfile }
             val nextPath = j.optString("custom_path", customPath).trim().trimEnd('/').ifBlank { customPath }
+            val nextSni = if (j.has("sni_host")) j.optString("sni_host", sniHost).trim() else sniHost
+            val nextHostHeader = if (j.has("host_header")) j.optString("host_header", hostHeader).trim() else hostHeader
+            val nextRotatePaths = if (j.has("rotate_paths")) j.optBoolean("rotate_paths", rotatePaths) else rotatePaths
+            val nextChaff = j.optString("chaff_mode", chaffMode).ifBlank { chaffMode }
             val nextIdlePower = if (j.has("idle_power")) j.optBoolean("idle_power", idlePower) else idlePower
             val nextCarriers = j.optInt("carriers", carriers).coerceIn(1, 6)
             val nextDns = j.optString("dns_preset", dnsPreset).ifBlank { dnsPreset }
@@ -200,6 +300,9 @@ data class AetherConfig(
                 nextFingerprint != fingerprint ||
                 nextFragment != fragmentMode ||
                 nextPath != customPath ||
+                nextSni != sniHost ||
+                nextHostHeader != hostHeader ||
+                nextRotatePaths != rotatePaths ||
                 nextCarriers != carriers ||
                 nextFallback != fallbackUrl
 
@@ -213,6 +316,10 @@ data class AetherConfig(
                 quicMode = nextQuic,
                 windowProfile = nextWindow,
                 customPath = nextPath,
+                sniHost = nextSni,
+                hostHeader = nextHostHeader,
+                rotatePaths = nextRotatePaths,
+                chaffMode = nextChaff,
                 idlePower = nextIdlePower,
                 carriers = nextCarriers,
                 dnsPreset = nextDns,
@@ -243,6 +350,10 @@ data class AetherConfig(
             put("quic_mode", quicMode)
             put("window_profile", windowProfile)
             put("custom_path", customPath)
+            if (sniHost.isNotBlank()) put("sni_host", sniHost.trim())
+            if (hostHeader.isNotBlank()) put("host_header", hostHeader.trim())
+            put("rotate_paths", rotatePaths)
+            put("chaff_mode", chaffMode)
             put("idle_power", idlePower)
             put("carriers", carriers)
         }.toString()
@@ -285,6 +396,10 @@ data class AetherConfig(
                     quicMode = j.optString("quic_mode", current.quicMode).ifBlank { current.quicMode },
                     windowProfile = j.optString("window_profile", current.windowProfile).ifBlank { current.windowProfile },
                     customPath = j.optString("custom_path", current.customPath).trim().trimEnd('/').ifBlank { current.customPath },
+                    sniHost = if (j.has("sni_host")) j.optString("sni_host", current.sniHost).trim() else current.sniHost,
+                    hostHeader = if (j.has("host_header")) j.optString("host_header", current.hostHeader).trim() else current.hostHeader,
+                    rotatePaths = if (j.has("rotate_paths")) j.optBoolean("rotate_paths", current.rotatePaths) else current.rotatePaths,
+                    chaffMode = j.optString("chaff_mode", current.chaffMode).ifBlank { current.chaffMode },
                     idlePower = j.optBoolean("idle_power", current.idlePower),
                     carriers = j.optInt("carriers", current.carriers).coerceIn(1, 6),
                     configUpdatedAt = System.currentTimeMillis()
@@ -301,11 +416,15 @@ object ConfigStore {
 
     fun load(context: Context): AetherConfig {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val primary = p.getString("primary_url", "wss://aether-server-production.up.railway.app/ws/sync") ?: ""
+        val fallback = p.getString("fallback_url", "wss://sync.novv.tech/ws/sync") ?: ""
+        val cleanIp = p.getString("cf_clean_ip", "") ?: ""
+        val savedNodes = decodeSavedNodes(p.getString("saved_nodes_json", null), primary, fallback, cleanIp)
         return AetherConfig(
             psk = p.getString("psk", "") ?: "",
-            primaryUrl = p.getString("primary_url", "wss://aether-server-production.up.railway.app/ws/sync") ?: "",
-            fallbackUrl = p.getString("fallback_url", "wss://sync.novv.tech/ws/sync") ?: "",
-            cfCleanIp = p.getString("cf_clean_ip", "") ?: "",
+            primaryUrl = primary,
+            fallbackUrl = fallback,
+            cfCleanIp = cleanIp,
             protocolProfile = p.getString("protocol_profile", "mux") ?: "mux",
             transport = p.getString("transport", "auto") ?: "auto",
             cipher = p.getString("cipher", "xchacha20-poly1305") ?: "xchacha20-poly1305",
@@ -315,6 +434,10 @@ object ConfigStore {
             quicMode = p.getString("quic_mode", "full") ?: "full",
             windowProfile = p.getString("window_profile", "max") ?: "max",
             customPath = p.getString("custom_path", "/ws/sync") ?: "/ws/sync",
+            sniHost = p.getString("sni_host", "") ?: "",
+            hostHeader = p.getString("host_header", "") ?: "",
+            rotatePaths = p.getBoolean("rotate_paths", false),
+            chaffMode = p.getString("chaff_mode", "off") ?: "off",
             idlePower = p.getBoolean("idle_power", false),
             carriers = p.getInt("carriers", 4).coerceIn(1, 6),
             dnsPreset = p.getString("dns_preset", "adguard") ?: "adguard",
@@ -324,7 +447,8 @@ object ConfigStore {
             autoSync = p.getBoolean("auto_sync", true),
             configUpdatedAt = p.getLong("config_updated_at", 0L),
             bypassLan = p.getBoolean("bypass_lan", true),
-            bypassApps = p.getString("bypass_apps", "") ?: ""
+            bypassApps = p.getString("bypass_apps", "") ?: "",
+            savedNodes = savedNodes
         )
     }
 
@@ -343,6 +467,10 @@ object ConfigStore {
             .putString("quic_mode", cfg.quicMode)
             .putString("window_profile", cfg.windowProfile)
             .putString("custom_path", cfg.customPath)
+            .putString("sni_host", cfg.sniHost)
+            .putString("host_header", cfg.hostHeader)
+            .putBoolean("rotate_paths", cfg.rotatePaths)
+            .putString("chaff_mode", cfg.chaffMode)
             .putBoolean("idle_power", cfg.idlePower)
             .putInt("carriers", cfg.carriers.coerceIn(1, 6))
             .putString("dns_preset", cfg.dnsPreset)
@@ -353,6 +481,7 @@ object ConfigStore {
             .putLong("config_updated_at", cfg.configUpdatedAt)
             .putBoolean("bypass_lan", cfg.bypassLan)
             .putString("bypass_apps", cfg.bypassApps)
+            .putString("saved_nodes_json", encodeSavedNodes(cfg.savedNodes))
             .apply()
     }
 }

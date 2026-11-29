@@ -2,6 +2,8 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -17,6 +19,14 @@ import (
 	"github.com/aether-vpn/aether/core/proto"
 )
 
+var rotatePathsList = []string{
+	"/ws/sync",
+	"/api/v2/events",
+	"/cdn/assets/sync",
+	"/v1/telemetry/batch",
+	"/v1/chat/stream",
+}
+
 // ClientConfig configures the multi-endpoint Aether client manager.
 type ClientConfig struct {
 	PSK           string             `json:"psk"`
@@ -25,6 +35,8 @@ type ClientConfig struct {
 	Cipher        string             `json:"cipher"`         // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
 	PaddingMode   string             `json:"padding_mode"`   // balanced (default) | stealth | off
 	WindowProfile string             `json:"window_profile"` // max (default) | balanced | gaming
+	ChaffMode     string             `json:"chaff_mode"`     // off (default) | light | heavy
+	RotatePaths   bool               `json:"rotate_paths"`   // Rotate camouflage endpoint path per carrier
 	IdlePower     bool               `json:"idle_power"`     // Auto-scale carriers 4->1 when idle >60s
 	DialTimeout   time.Duration      `json:"-"`
 	MaxPad        int                `json:"max_pad"`
@@ -62,6 +74,9 @@ type ClientManager struct {
 	lastActivity atomic.Int64
 	idleMode     atomic.Bool
 	idlePower    atomic.Bool
+	chaffMode    atomic.Value // string: off | light | heavy
+	chaffWakeCh  chan struct{}
+	pathSeq      atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -95,15 +110,26 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cm := &ClientManager{
-		cfg:    cfg,
-		psk:    []byte(cfg.PSK),
-		onUDP:  onUDP,
-		ctx:    ctx,
-		cancel: cancel,
+		cfg:         cfg,
+		psk:         []byte(cfg.PSK),
+		onUDP:       onUDP,
+		chaffWakeCh: make(chan struct{}, 1),
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 	cm.lastActivity.Store(time.Now().Unix())
 	cm.idlePower.Store(cfg.IdlePower)
+	cm.chaffMode.Store(normalizeChaffMode(cfg.ChaffMode))
 	return cm, nil
+}
+
+func normalizeChaffMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "light", "heavy":
+		return strings.ToLower(strings.TrimSpace(mode))
+	default:
+		return "off"
+	}
 }
 
 // Start establishes the initial session + parallel carrier pool and starts the watchdog.
@@ -112,7 +138,80 @@ func (m *ClientManager) Start(ctx context.Context) error {
 		return err
 	}
 	go m.watchdogLoop()
+	go m.chaffLoop()
 	return nil
+}
+
+// SetChaffMode updates live traffic-shaping chaff emission (off | light | heavy) without reconnecting.
+func (m *ClientManager) SetChaffMode(mode string) {
+	norm := normalizeChaffMode(mode)
+	m.mu.Lock()
+	m.cfg.ChaffMode = norm
+	m.mu.Unlock()
+	m.chaffMode.Store(norm)
+	select {
+	case m.chaffWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *ClientManager) endpointForDial(ep carrier.Endpoint) carrier.Endpoint {
+	if !m.cfg.RotatePaths {
+		return ep
+	}
+	idx := int(m.pathSeq.Add(1)-1) % len(rotatePathsList)
+	ep.CustomPath = rotatePathsList[idx]
+	return ep
+}
+
+func randBetween(minVal, maxVal int) int {
+	if maxVal <= minVal {
+		return minVal
+	}
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return minVal + int(binary.BigEndian.Uint32(b[:])%uint32(maxVal-minVal+1))
+}
+
+func (m *ClientManager) chaffLoop() {
+	for {
+		mode, _ := m.chaffMode.Load().(string)
+		if mode != "light" && mode != "heavy" {
+			select {
+			case <-m.chaffWakeCh:
+				continue
+			case <-m.ctx.Done():
+				return
+			}
+		}
+
+		var waitMs, minLen, maxLen int
+		if mode == "heavy" {
+			waitMs = randBetween(350, 1200)
+			minLen, maxLen = 128, 1024
+		} else {
+			waitMs = randBetween(1500, 4000)
+			minLen, maxLen = 64, 512
+		}
+
+		timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+		select {
+		case <-m.ctx.Done():
+			timer.Stop()
+			return
+		case <-m.chaffWakeCh:
+			timer.Stop()
+			continue
+		case <-timer.C:
+		}
+
+		if m.idleMode.Load() {
+			continue
+		}
+		if s, err := m.Session(); err == nil {
+			_ = s.SendChaff(minLen, maxLen)
+		}
+	}
 }
 
 // TriggerRoaming is called on Android Wi-Fi <-> 5G network changes.
@@ -283,7 +382,7 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 }
 
 func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint) (*Session, error) {
-	c, err := carrier.Dial(ctx, ep, m.cfg.DialTimeout)
+	c, err := carrier.Dial(ctx, m.endpointForDial(ep), m.cfg.DialTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +454,7 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 	defer cancel()
 
-	c, err := carrier.Dial(ctx, ep, m.cfg.DialTimeout)
+	c, err := carrier.Dial(ctx, m.endpointForDial(ep), m.cfg.DialTimeout)
 	if err != nil {
 		return 0, err
 	}

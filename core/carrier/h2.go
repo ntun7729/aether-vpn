@@ -90,7 +90,7 @@ func DialH2(ctx context.Context, ep Endpoint, timeout time.Duration) (*H2Carrier
 			if u.Scheme == "http" {
 				return rawConn, nil
 			}
-			return dialUTLS(dctx, rawConn, host, ep.Fingerprint, ep.FragmentMode, []string{"h2"})
+			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"h2"})
 		},
 	}
 
@@ -100,6 +100,7 @@ func DialH2(ctx context.Context, ep Endpoint, timeout time.Duration) (*H2Carrier
 		reqCancel()
 		return nil, err
 	}
+	applyHostHeader(getReq, ep)
 	getReq.Header.Set("Content-Type", "application/octet-stream")
 	getReq.Header.Set("User-Agent", defaultUserAgent)
 
@@ -149,7 +150,7 @@ func DialH2(ctx context.Context, ep Endpoint, timeout time.Duration) (*H2Carrier
 		respBody: resp.Body,
 		br:       bufio.NewReaderSize(resp.Body, 256*1024),
 		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 48),
+		bulkCh:   make(chan []byte, 16),
 		closeCh:  make(chan struct{}),
 	}
 	go func() {
@@ -197,6 +198,7 @@ func (c *H2Carrier) writerLoop() {
 			_ = c.Close()
 			return false
 		}
+		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("User-Agent", defaultUserAgent)
 		resp, err := c.tr.RoundTrip(req)

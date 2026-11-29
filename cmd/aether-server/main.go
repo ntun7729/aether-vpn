@@ -57,6 +57,9 @@ type udpRelay struct {
 	conn       *net.UDPConn
 	lastActive time.Time
 	cancel     context.CancelFunc
+	dstHost    string
+	dstPort    uint16
+	dstAddr    *net.UDPAddr
 }
 
 type SyncConfig struct {
@@ -75,6 +78,10 @@ type SyncConfig struct {
 	QUICMode        string   `json:"quic_mode"`       // full | force_tcp | dns_only
 	WindowProfile   string   `json:"window_profile"`  // max | balanced | gaming
 	CustomPath      string   `json:"custom_path"`     // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
+	SNIHost         string   `json:"sni_host"`        // optional custom TLS SNI hostname
+	HostHeader      string   `json:"host_header"`     // optional custom HTTP Host header
+	RotatePaths     bool     `json:"rotate_paths"`    // rotate camouflage endpoint path per carrier
+	ChaffMode       string   `json:"chaff_mode"`      // off | light | heavy
 	IdlePower       bool     `json:"idle_power"`
 	Carriers        int      `json:"carriers"`
 	FallbackURL     string   `json:"fallback_url"`
@@ -94,6 +101,10 @@ type SyncPatch struct {
 	QUICMode        string  `json:"quic_mode"`
 	WindowProfile   string  `json:"window_profile"`
 	CustomPath      *string `json:"custom_path"`
+	SNIHost         *string `json:"sni_host"`
+	HostHeader      *string `json:"host_header"`
+	RotatePaths     *bool   `json:"rotate_paths"`
+	ChaffMode       string  `json:"chaff_mode"`
 	IdlePower       *bool   `json:"idle_power"`
 	Carriers        *int    `json:"carriers"`
 	FallbackURL     *string `json:"fallback_url"`
@@ -135,6 +146,10 @@ type Server struct {
 	quicMode        string
 	windowProfile   string
 	customPath      string
+	sniHost         string
+	hostHeader      string
+	rotatePaths     bool
+	chaffMode       string
 	idlePower       bool
 	carriers        int
 	fallbackURL     string
@@ -217,6 +232,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		quicMode:        "full",
 		windowProfile:   "max",
 		customPath:      tunnelPath,
+		chaffMode:       "off",
 		idlePower:       false,
 		carriers:        4,
 		fallbackURL:     fallback,
@@ -295,6 +311,10 @@ func (s *Server) getSyncConfig() SyncConfig {
 		QUICMode:        s.quicMode,
 		WindowProfile:   s.windowProfile,
 		CustomPath:      s.customPath,
+		SNIHost:         s.sniHost,
+		HostHeader:      s.hostHeader,
+		RotatePaths:     s.rotatePaths,
+		ChaffMode:       s.chaffMode,
 		IdlePower:       s.idlePower,
 		Carriers:        s.carriers,
 		FallbackURL:     s.fallbackURL,
@@ -455,6 +475,21 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 			s.customPath = clean
 		}
 	}
+	if patch.SNIHost != nil {
+		s.sniHost = strings.TrimSpace(*patch.SNIHost)
+	}
+	if patch.HostHeader != nil {
+		s.hostHeader = strings.TrimSpace(*patch.HostHeader)
+	}
+	if patch.RotatePaths != nil {
+		s.rotatePaths = *patch.RotatePaths
+	}
+	if patch.ChaffMode != "" {
+		switch strings.ToLower(strings.TrimSpace(patch.ChaffMode)) {
+		case "off", "light", "heavy":
+			s.chaffMode = strings.ToLower(strings.TrimSpace(patch.ChaffMode))
+		}
+	}
 	if patch.IdlePower != nil {
 		s.idlePower = *patch.IdlePower
 	}
@@ -492,17 +527,22 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	return s.getSyncConfig()
 }
 
-func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isSSE, isPulse bool) {
+func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isGRPC, isSSE, isPulse bool) {
+	if reqPath == carrier.GRPCPath {
+		return false, false, false, true, false, false
+	}
 	s.cfgMu.RLock()
 	cp := s.customPath
 	s.cfgMu.RUnlock()
-	// Always accept all built-in camouflage presets + TUNNEL_PATH + active customPath so
-	// Railway restarts or unsynced client path switches NEVER lock out a client!
+	// Always accept all 5 built-in camouflage presets + TUNNEL_PATH + active customPath so
+	// Railway restarts, path rotation, or unsynced client switches NEVER lock out a client!
 	bases := []string{
 		strings.TrimSuffix(s.path, "/"),
 		"/ws/sync",
 		"/api/v2/events",
 		"/cdn/assets/sync",
+		"/v1/telemetry/batch",
+		"/v1/chat/stream",
 	}
 	if cp != "" {
 		bases = append(bases, strings.TrimSuffix(cp, "/"))
@@ -513,22 +553,24 @@ func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isSSE, i
 		}
 		switch reqPath {
 		case b:
-			return true, false, false, false, false
+			return true, false, false, false, false, false
 		case b + "/h2":
-			return false, true, false, false, false
+			return false, true, false, false, false, false
 		case b + "/xhttp":
-			return false, false, true, false, false
+			return false, false, true, false, false, false
+		case b + "/grpc":
+			return false, false, false, true, false, false
 		case b + "/sse":
-			return false, false, false, true, false
+			return false, false, false, false, true, false
 		case b + "/pulse":
-			return false, false, false, false, true
+			return false, false, false, false, false, true
 		}
 	}
-	return false, false, false, false, false
+	return false, false, false, false, false, false
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	isWSPath, isH2Path, isXHTTPPath, isSSEPath, isPulsePath := s.matchTunnelPaths(r.URL.Path)
+	isWSPath, isH2Path, isXHTTPPath, isGRPCPath, isSSEPath, isPulsePath := s.matchTunnelPaths(r.URL.Path)
 
 	switch {
 	case r.URL.Path == "/health":
@@ -582,7 +624,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				delete(s.xhttpMap, key)
 			}
 			s.xhttpMu.Unlock()
-			_ = hc.Close()
+			hc.WaitWriter()
 		}()
 		s.serveCarrier(hc)
 		return
@@ -647,7 +689,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				delete(s.xhttpMap, id)
 			}
 			s.xhttpMu.Unlock()
-			_ = xc.Close()
+			xc.WaitWriter()
 		}()
 		s.serveCarrier(xc)
 		return
@@ -668,7 +710,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 
-	case r.URL.Path == carrier.GRPCPath && r.Method == http.MethodGet:
+	case isGRPCPath && r.Method == http.MethodGet:
 		id := r.URL.Query().Get("id")
 		if len(id) < 8 || len(id) > 64 {
 			http.Error(w, "bad stream id", http.StatusBadRequest)
@@ -699,12 +741,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				delete(s.grpcMap, id)
 			}
 			s.xhttpMu.Unlock()
-			_ = gc.Close()
+			gc.WaitWriter()
 		}()
 		s.serveCarrier(gc)
 		return
 
-	case r.URL.Path == carrier.GRPCPath && r.Method == http.MethodPost:
+	case isGRPCPath && r.Method == http.MethodPost:
 		id := r.URL.Query().Get("id")
 		s.xhttpMu.Lock()
 		gc, ok := s.grpcMap[id]
@@ -752,7 +794,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				delete(s.sseMap, id)
 			}
 			s.xhttpMu.Unlock()
-			_ = sc.Close()
+			sc.WaitWriter()
 		}()
 		s.serveCarrier(sc)
 		return
@@ -1111,13 +1153,43 @@ func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Ad
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	ip, err := s.guard.ResolveAndValidate(ctx, addr.Host)
-	cancel()
-	if err != nil {
+	// Fast-path: check cached relay destination or inline IP literal with zero DNS blocking
+	// so QUIC/UDP image bursts never stall session.readLoop for concurrent TCP streams!
+	ss.udpMu.Lock()
+	relay, ok := ss.udpFlows[flowID]
+	if ok && relay.dstAddr != nil && relay.dstHost == addr.Host && relay.dstPort == addr.Port {
+		relay.lastActive = time.Now()
+		dst := relay.dstAddr
+		conn := relay.conn
+		ss.udpMu.Unlock()
+		_, _ = conn.WriteToUDP(payload, dst)
+		return
+	}
+	ss.udpMu.Unlock()
+
+	if ip := net.ParseIP(addr.Host); ip != nil {
+		if !s.guard.AllowPrivate && netguard.IsBlockedIP(ip) {
+			return
+		}
+		s.sendValidatedUDP(ss, flowID, addr.Host, addr.Port, ip, payload)
 		return
 	}
 
+	// Offload domain DNS resolution off session.readLoop
+	pktCopy := append([]byte(nil), payload...)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ip, err := s.guard.ResolveAndValidate(ctx, addr.Host)
+		cancel()
+		if err != nil {
+			return
+		}
+		s.sendValidatedUDP(ss, flowID, addr.Host, addr.Port, ip, pktCopy)
+	}()
+}
+
+func (s *Server) sendValidatedUDP(ss *serverSession, flowID uint32, host string, port uint16, ip net.IP, payload []byte) {
+	dst := &net.UDPAddr{IP: ip, Port: int(port)}
 	ss.udpMu.Lock()
 	relay, ok := ss.udpFlows[flowID]
 	if !ok {
@@ -1131,15 +1203,26 @@ func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Ad
 			return
 		}
 		rctx, rcancel := context.WithCancel(context.Background())
-		relay = &udpRelay{conn: udpConn, lastActive: time.Now(), cancel: rcancel}
+		relay = &udpRelay{
+			conn:       udpConn,
+			lastActive: time.Now(),
+			cancel:     rcancel,
+			dstHost:    host,
+			dstPort:    port,
+			dstAddr:    dst,
+		}
 		ss.udpFlows[flowID] = relay
 		go s.udpReadLoop(rctx, ss, flowID, relay)
+	} else {
+		relay.lastActive = time.Now()
+		relay.dstHost = host
+		relay.dstPort = port
+		relay.dstAddr = dst
 	}
-	relay.lastActive = time.Now()
+	conn := relay.conn
 	ss.udpMu.Unlock()
 
-	dst := &net.UDPAddr{IP: ip, Port: int(addr.Port)}
-	_, _ = relay.conn.WriteToUDP(payload, dst)
+	_, _ = conn.WriteToUDP(payload, dst)
 }
 
 func (s *Server) udpReadLoop(ctx context.Context, ss *serverSession, flowID uint32, relay *udpRelay) {

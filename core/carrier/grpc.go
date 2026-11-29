@@ -49,6 +49,7 @@ type GRPCCarrier struct {
 }
 
 // DialGRPC opens an HTTP/2 gRPC-framed carrier using uTLS fingerprinting + optional TLS fragmentation.
+// Supports both default /aether.v1.SyncService/Tunnel and custom camouflage paths (<customPath>/grpc).
 func DialGRPC(ctx context.Context, ep Endpoint, timeout time.Duration) (*GRPCCarrier, error) {
 	rawURL := ep.URL
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
@@ -57,7 +58,19 @@ func DialGRPC(ctx context.Context, ep Endpoint, timeout time.Duration) (*GRPCCar
 	if err != nil {
 		return nil, err
 	}
-	u.Path = GRPCPath
+	cp := strings.TrimSpace(ep.CustomPath)
+	if cp != "" && cp != "/ws/sync" {
+		if !strings.HasPrefix(cp, "/") {
+			cp = "/" + cp
+		}
+		cp = strings.TrimSuffix(cp, "/")
+		if !strings.HasSuffix(cp, "/grpc") {
+			cp += "/grpc"
+		}
+		u.Path = cp
+	} else {
+		u.Path = GRPCPath
+	}
 	u.RawQuery = ""
 	baseURL := u.String()
 
@@ -95,7 +108,7 @@ func DialGRPC(ctx context.Context, ep Endpoint, timeout time.Duration) (*GRPCCar
 			if u.Scheme == "http" {
 				return rawConn, nil
 			}
-			return dialUTLS(dctx, rawConn, host, ep.Fingerprint, ep.FragmentMode, []string{"h2"})
+			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"h2"})
 		},
 	}
 
@@ -105,6 +118,7 @@ func DialGRPC(ctx context.Context, ep Endpoint, timeout time.Duration) (*GRPCCar
 		reqCancel()
 		return nil, err
 	}
+	applyHostHeader(getReq, ep)
 	getReq.Header.Set("Content-Type", "application/grpc")
 	getReq.Header.Set("TE", "trailers")
 	getReq.Header.Set("User-Agent", "grpc-go/1.69.0")
@@ -155,7 +169,7 @@ func DialGRPC(ctx context.Context, ep Endpoint, timeout time.Duration) (*GRPCCar
 		respBody: resp.Body,
 		br:       bufio.NewReaderSize(resp.Body, 256*1024),
 		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 48),
+		bulkCh:   make(chan []byte, 16),
 		closeCh:  make(chan struct{}),
 	}
 	go func() {
@@ -204,6 +218,7 @@ func (c *GRPCCarrier) writerLoop() {
 			_ = c.Close()
 			return false
 		}
+		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/grpc")
 		req.Header.Set("TE", "trailers")
 		req.Header.Set("User-Agent", "grpc-go/1.69.0")
@@ -322,30 +337,35 @@ func (c *GRPCCarrier) Close() error {
 	return nil
 }
 
-// GRPCServerCarrier pairs a persistent gRPC GET downlink with incoming gRPC POST uplink frames.
+// GRPCServerCarrier pairs an async priority-coalesced gRPC GET downlink with incoming gRPC POST uplink frames.
 type GRPCServerCarrier struct {
-	id        uint64
-	endpoint  Endpoint
-	w         http.ResponseWriter
-	flusher   http.Flusher
-	writeMu   sync.Mutex
-	inCh      chan []byte
-	onWritten atomic.Value // func(int)
-	gotFirst  atomic.Bool
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeCh   chan struct{}
+	id         uint64
+	endpoint   Endpoint
+	w          http.ResponseWriter
+	flusher    http.Flusher
+	highCh     chan []byte
+	bulkCh     chan []byte
+	inCh       chan []byte
+	onWritten  atomic.Value // func(int)
+	gotFirst   atomic.Bool
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeCh    chan struct{}
+	writerDone chan struct{}
 }
 
-// NewGRPCServerCarrier creates a server-side HTTP/2 gRPC carrier bound to the request context.
+// NewGRPCServerCarrier creates a server-side HTTP/2 gRPC carrier with async coalesced downlink writer.
 func NewGRPCServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint) *GRPCServerCarrier {
 	c := &GRPCServerCarrier{
-		id:       nextCarrierID.Add(1),
-		endpoint: ep,
-		w:        w,
-		flusher:  flusher,
-		inCh:     make(chan []byte, 256),
-		closeCh:  make(chan struct{}),
+		id:         nextCarrierID.Add(1),
+		endpoint:   ep,
+		w:          w,
+		flusher:    flusher,
+		highCh:     make(chan []byte, 256),
+		bulkCh:     make(chan []byte, 16),
+		inCh:       make(chan []byte, 256),
+		closeCh:    make(chan struct{}),
+		writerDone: make(chan struct{}),
 	}
 	if ctx != nil {
 		go func() {
@@ -356,14 +376,87 @@ func NewGRPCServerCarrier(ctx context.Context, w http.ResponseWriter, flusher ht
 			}
 		}()
 	}
+	go c.downlinkWriterLoop()
 	return c
+}
+
+// WaitWriter waits for the async downlink goroutine to finish before the HTTP handler returns.
+func (c *GRPCServerCarrier) WaitWriter() {
+	_ = c.Close()
+	select {
+	case <-c.writerDone:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func (c *GRPCServerCarrier) downlinkWriterLoop() {
+	defer close(c.writerDone)
+	var outBuf bytes.Buffer
+	outBuf.Grow(128 * 1024)
+	var hdr [5]byte
+	appendFrame := func(data []byte) {
+		hdr[0] = 0
+		binary.BigEndian.PutUint32(hdr[1:5], uint32(len(data)))
+		outBuf.Write(hdr[:])
+		outBuf.Write(data)
+	}
+
+	for {
+		outBuf.Reset()
+		payloadBytes := 0
+		select {
+		case <-c.closeCh:
+			return
+		case pkt := <-c.highCh:
+			appendFrame(pkt)
+			payloadBytes += len(pkt)
+		default:
+			select {
+			case <-c.closeCh:
+				return
+			case pkt := <-c.highCh:
+				appendFrame(pkt)
+				payloadBytes += len(pkt)
+			case pkt := <-c.bulkCh:
+				appendFrame(pkt)
+				payloadBytes += len(pkt)
+			}
+		}
+
+		for outBuf.Len() < 256*1024 {
+			select {
+			case pkt := <-c.highCh:
+				appendFrame(pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
+			}
+			select {
+			case pkt := <-c.bulkCh:
+				appendFrame(pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
+			}
+			break
+		}
+
+		if _, err := c.w.Write(outBuf.Bytes()); err != nil {
+			_ = c.Close()
+			return
+		}
+		c.flusher.Flush()
+		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
+			fn(payloadBytes)
+		}
+	}
 }
 
 func (c *GRPCServerCarrier) CarrierID() uint64     { return c.id }
 func (c *GRPCServerCarrier) GetEndpoint() Endpoint { return c.endpoint }
 func (c *GRPCServerCarrier) IsClosed() bool        { return c.closed.Load() }
 func (c *GRPCServerCarrier) Degraded() bool        { return false }
-func (c *GRPCServerCarrier) QueueLen() int         { return 0 }
+func (c *GRPCServerCarrier) QueueLen() int         { return len(c.bulkCh) }
 
 func (c *GRPCServerCarrier) SetOnWritten(fn func(int)) {
 	if fn != nil {
@@ -371,32 +464,28 @@ func (c *GRPCServerCarrier) SetOnWritten(fn func(int)) {
 	}
 }
 
-func (c *GRPCServerCarrier) WritePacketPriority(data []byte, _ bool) error {
-	return c.WritePacket(data)
+func (c *GRPCServerCarrier) WritePacket(data []byte) error {
+	return c.WritePacketPriority(data, true)
 }
 
-func (c *GRPCServerCarrier) WritePacket(data []byte) error {
+func (c *GRPCServerCarrier) WritePacketPriority(data []byte, high bool) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	var hdr [5]byte
-	hdr[0] = 0
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(data)))
-	if _, err := c.w.Write(hdr[:]); err != nil {
-		_ = c.Close()
-		return err
+	if high {
+		select {
+		case c.highCh <- data:
+			return nil
+		case <-c.closeCh:
+			return net.ErrClosed
+		}
 	}
-	if _, err := c.w.Write(data); err != nil {
-		_ = c.Close()
-		return err
+	select {
+	case c.bulkCh <- data:
+		return nil
+	case <-c.closeCh:
+		return net.ErrClosed
 	}
-	c.flusher.Flush()
-	if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
-		fn(len(data))
-	}
-	return nil
 }
 
 // FeedPostBody parses 5-byte gRPC length-prefixed frames from a client POST uplink.
