@@ -354,6 +354,45 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 	go s.readLoop(c, onDetach)
 }
 
+// DrainOldCarriers immediately stops scheduling new writes on carriers with ID < minKeepID,
+// then closes them after drainWait so in-flight HTTP/2 / SSE frames finish cleanly without dropping active downloads.
+func (s *Session) DrainOldCarriers(minKeepID uint64, drainWait time.Duration) {
+	s.carrierMu.Lock()
+	var kept []carrier.Conn
+	var stale []carrier.Conn
+	for _, c := range s.carriers {
+		if c.CarrierID() >= minKeepID {
+			kept = append(kept, c)
+		} else {
+			stale = append(stale, c)
+		}
+	}
+	if len(kept) > 0 {
+		s.carriers = kept
+	}
+	s.carrierMu.Unlock()
+	if len(kept) == 0 || len(stale) == 0 {
+		return
+	}
+	if drainWait <= 0 {
+		for _, c := range stale {
+			_ = c.Close()
+		}
+		return
+	}
+	go func(toClose []carrier.Conn) {
+		timer := time.NewTimer(drainWait)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-s.ctx.Done():
+		}
+		for _, c := range toClose {
+			_ = c.Close()
+		}
+	}(stale)
+}
+
 // ReplaceOldCarriers closes any carriers with ID < minKeepID (used on Wi-Fi <-> 5G roaming).
 func (s *Session) ReplaceOldCarriers(minKeepID uint64) {
 	s.carrierMu.Lock()
@@ -726,6 +765,14 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 
 	id := s.nextStreamID.Add(1)
 	mode := s.getStripedMode()
+	// Aether-SSE carries Base64 over a single HTTP/2 event-stream per carrier (~11-15 Mbps single-stream cap).
+	// Automatically engage Smart Striping (seq <= 4 pinned for instant manhua/web, bulk seq > 4 bonded across all SSE carriers)
+	// whenever multiple SSE carriers are attached, so Aether-SSE scales to 4x+ speed out of the box!
+	if mode == "pinned" && s.ActiveCarriers() > 1 {
+		if _, isSSE := c.(*carrier.SSECarrier); isSSE {
+			mode = "smart"
+		}
+	}
 	var openSeq uint64
 	striped := false
 	smart := false

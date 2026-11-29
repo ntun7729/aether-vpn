@@ -1514,7 +1514,11 @@ func main() {
 	decoyURL := os.Getenv("DECOY_URL")
 
 	srv := NewServer(psk, adminKey, tunnelPath, allowPrivate, adblockSNI, blockDoT, upstreamDNS, decoyURL)
-	h2s := &http2.Server{}
+	h2s := &http2.Server{
+		MaxReadFrameSize:             256 * 1024,
+		MaxUploadBufferPerConnection: 8 << 20,
+		MaxUploadBufferPerStream:     4 << 20,
+	}
 	httpSrv := &http.Server{
 		Addr:              "0.0.0.0:" + port,
 		Handler:           h2c.NewHandler(srv, h2s),

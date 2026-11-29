@@ -107,6 +107,7 @@ func DialPulse(ctx context.Context, ep Endpoint, timeout time.Duration) (*PulseC
 	tr := &http2.Transport{
 		AllowHTTP:          true,
 		DisableCompression: true,
+		MaxReadFrameSize:   256 * 1024,
 		ReadIdleTimeout:    30 * time.Second,
 		PingTimeout:        10 * time.Second,
 		DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {

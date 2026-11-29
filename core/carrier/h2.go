@@ -74,7 +74,8 @@ func DialH2(ctx context.Context, ep Endpoint, timeout time.Duration) (*H2Carrier
 	netDialer := &net.Dialer{Timeout: timeout, KeepAlive: 25 * time.Second}
 	setDialerInterface(netDialer, ep.BindInterface)
 	tr := &http2.Transport{
-		AllowHTTP: u.Scheme == "http",
+		AllowHTTP:        u.Scheme == "http",
+		MaxReadFrameSize: 256 * 1024,
 		DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 			target := addr
 			if ep.ResolveIP != "" {

@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const serverVersion = "5.3.0"
+const serverVersion = "5.3.1"
 
 // handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.

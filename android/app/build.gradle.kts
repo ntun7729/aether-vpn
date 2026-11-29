@@ -12,8 +12,8 @@ android {
         applicationId = "com.aether.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "5.3.0"
+        versionCode = 24
+        versionName = "5.3.1"
     }
 
     buildTypes {

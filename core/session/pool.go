@@ -702,7 +702,7 @@ func (m *ClientManager) watchdogLoop() {
 					lastRotateAt = tickNow
 					go func(targetSess *Session, targetEp carrier.Endpoint, count int) {
 						if firstNewID, err := m.attachExtraCarrierWithID(targetSess, targetEp); err == nil {
-							targetSess.ReplaceOldCarriers(firstNewID)
+							targetSess.DrainOldCarriers(firstNewID, 6*time.Second)
 							missing := count - targetSess.ActiveCarriers()
 							for k := 0; k < missing; k++ {
 								go func() { _, _ = m.attachExtraCarrierWithID(targetSess, targetEp) }()

@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,9 +25,9 @@ import (
 )
 
 const (
-	MaxSSEPacketSize  = 256 * 1024
-	MaxSSEPostBytes   = 2 * 1024 * 1024
-	sseUplinkWorkers  = 3 // 3 pipelined HTTP/2 POSTs eliminate RTT stop-and-wait on uploads!
+	MaxSSEPacketSize = 256 * 1024
+	MaxSSEPostBytes  = 4 * 1024 * 1024
+	sseUplinkWorkers = 6 // 6 pipelined coalesced HTTP/2 POSTs saturate high-BDP uplinks (>100 Mbps)
 )
 
 type sseUplinkBatch struct {
@@ -120,6 +121,7 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 	tr := &http2.Transport{
 		AllowHTTP:          true,
 		DisableCompression: true,
+		MaxReadFrameSize:   256 * 1024,
 		ReadIdleTimeout:    30 * time.Second,
 		PingTimeout:        10 * time.Second,
 		DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
@@ -196,10 +198,10 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 		postURL:  fullURL,
 		tr:       tr,
 		respBody: resp.Body,
-		br:       bufio.NewReaderSize(resp.Body, 256*1024),
+		br:       bufio.NewReaderSize(resp.Body, 512*1024),
 		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 16),
-		jobsCh:   make(chan sseSendJob, sseUplinkWorkers*2),
+		bulkCh:   make(chan []byte, 32),
+		jobsCh:   make(chan sseSendJob), // Unbuffered: forces coalescing into large 512KB batches while workers are busy!
 		closeCh:  make(chan struct{}),
 	}
 	go func() {
@@ -251,57 +253,116 @@ func (c *SSECarrier) uplinkWorker() {
 }
 
 func (c *SSECarrier) batcherLoop() {
-	var chunks []string
+	var pkts [][]byte
 	var seq uint64
+	var b64Scratch []byte
 
 	for {
-		chunks = chunks[:0]
+		pkts = pkts[:0]
 		payloadBytes := 0
+		hasHigh := false
 
 		select {
 		case <-c.closeCh:
 			return
 		case pkt := <-c.highCh:
-			chunks = append(chunks, base64.RawURLEncoding.EncodeToString(pkt))
+			pkts = append(pkts, pkt)
 			payloadBytes += len(pkt)
+			hasHigh = true
 		default:
 			select {
 			case <-c.closeCh:
 				return
 			case pkt := <-c.highCh:
-				chunks = append(chunks, base64.RawURLEncoding.EncodeToString(pkt))
+				pkts = append(pkts, pkt)
 				payloadBytes += len(pkt)
+				hasHigh = true
 			case pkt := <-c.bulkCh:
-				chunks = append(chunks, base64.RawURLEncoding.EncodeToString(pkt))
+				pkts = append(pkts, pkt)
 				payloadBytes += len(pkt)
 			}
 		}
 
-		// Coalesce immediately available packets up to 192 KB raw per JSON POST
-		for payloadBytes < 192*1024 && len(chunks) < 64 {
-			select {
-			case pkt := <-c.highCh:
-				chunks = append(chunks, base64.RawURLEncoding.EncodeToString(pkt))
-				payloadBytes += len(pkt)
-				continue
-			default:
+		// Coalesce immediately available packets up to 512 KB raw per JSON POST
+		drainReady := func() {
+			for payloadBytes < 512*1024 && len(pkts) < 64 {
+				select {
+				case pkt := <-c.highCh:
+					pkts = append(pkts, pkt)
+					payloadBytes += len(pkt)
+					hasHigh = true
+					continue
+				default:
+				}
+				select {
+				case pkt := <-c.bulkCh:
+					pkts = append(pkts, pkt)
+					payloadBytes += len(pkt)
+					continue
+				default:
+				}
+				break
 			}
-			select {
-			case pkt := <-c.bulkCh:
-				chunks = append(chunks, base64.RawURLEncoding.EncodeToString(pkt))
-				payloadBytes += len(pkt)
-				continue
-			default:
+		}
+		drainReady()
+
+		// For bulk-only batches under 192 KB, allow a tiny 1.5ms micro-coalesce window so consecutive
+		// 60 KB upload chunks pack into large 256-512 KB HTTP/2 POSTs instead of 1-packet micro-POSTs.
+		// High-priority frames (StreamOpen, WindowUpdate, Ping, manhua seq<=2) ALWAYS dispatch at 0ms!
+		if !hasHigh && payloadBytes < 192*1024 && len(pkts) < 64 {
+			timer := time.NewTimer(1500 * time.Microsecond)
+		coalesceWait:
+			for payloadBytes < 192*1024 && len(pkts) < 64 {
+				select {
+				case <-c.closeCh:
+					timer.Stop()
+					return
+				case pkt := <-c.highCh:
+					pkts = append(pkts, pkt)
+					payloadBytes += len(pkt)
+					hasHigh = true
+					drainReady()
+					break coalesceWait
+				case pkt := <-c.bulkCh:
+					pkts = append(pkts, pkt)
+					payloadBytes += len(pkt)
+					drainReady()
+				case <-timer.C:
+					break coalesceWait
+				}
 			}
-			break
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 
 		seq++
-		body, err := json.Marshal(sseUplinkBatch{V: 2, Seq: seq, Chunks: chunks})
-		if err != nil {
-			_ = c.Close()
-			return
+		// Fast zero-reflection JSON builder: {"v":2,"seq":N,"chunks":["<b64>",...]}
+		estSize := 40 + (payloadBytes*4)/3 + len(pkts)*4
+		body := make([]byte, 0, estSize)
+		body = append(body, `{"v":2,"seq":`...)
+		body = strconv.AppendUint(body, seq, 10)
+		body = append(body, `,"chunks":[`...)
+		for i, pkt := range pkts {
+			if i > 0 {
+				body = append(body, ',')
+			}
+			body = append(body, '"')
+			encLen := base64.RawURLEncoding.EncodedLen(len(pkt))
+			if cap(b64Scratch) < encLen {
+				b64Scratch = make([]byte, encLen)
+			} else {
+				b64Scratch = b64Scratch[:encLen]
+			}
+			base64.RawURLEncoding.Encode(b64Scratch, pkt)
+			body = append(body, b64Scratch...)
+			body = append(body, '"')
 		}
+		body = append(body, "]}"...)
+
 		select {
 		case c.jobsCh <- sseSendJob{seq: seq, body: body, payloadBytes: payloadBytes}:
 		case <-c.closeCh:
@@ -334,25 +395,46 @@ func (c *SSECarrier) WritePacketPriority(data []byte, high bool) error {
 	}
 }
 
+var (
+	sseDataPrefix = []byte("data: ")
+	sseDoneToken  = []byte("[DONE]")
+)
+
 func (c *SSECarrier) ReadPacket() ([]byte, error) {
+	var overflow []byte
 	for {
-		line, err := c.br.ReadString('\n')
-		if err != nil {
+		line, err := c.br.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			overflow = append(overflow[:0], line...)
+			for err == bufio.ErrBufferFull {
+				line, err = c.br.ReadSlice('\n')
+				overflow = append(overflow, line...)
+			}
+			line = overflow
+		}
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			return nil, err
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if !strings.HasPrefix(line, "data: ") {
+		for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r') {
+			line = line[:len(line)-1]
+		}
+		if !bytes.HasPrefix(line, sseDataPrefix) {
 			continue
 		}
-		b64 := line[6:]
-		if b64 == "" || b64 == "[DONE]" {
+		b64 := line[len(sseDataPrefix):]
+		if len(b64) == 0 || bytes.Equal(b64, sseDoneToken) {
 			continue
 		}
-		pkt, err := base64.RawURLEncoding.DecodeString(b64)
-		if err != nil || len(pkt) == 0 || len(pkt) > MaxSSEPacketSize {
+		maxLen := base64.RawURLEncoding.DecodedLen(len(b64))
+		if maxLen == 0 || maxLen > MaxSSEPacketSize+3 {
 			return nil, errors.New("aether/sse: invalid event payload")
 		}
-		return pkt, nil
+		pkt := make([]byte, maxLen)
+		n, decErr := base64.RawURLEncoding.Decode(pkt, b64)
+		if decErr != nil || n == 0 || n > MaxSSEPacketSize {
+			return nil, errors.New("aether/sse: invalid event payload")
+		}
+		return pkt[:n], nil
 	}
 }
 
@@ -397,12 +479,12 @@ func NewSSEServerCarrier(ctx context.Context, w http.ResponseWriter, flusher htt
 		w:          w,
 		flusher:    flusher,
 		highCh:     make(chan []byte, 256),
-		bulkCh:     make(chan []byte, 16),
-		inCh:       make(chan []byte, 256),
+		bulkCh:     make(chan []byte, 32),
+		inCh:       make(chan []byte, 512),
 		closeCh:    make(chan struct{}),
 		writerDone: make(chan struct{}),
 		nextSeq:    1,
-		pendingSeq: make(map[uint64][][]byte, 8),
+		pendingSeq: make(map[uint64][][]byte, 16),
 	}
 	if ctx != nil {
 		go func() {
@@ -429,7 +511,7 @@ func (c *SSEServerCarrier) WaitWriter() {
 func (c *SSEServerCarrier) downlinkWriterLoop() {
 	defer close(c.writerDone)
 	var outBuf bytes.Buffer
-	outBuf.Grow(128 * 1024)
+	outBuf.Grow(256 * 1024)
 	var b64Scratch []byte
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()
@@ -450,6 +532,7 @@ func (c *SSEServerCarrier) downlinkWriterLoop() {
 	for {
 		outBuf.Reset()
 		payloadBytes := 0
+		hasHigh := false
 
 		select {
 		case <-c.closeCh:
@@ -464,6 +547,7 @@ func (c *SSEServerCarrier) downlinkWriterLoop() {
 		case pkt := <-c.highCh:
 			appendEvent(pkt)
 			payloadBytes += len(pkt)
+			hasHigh = true
 		default:
 			select {
 			case <-c.closeCh:
@@ -478,29 +562,67 @@ func (c *SSEServerCarrier) downlinkWriterLoop() {
 			case pkt := <-c.highCh:
 				appendEvent(pkt)
 				payloadBytes += len(pkt)
+				hasHigh = true
 			case pkt := <-c.bulkCh:
 				appendEvent(pkt)
 				payloadBytes += len(pkt)
 			}
 		}
 
-		// Coalesce immediately available queued SSE events into ONE write + ONE Flush!
-		for outBuf.Len() < 256*1024 {
-			select {
-			case pkt := <-c.highCh:
-				appendEvent(pkt)
-				payloadBytes += len(pkt)
-				continue
-			default:
+		// Coalesce immediately available queued SSE events into ONE write + ONE Flush up to 512 KB!
+		drainReady := func() {
+			for outBuf.Len() < 512*1024 {
+				select {
+				case pkt := <-c.highCh:
+					appendEvent(pkt)
+					payloadBytes += len(pkt)
+					hasHigh = true
+					continue
+				default:
+				}
+				select {
+				case pkt := <-c.bulkCh:
+					appendEvent(pkt)
+					payloadBytes += len(pkt)
+					continue
+				default:
+				}
+				break
 			}
-			select {
-			case pkt := <-c.bulkCh:
-				appendEvent(pkt)
-				payloadBytes += len(pkt)
-				continue
-			default:
+		}
+		drainReady()
+
+		// Tiny 1ms bulk-only micro-coalesce window so consecutive 60 KB download chunks combine into
+		// large 256-512 KB HTTP/2 DATA writes instead of flushing every 80 KB event!
+		// High-priority frames (control, WindowUpdate, Ping, manhua seq<=2) ALWAYS flush at 0ms!
+		if !hasHigh && outBuf.Len() < 192*1024 {
+			timer := time.NewTimer(1 * time.Millisecond)
+		coalesceDown:
+			for outBuf.Len() < 192*1024 {
+				select {
+				case <-c.closeCh:
+					timer.Stop()
+					return
+				case pkt := <-c.highCh:
+					appendEvent(pkt)
+					payloadBytes += len(pkt)
+					hasHigh = true
+					drainReady()
+					break coalesceDown
+				case pkt := <-c.bulkCh:
+					appendEvent(pkt)
+					payloadBytes += len(pkt)
+					drainReady()
+				case <-timer.C:
+					break coalesceDown
+				}
 			}
-			break
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 
 		if _, err := c.w.Write(outBuf.Bytes()); err != nil {
@@ -591,7 +713,7 @@ func (c *SSEServerCarrier) FeedPostBody(r io.Reader) error {
 			toDeliver = append(toDeliver, nextPkts...)
 			c.nextSeq++
 		}
-	} else if batch.Seq > c.nextSeq && len(c.pendingSeq) < 32 {
+	} else if batch.Seq > c.nextSeq && len(c.pendingSeq) < 64 {
 		c.pendingSeq[batch.Seq] = pkts
 	}
 	c.seqMu.Unlock()
