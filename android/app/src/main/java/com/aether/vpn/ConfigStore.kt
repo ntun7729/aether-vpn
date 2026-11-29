@@ -113,7 +113,9 @@ data class AetherConfig(
     val configUpdatedAt: Long = 0L,
     val bypassLan: Boolean = true,
     val bypassApps: String = "", // comma-separated Android package names
-    val savedNodes: List<ServerNode> = defaultSavedNodes()
+    val savedNodes: List<ServerNode> = defaultSavedNodes(),
+    val accentTheme: String = "emerald", // emerald | cyan | amber | monochrome
+    val amoledBlack: Boolean = false
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
         "fast" -> copy(
@@ -448,7 +450,9 @@ object ConfigStore {
             configUpdatedAt = p.getLong("config_updated_at", 0L),
             bypassLan = p.getBoolean("bypass_lan", true),
             bypassApps = p.getString("bypass_apps", "") ?: "",
-            savedNodes = savedNodes
+            savedNodes = savedNodes,
+            accentTheme = p.getString("accent_theme", "emerald") ?: "emerald",
+            amoledBlack = p.getBoolean("amoled_black", false)
         )
     }
 
@@ -482,6 +486,8 @@ object ConfigStore {
             .putBoolean("bypass_lan", cfg.bypassLan)
             .putString("bypass_apps", cfg.bypassApps)
             .putString("saved_nodes_json", encodeSavedNodes(cfg.savedNodes))
+            .putString("accent_theme", cfg.accentTheme)
+            .putBoolean("amoled_black", cfg.amoledBlack)
             .apply()
     }
 }

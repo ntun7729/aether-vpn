@@ -24,16 +24,25 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -41,8 +50,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -53,6 +65,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -78,7 +91,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -90,7 +106,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -134,36 +152,124 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
 
-// Carbon Obsidian + Signal Emerald palette (Color Consistency Lock)
-private val BgCarbon = Color(0xFF09090B)
-private val SurfaceCard = Color(0xFF111114)
-private val SurfaceElevated = Color(0xFF18181B)
-private val SurfaceRecessed = Color(0xFF0D0D10)
-private val BorderHairline = Color(0xFF242429)
+// Dynamic Obsidian / Pure AMOLED + Accent Theme System
+private data class AetherPalette(
+    val bg: Color,
+    val card: Color,
+    val elevated: Color,
+    val recessed: Color,
+    val border: Color,
+    val specularTop: Color,
+    val accent: Color,
+    val accentBright: Color,
+    val onAccent: Color,
+    val dialCoreTop: Color,
+    val dialCoreBottom: Color
+)
+
+private fun buildAetherPalette(accentKey: String, amoledBlack: Boolean): AetherPalette {
+    val bg = if (amoledBlack) Color(0xFF000000) else Color(0xFF09090B)
+    val card = if (amoledBlack) Color(0xFF08080B) else Color(0xFF111114)
+    val elevated = if (amoledBlack) Color(0xFF121216) else Color(0xFF18181B)
+    val recessed = if (amoledBlack) Color(0xFF040406) else Color(0xFF0D0D10)
+    val border = if (amoledBlack) Color(0xFF1D1D24) else Color(0xFF242429)
+    val specularTop = Color.White.copy(alpha = if (amoledBlack) 0.13f else 0.10f)
+
+    return when (accentKey.lowercase(Locale.US)) {
+        "cyan" -> AetherPalette(
+            bg = bg, card = card, elevated = elevated, recessed = recessed,
+            border = border, specularTop = specularTop,
+            accent = Color(0xFF06B6D4),
+            accentBright = Color(0xFF22D3EE),
+            onAccent = Color(0xFF031419),
+            dialCoreTop = Color(0xFF0C222A),
+            dialCoreBottom = Color(0xFF071115)
+        )
+        "amber" -> AetherPalette(
+            bg = bg, card = card, elevated = elevated, recessed = recessed,
+            border = border, specularTop = specularTop,
+            accent = Color(0xFFF59E0B),
+            accentBright = Color(0xFFFBBF24),
+            onAccent = Color(0xFF1A1102),
+            dialCoreTop = Color(0xFF261D0D),
+            dialCoreBottom = Color(0xFF120E07)
+        )
+        "monochrome" -> AetherPalette(
+            bg = bg, card = card, elevated = elevated, recessed = recessed,
+            border = border, specularTop = specularTop,
+            accent = Color(0xFFD4D4D8),
+            accentBright = Color(0xFFFAFAFA),
+            onAccent = Color(0xFF09090B),
+            dialCoreTop = Color(0xFF212127),
+            dialCoreBottom = Color(0xFF101014)
+        )
+        else -> AetherPalette(
+            bg = bg, card = card, elevated = elevated, recessed = recessed,
+            border = border, specularTop = specularTop,
+            accent = Color(0xFF10B981),
+            accentBright = Color(0xFF34D399),
+            onAccent = Color(0xFF04140E),
+            dialCoreTop = Color(0xFF10241D),
+            dialCoreBottom = Color(0xFF09120F)
+        )
+    }
+}
+
+private val DefaultAetherPalette = buildAetherPalette("emerald", false)
+private val LocalAetherPalette = compositionLocalOf { DefaultAetherPalette }
+
+private val BgCarbon: Color @Composable get() = LocalAetherPalette.current.bg
+private val SurfaceCard: Color @Composable get() = LocalAetherPalette.current.card
+private val SurfaceElevated: Color @Composable get() = LocalAetherPalette.current.elevated
+private val SurfaceRecessed: Color @Composable get() = LocalAetherPalette.current.recessed
+private val BorderHairline: Color @Composable get() = LocalAetherPalette.current.border
+private val SignalEmerald: Color @Composable get() = LocalAetherPalette.current.accent
+private val SignalEmeraldBright: Color @Composable get() = LocalAetherPalette.current.accentBright
+private val OnEmeraldDark: Color @Composable get() = LocalAetherPalette.current.onAccent
+
 private val TextPrimary = Color(0xFFFAFAFA)
 private val TextSecondary = Color(0xFFA1A1AA)
 private val TextDim = Color(0xFF71717A)
 private val CoolSilver = Color(0xFFE4E4E7)
-private val SignalEmerald = Color(0xFF10B981)
-private val SignalEmeraldBright = Color(0xFF34D399)
 private val SignalAmber = Color(0xFFF59E0B)
 private val SignalRose = Color(0xFFF43F5E)
-private val OnEmeraldDark = Color(0xFF04140E)
 
-private val AetherDarkScheme = darkColorScheme(
-    primary = SignalEmerald,
-    onPrimary = OnEmeraldDark,
-    secondary = SignalEmeraldBright,
-    onSecondary = OnEmeraldDark,
-    background = BgCarbon,
-    onBackground = TextPrimary,
-    surface = SurfaceCard,
-    onSurface = TextPrimary,
-    surfaceVariant = SurfaceElevated,
-    onSurfaceVariant = TextSecondary,
-    outline = BorderHairline,
-    error = SignalRose,
-    onError = TextPrimary
+@Composable
+private fun specularCardBorderBrush(highlightAccent: Boolean = false): Brush {
+    val p = LocalAetherPalette.current
+    val top = if (highlightAccent) p.accentBright.copy(alpha = 0.55f) else p.specularTop
+    val bottom = if (highlightAccent) p.accent.copy(alpha = 0.20f) else p.border.copy(alpha = 0.75f)
+    return Brush.verticalGradient(listOf(top, p.border, bottom))
+}
+
+private fun Modifier.tactileClickable(
+    enabled: Boolean = true,
+    pressedScale: Float = 0.975f,
+    onClick: () -> Unit
+): Modifier = composed {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scaleVal by animateFloatAsState(
+        targetValue = if (pressed && enabled) pressedScale else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "tactileScale"
+    )
+    this
+        .scale(scaleVal)
+        .clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            onClick = onClick
+        )
+}
+
+private data class FloatingSaveState(
+    val label: String,
+    val onApply: () -> Unit
 )
 
 class MainActivity : ComponentActivity() {
@@ -227,23 +333,19 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
-            MaterialTheme(colorScheme = AetherDarkScheme) {
-                Surface(modifier = Modifier.fillMaxSize(), color = BgCarbon) {
-                    AetherApp(
-                        initial = ConfigStore.load(this),
-                        onSave = { ConfigStore.save(this, it) },
-                        onConnect = { cfg ->
-                            ConfigStore.save(this, cfg)
-                            requestAndStartVpn()
-                        },
-                        onReconnect = { cfg ->
-                            ConfigStore.save(this, cfg)
-                            reconnectVpnService()
-                        },
-                        onDisconnect = { stopVpnService() }
-                    )
-                }
-            }
+            AetherApp(
+                initial = ConfigStore.load(this),
+                onSave = { ConfigStore.save(this, it) },
+                onConnect = { cfg ->
+                    ConfigStore.save(this, cfg)
+                    requestAndStartVpn()
+                },
+                onReconnect = { cfg ->
+                    ConfigStore.save(this, cfg)
+                    reconnectVpnService()
+                },
+                onDisconnect = { stopVpnService() }
+            )
         }
     }
 }
@@ -254,7 +356,7 @@ private enum class MenuRoute(val title: String) {
     ENCRYPTION("Encryption & Stealth"),
     DNS_SHIELD("DNS & Shield"),
     BYPASS_APPS("Split Tunneling & Apps"),
-    ACCESS_KEY("Access Key & Engine")
+    ACCESS_KEY("Access Key & Appearance")
 }
 
 private data class LiveTelemetry(
@@ -750,301 +852,475 @@ private fun AetherApp(
         }
     }
 
+    val targetPalette = remember(cfg.accentTheme, cfg.amoledBlack) {
+        buildAetherPalette(cfg.accentTheme, cfg.amoledBlack)
+    }
+    val animBg by animateColorAsState(targetPalette.bg, tween(320), label = "palBg")
+    val animCard by animateColorAsState(targetPalette.card, tween(320), label = "palCard")
+    val animElevated by animateColorAsState(targetPalette.elevated, tween(320), label = "palElev")
+    val animRecessed by animateColorAsState(targetPalette.recessed, tween(320), label = "palRec")
+    val animBorder by animateColorAsState(targetPalette.border, tween(320), label = "palBorder")
+    val animAccent by animateColorAsState(targetPalette.accent, tween(320), label = "palAccent")
+    val animAccentBright by animateColorAsState(targetPalette.accentBright, tween(320), label = "palAccentB")
+    val animOnAccent by animateColorAsState(targetPalette.onAccent, tween(320), label = "palOnAccent")
+    val animDialTop by animateColorAsState(targetPalette.dialCoreTop, tween(320), label = "palDialTop")
+    val animDialBot by animateColorAsState(targetPalette.dialCoreBottom, tween(320), label = "palDialBot")
+
+    val livePalette = AetherPalette(
+        bg = animBg,
+        card = animCard,
+        elevated = animElevated,
+        recessed = animRecessed,
+        border = animBorder,
+        specularTop = targetPalette.specularTop,
+        accent = animAccent,
+        accentBright = animAccentBright,
+        onAccent = animOnAccent,
+        dialCoreTop = animDialTop,
+        dialCoreBottom = animDialBot
+    )
+
+    val dynamicScheme = darkColorScheme(
+        primary = livePalette.accent,
+        onPrimary = livePalette.onAccent,
+        secondary = livePalette.accentBright,
+        onSecondary = livePalette.onAccent,
+        background = livePalette.bg,
+        onBackground = TextPrimary,
+        surface = livePalette.card,
+        onSurface = TextPrimary,
+        surfaceVariant = livePalette.elevated,
+        onSurfaceVariant = TextSecondary,
+        outline = livePalette.border,
+        error = SignalRose,
+        onError = TextPrimary
+    )
+
+    var floatingSave by remember { mutableStateOf<FloatingSaveState?>(null) }
+    LaunchedEffect(tab, menuSubPage) {
+        floatingSave = null
+    }
+
     val ambientGlowColor by animateColorAsState(
         targetValue = when {
-            telemetry.running -> SignalEmerald.copy(alpha = if (tab == 0) 0.14f else 0.07f)
-            telemetry.connecting -> SignalAmber.copy(alpha = if (tab == 0) 0.13f else 0.06f)
-            else -> TextDim.copy(alpha = if (tab == 0) 0.08f else 0.04f)
+            telemetry.running -> livePalette.accent.copy(alpha = if (tab == 0) 0.17f else 0.08f)
+            telemetry.connecting -> SignalAmber.copy(alpha = if (tab == 0) 0.16f else 0.07f)
+            else -> TextDim.copy(alpha = if (tab == 0) 0.09f else 0.04f)
         },
         animationSpec = tween(durationMillis = 550),
         label = "ambientGlow"
     )
 
-    Scaffold(
-        containerColor = BgCarbon,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0)
-    ) { innerPad ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPad)
-                .background(BgCarbon)
-        ) {
-            // Ambient radial glow behind the hero dial / header
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(360.dp)
-                    .align(Alignment.TopCenter)
-            ) {
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(ambientGlowColor, Color.Transparent),
-                        center = Offset(size.width * 0.5f, size.height * 0.40f),
-                        radius = size.width * 0.78f
-                    )
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-            ) {
-                TopBrandBar(running = telemetry.running, connecting = telemetry.connecting)
-
-                // Pinned Back Bar for Menu Sub-Screens
-                if (tab == 1 && menuSubPage != null) {
-                    SubPageTopBar(
-                        title = menuSubPage!!.title,
-                        onBack = { menuSubPage = null }
-                    )
-                }
-
-                AnimatedContent(
-                    targetState = Pair(tab, menuSubPage),
-                    transitionSpec = {
-                        fadeIn(animationSpec = tween(160)) togetherWith fadeOut(animationSpec = tween(120))
-                    },
-                    modifier = Modifier.weight(1f),
-                    label = "screenTransition"
-                ) { (activeTab, activeSub) ->
-                    when {
-                        activeTab == 0 -> {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(horizontal = 20.dp)
-                            ) {
-                                Spacer(Modifier.height(2.dp))
-                                TunnelTab(
-                                    cfg = cfg,
-                                    telemetry = telemetry,
-                                    downHistory = downHistory,
-                                    upHistory = upHistory,
-                                    peakMbps = peakMbps,
-                                    errorText = errorText,
-                                    onToggle = {
-                                        if (telemetry.running || telemetry.connecting) onDisconnect() else onConnect(cfg)
-                                    }
-                                )
-                                Spacer(Modifier.height(98.dp))
-                                Spacer(Modifier.navigationBarsPadding())
-                            }
-                        }
-
-                        activeSub == null -> {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(horizontal = 20.dp)
-                            ) {
-                                Spacer(Modifier.height(4.dp))
-                                MenuHubTab(
-                                    cfg = cfg,
-                                    onOpen = { menuSubPage = it }
-                                )
-                                Spacer(Modifier.height(98.dp))
-                                Spacer(Modifier.navigationBarsPadding())
-                            }
-                        }
-
-                        activeSub == MenuRoute.BYPASS_APPS -> {
-                            // Dedicated non-scrollable root so LazyColumn scrolls at 120 FPS
-                            BypassAppsSubScreen(
-                                cfg = cfg,
-                                running = telemetry.running,
-                                onUpdateBypass = { updated ->
-                                    cfg = updated
-                                    onSave(updated)
-                                },
-                                onReconnectNow = { updated ->
-                                    reconnectTunnel(updated)
-                                },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 20.dp)
+    CompositionLocalProvider(LocalAetherPalette provides livePalette) {
+        MaterialTheme(colorScheme = dynamicScheme) {
+            Scaffold(
+                containerColor = BgCarbon,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0)
+            ) { innerPad ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPad)
+                        .background(BgCarbon)
+                ) {
+                    // Ambient radial aura + precision telemetry dot matrix behind the hero dial / header
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(380.dp)
+                            .align(Alignment.TopCenter)
+                    ) {
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                colors = listOf(ambientGlowColor, Color.Transparent),
+                                center = Offset(size.width * 0.5f, size.height * 0.42f),
+                                radius = size.width * 0.82f
                             )
+                        )
+                        if (tab == 0) {
+                            val step = 22.dp.toPx()
+                            val cx = size.width * 0.5f
+                            val cy = size.height * 0.44f
+                            val maxR = size.width * 0.52f
+                            val dotR = 1.dp.toPx()
+                            var y = step
+                            while (y < size.height * 0.92f) {
+                                var x = step
+                                while (x < size.width) {
+                                    val dx = x - cx
+                                    val dy = y - cy
+                                    val dist = kotlin.math.sqrt(dx * dx + dy * dy)
+                                    if (dist < maxR) {
+                                        val fade = (1f - (dist / maxR)).coerceIn(0f, 1f)
+                                        drawCircle(
+                                            color = Color.White.copy(alpha = fade * fade * 0.075f),
+                                            radius = dotR,
+                                            center = Offset(x, y)
+                                        )
+                                    }
+                                    x += step
+                                }
+                                y += step
+                            }
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                    ) {
+                        TopBrandBar(running = telemetry.running, connecting = telemetry.connecting)
+
+                        // Pinned Back Bar for Menu Sub-Screens
+                        AnimatedVisibility(
+                            visible = tab == 1 && menuSubPage != null,
+                            enter = fadeIn(tween(150)) + slideInHorizontally(tween(200)) { it / 6 },
+                            exit = fadeOut(tween(120))
+                        ) {
+                            val sub = menuSubPage
+                            if (sub != null) {
+                                SubPageTopBar(
+                                    title = sub.title,
+                                    onBack = { menuSubPage = null }
+                                )
+                            }
                         }
 
-                        else -> {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(horizontal = 20.dp)
-                            ) {
-                                Spacer(Modifier.height(6.dp))
-                                when (activeSub) {
-                                    MenuRoute.ROUTES -> RoutesSubScreen(
-                                        cfg = cfg,
-                                        onImport = {
-                                            val cm = context.getSystemService(ClipboardManager::class.java)
-                                            val primary = cm?.primaryClip
-                                            val clip = if (primary != null && primary.itemCount > 0) {
-                                                primary.getItemAt(0)?.text?.toString() ?: ""
-                                            } else ""
-                                            val imported = AetherConfig.fromShareUri(clip, cfg)
-                                            if (imported != null) {
-                                                val needsReconnect = imported.primaryUrl != cfg.primaryUrl ||
-                                                    imported.fallbackUrl != cfg.fallbackUrl ||
-                                                    imported.cfCleanIp != cfg.cfCleanIp ||
-                                                    imported.cipher != cfg.cipher ||
-                                                    imported.transport != cfg.transport ||
-                                                    imported.fingerprint != cfg.fingerprint ||
-                                                    imported.fragmentMode != cfg.fragmentMode ||
-                                                    imported.customPath != cfg.customPath ||
-                                                    imported.sniHost != cfg.sniHost ||
-                                                    imported.hostHeader != cfg.hostHeader ||
-                                                    imported.rotatePaths != cfg.rotatePaths ||
-                                                    imported.carriers != cfg.carriers ||
-                                                    imported.psk != cfg.psk
-                                                syncToRailway(imported, reconnectIfNeeded = needsReconnect)
-                                            } else {
-                                                Toast.makeText(context, "Copy an aether:// link first", Toast.LENGTH_SHORT).show()
+                        AnimatedContent(
+                            targetState = Pair(tab, menuSubPage),
+                            transitionSpec = {
+                                val (oldTab, oldSub) = initialState
+                                val (newTab, newSub) = targetState
+                                when {
+                                    oldTab == 1 && newTab == 1 && oldSub == null && newSub != null -> {
+                                        (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 3 } + fadeIn(tween(200)))
+                                            .togetherWith(slideOutHorizontally(tween(180)) { -it / 6 } + fadeOut(tween(140)))
+                                    }
+                                    oldTab == 1 && newTab == 1 && oldSub != null && newSub == null -> {
+                                        (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 4 } + fadeIn(tween(200)))
+                                            .togetherWith(slideOutHorizontally(tween(180)) { it / 3 } + fadeOut(tween(140)))
+                                    }
+                                    else -> {
+                                        fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(130))
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = "screenTransition"
+                        ) { (activeTab, activeSub) ->
+                            when {
+                                activeTab == 0 -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 20.dp)
+                                    ) {
+                                        Spacer(Modifier.height(2.dp))
+                                        TunnelTab(
+                                            cfg = cfg,
+                                            telemetry = telemetry,
+                                            downHistory = downHistory,
+                                            upHistory = upHistory,
+                                            peakMbps = peakMbps,
+                                            errorText = errorText,
+                                            onToggle = {
+                                                if (telemetry.running || telemetry.connecting) onDisconnect() else onConnect(cfg)
                                             }
-                                        },
-                                        onCopy = {
-                                            val uri = cfg.toShareUri()
-                                            val cm = context.getSystemService(ClipboardManager::class.java)
-                                            cm?.setPrimaryClip(ClipData.newPlainText("AetherVPN", uri))
-                                            Toast.makeText(context, "Copied aether:// share link", Toast.LENGTH_SHORT).show()
-                                        },
-                                        onSwap = { swapped ->
-                                            syncToRailway(swapped, reconnectIfNeeded = true, includeFallback = false)
-                                        },
-                                        onSaveAndSync = { updated ->
-                                            val reconnect = updated.primaryUrl != cfg.primaryUrl ||
-                                                updated.fallbackUrl != cfg.fallbackUrl ||
-                                                updated.cfCleanIp != cfg.cfCleanIp
-                                            syncToRailway(updated, reconnectIfNeeded = reconnect)
-                                        }
-                                    )
+                                        )
+                                        Spacer(Modifier.height(104.dp))
+                                        Spacer(Modifier.navigationBarsPadding())
+                                    }
+                                }
 
-                                    MenuRoute.PROTOCOL -> ProtocolSubScreen(
-                                        cfg = cfg,
-                                        onApplyAndSync = { updated ->
-                                            val reconnect = updated.transport != cfg.transport ||
-                                                updated.carriers != cfg.carriers ||
-                                                updated.cipher != cfg.cipher ||
-                                                updated.fingerprint != cfg.fingerprint ||
-                                                updated.fragmentMode != cfg.fragmentMode ||
-                                                updated.customPath != cfg.customPath
-                                            syncToRailway(updated, reconnectIfNeeded = reconnect)
-                                        }
-                                    )
+                                activeSub == null -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 20.dp)
+                                    ) {
+                                        Spacer(Modifier.height(4.dp))
+                                        MenuHubTab(
+                                            cfg = cfg,
+                                            onOpen = { menuSubPage = it }
+                                        )
+                                        Spacer(Modifier.height(104.dp))
+                                        Spacer(Modifier.navigationBarsPadding())
+                                    }
+                                }
 
-                                    MenuRoute.ENCRYPTION -> EncryptionSubScreen(
+                                activeSub == MenuRoute.BYPASS_APPS -> {
+                                    // Dedicated non-scrollable root so LazyColumn scrolls at 120 FPS
+                                    BypassAppsSubScreen(
                                         cfg = cfg,
-                                        onApplyAndSync = { updated ->
-                                            val reconnect = updated.cipher != cfg.cipher ||
-                                                updated.fingerprint != cfg.fingerprint ||
-                                                updated.fragmentMode != cfg.fragmentMode ||
-                                                updated.customPath != cfg.customPath ||
-                                                updated.sniHost != cfg.sniHost ||
-                                                updated.hostHeader != cfg.hostHeader ||
-                                                updated.rotatePaths != cfg.rotatePaths
-                                            syncToRailway(updated, reconnectIfNeeded = reconnect)
-                                        }
-                                    )
-
-                                    MenuRoute.DNS_SHIELD -> DnsShieldSubScreen(
-                                        cfg = cfg,
-                                        onSyncToRailway = { updated ->
-                                            syncToRailway(updated, reconnectIfNeeded = false)
-                                        },
-                                        onPullFromRailway = { onDone ->
-                                            scope.launch {
-                                                try {
-                                                    val current = latestCfg
-                                                    if (current.psk.isBlank()) {
-                                                        Toast.makeText(context, "Set AETHER_PSK first", Toast.LENGTH_SHORT).show()
-                                                        return@launch
-                                                    }
-                                                    val raw = withContext(Dispatchers.IO) {
-                                                        fetchSyncOverHttps(current)
-                                                    }
-                                                    if (raw != null && raw.isNotBlank()) {
-                                                        val (merged, needsReconnect) = latestCfg.mergeFromServerSync(raw, force = true)
-                                                        cfg = merged
-                                                        onSave(merged)
-                                                        Toast.makeText(context, "Pulled settings from Railway", Toast.LENGTH_SHORT).show()
-                                                        if (needsReconnect && telemetry.running) {
-                                                            reconnectTunnel(merged)
-                                                        }
-                                                    } else {
-                                                        Toast.makeText(context, "Could not reach Railway (check URL & PSK)", Toast.LENGTH_SHORT).show()
-                                                    }
-                                                } finally {
-                                                    onDone()
-                                                }
-                                            }
-                                        }
-                                    )
-
-                                    MenuRoute.ACCESS_KEY -> AccessKeySubScreen(
-                                        cfg = cfg,
-                                        onCopyPsk = { keyVal ->
-                                            if (keyVal.isBlank()) {
-                                                Toast.makeText(context, "Secret key is empty", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                val cm = context.getSystemService(ClipboardManager::class.java)
-                                                cm?.setPrimaryClip(ClipData.newPlainText("AETHER_PSK", keyVal.trim()))
-                                                Toast.makeText(context, "Copied AETHER_PSK", Toast.LENGTH_SHORT).show()
-                                            }
-                                        },
-                                        onSaveKey = { updated ->
-                                            val pskChanged = updated.psk.trim() != cfg.psk.trim()
+                                        running = telemetry.running,
+                                        onUpdateBypass = { updated ->
                                             cfg = updated
                                             onSave(updated)
-                                            Toast.makeText(context, "Access key saved", Toast.LENGTH_SHORT).show()
-                                            if (pskChanged && telemetry.running) {
-                                                reconnectTunnel(updated)
-                                            }
-                                        }
+                                        },
+                                        onReconnectNow = { updated ->
+                                            reconnectTunnel(updated)
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(horizontal = 20.dp)
                                     )
-
-                                    MenuRoute.BYPASS_APPS -> Unit
                                 }
-                                Spacer(Modifier.height(104.dp))
-                                Spacer(Modifier.navigationBarsPadding())
+
+                                else -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 20.dp)
+                                    ) {
+                                        Spacer(Modifier.height(6.dp))
+                                        when (activeSub) {
+                                            MenuRoute.ROUTES -> RoutesSubScreen(
+                                                cfg = cfg,
+                                                onImport = {
+                                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                                    val primary = cm?.primaryClip
+                                                    val clip = if (primary != null && primary.itemCount > 0) {
+                                                        primary.getItemAt(0)?.text?.toString() ?: ""
+                                                    } else ""
+                                                    val imported = AetherConfig.fromShareUri(clip, cfg)
+                                                    if (imported != null) {
+                                                        val needsReconnect = imported.primaryUrl != cfg.primaryUrl ||
+                                                            imported.fallbackUrl != cfg.fallbackUrl ||
+                                                            imported.cfCleanIp != cfg.cfCleanIp ||
+                                                            imported.cipher != cfg.cipher ||
+                                                            imported.transport != cfg.transport ||
+                                                            imported.fingerprint != cfg.fingerprint ||
+                                                            imported.fragmentMode != cfg.fragmentMode ||
+                                                            imported.customPath != cfg.customPath ||
+                                                            imported.sniHost != cfg.sniHost ||
+                                                            imported.hostHeader != cfg.hostHeader ||
+                                                            imported.rotatePaths != cfg.rotatePaths ||
+                                                            imported.carriers != cfg.carriers ||
+                                                            imported.psk != cfg.psk
+                                                        syncToRailway(imported, reconnectIfNeeded = needsReconnect)
+                                                    } else {
+                                                        Toast.makeText(context, "Copy an aether:// link first", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                },
+                                                onCopy = {
+                                                    val uri = cfg.toShareUri()
+                                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("AetherVPN", uri))
+                                                    Toast.makeText(context, "Copied aether:// share link", Toast.LENGTH_SHORT).show()
+                                                },
+                                                onSwap = { swapped ->
+                                                    syncToRailway(swapped, reconnectIfNeeded = true, includeFallback = false)
+                                                },
+                                                onSaveAndSync = { updated ->
+                                                    val reconnect = updated.primaryUrl != cfg.primaryUrl ||
+                                                        updated.fallbackUrl != cfg.fallbackUrl ||
+                                                        updated.cfCleanIp != cfg.cfCleanIp
+                                                    syncToRailway(updated, reconnectIfNeeded = reconnect)
+                                                },
+                                                onFloatingSave = { floatingSave = it }
+                                            )
+
+                                            MenuRoute.PROTOCOL -> ProtocolSubScreen(
+                                                cfg = cfg,
+                                                onApplyAndSync = { updated ->
+                                                    val reconnect = updated.transport != cfg.transport ||
+                                                        updated.carriers != cfg.carriers ||
+                                                        updated.cipher != cfg.cipher ||
+                                                        updated.fingerprint != cfg.fingerprint ||
+                                                        updated.fragmentMode != cfg.fragmentMode ||
+                                                        updated.customPath != cfg.customPath
+                                                    syncToRailway(updated, reconnectIfNeeded = reconnect)
+                                                },
+                                                onFloatingSave = { floatingSave = it }
+                                            )
+
+                                            MenuRoute.ENCRYPTION -> EncryptionSubScreen(
+                                                cfg = cfg,
+                                                onApplyAndSync = { updated ->
+                                                    val reconnect = updated.cipher != cfg.cipher ||
+                                                        updated.fingerprint != cfg.fingerprint ||
+                                                        updated.fragmentMode != cfg.fragmentMode ||
+                                                        updated.customPath != cfg.customPath ||
+                                                        updated.sniHost != cfg.sniHost ||
+                                                        updated.hostHeader != cfg.hostHeader ||
+                                                        updated.rotatePaths != cfg.rotatePaths
+                                                    syncToRailway(updated, reconnectIfNeeded = reconnect)
+                                                },
+                                                onFloatingSave = { floatingSave = it }
+                                            )
+
+                                            MenuRoute.DNS_SHIELD -> DnsShieldSubScreen(
+                                                cfg = cfg,
+                                                onSyncToRailway = { updated ->
+                                                    syncToRailway(updated, reconnectIfNeeded = false)
+                                                },
+                                                onPullFromRailway = { onDone ->
+                                                    scope.launch {
+                                                        try {
+                                                            val current = latestCfg
+                                                            if (current.psk.isBlank()) {
+                                                                Toast.makeText(context, "Set AETHER_PSK first", Toast.LENGTH_SHORT).show()
+                                                                return@launch
+                                                            }
+                                                            val raw = withContext(Dispatchers.IO) {
+                                                                fetchSyncOverHttps(current)
+                                                            }
+                                                            if (raw != null && raw.isNotBlank()) {
+                                                                val (merged, needsReconnect) = latestCfg.mergeFromServerSync(raw, force = true)
+                                                                cfg = merged
+                                                                onSave(merged)
+                                                                Toast.makeText(context, "Pulled settings from Railway", Toast.LENGTH_SHORT).show()
+                                                                if (needsReconnect && telemetry.running) {
+                                                                    reconnectTunnel(merged)
+                                                                }
+                                                            } else {
+                                                                Toast.makeText(context, "Could not reach Railway (check URL & PSK)", Toast.LENGTH_SHORT).show()
+                                                            }
+                                                        } finally {
+                                                            onDone()
+                                                        }
+                                                    }
+                                                },
+                                                onFloatingSave = { floatingSave = it }
+                                            )
+
+                                            MenuRoute.ACCESS_KEY -> AccessKeySubScreen(
+                                                cfg = cfg,
+                                                onCopyPsk = { keyVal ->
+                                                    if (keyVal.isBlank()) {
+                                                        Toast.makeText(context, "Secret key is empty", Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                                        cm?.setPrimaryClip(ClipData.newPlainText("AETHER_PSK", keyVal.trim()))
+                                                        Toast.makeText(context, "Copied AETHER_PSK", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                },
+                                                onSaveKey = { updated ->
+                                                    val pskChanged = updated.psk.trim() != cfg.psk.trim()
+                                                    cfg = updated
+                                                    onSave(updated)
+                                                    Toast.makeText(context, "Access key saved", Toast.LENGTH_SHORT).show()
+                                                    if (pskChanged && telemetry.running) {
+                                                        reconnectTunnel(updated)
+                                                    }
+                                                },
+                                                onUpdateAppearance = { updated ->
+                                                    cfg = updated
+                                                    onSave(updated)
+                                                }
+                                            )
+
+                                            MenuRoute.BYPASS_APPS -> Unit
+                                        }
+                                        Spacer(Modifier.height(if (floatingSave != null) 164.dp else 108.dp))
+                                        Spacer(Modifier.navigationBarsPadding())
+                                    }
+                                }
                             }
                         }
                     }
+
+                    // Soft bottom scrim so content dissolves cleanly under the floating bar & dock
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(if (floatingSave != null) 168.dp else 108.dp)
+                            .align(Alignment.BottomCenter)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, BgCarbon.copy(alpha = 0.90f), BgCarbon)
+                                )
+                            )
+                    )
+
+                    // Smart Floating Apply & Sync Bar (slides up cleanly whenever unsaved changes exist)
+                    AnimatedVisibility(
+                        visible = floatingSave != null && tab == 1 && menuSubPage != null,
+                        enter = slideInVertically(
+                            animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
+                        ) { it } + fadeIn(tween(160)),
+                        exit = slideOutVertically(tween(150)) { it } + fadeOut(tween(120)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp)
+                            .padding(bottom = 78.dp)
+                    ) {
+                        val action = floatingSave
+                        if (action != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(SurfaceElevated.copy(alpha = 0.96f))
+                                    .border(1.dp, specularCardBorderBrush(highlightAccent = true), RoundedCornerShape(16.dp))
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(SignalEmeraldBright)
+                                    )
+                                    Text(
+                                        text = "Unsaved changes",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Button(
+                                    onClick = { action.onApply() },
+                                    modifier = Modifier.height(36.dp),
+                                    shape = RoundedCornerShape(11.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = SignalEmerald,
+                                        contentColor = OnEmeraldDark
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = action.label,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = OnEmeraldDark
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 2-Tab Frosted Floating Pill Bottom Dock: Tunnel | Menu
+                    FloatingNavDock(
+                        selectedTab = tab,
+                        onSelect = { target ->
+                            if (target == 1 && tab == 1 && menuSubPage != null) {
+                                menuSubPage = null
+                            } else {
+                                tab = target
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 24.dp)
+                            .padding(bottom = 12.dp)
+                    )
                 }
             }
-
-            // Soft bottom scrim so content dissolves cleanly under the floating dock
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(102.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, BgCarbon.copy(alpha = 0.88f), BgCarbon)
-                        )
-                    )
-            )
-
-            // 2-Tab Floating Pill Bottom Dock: Tunnel | Menu
-            FloatingNavDock(
-                selectedTab = tab,
-                onSelect = { target ->
-                    if (target == 1 && tab == 1 && menuSubPage != null) {
-                        menuSubPage = null
-                    } else {
-                        tab = target
-                    }
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 24.dp)
-                    .padding(bottom = 12.dp)
-            )
         }
     }
 }
@@ -1084,7 +1360,7 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "v5.1",
+                    text = "v5.2",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -1111,11 +1387,11 @@ private fun SubPageTopBar(
     ) {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(11.dp))
                 .background(SurfaceCard)
-                .border(1.dp, BorderHairline, RoundedCornerShape(10.dp))
-                .clickable(onClick = onBack)
-                .padding(horizontal = 10.dp, vertical = 7.dp),
+                .border(1.dp, specularCardBorderBrush(), RoundedCornerShape(11.dp))
+                .tactileClickable(pressedScale = 0.95f, onClick = onBack)
+                .padding(horizontal = 11.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
@@ -1223,57 +1499,85 @@ private fun FloatingNavDock(
     modifier: Modifier = Modifier
 ) {
     val tabs = listOf("Tunnel", "Menu")
-    Row(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(28.dp))
-            .background(SurfaceCard)
-            .border(1.dp, BorderHairline, RoundedCornerShape(28.dp))
-            .padding(6.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        tabs.forEachIndexed { idx, label ->
-            val selected = selectedTab == idx
-            val pillBg by animateColorAsState(
-                targetValue = if (selected) SignalEmerald.copy(alpha = 0.15f) else Color.Transparent,
-                animationSpec = tween(220),
-                label = "pillBg$idx"
-            )
-            val pillBorder by animateColorAsState(
-                targetValue = if (selected) SignalEmerald.copy(alpha = 0.34f) else Color.Transparent,
-                animationSpec = tween(220),
-                label = "pillBorder$idx"
-            )
-            val contentColor by animateColorAsState(
-                targetValue = if (selected) SignalEmeraldBright else TextDim,
-                animationSpec = tween(220),
-                label = "pillContent$idx"
-            )
-
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(pillBg)
-                    .border(1.dp, pillBorder, RoundedCornerShape(22.dp))
-                    .clickable { onSelect(idx) },
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                when (idx) {
-                    0 -> TunnelTabIcon(color = contentColor, modifier = Modifier.size(18.dp))
-                    else -> MenuHubIcon(color = contentColor, modifier = Modifier.size(18.dp))
-                }
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = label,
-                    fontSize = 13.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = contentColor,
-                    maxLines = 1
+            .background(
+                Brush.verticalGradient(
+                    listOf(SurfaceElevated.copy(alpha = 0.94f), SurfaceCard.copy(alpha = 0.97f))
                 )
+            )
+            .border(1.dp, specularCardBorderBrush(), RoundedCornerShape(28.dp))
+            .padding(6.dp)
+    ) {
+        val gap = 6.dp
+        val pillWidth = ((maxWidth - gap) / 2f).coerceAtLeast(1.dp)
+        val indicatorOffset by animateDpAsState(
+            targetValue = if (selectedTab == 0) 0.dp else pillWidth + gap,
+            animationSpec = spring(
+                dampingRatio = 0.74f,
+                stiffness = 440f
+            ),
+            label = "dockSlide"
+        )
+
+        // Spring-animated sliding frosted highlight pill
+        Box(
+            modifier = Modifier
+                .offset(x = indicatorOffset)
+                .width(pillWidth)
+                .height(44.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(
+                    Brush.verticalGradient(
+                        listOf(SignalEmerald.copy(alpha = 0.22f), SignalEmerald.copy(alpha = 0.11f))
+                    )
+                )
+                .border(
+                    width = 1.dp,
+                    brush = Brush.verticalGradient(
+                        listOf(SignalEmeraldBright.copy(alpha = 0.50f), SignalEmerald.copy(alpha = 0.22f))
+                    ),
+                    shape = RoundedCornerShape(22.dp)
+                )
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            tabs.forEachIndexed { idx, label ->
+                val selected = selectedTab == idx
+                val contentColor by animateColorAsState(
+                    targetValue = if (selected) SignalEmeraldBright else TextDim,
+                    animationSpec = tween(220),
+                    label = "pillContent$idx"
+                )
+
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .tactileClickable(pressedScale = 0.96f) { onSelect(idx) },
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    when (idx) {
+                        0 -> TunnelTabIcon(color = contentColor, modifier = Modifier.size(18.dp))
+                        else -> MenuHubIcon(color = contentColor, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = label,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = contentColor,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }
@@ -1355,7 +1659,7 @@ private fun TunnelTab(
                 Text(
                     text = when {
                         telemetry.running -> "${telemetry.endpoint} · ${protocolProfileLabel(cfg.protocolProfile)} · ${transportLabel(cfg.transport)} · ${fmtDuration(telemetry.connectedSec)}"
-                        telemetry.connecting -> "Establishing ${transportLabel(cfg.transport)} · tap dial to cancel"
+                        telemetry.connecting -> "Dialing ${transportLabel(cfg.transport)} (${telemetry.carriers}/${cfg.carriers} carriers) · tap dial to cancel"
                         else -> "${protocolProfileLabel(cfg.protocolProfile)} · ${shortCipherName(cfg.cipher)} · ${transportLabel(cfg.transport)} · uTLS ${fingerprintLabel(cfg.fingerprint)}"
                     },
                     fontSize = 10.5.sp,
@@ -1365,17 +1669,26 @@ private fun TunnelTab(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+
+            // Animated Linking Shimmer Progress Bar (#7)
+            AnimatedVisibility(
+                visible = telemetry.connecting && !telemetry.running,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(150))
+            ) {
+                LinkingProgressStrip()
+            }
         }
 
-        // Inline Rose Error Banner (only when non-blank; tap × to dismiss)
+        // Inline Rose Error Banner (only when non-blank; tap to dismiss)
         if (!errorText.isNullOrBlank()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(13.dp))
                     .background(SignalRose.copy(alpha = 0.10f))
-                    .border(1.dp, SignalRose.copy(alpha = 0.42f), RoundedCornerShape(12.dp))
-                    .clickable { AetherVpnService.lastError = null }
+                    .border(1.dp, SignalRose.copy(alpha = 0.42f), RoundedCornerShape(13.dp))
+                    .tactileClickable(pressedScale = 0.985f) { AetherVpnService.lastError = null }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1393,16 +1706,14 @@ private fun TunnelTab(
                     lineHeight = 16.sp,
                     modifier = Modifier.weight(1f)
                 )
-                Text(
-                    text = "×",
+                CloseCrossIcon(
                     color = Color(0xFFFDA4AF),
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
+                    modifier = Modifier.size(14.dp)
                 )
             }
         }
 
-        // Dual-Series Live 30-Second Throughput Sparkline Card (Down Emerald + Up Silver)
+        // Dual-Series Live 30-Second Throughput Sparkline Card
         ThroughputSparklineCard(
             telemetry = telemetry,
             downSamples = downHistory,
@@ -1410,13 +1721,48 @@ private fun TunnelTab(
             peakMbps = peakMbps
         )
 
-        // Compact 4-Carrier Health Matrix Bar
+        // Compact Carrier Health Matrix Bar with live traffic activity pulse
         CarrierMatrixBar(
             activeCarriers = telemetry.carriers,
             targetCarriers = cfg.carriers,
             streams = telemetry.streams,
             failovers = telemetry.failovers,
-            running = telemetry.running
+            running = telemetry.running,
+            flowing = telemetry.running && (telemetry.downMbps + telemetry.upMbps) > 0.05
+        )
+    }
+}
+
+@Composable
+private fun LinkingProgressStrip() {
+    val infinite = rememberInfiniteTransition(label = "linkBar")
+    val pos by infinite.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "linkPos"
+    )
+    Canvas(
+        modifier = Modifier
+            .width(168.dp)
+            .height(3.5.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(SurfaceElevated)
+    ) {
+        val barW = size.width * 0.42f
+        val startX = pos * size.width - barW * 0.5f
+        drawRoundRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color.Transparent, SignalAmber, Color(0xFFFDE68A), SignalAmber, Color.Transparent),
+                startX = startX,
+                endX = startX + barW
+            ),
+            topLeft = Offset(startX, 0f),
+            size = Size(barW, size.height),
+            cornerRadius = CornerRadius(size.height, size.height)
         )
     }
 }
@@ -1428,6 +1774,17 @@ private fun MachinedPowerDial(
     onToggle: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
+    val palette = LocalAetherPalette.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.935f else 1f,
+        animationSpec = spring(
+            dampingRatio = 0.55f,
+            stiffness = 460f
+        ),
+        label = "dialPressScale"
+    )
     val infinite = rememberInfiniteTransition(label = "dialAnim")
 
     val sweepAngle by infinite.animateFloat(
@@ -1438,6 +1795,16 @@ private fun MachinedPowerDial(
             repeatMode = RepeatMode.Restart
         ),
         label = "sweepAngle"
+    )
+
+    val counterSweep by infinite.animateFloat(
+        initialValue = 360f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 4800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "counterSweep"
     )
 
     val radarProgress by infinite.animateFloat(
@@ -1461,17 +1828,17 @@ private fun MachinedPowerDial(
     )
     val rimTopColor by animateColorAsState(
         targetValue = when {
-            running -> SignalEmeraldBright.copy(alpha = 0.65f)
-            connecting -> SignalAmber.copy(alpha = 0.65f)
-            else -> Color(0xFF3F3F46)
+            running -> SignalEmeraldBright.copy(alpha = 0.78f)
+            connecting -> SignalAmber.copy(alpha = 0.72f)
+            else -> Color(0xFF4B4B55)
         },
         animationSpec = tween(350),
         label = "rimTopColor"
     )
     val rimBottomColor by animateColorAsState(
         targetValue = when {
-            running -> SignalEmerald.copy(alpha = 0.18f)
-            connecting -> SignalAmber.copy(alpha = 0.18f)
+            running -> SignalEmerald.copy(alpha = 0.22f)
+            connecting -> SignalAmber.copy(alpha = 0.22f)
             else -> BorderHairline
         },
         animationSpec = tween(350),
@@ -1479,44 +1846,45 @@ private fun MachinedPowerDial(
     )
     val coreTop by animateColorAsState(
         targetValue = when {
-            running -> Color(0xFF10241D)
+            running -> palette.dialCoreTop
             connecting -> Color(0xFF231B0E)
-            else -> Color(0xFF1C1C21)
+            else -> Color(0xFF1D1D23)
         },
         animationSpec = tween(350),
         label = "coreTop"
     )
     val coreBottom by animateColorAsState(
         targetValue = when {
-            running -> Color(0xFF09120F)
+            running -> palette.dialCoreBottom
             connecting -> Color(0xFF120E09)
-            else -> Color(0xFF0C0C0F)
+            else -> Color(0xFF0A0A0E)
         },
         animationSpec = tween(350),
         label = "coreBottom"
     )
 
     Box(
-        modifier = Modifier.size(200.dp),
+        modifier = Modifier.size(208.dp),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val center = Offset(size.width / 2f, size.height / 2f)
-            val tickOuterR = size.minDimension * 0.475f
-            val tickInnerMinor = size.minDimension * 0.438f
+            val tickOuterR = size.minDimension * 0.478f
+            val tickInnerMinor = size.minDimension * 0.440f
             val tickInnerMajor = size.minDimension * 0.422f
-            val sweepRadius = size.minDimension * 0.392f
+            val sweepRadius = size.minDimension * 0.394f
+            val outerOrbRadius = size.minDimension * 0.492f
 
             if (running || connecting) {
                 val baseR = size.minDimension * 0.34f
-                val maxR = size.minDimension * 0.495f
+                val maxR = size.minDimension * 0.498f
                 val waveR = baseR + (maxR - baseR) * radarProgress
-                val pulseColor = if (running) SignalEmerald else SignalAmber
+                val pulseColor = if (running) palette.accent else SignalAmber
                 drawCircle(
-                    color = pulseColor.copy(alpha = (1f - radarProgress) * 0.26f),
+                    color = pulseColor.copy(alpha = (1f - radarProgress) * 0.28f),
                     radius = waveR,
                     center = center,
-                    style = Stroke(width = 1.5.dp.toPx())
+                    style = Stroke(width = 1.6.dp.toPx())
                 )
             }
 
@@ -1530,25 +1898,25 @@ private fun MachinedPowerDial(
                 val innerR = if (isMajor) tickInnerMajor else tickInnerMinor
 
                 val tickColor = when {
-                    running -> if (isMajor) SignalEmeraldBright.copy(alpha = 0.75f) else SignalEmerald.copy(alpha = 0.30f)
-                    connecting -> if (isMajor) SignalAmber.copy(alpha = 0.75f) else SignalAmber.copy(alpha = 0.30f)
-                    else -> if (isMajor) TextDim.copy(alpha = 0.65f) else BorderHairline
+                    running -> if (isMajor) palette.accentBright.copy(alpha = 0.85f) else palette.accent.copy(alpha = 0.32f)
+                    connecting -> if (isMajor) SignalAmber.copy(alpha = 0.80f) else SignalAmber.copy(alpha = 0.30f)
+                    else -> if (isMajor) TextDim.copy(alpha = 0.72f) else palette.border
                 }
 
                 drawLine(
                     color = tickColor,
                     start = Offset(center.x + innerR * cosA, center.y + innerR * sinA),
                     end = Offset(center.x + tickOuterR * cosA, center.y + tickOuterR * sinA),
-                    strokeWidth = if (isMajor) 2.dp.toPx() else 1.2.dp.toPx(),
+                    strokeWidth = if (isMajor) 2.1.dp.toPx() else 1.2.dp.toPx(),
                     cap = StrokeCap.Round
                 )
             }
 
             drawCircle(
                 color = when {
-                    running -> SignalEmerald.copy(alpha = 0.14f)
+                    running -> palette.accent.copy(alpha = 0.16f)
                     connecting -> SignalAmber.copy(alpha = 0.18f)
-                    else -> BorderHairline.copy(alpha = 0.7f)
+                    else -> palette.border.copy(alpha = 0.75f)
                 },
                 radius = sweepRadius,
                 center = center,
@@ -1558,8 +1926,8 @@ private fun MachinedPowerDial(
             if (running || connecting) {
                 val arcTopLeft = Offset(center.x - sweepRadius, center.y - sweepRadius)
                 val arcSize = Size(sweepRadius * 2f, sweepRadius * 2f)
-                val tailColor = if (running) SignalEmerald.copy(alpha = 0.35f) else SignalAmber.copy(alpha = 0.35f)
-                val headColor = if (running) SignalEmeraldBright else SignalAmber
+                val tailColor = if (running) palette.accent.copy(alpha = 0.36f) else SignalAmber.copy(alpha = 0.36f)
+                val headColor = if (running) palette.accentBright else SignalAmber
                 drawArc(
                     color = tailColor,
                     startAngle = sweepAngle - 95f,
@@ -1576,30 +1944,47 @@ private fun MachinedPowerDial(
                     useCenter = false,
                     topLeft = arcTopLeft,
                     size = arcSize,
-                    style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                    style = Stroke(width = 3.2.dp.toPx(), cap = StrokeCap.Round)
+                )
+
+                // Subtle secondary counter-rotating outer orbital arc
+                val orbTopLeft = Offset(center.x - outerOrbRadius, center.y - outerOrbRadius)
+                val orbSize = Size(outerOrbRadius * 2f, outerOrbRadius * 2f)
+                drawArc(
+                    color = headColor.copy(alpha = 0.24f),
+                    startAngle = counterSweep,
+                    sweepAngle = 42f,
+                    useCenter = false,
+                    topLeft = orbTopLeft,
+                    size = orbSize,
+                    style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
                 )
             }
         }
 
         Box(
             modifier = Modifier
-                .size(142.dp)
+                .size(146.dp)
+                .scale(pressScale)
                 .clip(CircleShape)
                 .background(SurfaceRecessed)
-                .border(1.dp, BorderHairline, CircleShape),
+                .border(1.dp, specularCardBorderBrush(highlightAccent = running), CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
-                    .size(130.dp)
+                    .size(134.dp)
                     .clip(CircleShape)
                     .background(Brush.verticalGradient(listOf(coreTop, coreBottom)))
                     .border(
-                        width = 1.5.dp,
+                        width = 1.6.dp,
                         brush = Brush.verticalGradient(listOf(rimTopColor, rimBottomColor)),
                         shape = CircleShape
                     )
-                    .clickable {
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null
+                    ) {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         onToggle()
                     },
@@ -1659,12 +2044,20 @@ private fun ThroughputSparklineCard(
     upSamples: List<Float>,
     peakMbps: Double
 ) {
+    val palette = LocalAetherPalette.current
+    val rttColor = when {
+        !telemetry.running || telemetry.rttMs <= 0 -> TextPrimary
+        telemetry.rttMs <= 120L -> SignalEmeraldBright
+        telemetry.rttMs <= 280L -> SignalAmber
+        else -> SignalRose
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
             .background(SurfaceCard)
-            .border(1.dp, BorderHairline, RoundedCornerShape(18.dp))
+            .border(1.dp, specularCardBorderBrush(highlightAccent = telemetry.running), RoundedCornerShape(18.dp))
     ) {
         // Header Row: Live ↓ Down & ↑ Up Mbps + RTT & Peak mono pills
         Row(
@@ -1734,7 +2127,8 @@ private fun ThroughputSparklineCard(
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 MonoTelemetryPill(
                     label = "RTT",
-                    value = if (telemetry.running && telemetry.rttMs > 0) "${telemetry.rttMs}ms" else "--"
+                    value = if (telemetry.running && telemetry.rttMs > 0) "${telemetry.rttMs}ms" else "--",
+                    valueColor = rttColor
                 )
                 MonoTelemetryPill(
                     label = "Peak",
@@ -1743,11 +2137,11 @@ private fun ThroughputSparklineCard(
             }
         }
 
-        // 62dp Dual-Series Canvas Sparkline (Down = Emerald Filled Area, Up = Cool Silver Line)
+        // 66dp Dual-Series Canvas Sparkline (Down = Accent Filled Area, Up = Cool Silver Line)
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(62.dp)
+                .height(66.dp)
                 .padding(horizontal = 15.dp, vertical = 4.dp)
         ) {
             val w = size.width
@@ -1758,14 +2152,14 @@ private fun ThroughputSparklineCard(
 
             val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
             drawLine(
-                color = BorderHairline.copy(alpha = 0.5f),
+                color = palette.border.copy(alpha = 0.55f),
                 start = Offset(0f, topPad + drawH * 0.5f),
                 end = Offset(w, topPad + drawH * 0.5f),
                 strokeWidth = 1.dp.toPx(),
                 pathEffect = dash
             )
             drawLine(
-                color = BorderHairline,
+                color = palette.border,
                 start = Offset(0f, baseY),
                 end = Offset(w, baseY),
                 strokeWidth = 1.dp.toPx(),
@@ -1810,7 +2204,7 @@ private fun ThroughputSparklineCard(
                     drawPath(
                         path = fillPath,
                         brush = Brush.verticalGradient(
-                            colors = listOf(SignalEmerald.copy(alpha = 0.28f), Color.Transparent),
+                            colors = listOf(palette.accent.copy(alpha = 0.30f), Color.Transparent),
                             startY = topPad,
                             endY = baseY
                         )
@@ -1828,18 +2222,18 @@ private fun ThroughputSparklineCard(
                     )
                 )
 
-                // Download primary Signal Emerald line
+                // Download primary accent line
                 drawPath(
                     path = downPath,
-                    color = if (telemetry.running) SignalEmeraldBright else TextDim.copy(alpha = 0.45f),
+                    color = if (telemetry.running) palette.accentBright else TextDim.copy(alpha = 0.45f),
                     style = Stroke(
-                        width = 2.dp.toPx(),
+                        width = 2.1.dp.toPx(),
                         cap = StrokeCap.Round,
                         join = StrokeJoin.Round
                     )
                 )
 
-                // Live terminal beacons
+                // Live terminal beacons with soft halo
                 if (telemetry.running) {
                     val lastUp = upPts.last()
                     drawCircle(
@@ -1849,13 +2243,13 @@ private fun ThroughputSparklineCard(
                     )
                     val lastDown = downPts.last()
                     drawCircle(
-                        color = SignalEmerald.copy(alpha = 0.32f),
-                        radius = 5.5.dp.toPx(),
+                        color = palette.accent.copy(alpha = 0.34f),
+                        radius = 6.dp.toPx(),
                         center = lastDown
                     )
                     drawCircle(
-                        color = SignalEmeraldBright,
-                        radius = 2.6.dp.toPx(),
+                        color = palette.accentBright,
+                        radius = 2.8.dp.toPx(),
                         center = lastDown
                     )
                 }
@@ -1952,7 +2346,11 @@ private fun ThroughputSparklineCard(
 }
 
 @Composable
-private fun MonoTelemetryPill(label: String, value: String) {
+private fun MonoTelemetryPill(
+    label: String,
+    value: String,
+    valueColor: Color = TextPrimary
+) {
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
@@ -1973,7 +2371,7 @@ private fun MonoTelemetryPill(label: String, value: String) {
             fontSize = 9.5.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
-            color = TextPrimary
+            color = valueColor
         )
     }
 }
@@ -1984,15 +2382,27 @@ private fun CarrierMatrixBar(
     targetCarriers: Int,
     streams: Int,
     failovers: Long,
-    running: Boolean
+    running: Boolean,
+    flowing: Boolean = false
 ) {
     val totalSlots = targetCarriers.coerceIn(1, 6)
+    val infinite = rememberInfiniteTransition(label = "carrierFlow")
+    val shimmerPhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1100, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "shimmerPhase"
+    )
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(SurfaceCard)
-            .border(1.dp, BorderHairline, RoundedCornerShape(16.dp))
+            .border(1.dp, specularCardBorderBrush(), RoundedCornerShape(16.dp))
             .padding(horizontal = 15.dp, vertical = 11.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -2024,24 +2434,30 @@ private fun CarrierMatrixBar(
         ) {
             for (slot in 0 until totalSlots) {
                 val lit = running && slot < activeCarriers
+                val pulseBoost = if (lit && flowing) {
+                    val slotPos = (slot.toFloat() / totalSlots.toFloat())
+                    val dist = kotlin.math.abs(((shimmerPhase - slotPos + 1f) % 1f))
+                    if (dist < 0.28f) (1f - dist / 0.28f) else 0f
+                } else 0f
+
                 val segColor by animateColorAsState(
                     targetValue = when {
-                        lit -> SignalEmerald
+                        lit -> if (pulseBoost > 0.35f) SignalEmeraldBright else SignalEmerald
                         running && activeCarriers == 0 -> SignalAmber.copy(alpha = 0.25f)
                         else -> SurfaceElevated
                     },
-                    animationSpec = tween(260),
+                    animationSpec = tween(220),
                     label = "carrierSeg$slot"
                 )
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(7.dp)
+                        .height(7.5.dp)
                         .clip(RoundedCornerShape(4.dp))
                         .background(segColor)
                         .border(
                             width = 1.dp,
-                            color = if (lit) SignalEmeraldBright.copy(alpha = 0.55f) else BorderHairline,
+                            color = if (lit) SignalEmeraldBright.copy(alpha = 0.55f + pulseBoost * 0.35f) else BorderHairline,
                             shape = RoundedCornerShape(4.dp)
                         )
                 )
@@ -2145,12 +2561,19 @@ private fun MenuHubTab(
             onClick = { onOpen(MenuRoute.BYPASS_APPS) }
         )
         MenuHubRow(
-            title = "Access Key & Engine",
-            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · Aether v5.1",
+            title = "Access Key & Appearance",
+            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v5.2",
             icon = { KeyIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ACCESS_KEY) }
         )
     }
+}
+
+private fun accentLabel(key: String): String = when (key.lowercase(Locale.US)) {
+    "cyan" -> "Arctic Cyan"
+    "amber" -> "Obsidian Gold"
+    "monochrome" -> "Titanium"
+    else -> "Emerald"
 }
 
 @Composable
@@ -2165,8 +2588,8 @@ private fun MenuHubRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(SurfaceCard)
-            .border(1.dp, BorderHairline, RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
+            .border(1.dp, specularCardBorderBrush(), RoundedCornerShape(16.dp))
+            .tactileClickable(pressedScale = 0.98f, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -2216,7 +2639,8 @@ private fun RoutesSubScreen(
     onImport: () -> Unit,
     onCopy: () -> Unit,
     onSwap: (AetherConfig) -> Unit,
-    onSaveAndSync: (AetherConfig) -> Unit
+    onSaveAndSync: (AetherConfig) -> Unit,
+    onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2224,6 +2648,28 @@ private fun RoutesSubScreen(
     var fallbackUrl by remember(cfg.fallbackUrl) { mutableStateOf(cfg.fallbackUrl) }
     var cfCleanIp by remember(cfg.cfCleanIp) { mutableStateOf(cfg.cfCleanIp) }
     var nodes by remember(cfg.savedNodes) { mutableStateOf(cfg.savedNodes) }
+
+    val isDirty = primaryUrl.trim() != cfg.primaryUrl.trim() ||
+        fallbackUrl.trim() != cfg.fallbackUrl.trim() ||
+        cfCleanIp.trim() != cfg.cfCleanIp.trim()
+
+    LaunchedEffect(isDirty, primaryUrl, fallbackUrl, cfCleanIp, nodes, cfg) {
+        onFloatingSave(
+            if (isDirty) {
+                FloatingSaveState("Save & Sync") {
+                    onSaveAndSync(
+                        cfg.copy(
+                            primaryUrl = primaryUrl.trim(),
+                            fallbackUrl = fallbackUrl.trim(),
+                            cfCleanIp = cfCleanIp.trim(),
+                            savedNodes = nodes
+                        )
+                    )
+                }
+            } else null
+        )
+    }
+    DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     var pinging by remember { mutableStateOf(false) }
     var primaryPingMs by remember { mutableStateOf<Long?>(null) }
@@ -2346,11 +2792,11 @@ private fun RoutesSubScreen(
                     PingBadge(ms = primaryPingMs, pinging = pinging)
                 }
 
-                Text(
-                    text = "→",
-                    fontSize = 15.sp,
-                    color = TextDim,
-                    modifier = Modifier.padding(horizontal = 8.dp)
+                ArrowRightIcon(
+                    color = SignalEmeraldBright,
+                    modifier = Modifier
+                        .padding(horizontal = 8.dp)
+                        .size(16.dp)
                 )
 
                 Column(
@@ -3095,7 +3541,8 @@ private fun PingBadge(ms: Long?, pinging: Boolean) {
 @Composable
 private fun ProtocolSubScreen(
     cfg: AetherConfig,
-    onApplyAndSync: (AetherConfig) -> Unit
+    onApplyAndSync: (AetherConfig) -> Unit,
+    onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
     val activeProfile = cfg.protocolProfile.ifBlank { "mux" }
     var selectedTransport by remember(cfg.transport) { mutableStateOf(cfg.transport.ifBlank { "auto" }) }
@@ -3103,20 +3550,43 @@ private fun ProtocolSubScreen(
     var selectedWindow by remember(cfg.windowProfile) { mutableStateOf(cfg.windowProfile.ifBlank { "max" }) }
     var idlePower by remember(cfg.idlePower) { mutableStateOf(cfg.idlePower) }
 
+    val isDirty = !selectedTransport.equals(cfg.transport.ifBlank { "auto" }, ignoreCase = true) ||
+        selectedCarriers != cfg.carriers.coerceIn(1, 6) ||
+        !selectedWindow.equals(cfg.windowProfile.ifBlank { "max" }, ignoreCase = true) ||
+        idlePower != cfg.idlePower
+
+    LaunchedEffect(isDirty, selectedTransport, selectedCarriers, selectedWindow, idlePower, cfg) {
+        onFloatingSave(
+            if (isDirty) {
+                FloatingSaveState("Apply & Sync") {
+                    val next = cfg.copy(
+                        transport = selectedTransport,
+                        carriers = selectedCarriers.coerceIn(1, 6),
+                        windowProfile = selectedWindow,
+                        idlePower = idlePower
+                    )
+                    onApplyAndSync(next.copy(protocolProfile = inferProtocolProfile(next)))
+                }
+            } else null
+        )
+    }
+    DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
+
     val protocolModes = listOf(
         Triple("mux", "Aether-Mux", "Default X25519 + AEAD multi-path (Auto · Chrome · Balanced)"),
         Triple("fast", "Aether-Fast", "Max speed, zero double-encrypt (TLS-Only · WS · Off pad · 60KB/8MB)"),
         Triple("ghost", "Aether-Ghost", "Heavy anti-DPI stealth (XHTTP · Random uTLS · Strict TLS Frag · Stealth pad)")
     )
 
+    data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
-        Triple("auto", "AUTO", "Smart fallback (WS → XHTTP → gRPC → H2 → SSE → Pulse)"),
-        Triple("ws", "WebSocket", "Fastest primary on Railway & Cloudflare"),
-        Triple("xhttp", "XHTTP", "SplitHTTP binary downlink + POST uplink"),
-        Triple("grpc", "gRPC", "HTTP/2 gRPC binary stream disguise"),
-        Triple("h2", "HTTP/2", "Multiplexed HTTP/2 binary tunnel"),
-        Triple("sse", "Aether-SSE", "AI-Stream text/event-stream + JSON POST (auto-rotating stealth)"),
-        Triple("pulse", "Aether-Pulse", "Stateless HTTP/2 binary micro-bursts (zero long-lived streams)")
+        TransportBento("auto", "AUTO", "SMART", "WS → XHTTP → gRPC → H2 → SSE → Pulse"),
+        TransportBento("ws", "WebSocket", "FASTEST", "Primary on Railway & CF"),
+        TransportBento("grpc", "gRPC", "H2-RPC", "HTTP/2 binary stream"),
+        TransportBento("xhttp", "XHTTP", "SPLIT", "SplitHTTP GET + POST"),
+        TransportBento("h2", "HTTP/2", "BINARY", "Multiplexed H2 tunnel"),
+        TransportBento("sse", "Aether-SSE", "AI-STREAM", "v2 Turbo text/event-stream"),
+        TransportBento("pulse", "Aether-Pulse", "STATELESS", "Short H2 micro-bursts")
     )
 
     val windows = listOf(
@@ -3154,14 +3624,47 @@ private fun ProtocolSubScreen(
             }
         }
 
-        SectionCard(title = "TRANSPORT PROTOCOL") {
-            transports.forEach { (key, title, desc) ->
-                SelectableOptionCard(
-                    title = title,
-                    description = desc,
-                    selected = selectedTransport.equals(key, ignoreCase = true),
-                    onClick = { selectedTransport = key }
+        SectionCard(
+            title = "TRANSPORT PROTOCOL",
+            trailing = {
+                Text(
+                    text = transportLabel(selectedTransport),
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SignalEmeraldBright
                 )
+            }
+        ) {
+            // Full-width AUTO tile on top, followed by sleek 2-column Bento grid for all 6 transports
+            val autoItem = transports.first()
+            BentoOptionTile(
+                title = autoItem.title,
+                badge = autoItem.badge,
+                subtitle = autoItem.subtitle,
+                selected = selectedTransport.equals(autoItem.key, ignoreCase = true),
+                onClick = { selectedTransport = autoItem.key },
+                modifier = Modifier.fillMaxWidth()
+            )
+            transports.drop(1).chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { item ->
+                        BentoOptionTile(
+                            title = item.title,
+                            badge = item.badge,
+                            subtitle = item.subtitle,
+                            selected = selectedTransport.equals(item.key, ignoreCase = true),
+                            onClick = { selectedTransport = item.key },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (pair.size == 1) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
             }
         }
 
@@ -3280,7 +3783,8 @@ private fun ProtocolSubScreen(
 @Composable
 private fun EncryptionSubScreen(
     cfg: AetherConfig,
-    onApplyAndSync: (AetherConfig) -> Unit
+    onApplyAndSync: (AetherConfig) -> Unit,
+    onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
     var selectedCipher by remember(cfg.cipher) { mutableStateOf(cfg.cipher.ifBlank { "xchacha20-poly1305" }) }
     var selectedFingerprint by remember(cfg.fingerprint) { mutableStateOf(cfg.fingerprint.ifBlank { "chrome" }) }
@@ -3292,12 +3796,48 @@ private fun EncryptionSubScreen(
     var sniHostDraft by remember(cfg.sniHost) { mutableStateOf(cfg.sniHost) }
     var hostHeaderDraft by remember(cfg.hostHeader) { mutableStateOf(cfg.hostHeader) }
 
+    val isDirty = !selectedCipher.equals(cfg.cipher.ifBlank { "xchacha20-poly1305" }, ignoreCase = true) ||
+        !selectedFingerprint.equals(cfg.fingerprint.ifBlank { "chrome" }, ignoreCase = true) ||
+        !selectedPadding.equals(cfg.paddingMode.ifBlank { "balanced" }, ignoreCase = true) ||
+        !selectedFragment.equals(cfg.fragmentMode.ifBlank { "off" }, ignoreCase = true) ||
+        !selectedChaff.equals(cfg.chaffMode.ifBlank { "off" }, ignoreCase = true) ||
+        rotatePaths != cfg.rotatePaths ||
+        normalizedPath(customPathDraft) != normalizedPath(cfg.customPath) ||
+        sniHostDraft.trim() != cfg.sniHost.trim() ||
+        hostHeaderDraft.trim() != cfg.hostHeader.trim()
+
+    LaunchedEffect(
+        isDirty, selectedCipher, selectedFingerprint, selectedPadding,
+        selectedFragment, selectedChaff, rotatePaths, customPathDraft, sniHostDraft, hostHeaderDraft, cfg
+    ) {
+        onFloatingSave(
+            if (isDirty) {
+                FloatingSaveState("Apply & Sync") {
+                    val next = cfg.copy(
+                        cipher = selectedCipher,
+                        fingerprint = selectedFingerprint,
+                        paddingMode = selectedPadding,
+                        fragmentMode = selectedFragment,
+                        chaffMode = selectedChaff,
+                        rotatePaths = rotatePaths,
+                        customPath = normalizedPath(customPathDraft),
+                        sniHost = sniHostDraft.trim(),
+                        hostHeader = hostHeaderDraft.trim()
+                    )
+                    onApplyAndSync(next.copy(protocolProfile = inferProtocolProfile(next)))
+                }
+            } else null
+        )
+    }
+    DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
+
+    data class CipherBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val ciphers = listOf(
-        Triple("xchacha20-poly1305", "XChaCha20-Poly1305", "Default, balanced ARM64 speed"),
-        Triple("aes-256-gcm", "AES-256-GCM", "Hardware-accelerated AES-NI / ARMv8"),
-        Triple("aes-128-gcm", "AES-128-GCM", "Ultra-low-latency hardware AEAD"),
-        Triple("chacha20-poly1305", "ChaCha20-Poly1305", "Standard RFC 8439 AEAD"),
-        Triple("none", "TLS-Only (VLESS)", "Zero double-encryption, max speed over uTLS 1.3")
+        CipherBento("xchacha20-poly1305", "XChaCha20", "DEFAULT", "Balanced ARM64 AEAD"),
+        CipherBento("aes-256-gcm", "AES-256-GCM", "HW-AES", "ARMv8 hardware crypto"),
+        CipherBento("aes-128-gcm", "AES-128-GCM", "LOW-LAT", "Ultra-fast HW AEAD"),
+        CipherBento("chacha20-poly1305", "ChaCha20", "RFC8439", "Standard stream AEAD"),
+        CipherBento("none", "TLS-Only (VLESS)", "MAX-SPD", "Zero double-encrypt over uTLS 1.3")
     )
 
     val fragments = listOf(
@@ -3316,15 +3856,44 @@ private fun EncryptionSubScreen(
     val pathPresetsRow2 = listOf("/v1/telemetry/batch", "/v1/chat/stream")
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        SectionCard(title = "CIPHER SUITE") {
-            ciphers.forEach { (key, title, desc) ->
-                SelectableOptionCard(
-                    title = title,
-                    description = desc,
-                    selected = selectedCipher.equals(key, ignoreCase = true),
-                    onClick = { selectedCipher = key }
+        SectionCard(
+            title = "CIPHER SUITE",
+            trailing = {
+                Text(
+                    text = shortCipherName(selectedCipher),
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SignalEmeraldBright
                 )
             }
+        ) {
+            ciphers.take(4).chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { item ->
+                        BentoOptionTile(
+                            title = item.title,
+                            badge = item.badge,
+                            subtitle = item.subtitle,
+                            selected = selectedCipher.equals(item.key, ignoreCase = true),
+                            onClick = { selectedCipher = item.key },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+            val vless = ciphers.last()
+            BentoOptionTile(
+                title = vless.title,
+                badge = vless.badge,
+                subtitle = vless.subtitle,
+                selected = selectedCipher.equals(vless.key, ignoreCase = true),
+                onClick = { selectedCipher = vless.key },
+                modifier = Modifier.fillMaxWidth()
+            )
         }
 
         SectionCard(title = "uTLS BROWSER FINGERPRINT") {
@@ -3569,7 +4138,8 @@ private fun EncryptionSubScreen(
 private fun DnsShieldSubScreen(
     cfg: AetherConfig,
     onSyncToRailway: (AetherConfig) -> Unit,
-    onPullFromRailway: (onDone: () -> Unit) -> Unit
+    onPullFromRailway: (onDone: () -> Unit) -> Unit,
+    onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
     var selectedDns by remember(cfg.dnsPreset) { mutableStateOf(cfg.dnsPreset.ifBlank { "adguard" }) }
     var customDns by remember(cfg.customDns) { mutableStateOf(cfg.customDns) }
@@ -3578,6 +4148,33 @@ private fun DnsShieldSubScreen(
     var adblockSni by remember(cfg.adblockSni) { mutableStateOf(cfg.adblockSni) }
     var autoSync by remember(cfg.autoSync) { mutableStateOf(cfg.autoSync) }
     var pulling by remember { mutableStateOf(false) }
+
+    val isDirty = !selectedDns.equals(cfg.dnsPreset.ifBlank { "adguard" }, ignoreCase = true) ||
+        customDns.trim() != cfg.customDns.trim() ||
+        !selectedQuic.equals(cfg.quicMode.ifBlank { "full" }, ignoreCase = true) ||
+        blockDot != cfg.blockDot ||
+        adblockSni != cfg.adblockSni ||
+        autoSync != cfg.autoSync
+
+    LaunchedEffect(isDirty, selectedDns, customDns, selectedQuic, blockDot, adblockSni, autoSync, cfg) {
+        onFloatingSave(
+            if (isDirty) {
+                FloatingSaveState("Sync to Railway") {
+                    onSyncToRailway(
+                        cfg.copy(
+                            dnsPreset = selectedDns,
+                            customDns = customDns.trim(),
+                            quicMode = selectedQuic,
+                            blockDot = blockDot,
+                            adblockSni = adblockSni,
+                            autoSync = autoSync
+                        )
+                    )
+                }
+            } else null
+        )
+    }
+    DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     val dnsPresets = listOf(
         Triple("adguard", "AdGuard DNS", "94.140.14.14 · Ad & tracker blocking"),
@@ -4115,12 +4712,94 @@ private fun AppBypassRow(
 private fun AccessKeySubScreen(
     cfg: AetherConfig,
     onCopyPsk: (String) -> Unit,
-    onSaveKey: (AetherConfig) -> Unit
+    onSaveKey: (AetherConfig) -> Unit,
+    onUpdateAppearance: (AetherConfig) -> Unit
 ) {
     var pskDraft by remember(cfg.psk) { mutableStateOf(cfg.psk) }
     var showKey by remember { mutableStateOf(false) }
 
+    val themeSwatches = listOf(
+        Triple("emerald", "Emerald", Color(0xFF10B981)),
+        Triple("cyan", "Cyan", Color(0xFF06B6D4)),
+        Triple("amber", "Gold", Color(0xFFF59E0B)),
+        Triple("monochrome", "Titanium", Color(0xFFE4E4E7))
+    )
+
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        // #4 & #6: Accent Theme Picker + Pure AMOLED Black Mode
+        SectionCard(
+            title = "APPEARANCE & SURFACE",
+            trailing = {
+                Text(
+                    text = accentLabel(cfg.accentTheme),
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SignalEmeraldBright
+                )
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                themeSwatches.forEach { (key, label, swatchColor) ->
+                    val sel = cfg.accentTheme.equals(key, ignoreCase = true)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (sel) swatchColor.copy(alpha = 0.14f) else SurfaceRecessed)
+                            .border(
+                                width = 1.dp,
+                                color = if (sel) swatchColor else BorderHairline,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .tactileClickable(pressedScale = 0.95f) {
+                                onUpdateAppearance(cfg.copy(accentTheme = key))
+                            }
+                            .padding(vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(swatchColor.copy(alpha = 0.25f))
+                                .border(1.5.dp, swatchColor, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(swatchColor)
+                            )
+                        }
+                        Text(
+                            text = label,
+                            fontSize = 10.sp,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                            color = if (sel) TextPrimary else TextSecondary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
+
+            SwitchSettingRow(
+                title = "Pure AMOLED Black",
+                subtitle = "True #000000 pixel-off OLED surface for maximum contrast",
+                checked = cfg.amoledBlack,
+                onCheckedChange = { enabled ->
+                    onUpdateAppearance(cfg.copy(amoledBlack = enabled))
+                }
+            )
+        }
+
         SectionCard(
             title = "AUTHENTICATION",
             trailing = {
@@ -4129,7 +4808,7 @@ private fun AccessKeySubScreen(
                         .clip(RoundedCornerShape(8.dp))
                         .background(SurfaceElevated)
                         .border(1.dp, BorderHairline, RoundedCornerShape(8.dp))
-                        .clickable { onCopyPsk(pskDraft) }
+                        .tactileClickable(pressedScale = 0.95f) { onCopyPsk(pskDraft) }
                         .padding(horizontal = 9.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -4172,7 +4851,7 @@ private fun AccessKeySubScreen(
 
         SectionCard(title = "ENGINE SPECIFICATION") {
             val specs = listOf(
-                "Protocol" to "Aether v5.1 · ${protocolProfileLabel(cfg.protocolProfile)}",
+                "Protocol" to "Aether v5.2 · ${protocolProfileLabel(cfg.protocolProfile)}",
                 "Active Cipher" to fullCipherName(cfg.cipher),
                 "Transport" to "${transportLabel(cfg.transport)} · ${cfg.carriers} Carriers",
                 "Window & Power" to "${windowProfileShort(cfg.windowProfile)} (${windowProfileDetail(cfg.windowProfile)}) · ${if (cfg.idlePower) "Idle Save" else "Full Pool"}",
@@ -4180,7 +4859,7 @@ private fun AccessKeySubScreen(
                 "Camouflage Path" to if (cfg.rotatePaths) "Rotating (5 paths)" else normalizedPath(cfg.customPath),
                 "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · 60s Hedged",
                 "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v5.1.0 (21)"
+                "Build" to "v5.2.0 (22)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->
@@ -4234,7 +4913,7 @@ private fun SectionCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
             .background(SurfaceCard)
-            .border(1.dp, BorderHairline, RoundedCornerShape(18.dp))
+            .border(1.dp, specularCardBorderBrush(), RoundedCornerShape(18.dp))
             .padding(15.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -4257,6 +4936,97 @@ private fun SectionCard(
 }
 
 @Composable
+private fun BentoOptionTile(
+    title: String,
+    badge: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bg by animateColorAsState(
+        targetValue = if (selected) SignalEmerald.copy(alpha = 0.13f) else SurfaceRecessed,
+        animationSpec = tween(200),
+        label = "bentoBg"
+    )
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(bg)
+            .border(
+                width = 1.dp,
+                brush = if (selected) specularCardBorderBrush(highlightAccent = true) else specularCardBorderBrush(highlightAccent = false),
+                shape = RoundedCornerShape(14.dp)
+            )
+            .tactileClickable(pressedScale = 0.965f, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (selected) SignalEmerald.copy(alpha = 0.22f) else SurfaceElevated)
+                    .border(
+                        1.dp,
+                        if (selected) SignalEmerald.copy(alpha = 0.45f) else BorderHairline,
+                        RoundedCornerShape(6.dp)
+                    )
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = badge,
+                    fontSize = 8.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                    color = if (selected) SignalEmeraldBright else TextDim
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .clip(CircleShape)
+                    .border(
+                        width = 1.6.dp,
+                        color = if (selected) SignalEmeraldBright else TextDim.copy(alpha = 0.55f),
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(SignalEmeraldBright)
+                    )
+                }
+            }
+        }
+        Text(
+            text = title,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (selected) SignalEmeraldBright else TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = subtitle,
+            fontSize = 10.sp,
+            color = TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
 private fun SelectableOptionCard(
     title: String,
     description: String,
@@ -4273,7 +5043,7 @@ private fun SelectableOptionCard(
                 color = if (selected) SignalEmerald.copy(alpha = 0.75f) else BorderHairline,
                 shape = RoundedCornerShape(13.dp)
             )
-            .clickable(onClick = onClick)
+            .tactileClickable(pressedScale = 0.98f, onClick = onClick)
             .padding(horizontal = 13.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(11.dp)
@@ -4335,7 +5105,7 @@ private fun SelectableChip(
                 color = if (selected) SignalEmerald else BorderHairline,
                 shape = RoundedCornerShape(11.dp)
             )
-            .clickable(onClick = onClick)
+            .tactileClickable(pressedScale = 0.96f, onClick = onClick)
             .padding(vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -4366,7 +5136,7 @@ private fun SegmentedChipWithSub(
                 color = if (selected) SignalEmerald else BorderHairline,
                 shape = RoundedCornerShape(11.dp)
             )
-            .clickable(onClick = onClick)
+            .tactileClickable(pressedScale = 0.96f, onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 9.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -4998,5 +5768,33 @@ private fun ShareCopyIcon(color: Color, modifier: Modifier = Modifier) {
             cubicTo(w * 0.64f, h * 0.14f, w * 0.64f, h * 0.18f, w * 0.64f, h * 0.24f)
         }
         drawPath(path = back, color = color, style = stroke)
+    }
+}
+
+@Composable
+private fun ArrowRightIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val sw = 1.8.dp.toPx()
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawLine(color = color, start = Offset(w * 0.16f, h * 0.50f), end = Offset(w * 0.82f, h * 0.50f), strokeWidth = sw, cap = StrokeCap.Round)
+        val head = Path().apply {
+            moveTo(w * 0.56f, h * 0.24f)
+            lineTo(w * 0.84f, h * 0.50f)
+            lineTo(w * 0.56f, h * 0.76f)
+        }
+        drawPath(path = head, color = color, style = stroke)
+    }
+}
+
+@Composable
+private fun CloseCrossIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val sw = 1.8.dp.toPx()
+        drawLine(color = color, start = Offset(w * 0.22f, h * 0.22f), end = Offset(w * 0.78f, h * 0.78f), strokeWidth = sw, cap = StrokeCap.Round)
+        drawLine(color = color, start = Offset(w * 0.78f, h * 0.22f), end = Offset(w * 0.22f, h * 0.78f), strokeWidth = sw, cap = StrokeCap.Round)
     }
 }

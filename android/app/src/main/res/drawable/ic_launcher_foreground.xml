@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Ambient emerald core halo -->
+    <path
+        android:pathData="M54,36 A18,18 0 1,1 53.99,36 Z"
+        android:fillColor="#2610B981" />
+
+    <!-- Machined shield body fill -->
+    <path android:pathData="M54,28 L75,36.5 L75,54.5 C75,68.5 64.8,76.8 54,81 C43.2,76.8 33,68.5 33,54.5 L33,36.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="28"
+                android:endX="54"
+                android:endY="81"
+                android:startColor="#192822"
+                android:endColor="#0D1210" />
+        </aapt:attr>
+    </path>
+
+    <!-- Machined shield rim stroke -->
+    <path
+        android:pathData="M54,28 L75,36.5 L75,54.5 C75,68.5 64.8,76.8 54,81 C43.2,76.8 33,68.5 33,54.5 L33,36.5 Z"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="28"
+                android:endX="54"
+                android:endY="81"
+                android:startColor="#FAFAFA"
+                android:endColor="#34D399" />
+        </aapt:attr>
+    </path>
+
+    <!-- Vertical conduit spine -->
+    <path
+        android:pathData="M54,39 L54,68"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:strokeColor="#5534D399" />
+
+    <!-- Multi-path left & right chevrons converging into core -->
+    <path
+        android:pathData="M43.5,48.5 L54,54 L64.5,48.5"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeColor="#34D399"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M45.5,58.5 L54,63 L62.5,58.5"
+        android:strokeWidth="2.0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeColor="#10B981"
+        android:fillColor="#00000000" />
+
+    <!-- Signal Emerald central node -->
+    <path
+        android:pathData="M54,48.5 A5.5,5.5 0 1,1 53.99,48.5 Z"
+        android:fillColor="#34D399" />
+    <path
+        android:pathData="M54,51.2 A2.8,2.8 0 1,1 53.99,51.2 Z"
+        android:fillColor="#FAFAFA" />
+</vector>
