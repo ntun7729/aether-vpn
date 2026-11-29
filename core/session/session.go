@@ -765,14 +765,6 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 
 	id := s.nextStreamID.Add(1)
 	mode := s.getStripedMode()
-	// Aether-SSE carries Base64 over a single HTTP/2 event-stream per carrier (~11-15 Mbps single-stream cap).
-	// Automatically engage Smart Striping (seq <= 4 pinned for instant manhua/web, bulk seq > 4 bonded across all SSE carriers)
-	// whenever multiple SSE carriers are attached, so Aether-SSE scales to 4x+ speed out of the box!
-	if mode == "pinned" && s.ActiveCarriers() > 1 {
-		if _, isSSE := c.(*carrier.SSECarrier); isSSE {
-			mode = "smart"
-		}
-	}
 	var openSeq uint64
 	striped := false
 	smart := false

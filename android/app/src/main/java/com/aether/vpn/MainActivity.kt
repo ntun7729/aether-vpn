@@ -3879,7 +3879,7 @@ private fun ProtocolSubScreen(
         TransportBento("hybrid", "Aether-Hybrid", "4-IN-1", "WS+gRPC+H3/XHTTP+SSE"),
         TransportBento("xhttp", "XHTTP", "SPLIT", "SplitHTTP GET + POST"),
         TransportBento("h2", "HTTP/2", "BINARY", "Multiplexed H2 tunnel"),
-        TransportBento("sse", "Aether-SSE", "AI-STREAM", "v3 Hyper-Stream (Auto-Bond)"),
+        TransportBento("sse", "Aether-SSE", "AI-STREAM", "v4 Turbo (4×DL / 6×UL)"),
         TransportBento("pulse", "Aether-Pulse", "STATELESS", "Short H2 micro-bursts")
     )
 
@@ -5434,7 +5434,7 @@ private fun AccessKeySubScreen(
                 "Camouflage Path" to if (cfg.rotatePaths) "Rotating (5 paths)" else normalizedPath(cfg.customPath),
                 "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.filterAaaa) "AAAA Filtered" else "Dual-Stack"}",
                 "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v5.3.1 (24)"
+                "Build" to "v5.3.2 (25)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

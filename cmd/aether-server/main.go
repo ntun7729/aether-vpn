@@ -938,9 +938,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
+		if r.URL.Query().Get("lane") != "" {
+			s.xhttpMu.Lock()
+			sc, exists := s.sseMap[id]
+			s.xhttpMu.Unlock()
+			if !exists {
+				http.Error(w, "unknown sse stream id", http.StatusGone)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache, no-transform")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, ": connected\n\n")
+			flusher.Flush()
+			sc.ServeExtraDownlink(r.Context(), w, flusher)
+			return
+		}
+
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Set("X-Stream-Concurrency", "4")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, ": connected\n\n")
 		flusher.Flush()

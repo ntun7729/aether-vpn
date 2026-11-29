@@ -27,7 +27,9 @@ import (
 const (
 	MaxSSEPacketSize = 256 * 1024
 	MaxSSEPostBytes  = 4 * 1024 * 1024
-	sseUplinkWorkers = 6 // 6 pipelined coalesced HTTP/2 POSTs saturate high-BDP uplinks (>100 Mbps)
+	sseUplinkWorkers = 6 // 6 pipelined coalesced HTTP/2 POSTs saturate high-BDP uplinks (>80 Mbps!)
+	sseDownlinkLanes = 4 // 4 parallel HTTP/2 GET event-stream lanes on the SAME TCP connection break ~11 Mbps single-stream proxy caps!
+	sseMaxDownQueue  = 512
 )
 
 type sseUplinkBatch struct {
@@ -42,17 +44,20 @@ type sseSendJob struct {
 	payloadBytes int
 }
 
-// SSECarrier implements Aether-SSE ("AI-Stream Camouflage") v2 Turbo:
-//   - Downlink: HTTP/2 GET returning coalesced genuine text/event-stream ("event: delta\ndata: <b64>\n\n")
-//   - Uplink:   3x pipelined seq-ordered JSON POSTs ("application/json" -> {"v":2,"seq":N,"chunks":[...]})
-// Indistinguishable on the wire from ChatGPT / Claude live streaming, with high full-duplex throughput!
+type sseDownBatch struct {
+	wire         []byte
+	payloadBytes int
+}
+
+// SSECarrier implements Aether-SSE ("AI-Stream Camouflage") v4 Turbo-Duplex:
+//   - Downlink: 4x pipelined HTTP/2 GET text/event-stream lanes on the SAME TCP connection ("id: N\nevent: delta\ndata: <b64>\n\n")
+//   - Uplink:   6x pipelined seq-ordered JSON POSTs ("application/json" -> {"v":2,"seq":N,"chunks":[...]})
+// Indistinguishable on the wire from ChatGPT / Claude live streaming, with symmetric high full-duplex throughput!
 type SSECarrier struct {
 	id        uint64
 	endpoint  Endpoint
 	postURL   string
 	tr        *http2.Transport
-	respBody  io.ReadCloser
-	br        *bufio.Reader
 	highCh    chan []byte
 	bulkCh    chan []byte
 	jobsCh    chan sseSendJob
@@ -61,6 +66,17 @@ type SSECarrier struct {
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeCh   chan struct{}
+
+	// Strictly-ordered per-carrier downlink reassembly across the 4 same-TCP HTTP/2 GET lanes
+	downMu      sync.Mutex
+	downCond    *sync.Cond
+	downReady   [][]byte
+	downHead    int
+	nextDownSeq uint64
+	pendingDown map[uint64][]byte
+	downErr     error
+	bodiesMu    sync.Mutex
+	bodies      []io.ReadCloser
 }
 
 func (c *SSECarrier) CarrierID() uint64     { return c.id }
@@ -81,7 +97,18 @@ func (c *SSECarrier) notifyWritten(n int) {
 	}
 }
 
-// DialSSE opens a pipelined HTTP/2-multiplexed Aether-SSE AI-Stream camouflage carrier.
+func (c *SSECarrier) trackBody(rc io.ReadCloser) {
+	c.bodiesMu.Lock()
+	if c.closed.Load() {
+		c.bodiesMu.Unlock()
+		_ = rc.Close()
+		return
+	}
+	c.bodies = append(c.bodies, rc)
+	c.bodiesMu.Unlock()
+}
+
+// DialSSE opens a 4x-downlink / 6x-uplink HTTP/2-multiplexed Aether-SSE AI-Stream camouflage carrier.
 func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarrier, error) {
 	rawURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
@@ -192,28 +219,193 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 		return nil, fmt.Errorf("sse dial %s unexpected content-type %q", rawURL, ct)
 	}
 
-	c := &SSECarrier{
-		id:       nextCarrierID.Add(1),
-		endpoint: ep,
-		postURL:  fullURL,
-		tr:       tr,
-		respBody: resp.Body,
-		br:       bufio.NewReaderSize(resp.Body, 512*1024),
-		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 32),
-		jobsCh:   make(chan sseSendJob), // Unbuffered: forces coalescing into large 512KB batches while workers are busy!
-		closeCh:  make(chan struct{}),
+	serverLanes := 1
+	if hdr := strings.TrimSpace(resp.Header.Get("X-Stream-Concurrency")); hdr != "" {
+		if n, err := strconv.Atoi(hdr); err == nil && n > 1 {
+			if n > sseDownlinkLanes {
+				n = sseDownlinkLanes
+			}
+			serverLanes = n
+		}
 	}
+
+	c := &SSECarrier{
+		id:          nextCarrierID.Add(1),
+		endpoint:    ep,
+		postURL:     fullURL,
+		tr:          tr,
+		highCh:      make(chan []byte, 256),
+		bulkCh:      make(chan []byte, 32),
+		jobsCh:      make(chan sseSendJob), // Unbuffered: forces coalescing into large 512KB batches while workers are busy!
+		closeCh:     make(chan struct{}),
+		nextDownSeq: 1,
+		pendingDown: make(map[uint64][]byte, 32),
+	}
+	c.downCond = sync.NewCond(&c.downMu)
+	c.trackBody(resp.Body)
+
 	go func() {
 		<-c.closeCh
 		reqCancel()
 		tr.CloseIdleConnections()
 	}()
+
+	// Primary downlink lane 0 starts immediately
+	go c.readLaneLoop(resp.Body)
+
+	// Open extra parallel HTTP/2 GET lanes (lane=1..N-1) over the EXACT SAME TCP connection!
+	// Same TCP socket = zero cross-TCP jitter; 4 independent HTTP/2 streams = 4x single-stream proxy speed!
+	for lane := 1; lane < serverLanes; lane++ {
+		go c.dialExtraDownlinkLane(reqCtx, lane)
+	}
+
 	for w := 0; w < sseUplinkWorkers; w++ {
 		go c.uplinkWorker()
 	}
 	go c.batcherLoop()
 	return c, nil
+}
+
+func (c *SSECarrier) dialExtraDownlinkLane(reqCtx context.Context, lane int) {
+	laneURL := c.postURL + "&lane=" + strconv.Itoa(lane)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, laneURL, nil)
+	if err != nil {
+		return
+	}
+	applyHostHeader(req, c.endpoint)
+	applyStealthHeaders(req.Header, c.endpoint)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-cache")
+
+	resp, err := c.tr.RoundTrip(req)
+	if err != nil {
+		return
+	}
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		_ = resp.Body.Close()
+		return
+	}
+	c.trackBody(resp.Body)
+	c.readLaneLoop(resp.Body)
+}
+
+var (
+	sseIDPrefix   = []byte("id: ")
+	sseDataPrefix = []byte("data: ")
+	sseDoneToken  = []byte("[DONE]")
+)
+
+func (c *SSECarrier) readLaneLoop(body io.ReadCloser) {
+	br := bufio.NewReaderSize(body, 256*1024)
+	var overflow []byte
+	var curSeq uint64
+
+	for {
+		line, err := br.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			overflow = append(overflow[:0], line...)
+			for err == bufio.ErrBufferFull {
+				line, err = br.ReadSlice('\n')
+				overflow = append(overflow, line...)
+			}
+			line = overflow
+		}
+		if err != nil && (err != io.EOF || len(line) == 0) {
+			c.failDownlink(err)
+			return
+		}
+		for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r') {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
+			curSeq = 0
+			continue
+		}
+		if bytes.HasPrefix(line, sseIDPrefix) {
+			if v, perr := strconv.ParseUint(string(line[len(sseIDPrefix):]), 10, 64); perr == nil {
+				curSeq = v
+			}
+			continue
+		}
+		if !bytes.HasPrefix(line, sseDataPrefix) {
+			continue
+		}
+		b64 := line[len(sseDataPrefix):]
+		if len(b64) == 0 || bytes.Equal(b64, sseDoneToken) {
+			continue
+		}
+		maxLen := base64.RawURLEncoding.DecodedLen(len(b64))
+		if maxLen == 0 || maxLen > MaxSSEPacketSize+3 {
+			c.failDownlink(errors.New("aether/sse: invalid event payload"))
+			return
+		}
+		pkt := make([]byte, maxLen)
+		n, decErr := base64.RawURLEncoding.Decode(pkt, b64)
+		if decErr != nil || n == 0 || n > MaxSSEPacketSize {
+			c.failDownlink(errors.New("aether/sse: invalid event payload"))
+			return
+		}
+		seq := curSeq
+		curSeq = 0
+		if !c.deliverDownlink(seq, pkt[:n]) {
+			return
+		}
+	}
+}
+
+func (c *SSECarrier) failDownlink(err error) {
+	if err == nil {
+		err = io.EOF
+	}
+	c.downMu.Lock()
+	if c.downErr == nil {
+		c.downErr = err
+	}
+	c.downCond.Broadcast()
+	c.downMu.Unlock()
+	_ = c.Close()
+}
+
+func (c *SSECarrier) deliverDownlink(seq uint64, pkt []byte) bool {
+	c.downMu.Lock()
+	for (len(c.downReady)-c.downHead)+len(c.pendingDown) >= sseMaxDownQueue && !c.closed.Load() && c.downErr == nil {
+		c.downCond.Wait()
+	}
+	if c.closed.Load() || c.downErr != nil {
+		c.downMu.Unlock()
+		return false
+	}
+
+	if seq == 0 {
+		c.downReady = append(c.downReady, pkt)
+		c.downCond.Signal()
+		c.downMu.Unlock()
+		return true
+	}
+
+	if seq < c.nextDownSeq {
+		c.downMu.Unlock()
+		return true
+	}
+
+	if seq == c.nextDownSeq {
+		c.downReady = append(c.downReady, pkt)
+		c.nextDownSeq++
+		for len(c.pendingDown) > 0 {
+			next, ok := c.pendingDown[c.nextDownSeq]
+			if !ok {
+				break
+			}
+			delete(c.pendingDown, c.nextDownSeq)
+			c.downReady = append(c.downReady, next)
+			c.nextDownSeq++
+		}
+		c.downCond.Signal()
+	} else {
+		c.pendingDown[seq] = pkt
+	}
+	c.downMu.Unlock()
+	return true
 }
 
 func (c *SSECarrier) uplinkWorker() {
@@ -395,75 +587,72 @@ func (c *SSECarrier) WritePacketPriority(data []byte, high bool) error {
 	}
 }
 
-var (
-	sseDataPrefix = []byte("data: ")
-	sseDoneToken  = []byte("[DONE]")
-)
-
 func (c *SSECarrier) ReadPacket() ([]byte, error) {
-	var overflow []byte
-	for {
-		line, err := c.br.ReadSlice('\n')
-		if err == bufio.ErrBufferFull {
-			overflow = append(overflow[:0], line...)
-			for err == bufio.ErrBufferFull {
-				line, err = c.br.ReadSlice('\n')
-				overflow = append(overflow, line...)
-			}
-			line = overflow
-		}
-		if err != nil && (err != io.EOF || len(line) == 0) {
-			return nil, err
-		}
-		for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r') {
-			line = line[:len(line)-1]
-		}
-		if !bytes.HasPrefix(line, sseDataPrefix) {
-			continue
-		}
-		b64 := line[len(sseDataPrefix):]
-		if len(b64) == 0 || bytes.Equal(b64, sseDoneToken) {
-			continue
-		}
-		maxLen := base64.RawURLEncoding.DecodedLen(len(b64))
-		if maxLen == 0 || maxLen > MaxSSEPacketSize+3 {
-			return nil, errors.New("aether/sse: invalid event payload")
-		}
-		pkt := make([]byte, maxLen)
-		n, decErr := base64.RawURLEncoding.Decode(pkt, b64)
-		if decErr != nil || n == 0 || n > MaxSSEPacketSize {
-			return nil, errors.New("aether/sse: invalid event payload")
-		}
-		return pkt[:n], nil
+	c.downMu.Lock()
+	for len(c.downReady) == c.downHead && !c.closed.Load() && c.downErr == nil {
+		c.downCond.Wait()
 	}
+	if len(c.downReady) > c.downHead {
+		pkt := c.downReady[c.downHead]
+		c.downReady[c.downHead] = nil
+		c.downHead++
+		if c.downHead == len(c.downReady) {
+			c.downReady = c.downReady[:0]
+			c.downHead = 0
+		} else if c.downHead >= 128 && c.downHead*2 >= len(c.downReady) {
+			n := copy(c.downReady, c.downReady[c.downHead:])
+			for i := n; i < len(c.downReady); i++ {
+				c.downReady[i] = nil
+			}
+			c.downReady = c.downReady[:n]
+			c.downHead = 0
+		}
+		c.downCond.Broadcast()
+		c.downMu.Unlock()
+		return pkt, nil
+	}
+	err := c.downErr
+	c.downMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return nil, io.EOF
 }
 
 func (c *SSECarrier) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		close(c.closeCh)
-		if c.respBody != nil {
-			_ = c.respBody.Close()
+		c.downMu.Lock()
+		c.downCond.Broadcast()
+		c.downMu.Unlock()
+		c.bodiesMu.Lock()
+		bodies := c.bodies
+		c.bodies = nil
+		c.bodiesMu.Unlock()
+		for _, rc := range bodies {
+			if rc != nil {
+				_ = rc.Close()
+			}
 		}
 	})
 	return nil
 }
 
-// SSEServerCarrier pairs a coalesced async text/event-stream GET downlink with pipelined JSON POST uplinks.
+// SSEServerCarrier pairs a 1..4-lane pipelined text/event-stream GET downlink with 6x pipelined JSON POST uplinks.
 type SSEServerCarrier struct {
-	id        uint64
-	endpoint  Endpoint
-	w         http.ResponseWriter
-	flusher   http.Flusher
-	highCh    chan []byte
-	bulkCh    chan []byte
-	inCh      chan []byte
-	onWritten atomic.Value // func(int)
-	gotFirst  atomic.Bool
-	closed     atomic.Bool
-	closeOnce  sync.Once
-	closeCh    chan struct{}
-	writerDone chan struct{}
+	id            uint64
+	endpoint      Endpoint
+	highCh        chan []byte
+	bulkCh        chan []byte
+	downlinkJobCh chan sseDownBatch // Unbuffered: feeds whichever of lanes 0..3 is immediately ready!
+	inCh          chan []byte
+	onWritten     atomic.Value // func(int)
+	gotFirst      atomic.Bool
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	closeCh       chan struct{}
+	writerDone    chan struct{}
 
 	// Reorder buffer for pipelined seq-ordered client POST batches
 	seqMu      sync.Mutex
@@ -471,20 +660,19 @@ type SSEServerCarrier struct {
 	pendingSeq map[uint64][][]byte
 }
 
-// NewSSEServerCarrier creates a server-side Aether-SSE carrier with async coalesced downlink writer.
+// NewSSEServerCarrier creates a server-side Aether-SSE carrier with multi-lane async coalesced downlink.
 func NewSSEServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint) *SSEServerCarrier {
 	c := &SSEServerCarrier{
-		id:         nextCarrierID.Add(1),
-		endpoint:   ep,
-		w:          w,
-		flusher:    flusher,
-		highCh:     make(chan []byte, 256),
-		bulkCh:     make(chan []byte, 32),
-		inCh:       make(chan []byte, 512),
-		closeCh:    make(chan struct{}),
-		writerDone: make(chan struct{}),
-		nextSeq:    1,
-		pendingSeq: make(map[uint64][][]byte, 16),
+		id:            nextCarrierID.Add(1),
+		endpoint:      ep,
+		highCh:        make(chan []byte, 256),
+		bulkCh:        make(chan []byte, 32),
+		downlinkJobCh: make(chan sseDownBatch),
+		inCh:          make(chan []byte, 512),
+		closeCh:       make(chan struct{}),
+		writerDone:    make(chan struct{}),
+		nextSeq:       1,
+		pendingSeq:    make(map[uint64][][]byte, 16),
 	}
 	if ctx != nil {
 		go func() {
@@ -495,11 +683,21 @@ func NewSSEServerCarrier(ctx context.Context, w http.ResponseWriter, flusher htt
 			}
 		}()
 	}
-	go c.downlinkWriterLoop()
+	go c.downlinkBatcherLoop()
+	go func() {
+		defer close(c.writerDone)
+		c.serveDownlinkLane(ctx, w, flusher)
+	}()
 	return c
 }
 
-// WaitWriter waits for the async downlink goroutine to finish before the HTTP handler returns.
+// ServeExtraDownlink attaches an additional HTTP/2 GET event-stream lane (lane=1..3) to this carrier.
+// Blocks until the carrier closes or the lane's HTTP context ends.
+func (c *SSEServerCarrier) ServeExtraDownlink(ctx context.Context, w http.ResponseWriter, flusher http.Flusher) {
+	c.serveDownlinkLane(ctx, w, flusher)
+}
+
+// WaitWriter waits for the primary downlink lane goroutine to finish before the HTTP handler returns.
 func (c *SSEServerCarrier) WaitWriter() {
 	_ = c.Close()
 	select {
@@ -508,16 +706,49 @@ func (c *SSEServerCarrier) WaitWriter() {
 	}
 }
 
-func (c *SSEServerCarrier) downlinkWriterLoop() {
-	defer close(c.writerDone)
-	var outBuf bytes.Buffer
-	outBuf.Grow(256 * 1024)
-	var b64Scratch []byte
+func (c *SSEServerCarrier) serveDownlinkLane(ctx context.Context, w http.ResponseWriter, flusher http.Flusher) {
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 
-	appendEvent := func(data []byte) {
-		outBuf.WriteString("event: delta\ndata: ")
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case <-ctxDone:
+			return
+		case <-keepalive.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				_ = c.Close()
+				return
+			}
+			flusher.Flush()
+		case batch := <-c.downlinkJobCh:
+			if _, err := w.Write(batch.wire); err != nil {
+				_ = c.Close()
+				return
+			}
+			flusher.Flush()
+			if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
+				fn(batch.payloadBytes)
+			}
+		}
+	}
+}
+
+func (c *SSEServerCarrier) downlinkBatcherLoop() {
+	var b64Scratch []byte
+	var seq uint64
+
+	appendEvent := func(buf *bytes.Buffer, data []byte) {
+		seq++
+		buf.WriteString("id: ")
+		var numBuf [24]byte
+		buf.Write(strconv.AppendUint(numBuf[:0], seq, 10))
+		buf.WriteString("\nevent: delta\ndata: ")
 		b64Len := base64.RawURLEncoding.EncodedLen(len(data))
 		if cap(b64Scratch) < b64Len {
 			b64Scratch = make([]byte, b64Len)
@@ -525,113 +756,57 @@ func (c *SSEServerCarrier) downlinkWriterLoop() {
 			b64Scratch = b64Scratch[:b64Len]
 		}
 		base64.RawURLEncoding.Encode(b64Scratch, data)
-		outBuf.Write(b64Scratch)
-		outBuf.WriteString("\n\n")
+		buf.Write(b64Scratch)
+		buf.WriteString("\n\n")
 	}
 
 	for {
-		outBuf.Reset()
+		var outBuf bytes.Buffer
+		outBuf.Grow(96 * 1024)
 		payloadBytes := 0
-		hasHigh := false
 
 		select {
 		case <-c.closeCh:
 			return
-		case <-keepalive.C:
-			if _, err := io.WriteString(c.w, ": keepalive\n\n"); err != nil {
-				_ = c.Close()
-				return
-			}
-			c.flusher.Flush()
-			continue
 		case pkt := <-c.highCh:
-			appendEvent(pkt)
+			appendEvent(&outBuf, pkt)
 			payloadBytes += len(pkt)
-			hasHigh = true
 		default:
 			select {
 			case <-c.closeCh:
 				return
-			case <-keepalive.C:
-				if _, err := io.WriteString(c.w, ": keepalive\n\n"); err != nil {
-					_ = c.Close()
-					return
-				}
-				c.flusher.Flush()
-				continue
 			case pkt := <-c.highCh:
-				appendEvent(pkt)
+				appendEvent(&outBuf, pkt)
 				payloadBytes += len(pkt)
-				hasHigh = true
 			case pkt := <-c.bulkCh:
-				appendEvent(pkt)
+				appendEvent(&outBuf, pkt)
 				payloadBytes += len(pkt)
 			}
 		}
 
-		// Coalesce immediately available queued SSE events into ONE write + ONE Flush up to 512 KB!
-		drainReady := func() {
-			for outBuf.Len() < 512*1024 {
-				select {
-				case pkt := <-c.highCh:
-					appendEvent(pkt)
-					payloadBytes += len(pkt)
-					hasHigh = true
-					continue
-				default:
-				}
-				select {
-				case pkt := <-c.bulkCh:
-					appendEvent(pkt)
-					payloadBytes += len(pkt)
-					continue
-				default:
-				}
-				break
+		// Coalesce immediately available queued SSE events with ZERO artificial sleep (up to 256 KB per lane batch!)
+		for outBuf.Len() < 256*1024 {
+			select {
+			case pkt := <-c.highCh:
+				appendEvent(&outBuf, pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
 			}
-		}
-		drainReady()
-
-		// Tiny 1ms bulk-only micro-coalesce window so consecutive 60 KB download chunks combine into
-		// large 256-512 KB HTTP/2 DATA writes instead of flushing every 80 KB event!
-		// High-priority frames (control, WindowUpdate, Ping, manhua seq<=2) ALWAYS flush at 0ms!
-		if !hasHigh && outBuf.Len() < 192*1024 {
-			timer := time.NewTimer(1 * time.Millisecond)
-		coalesceDown:
-			for outBuf.Len() < 192*1024 {
-				select {
-				case <-c.closeCh:
-					timer.Stop()
-					return
-				case pkt := <-c.highCh:
-					appendEvent(pkt)
-					payloadBytes += len(pkt)
-					hasHigh = true
-					drainReady()
-					break coalesceDown
-				case pkt := <-c.bulkCh:
-					appendEvent(pkt)
-					payloadBytes += len(pkt)
-					drainReady()
-				case <-timer.C:
-					break coalesceDown
-				}
+			select {
+			case pkt := <-c.bulkCh:
+				appendEvent(&outBuf, pkt)
+				payloadBytes += len(pkt)
+				continue
+			default:
 			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			break
 		}
 
-		if _, err := c.w.Write(outBuf.Bytes()); err != nil {
-			_ = c.Close()
+		select {
+		case c.downlinkJobCh <- sseDownBatch{wire: outBuf.Bytes(), payloadBytes: payloadBytes}:
+		case <-c.closeCh:
 			return
-		}
-		c.flusher.Flush()
-		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
-			fn(payloadBytes)
 		}
 	}
 }
@@ -656,17 +831,16 @@ func (c *SSEServerCarrier) WritePacketPriority(data []byte, high bool) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
-	cp := append([]byte(nil), data...)
 	if high {
 		select {
-		case c.highCh <- cp:
+		case c.highCh <- data:
 			return nil
 		case <-c.closeCh:
 			return net.ErrClosed
 		}
 	}
 	select {
-	case c.bulkCh <- cp:
+	case c.bulkCh <- data:
 		return nil
 	case <-c.closeCh:
 		return net.ErrClosed
