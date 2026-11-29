@@ -11,7 +11,10 @@ data class ServerNode(
     val url: String,
     val cfCleanIp: String = "",
     val sniHost: String = "",
-    val hostHeader: String = ""
+    val hostHeader: String = "",
+    val transport: String = "",    // optional per-node transport override (blank = inherit global)
+    val customPath: String = "",   // optional per-node camouflage path override
+    val fingerprint: String = ""   // optional per-node uTLS fingerprint override
 )
 
 fun defaultSavedNodes(
@@ -53,6 +56,9 @@ fun encodeSavedNodes(nodes: List<ServerNode>): String {
                 if (n.cfCleanIp.isNotBlank()) put("cf_clean_ip", n.cfCleanIp.trim())
                 if (n.sniHost.isNotBlank()) put("sni_host", n.sniHost.trim())
                 if (n.hostHeader.isNotBlank()) put("host_header", n.hostHeader.trim())
+                if (n.transport.isNotBlank()) put("transport", n.transport.trim())
+                if (n.customPath.isNotBlank()) put("custom_path", n.customPath.trim())
+                if (n.fingerprint.isNotBlank()) put("fingerprint", n.fingerprint.trim())
             })
         }
     }
@@ -75,7 +81,10 @@ fun decodeSavedNodes(raw: String?, primaryUrl: String, fallbackUrl: String, cfCl
                     url = u,
                     cfCleanIp = o.optString("cf_clean_ip", "").trim(),
                     sniHost = o.optString("sni_host", "").trim(),
-                    hostHeader = o.optString("host_header", "").trim()
+                    hostHeader = o.optString("host_header", "").trim(),
+                    transport = o.optString("transport", "").trim(),
+                    customPath = o.optString("custom_path", "").trim(),
+                    fingerprint = o.optString("fingerprint", "").trim()
                 )
             )
         }
@@ -91,20 +100,33 @@ data class AetherConfig(
     val fallbackUrl: String = "wss://sync.novv.tech/ws/sync",
     val cfCleanIp: String = "",
     val protocolProfile: String = "mux", // mux | fast | ghost | custom
-    val transport: String = "auto", // auto | ws | xhttp | grpc | h2 | sse | pulse
+    val transport: String = "auto", // auto | ws | xhttp | grpc | h2 | h3 | sse | pulse | hybrid
     val cipher: String = "xchacha20-poly1305", // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
     val fingerprint: String = "chrome", // chrome | firefox | safari | ios | randomized
     val paddingMode: String = "balanced", // balanced | stealth | off
     val fragmentMode: String = "off", // off | balanced | strict
+    val fragDelayMs: Int = 0, // 0 | 5 | 20
+    val uaProfile: String = "auto", // auto | chrome | firefox | safari | ios | api_sdk | random
+    val customReferer: String = "",
+    val alpnMode: String = "auto", // auto | h2 | http/1.1
     val quicMode: String = "full", // full | force_tcp | dns_only
     val windowProfile: String = "max", // max | balanced | gaming
+    val stripedMode: String = "pinned", // pinned | smart | striped
     val customPath: String = "/ws/sync", // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
     val sniHost: String = "", // optional custom TLS SNI hostname
     val hostHeader: String = "", // optional custom HTTP Host header
     val rotatePaths: Boolean = false, // cycle 5 realistic HTTPS camouflage paths per carrier
     val chaffMode: String = "off", // off | light | heavy
+    val connRotateSec: Int = 0, // 0=auto(SSE 75s), -1=off, 75|180|300=all protocols
+    val pingIntervalSec: Int = 15, // 10 | 15 | 30 | 60
+    val rekeyIntervalMin: Int = 10, // -1=off, 2 | 5 | 10 | 30
+    val dialTimeoutSec: Int = 8, // 5 | 8 | 15
+    val autoReturnPrimary: Boolean = true,
+    val filterAaaa: Boolean = true,
+    val sessionTtlSec: Int = 90, // 60 | 90 | 180
+    val decoyUrl: String = "",
     val idlePower: Boolean = false,
-    val carriers: Int = 4,
+    val carriers: Int = 4, // 1..8
     val dnsPreset: String = "adguard", // adguard | cloudflare | google | custom
     val customDns: String = "",
     val blockDot: Boolean = true,
@@ -114,6 +136,8 @@ data class AetherConfig(
     val bypassLan: Boolean = true,
     val bypassApps: String = "", // comma-separated Android package names
     val savedNodes: List<ServerNode> = defaultSavedNodes(),
+    val cfScanCidrs: String = "", // optional custom CIDRs for CF scanner (blank = all 14 official CF CIDRs)
+    val cfScanCount: Int = 50,    // number of IPs to sample across CIDRs (10..500)
     val accentTheme: String = "emerald", // emerald | cyan | amber | monochrome
     val amoledBlack: Boolean = false
 ) {
@@ -165,6 +189,9 @@ data class AetherConfig(
         val fp = fingerprint.trim().ifBlank { "chrome" }
         val tr = transport.trim().ifBlank { "auto" }
         val fm = fragmentMode.trim().ifBlank { "off" }
+        val ua = uaProfile.trim().ifBlank { "auto" }
+        val alpn = alpnMode.trim().ifBlank { "auto" }
+        val ref = customReferer.trim()
         val cp = customPath.trim()
             .let { if (it.isNotBlank() && !it.startsWith("/")) "/$it" else it }
             .trimEnd('/')
@@ -178,6 +205,13 @@ data class AetherConfig(
             val effectiveCleanIp = (matchedNode?.cfCleanIp?.ifBlank { cfCleanIp } ?: cfCleanIp).trim()
             val effectiveSni = (matchedNode?.sniHost?.ifBlank { globalSni } ?: globalSni).trim()
             val effectiveHost = (matchedNode?.hostHeader?.ifBlank { globalHost } ?: globalHost).trim()
+            val effectiveTr = (matchedNode?.transport?.ifBlank { tr } ?: tr).trim()
+            val effectiveFp = (matchedNode?.fingerprint?.ifBlank { fp } ?: fp).trim()
+            val nodePathRaw = matchedNode?.customPath?.trim().orEmpty()
+                .let { if (it.isNotBlank() && !it.startsWith("/")) "/$it" else it }
+                .trimEnd('/')
+                .let { if (it == "/health") "" else it }
+            val effectivePath = nodePathRaw.ifBlank { cp }
             return JSONObject().apply {
                 put("name", matchedNode?.name?.ifBlank { hostLabel(u, fallbackLabel) } ?: hostLabel(u, fallbackLabel))
                 put("url", u)
@@ -186,10 +220,14 @@ data class AetherConfig(
                 }
                 if (effectiveSni.isNotBlank()) put("sni_host", effectiveSni)
                 if (effectiveHost.isNotBlank()) put("host_header", effectiveHost)
-                put("transport", tr)
-                put("fingerprint", fp)
+                put("transport", effectiveTr)
+                put("fingerprint", effectiveFp)
                 put("fragment_mode", fm)
-                if (cp.isNotBlank() && cp != "/ws/sync") put("custom_path", cp)
+                if (fragDelayMs > 0) put("frag_delay_ms", fragDelayMs)
+                if (ua != "auto") put("ua_profile", ua)
+                if (ref.isNotBlank()) put("custom_referer", ref)
+                if (alpn != "auto") put("alpn_mode", alpn)
+                if (effectivePath.isNotBlank() && effectivePath != "/ws/sync") put("custom_path", effectivePath)
                 put("priority", priority)
             }
         }
@@ -202,13 +240,20 @@ data class AetherConfig(
         }
         return JSONObject().apply {
             put("psk", psk.trim())
-            put("carriers", carriers.coerceIn(1, 6))
+            put("carriers", carriers.coerceIn(1, 8))
             put("cipher", cipher.trim().ifBlank { "xchacha20-poly1305" })
             put("padding_mode", paddingMode.trim().ifBlank { "balanced" })
             put("window_profile", windowProfile.trim().ifBlank { "max" })
+            put("striped_mode", stripedMode.trim().ifBlank { "pinned" })
             put("quic_mode", quicMode.trim().ifBlank { "full" })
             put("chaff_mode", chaffMode.trim().ifBlank { "off" })
             put("rotate_paths", rotatePaths)
+            put("conn_rotate_sec", connRotateSec)
+            put("ping_interval_sec", pingIntervalSec.coerceIn(5, 120))
+            put("rekey_interval_min", rekeyIntervalMin)
+            put("dial_timeout_sec", dialTimeoutSec.coerceIn(3, 30))
+            put("auto_return_primary", autoReturnPrimary)
+            put("filter_aaaa", filterAaaa)
             put("idle_power", idlePower)
             put("auto_sync", autoSync)
             put("endpoints", endpoints)
@@ -221,22 +266,35 @@ data class AetherConfig(
         if (customDns.isNotBlank()) put("custom_dns", customDns.trim())
         put("block_dot", blockDot)
         put("adblock_sni", adblockSni)
+        put("filter_aaaa", filterAaaa)
         put("cipher", cipher.ifBlank { "xchacha20-poly1305" })
         put("transport", transport.ifBlank { "auto" })
         put("fingerprint", fingerprint.ifBlank { "chrome" })
         put("padding_mode", paddingMode.ifBlank { "balanced" })
         put("fragment_mode", fragmentMode.ifBlank { "off" })
+        put("frag_delay_ms", fragDelayMs.coerceIn(0, 100))
+        put("ua_profile", uaProfile.ifBlank { "auto" })
+        put("custom_referer", customReferer.trim())
+        put("alpn_mode", alpnMode.ifBlank { "auto" })
         put("quic_mode", quicMode.ifBlank { "full" })
         put("window_profile", windowProfile.ifBlank { "max" })
+        put("striped_mode", stripedMode.ifBlank { "pinned" })
         val cleanPath = customPath.trim().trimEnd('/').let { if (it.isBlank() || it == "/health") "/ws/sync" else if (it.startsWith("/")) it else "/$it" }
         put("custom_path", cleanPath)
         put("sni_host", sniHost.trim())
         put("host_header", hostHeader.trim())
         put("rotate_paths", rotatePaths)
         put("chaff_mode", chaffMode.ifBlank { "off" })
+        put("conn_rotate_sec", connRotateSec)
+        put("ping_interval_sec", pingIntervalSec.coerceIn(5, 120))
+        put("rekey_interval_min", rekeyIntervalMin)
+        put("dial_timeout_sec", dialTimeoutSec.coerceIn(3, 30))
+        put("auto_return_primary", autoReturnPrimary)
+        put("session_ttl_sec", sessionTtlSec.coerceIn(30, 600))
+        put("decoy_url", decoyUrl.trim())
         put("idle_power", idlePower)
         put("auto_sync", autoSync)
-        put("carriers", carriers.coerceIn(1, 6))
+        put("carriers", carriers.coerceIn(1, 8))
         if (includeFallback && fallbackUrl.isNotBlank() && !fallbackUrl.contains("railway.app", ignoreCase = true)) {
             put("fallback_url", fallbackUrl.trim())
         }
@@ -249,13 +307,26 @@ data class AetherConfig(
             fingerprint == other.fingerprint &&
             paddingMode == other.paddingMode &&
             fragmentMode == other.fragmentMode &&
+            fragDelayMs == other.fragDelayMs &&
+            uaProfile == other.uaProfile &&
+            customReferer == other.customReferer &&
+            alpnMode == other.alpnMode &&
             quicMode == other.quicMode &&
             windowProfile == other.windowProfile &&
+            stripedMode == other.stripedMode &&
             customPath == other.customPath &&
             sniHost == other.sniHost &&
             hostHeader == other.hostHeader &&
             rotatePaths == other.rotatePaths &&
             chaffMode == other.chaffMode &&
+            connRotateSec == other.connRotateSec &&
+            pingIntervalSec == other.pingIntervalSec &&
+            rekeyIntervalMin == other.rekeyIntervalMin &&
+            dialTimeoutSec == other.dialTimeoutSec &&
+            autoReturnPrimary == other.autoReturnPrimary &&
+            filterAaaa == other.filterAaaa &&
+            sessionTtlSec == other.sessionTtlSec &&
+            decoyUrl == other.decoyUrl &&
             idlePower == other.idlePower &&
             carriers == other.carriers &&
             dnsPreset == other.dnsPreset &&
@@ -268,7 +339,6 @@ data class AetherConfig(
         return try {
             val j = JSONObject(rawJson)
             val srvUpdated = j.optLong("updated_at", 0L)
-            // Skip exact server revision already applied (avoids phone-vs-server clock skew bugs!)
             if (!force && srvUpdated > 0L && srvUpdated == configUpdatedAt) {
                 return this to false
             }
@@ -278,21 +348,33 @@ data class AetherConfig(
             val nextFingerprint = j.optString("fingerprint", fingerprint).ifBlank { fingerprint }
             val nextPadding = j.optString("padding_mode", paddingMode).ifBlank { paddingMode }
             val nextFragment = j.optString("fragment_mode", fragmentMode).ifBlank { fragmentMode }
+            val nextFragDelay = if (j.has("frag_delay_ms")) j.optInt("frag_delay_ms", fragDelayMs).coerceIn(0, 100) else fragDelayMs
+            val nextUa = j.optString("ua_profile", uaProfile).ifBlank { uaProfile }
+            val nextRef = if (j.has("custom_referer")) j.optString("custom_referer", customReferer).trim() else customReferer
+            val nextAlpn = j.optString("alpn_mode", alpnMode).ifBlank { alpnMode }
             val nextQuic = j.optString("quic_mode", quicMode).ifBlank { quicMode }
             val nextWindow = j.optString("window_profile", windowProfile).ifBlank { windowProfile }
+            val nextStriped = j.optString("striped_mode", stripedMode).ifBlank { stripedMode }
             val nextPath = j.optString("custom_path", customPath).trim().trimEnd('/').ifBlank { customPath }
             val nextSni = if (j.has("sni_host")) j.optString("sni_host", sniHost).trim() else sniHost
             val nextHostHeader = if (j.has("host_header")) j.optString("host_header", hostHeader).trim() else hostHeader
             val nextRotatePaths = if (j.has("rotate_paths")) j.optBoolean("rotate_paths", rotatePaths) else rotatePaths
             val nextChaff = j.optString("chaff_mode", chaffMode).ifBlank { chaffMode }
+            val nextConnRotate = if (j.has("conn_rotate_sec")) j.optInt("conn_rotate_sec", connRotateSec) else connRotateSec
+            val nextPing = if (j.has("ping_interval_sec")) j.optInt("ping_interval_sec", pingIntervalSec).coerceIn(5, 120) else pingIntervalSec
+            val nextRekey = if (j.has("rekey_interval_min")) j.optInt("rekey_interval_min", rekeyIntervalMin) else rekeyIntervalMin
+            val nextDialTimeout = if (j.has("dial_timeout_sec")) j.optInt("dial_timeout_sec", dialTimeoutSec).coerceIn(3, 30) else dialTimeoutSec
+            val nextAutoReturn = if (j.has("auto_return_primary")) j.optBoolean("auto_return_primary", autoReturnPrimary) else autoReturnPrimary
+            val nextFilterAaaa = if (j.has("filter_aaaa")) j.optBoolean("filter_aaaa", filterAaaa) else filterAaaa
+            val nextSessionTtl = if (j.has("session_ttl_sec")) j.optInt("session_ttl_sec", sessionTtlSec).coerceIn(30, 600) else sessionTtlSec
+            val nextDecoy = if (j.has("decoy_url")) j.optString("decoy_url", decoyUrl).trim() else decoyUrl
             val nextIdlePower = if (j.has("idle_power")) j.optBoolean("idle_power", idlePower) else idlePower
-            val nextCarriers = j.optInt("carriers", carriers).coerceIn(1, 6)
+            val nextCarriers = j.optInt("carriers", carriers).coerceIn(1, 8)
             val nextDns = j.optString("dns_preset", dnsPreset).ifBlank { dnsPreset }
             val nextCustomDns = j.optString("custom_dns", customDns)
             val nextBlockDot = if (j.has("block_dot")) j.optBoolean("block_dot", blockDot) else blockDot
             val nextAdblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", adblockSni) else adblockSni
             val rawFb = if (j.has("fallback_url")) j.optString("fallback_url").trim() else ""
-            // Prevent duplicating primaryUrl into fallbackUrl when routes are swapped
             val nextFallback = if (rawFb.isNotBlank() && !rawFb.equals(primaryUrl.trim(), ignoreCase = true)) {
                 rawFb
             } else fallbackUrl
@@ -301,10 +383,15 @@ data class AetherConfig(
                 nextTransport != transport ||
                 nextFingerprint != fingerprint ||
                 nextFragment != fragmentMode ||
+                nextFragDelay != fragDelayMs ||
+                nextUa != uaProfile ||
+                nextRef != customReferer ||
+                nextAlpn != alpnMode ||
                 nextPath != customPath ||
                 nextSni != sniHost ||
                 nextHostHeader != hostHeader ||
                 nextRotatePaths != rotatePaths ||
+                nextDialTimeout != dialTimeoutSec ||
                 nextCarriers != carriers ||
                 nextFallback != fallbackUrl
 
@@ -315,13 +402,26 @@ data class AetherConfig(
                 fingerprint = nextFingerprint,
                 paddingMode = nextPadding,
                 fragmentMode = nextFragment,
+                fragDelayMs = nextFragDelay,
+                uaProfile = nextUa,
+                customReferer = nextRef,
+                alpnMode = nextAlpn,
                 quicMode = nextQuic,
                 windowProfile = nextWindow,
+                stripedMode = nextStriped,
                 customPath = nextPath,
                 sniHost = nextSni,
                 hostHeader = nextHostHeader,
                 rotatePaths = nextRotatePaths,
                 chaffMode = nextChaff,
+                connRotateSec = nextConnRotate,
+                pingIntervalSec = nextPing,
+                rekeyIntervalMin = nextRekey,
+                dialTimeoutSec = nextDialTimeout,
+                autoReturnPrimary = nextAutoReturn,
+                filterAaaa = nextFilterAaaa,
+                sessionTtlSec = nextSessionTtl,
+                decoyUrl = nextDecoy,
                 idlePower = nextIdlePower,
                 carriers = nextCarriers,
                 dnsPreset = nextDns,
@@ -349,13 +449,23 @@ data class AetherConfig(
             put("fingerprint", fingerprint)
             put("padding_mode", paddingMode)
             put("fragment_mode", fragmentMode)
+            put("frag_delay_ms", fragDelayMs)
+            put("ua_profile", uaProfile)
+            if (customReferer.isNotBlank()) put("custom_referer", customReferer.trim())
+            put("alpn_mode", alpnMode)
             put("quic_mode", quicMode)
             put("window_profile", windowProfile)
+            put("striped_mode", stripedMode)
             put("custom_path", customPath)
             if (sniHost.isNotBlank()) put("sni_host", sniHost.trim())
             if (hostHeader.isNotBlank()) put("host_header", hostHeader.trim())
             put("rotate_paths", rotatePaths)
             put("chaff_mode", chaffMode)
+            put("conn_rotate_sec", connRotateSec)
+            put("ping_interval_sec", pingIntervalSec)
+            put("rekey_interval_min", rekeyIntervalMin)
+            put("dial_timeout_sec", dialTimeoutSec)
+            put("auto_return_primary", autoReturnPrimary)
             put("idle_power", idlePower)
             put("carriers", carriers)
         }.toString()
@@ -395,15 +505,25 @@ data class AetherConfig(
                     fingerprint = j.optString("fingerprint", current.fingerprint).ifBlank { current.fingerprint },
                     paddingMode = j.optString("padding_mode", current.paddingMode).ifBlank { current.paddingMode },
                     fragmentMode = j.optString("fragment_mode", current.fragmentMode).ifBlank { current.fragmentMode },
+                    fragDelayMs = j.optInt("frag_delay_ms", current.fragDelayMs).coerceIn(0, 100),
+                    uaProfile = j.optString("ua_profile", current.uaProfile).ifBlank { current.uaProfile },
+                    customReferer = if (j.has("custom_referer")) j.optString("custom_referer", current.customReferer).trim() else current.customReferer,
+                    alpnMode = j.optString("alpn_mode", current.alpnMode).ifBlank { current.alpnMode },
                     quicMode = j.optString("quic_mode", current.quicMode).ifBlank { current.quicMode },
                     windowProfile = j.optString("window_profile", current.windowProfile).ifBlank { current.windowProfile },
+                    stripedMode = j.optString("striped_mode", current.stripedMode).ifBlank { current.stripedMode },
                     customPath = j.optString("custom_path", current.customPath).trim().trimEnd('/').ifBlank { current.customPath },
                     sniHost = if (j.has("sni_host")) j.optString("sni_host", current.sniHost).trim() else current.sniHost,
                     hostHeader = if (j.has("host_header")) j.optString("host_header", current.hostHeader).trim() else current.hostHeader,
                     rotatePaths = if (j.has("rotate_paths")) j.optBoolean("rotate_paths", current.rotatePaths) else current.rotatePaths,
                     chaffMode = j.optString("chaff_mode", current.chaffMode).ifBlank { current.chaffMode },
+                    connRotateSec = j.optInt("conn_rotate_sec", current.connRotateSec),
+                    pingIntervalSec = j.optInt("ping_interval_sec", current.pingIntervalSec).coerceIn(5, 120),
+                    rekeyIntervalMin = j.optInt("rekey_interval_min", current.rekeyIntervalMin),
+                    dialTimeoutSec = j.optInt("dial_timeout_sec", current.dialTimeoutSec).coerceIn(3, 30),
+                    autoReturnPrimary = j.optBoolean("auto_return_primary", current.autoReturnPrimary),
                     idlePower = j.optBoolean("idle_power", current.idlePower),
-                    carriers = j.optInt("carriers", current.carriers).coerceIn(1, 6),
+                    carriers = j.optInt("carriers", current.carriers).coerceIn(1, 8),
                     configUpdatedAt = System.currentTimeMillis()
                 )
             } catch (_: Exception) {
@@ -433,15 +553,28 @@ object ConfigStore {
             fingerprint = p.getString("fingerprint", "chrome") ?: "chrome",
             paddingMode = p.getString("padding_mode", "balanced") ?: "balanced",
             fragmentMode = p.getString("fragment_mode", "off") ?: "off",
+            fragDelayMs = p.getInt("frag_delay_ms", 0).coerceIn(0, 100),
+            uaProfile = p.getString("ua_profile", "auto") ?: "auto",
+            customReferer = p.getString("custom_referer", "") ?: "",
+            alpnMode = p.getString("alpn_mode", "auto") ?: "auto",
             quicMode = p.getString("quic_mode", "full") ?: "full",
             windowProfile = p.getString("window_profile", "max") ?: "max",
+            stripedMode = p.getString("striped_mode", "pinned") ?: "pinned",
             customPath = p.getString("custom_path", "/ws/sync") ?: "/ws/sync",
             sniHost = p.getString("sni_host", "") ?: "",
             hostHeader = p.getString("host_header", "") ?: "",
             rotatePaths = p.getBoolean("rotate_paths", false),
             chaffMode = p.getString("chaff_mode", "off") ?: "off",
+            connRotateSec = p.getInt("conn_rotate_sec", 0),
+            pingIntervalSec = p.getInt("ping_interval_sec", 15).coerceIn(5, 120),
+            rekeyIntervalMin = p.getInt("rekey_interval_min", 10),
+            dialTimeoutSec = p.getInt("dial_timeout_sec", 8).coerceIn(3, 30),
+            autoReturnPrimary = p.getBoolean("auto_return_primary", true),
+            filterAaaa = p.getBoolean("filter_aaaa", true),
+            sessionTtlSec = p.getInt("session_ttl_sec", 90).coerceIn(30, 600),
+            decoyUrl = p.getString("decoy_url", "") ?: "",
             idlePower = p.getBoolean("idle_power", false),
-            carriers = p.getInt("carriers", 4).coerceIn(1, 6),
+            carriers = p.getInt("carriers", 4).coerceIn(1, 8),
             dnsPreset = p.getString("dns_preset", "adguard") ?: "adguard",
             customDns = p.getString("custom_dns", "") ?: "",
             blockDot = p.getBoolean("block_dot", true),
@@ -451,6 +584,8 @@ object ConfigStore {
             bypassLan = p.getBoolean("bypass_lan", true),
             bypassApps = p.getString("bypass_apps", "") ?: "",
             savedNodes = savedNodes,
+            cfScanCidrs = p.getString("cf_scan_cidrs", "") ?: "",
+            cfScanCount = p.getInt("cf_scan_count", 50).coerceIn(10, 500),
             accentTheme = p.getString("accent_theme", "emerald") ?: "emerald",
             amoledBlack = p.getBoolean("amoled_black", false)
         )
@@ -468,15 +603,28 @@ object ConfigStore {
             .putString("fingerprint", cfg.fingerprint)
             .putString("padding_mode", cfg.paddingMode)
             .putString("fragment_mode", cfg.fragmentMode)
+            .putInt("frag_delay_ms", cfg.fragDelayMs.coerceIn(0, 100))
+            .putString("ua_profile", cfg.uaProfile)
+            .putString("custom_referer", cfg.customReferer)
+            .putString("alpn_mode", cfg.alpnMode)
             .putString("quic_mode", cfg.quicMode)
             .putString("window_profile", cfg.windowProfile)
+            .putString("striped_mode", cfg.stripedMode)
             .putString("custom_path", cfg.customPath)
             .putString("sni_host", cfg.sniHost)
             .putString("host_header", cfg.hostHeader)
             .putBoolean("rotate_paths", cfg.rotatePaths)
             .putString("chaff_mode", cfg.chaffMode)
+            .putInt("conn_rotate_sec", cfg.connRotateSec)
+            .putInt("ping_interval_sec", cfg.pingIntervalSec.coerceIn(5, 120))
+            .putInt("rekey_interval_min", cfg.rekeyIntervalMin)
+            .putInt("dial_timeout_sec", cfg.dialTimeoutSec.coerceIn(3, 30))
+            .putBoolean("auto_return_primary", cfg.autoReturnPrimary)
+            .putBoolean("filter_aaaa", cfg.filterAaaa)
+            .putInt("session_ttl_sec", cfg.sessionTtlSec.coerceIn(30, 600))
+            .putString("decoy_url", cfg.decoyUrl)
             .putBoolean("idle_power", cfg.idlePower)
-            .putInt("carriers", cfg.carriers.coerceIn(1, 6))
+            .putInt("carriers", cfg.carriers.coerceIn(1, 8))
             .putString("dns_preset", cfg.dnsPreset)
             .putString("custom_dns", cfg.customDns)
             .putBoolean("block_dot", cfg.blockDot)
@@ -486,6 +634,8 @@ object ConfigStore {
             .putBoolean("bypass_lan", cfg.bypassLan)
             .putString("bypass_apps", cfg.bypassApps)
             .putString("saved_nodes_json", encodeSavedNodes(cfg.savedNodes))
+            .putString("cf_scan_cidrs", cfg.cfScanCidrs)
+            .putInt("cf_scan_count", cfg.cfScanCount.coerceIn(10, 500))
             .putString("accent_theme", cfg.accentTheme)
             .putBoolean("amoled_black", cfg.amoledBlack)
             .apply()

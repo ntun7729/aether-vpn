@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const serverVersion = "5.1.0"
+const serverVersion = "5.3.0"
 
 // handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.
@@ -170,22 +170,35 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"tunnel_path":      s.path,
 			"protocol_profile": sc.ProtocolProfile,
 			"upstream_dns":     sc.UpstreamDNS,
-			"block_dot":        sc.BlockDoT,
-			"adblock_sni":      sc.AdblockSNI,
-			"cipher":           sc.Cipher,
-			"transport":        sc.Transport,
-			"fingerprint":      sc.Fingerprint,
-			"padding_mode":     sc.PaddingMode,
-			"fragment_mode":    sc.FragmentMode,
-			"quic_mode":        sc.QUICMode,
-			"window_profile":   sc.WindowProfile,
-			"custom_path":      sc.CustomPath,
-			"sni_host":         sc.SNIHost,
-			"host_header":      sc.HostHeader,
-			"rotate_paths":     sc.RotatePaths,
-			"chaff_mode":       sc.ChaffMode,
-			"idle_power":       sc.IdlePower,
-			"carriers":         sc.Carriers,
+			"block_dot":           sc.BlockDoT,
+			"adblock_sni":         sc.AdblockSNI,
+			"filter_aaaa":         sc.FilterAAAA,
+			"cipher":              sc.Cipher,
+			"transport":           sc.Transport,
+			"fingerprint":         sc.Fingerprint,
+			"padding_mode":        sc.PaddingMode,
+			"fragment_mode":       sc.FragmentMode,
+			"frag_delay_ms":       sc.FragDelayMs,
+			"ua_profile":          sc.UAProfile,
+			"custom_referer":      sc.CustomReferer,
+			"alpn_mode":           sc.ALPNMode,
+			"quic_mode":           sc.QUICMode,
+			"window_profile":      sc.WindowProfile,
+			"striped_mode":        sc.StripedMode,
+			"custom_path":         sc.CustomPath,
+			"sni_host":            sc.SNIHost,
+			"host_header":         sc.HostHeader,
+			"rotate_paths":        sc.RotatePaths,
+			"chaff_mode":          sc.ChaffMode,
+			"conn_rotate_sec":     sc.ConnRotateSec,
+			"ping_interval_sec":   sc.PingIntervalSec,
+			"rekey_interval_min":  sc.RekeyIntervalMin,
+			"dial_timeout_sec":    sc.DialTimeoutSec,
+			"auto_return_primary": sc.AutoReturnPrimary,
+			"session_ttl_sec":     sc.SessionTTLSec,
+			"decoy_url":           sc.DecoyURL,
+			"idle_power":          sc.IdlePower,
+			"carriers":            sc.Carriers,
 			"dns_preset":       sc.DNSPreset,
 			"custom_dns":       sc.CustomDNS,
 			"fallback_url":     sc.FallbackURL,
@@ -1815,7 +1828,7 @@ const dashboardHTML = `<!doctype html>
         </svg>
       </div>
       <h1 class="brand-name">AetherVPN</h1>
-      <span class="pill pill-mono" id="verPill">v5.1.0</span>
+      <span class="pill pill-mono" id="verPill">v5.3.0</span>
       <span class="status-pill" id="statusPill" data-state="ok">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="statusText">OPERATIONAL</span>
@@ -1952,8 +1965,10 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill"><input type="radio" name="transport" value="xhttp" data-label="XHTTP">XHTTP</label>
               <label class="seg-pill"><input type="radio" name="transport" value="grpc" data-label="gRPC">gRPC</label>
               <label class="seg-pill"><input type="radio" name="transport" value="h2" data-label="HTTP/2">HTTP/2</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="h3" data-label="HTTP/3 QUIC">H3 QUIC</label>
               <label class="seg-pill"><input type="radio" name="transport" value="sse" data-label="SSE AI-Stream">SSE</label>
               <label class="seg-pill"><input type="radio" name="transport" value="pulse" data-label="Pulse Burst">Pulse</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="hybrid" data-label="Hybrid 4-in-1">Hybrid</label>
             </div>
           </fieldset>
 
@@ -1980,19 +1995,26 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-2">
             <legend class="field-label">Parallel Carriers</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Parallel carriers">
+              <label class="seg-pill mono"><input type="radio" name="carriers" value="1" data-label="1">1</label>
               <label class="seg-pill mono"><input type="radio" name="carriers" value="2" data-label="2">2</label>
               <label class="seg-pill mono"><input type="radio" name="carriers" value="3" data-label="3">3</label>
               <label class="seg-pill mono"><input type="radio" name="carriers" value="4" data-label="4" checked>4</label>
               <label class="seg-pill mono"><input type="radio" name="carriers" value="6" data-label="6">6</label>
+              <label class="seg-pill mono"><input type="radio" name="carriers" value="8" data-label="8">8</label>
             </div>
           </fieldset>
 
           <fieldset class="sync-col-2">
-            <legend class="field-label">TLS Fragmentation (Anti-DPI)</legend>
+            <legend class="field-label">TLS Fragmentation &amp; Delay</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="TLS fragmentation">
               <label class="seg-pill"><input type="radio" name="fragment_mode" value="off" data-label="Off" checked>Off</label>
-              <label class="seg-pill"><input type="radio" name="fragment_mode" value="balanced" data-label="Balanced 40–80B">Balanced 40–80B</label>
-              <label class="seg-pill"><input type="radio" name="fragment_mode" value="strict" data-label="Strict 10–30B">Strict 10–30B</label>
+              <label class="seg-pill"><input type="radio" name="fragment_mode" value="balanced" data-label="Balanced 40–80B">Balanced</label>
+              <label class="seg-pill"><input type="radio" name="fragment_mode" value="strict" data-label="Strict 10–30B">Strict</label>
+            </div>
+            <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="TLS fragment delay">
+              <label class="seg-pill mono"><input type="radio" name="frag_delay_ms" value="0" data-label="0ms" checked>0ms</label>
+              <label class="seg-pill mono"><input type="radio" name="frag_delay_ms" value="5" data-label="5ms">5ms</label>
+              <label class="seg-pill mono"><input type="radio" name="frag_delay_ms" value="20" data-label="20ms">20ms</label>
             </div>
           </fieldset>
 
@@ -2006,11 +2028,62 @@ const dashboardHTML = `<!doctype html>
           </fieldset>
 
           <fieldset class="sync-col-2">
-            <legend class="field-label">Chunk &amp; Window</legend>
+            <legend class="field-label">Chunk &amp; Stream Striping</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Chunk and window profile">
-              <label class="seg-pill"><input type="radio" name="window_profile" value="max" data-label="Max Speed" checked>Max Speed</label>
+              <label class="seg-pill"><input type="radio" name="window_profile" value="max" data-label="Max Speed" checked>Max</label>
               <label class="seg-pill"><input type="radio" name="window_profile" value="balanced" data-label="Balanced">Balanced</label>
               <label class="seg-pill"><input type="radio" name="window_profile" value="gaming" data-label="Gaming">Gaming</label>
+            </div>
+            <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="Stream striping mode">
+              <label class="seg-pill"><input type="radio" name="striped_mode" value="pinned" data-label="Pinned" checked>Pinned</label>
+              <label class="seg-pill"><input type="radio" name="striped_mode" value="smart" data-label="Smart">Smart</label>
+              <label class="seg-pill"><input type="radio" name="striped_mode" value="striped" data-label="Striped">Striped</label>
+            </div>
+          </fieldset>
+
+          <fieldset class="sync-col-2">
+            <legend class="field-label">Conn Auto-Rotate (All)</legend>
+            <div class="seg-group seg-wrap" role="radiogroup" aria-label="Connection rotation interval">
+              <label class="seg-pill"><input type="radio" name="conn_rotate_sec" value="0" data-label="Auto (SSE)" checked>Auto</label>
+              <label class="seg-pill"><input type="radio" name="conn_rotate_sec" value="-1" data-label="Off">Off</label>
+              <label class="seg-pill mono"><input type="radio" name="conn_rotate_sec" value="75" data-label="75s">75s</label>
+              <label class="seg-pill mono"><input type="radio" name="conn_rotate_sec" value="180" data-label="3m">3m</label>
+              <label class="seg-pill mono"><input type="radio" name="conn_rotate_sec" value="300" data-label="5m">5m</label>
+            </div>
+          </fieldset>
+
+          <fieldset class="sync-col-2">
+            <legend class="field-label">Keepalive &amp; AEAD Rekey</legend>
+            <div class="seg-group seg-wrap" role="radiogroup" aria-label="Ping interval">
+              <label class="seg-pill mono"><input type="radio" name="ping_interval_sec" value="10" data-label="10s">10s</label>
+              <label class="seg-pill mono"><input type="radio" name="ping_interval_sec" value="15" data-label="15s" checked>15s</label>
+              <label class="seg-pill mono"><input type="radio" name="ping_interval_sec" value="30" data-label="30s">30s</label>
+              <label class="seg-pill mono"><input type="radio" name="ping_interval_sec" value="60" data-label="60s">60s</label>
+            </div>
+            <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="AEAD rekey interval">
+              <label class="seg-pill"><input type="radio" name="rekey_interval_min" value="-1" data-label="Off">Off</label>
+              <label class="seg-pill mono"><input type="radio" name="rekey_interval_min" value="2" data-label="2m">2m</label>
+              <label class="seg-pill mono"><input type="radio" name="rekey_interval_min" value="5" data-label="5m">5m</label>
+              <label class="seg-pill mono"><input type="radio" name="rekey_interval_min" value="10" data-label="10m" checked>10m</label>
+              <label class="seg-pill mono"><input type="radio" name="rekey_interval_min" value="30" data-label="30m">30m</label>
+            </div>
+          </fieldset>
+
+          <fieldset class="sync-col-2">
+            <legend class="field-label">HTTP Persona &amp; ALPN</legend>
+            <div class="seg-group seg-wrap" role="radiogroup" aria-label="HTTP User-Agent persona">
+              <label class="seg-pill"><input type="radio" name="ua_profile" value="auto" data-label="Auto" checked>Auto</label>
+              <label class="seg-pill"><input type="radio" name="ua_profile" value="chrome" data-label="Chrome">Chrome</label>
+              <label class="seg-pill"><input type="radio" name="ua_profile" value="firefox" data-label="Firefox">Firefox</label>
+              <label class="seg-pill"><input type="radio" name="ua_profile" value="safari" data-label="Safari">Safari</label>
+              <label class="seg-pill"><input type="radio" name="ua_profile" value="ios" data-label="iOS">iOS</label>
+              <label class="seg-pill"><input type="radio" name="ua_profile" value="api_sdk" data-label="API SDK">SDK</label>
+              <label class="seg-pill"><input type="radio" name="ua_profile" value="random" data-label="Random">Rand</label>
+            </div>
+            <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="TLS ALPN mode">
+              <label class="seg-pill"><input type="radio" name="alpn_mode" value="auto" data-label="ALPN Auto" checked>ALPN Auto</label>
+              <label class="seg-pill mono"><input type="radio" name="alpn_mode" value="h2" data-label="h2">h2</label>
+              <label class="seg-pill mono"><input type="radio" name="alpn_mode" value="http/1.1" data-label="http/1.1">http/1.1</label>
             </div>
           </fieldset>
 
@@ -2068,13 +2141,13 @@ const dashboardHTML = `<!doctype html>
           </div>
 
           <div class="sync-col-3">
-            <label class="field-label" for="sniHostInput">Custom SNI &amp; Host Header (Optional)</label>
+            <label class="field-label" for="sniHostInput">Custom SNI, Host &amp; Referer (Optional)</label>
             <form id="sniHostForm" class="inline-form" novalidate>
               <input
                 type="text"
                 id="sniHostInput"
                 class="text-input"
-                placeholder="Custom SNI (blank = auto)"
+                placeholder="Custom SNI"
                 autocomplete="off"
                 spellcheck="false"
               >
@@ -2082,7 +2155,15 @@ const dashboardHTML = `<!doctype html>
                 type="text"
                 id="hostHeaderInput"
                 class="text-input"
-                placeholder="HTTP Host (blank = auto)"
+                placeholder="HTTP Host"
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <input
+                type="text"
+                id="refererInput"
+                class="text-input"
+                placeholder="Referer URL"
                 autocomplete="off"
                 spellcheck="false"
               >
@@ -2165,7 +2246,55 @@ const dashboardHTML = `<!doctype html>
             </span>
             <input type="checkbox" role="switch" id="chkAdblockSni" class="toggle-switch">
           </label>
+
+          <label class="switch-row" for="chkFilterAaaa">
+            <span class="switch-copy">
+              <span class="switch-title">Filter IPv6 (AAAA)</span>
+              <span class="switch-desc">Return instant empty AAAA on IPv4-only Railway nodes</span>
+            </span>
+            <input type="checkbox" role="switch" id="chkFilterAaaa" class="toggle-switch" checked>
+          </label>
+
+          <label class="switch-row" for="chkAutoReturn">
+            <span class="switch-copy">
+              <span class="switch-title">Auto-Return to Primary</span>
+              <span class="switch-desc">Switch clients back to Railway automatically when recovered</span>
+            </span>
+            <input type="checkbox" role="switch" id="chkAutoReturn" class="toggle-switch" checked>
+          </label>
         </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px">
+          <fieldset>
+            <legend class="field-label">Dial Timeout</legend>
+            <div class="seg-group seg-wrap" role="radiogroup" aria-label="Dial timeout">
+              <label class="seg-pill mono"><input type="radio" name="dial_timeout_sec" value="5" data-label="5s">5s</label>
+              <label class="seg-pill mono"><input type="radio" name="dial_timeout_sec" value="8" data-label="8s" checked>8s</label>
+              <label class="seg-pill mono"><input type="radio" name="dial_timeout_sec" value="15" data-label="15s">15s</label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend class="field-label">Session Idle TTL</legend>
+            <div class="seg-group seg-wrap" role="radiogroup" aria-label="Session idle TTL">
+              <label class="seg-pill mono"><input type="radio" name="session_ttl_sec" value="60" data-label="60s">60s</label>
+              <label class="seg-pill mono"><input type="radio" name="session_ttl_sec" value="90" data-label="90s" checked>90s</label>
+              <label class="seg-pill mono"><input type="radio" name="session_ttl_sec" value="180" data-label="180s">180s</label>
+            </div>
+          </fieldset>
+        </div>
+
+        <form id="decoyUrlForm" class="inline-form" style="margin-top:8px" novalidate>
+          <label class="sr-only" for="decoyUrlInput">Live Decoy Reverse-Proxy URL</label>
+          <input
+            type="url"
+            id="decoyUrlInput"
+            class="text-input"
+            placeholder="Live Decoy Website URL (e.g. https://example.com)"
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <button type="submit" class="btn" id="btnApplyDecoy">Set Decoy</button>
+        </form>
 
         <div class="policy-footer">
           <span class="policy-meta" id="cacheCountMeta">0 cached records</span>
@@ -2820,9 +2949,18 @@ const dashboardHTML = `<!doctype html>
     if (sc.fingerprint) setRadioGroup('fingerprint', sc.fingerprint);
     if (sc.padding_mode) setRadioGroup('padding_mode', sc.padding_mode);
     if (sc.fragment_mode) setRadioGroup('fragment_mode', sc.fragment_mode);
+    if (typeof sc.frag_delay_ms === 'number') setRadioGroup('frag_delay_ms', sc.frag_delay_ms);
+    if (sc.ua_profile) setRadioGroup('ua_profile', sc.ua_profile);
+    if (sc.alpn_mode) setRadioGroup('alpn_mode', sc.alpn_mode);
     if (sc.quic_mode) setRadioGroup('quic_mode', sc.quic_mode);
     if (sc.window_profile) setRadioGroup('window_profile', sc.window_profile);
+    if (sc.striped_mode) setRadioGroup('striped_mode', sc.striped_mode);
     if (sc.chaff_mode) setRadioGroup('chaff_mode', sc.chaff_mode);
+    if (typeof sc.conn_rotate_sec === 'number') setRadioGroup('conn_rotate_sec', sc.conn_rotate_sec);
+    if (typeof sc.ping_interval_sec === 'number') setRadioGroup('ping_interval_sec', sc.ping_interval_sec);
+    if (typeof sc.rekey_interval_min === 'number') setRadioGroup('rekey_interval_min', sc.rekey_interval_min);
+    if (typeof sc.dial_timeout_sec === 'number') setRadioGroup('dial_timeout_sec', sc.dial_timeout_sec);
+    if (typeof sc.session_ttl_sec === 'number') setRadioGroup('session_ttl_sec', sc.session_ttl_sec);
     if (sc.carriers) setRadioGroup('carriers', sc.carriers);
     var idleChk = document.getElementById('chkIdlePower');
     if (idleChk && typeof sc.idle_power === 'boolean') {
@@ -2831,6 +2969,14 @@ const dashboardHTML = `<!doctype html>
     var rotChk = document.getElementById('chkRotatePaths');
     if (rotChk && typeof sc.rotate_paths === 'boolean') {
       rotChk.checked = sc.rotate_paths;
+    }
+    var aaaaChk = document.getElementById('chkFilterAaaa');
+    if (aaaaChk && typeof sc.filter_aaaa === 'boolean') {
+      aaaaChk.checked = sc.filter_aaaa;
+    }
+    var retChk = document.getElementById('chkAutoReturn');
+    if (retChk && typeof sc.auto_return_primary === 'boolean') {
+      retChk.checked = sc.auto_return_primary;
     }
     var pathInp = document.getElementById('customPathInput');
     if (pathInp && sc.custom_path && document.activeElement !== pathInp) {
@@ -2843,6 +2989,14 @@ const dashboardHTML = `<!doctype html>
     var hostInp = document.getElementById('hostHeaderInput');
     if (hostInp && typeof sc.host_header === 'string' && document.activeElement !== hostInp) {
       hostInp.value = sc.host_header;
+    }
+    var refInp = document.getElementById('refererInput');
+    if (refInp && typeof sc.custom_referer === 'string' && document.activeElement !== refInp) {
+      refInp.value = sc.custom_referer;
+    }
+    var decoyInp = document.getElementById('decoyUrlInput');
+    if (decoyInp && typeof sc.decoy_url === 'string' && document.activeElement !== decoyInp) {
+      decoyInp.value = sc.decoy_url;
     }
     if (sc.custom_path) {
       updatePathPresetHighlights(sc.custom_path);
@@ -2860,9 +3014,17 @@ const dashboardHTML = `<!doctype html>
     var fingerprint = sc.fingerprint || getCheckedVal('fingerprint', 'chrome');
     var paddingMode = sc.padding_mode || getCheckedVal('padding_mode', 'balanced');
     var fragmentMode = sc.fragment_mode || getCheckedVal('fragment_mode', 'off');
+    var fragDelayMs = typeof sc.frag_delay_ms === 'number' ? sc.frag_delay_ms : parseInt(getCheckedVal('frag_delay_ms', '0'), 10);
+    var uaProfile = sc.ua_profile || getCheckedVal('ua_profile', 'auto');
+    var alpnMode = sc.alpn_mode || getCheckedVal('alpn_mode', 'auto');
     var quicMode = sc.quic_mode || getCheckedVal('quic_mode', 'full');
     var windowProfile = sc.window_profile || getCheckedVal('window_profile', 'max');
+    var stripedMode = sc.striped_mode || getCheckedVal('striped_mode', 'pinned');
     var chaffMode = sc.chaff_mode || getCheckedVal('chaff_mode', 'off');
+    var connRotateSec = typeof sc.conn_rotate_sec === 'number' ? sc.conn_rotate_sec : parseInt(getCheckedVal('conn_rotate_sec', '0'), 10);
+    var pingIntervalSec = typeof sc.ping_interval_sec === 'number' ? sc.ping_interval_sec : parseInt(getCheckedVal('ping_interval_sec', '15'), 10);
+    var rekeyIntervalMin = typeof sc.rekey_interval_min === 'number' ? sc.rekey_interval_min : parseInt(getCheckedVal('rekey_interval_min', '10'), 10);
+    var dialTimeoutSec = typeof sc.dial_timeout_sec === 'number' ? sc.dial_timeout_sec : parseInt(getCheckedVal('dial_timeout_sec', '8'), 10);
     var defaultPath = (lastData.config && lastData.config.tunnel_path) || '/ws/sync';
     var pathInp = document.getElementById('customPathInput');
     var customPath = sc.custom_path || (pathInp ? pathInp.value.trim() : '') || defaultPath;
@@ -2870,6 +3032,8 @@ const dashboardHTML = `<!doctype html>
     var sniHost = (typeof sc.sni_host === 'string' ? sc.sni_host : (sniInp ? sniInp.value.trim() : '')).trim();
     var hostInp = document.getElementById('hostHeaderInput');
     var hostHeader = (typeof sc.host_header === 'string' ? sc.host_header : (hostInp ? hostInp.value.trim() : '')).trim();
+    var refInp = document.getElementById('refererInput');
+    var customReferer = (typeof sc.custom_referer === 'string' ? sc.custom_referer : (refInp ? refInp.value.trim() : '')).trim();
     var rotChk = document.getElementById('chkRotatePaths');
     var rotatePaths = typeof sc.rotate_paths === 'boolean' ? sc.rotate_paths : Boolean(rotChk && rotChk.checked);
     var idleChk = document.getElementById('chkIdlePower');
@@ -2882,14 +3046,14 @@ const dashboardHTML = `<!doctype html>
       cipher,
       transport,
       fingerprint,
+      'stripe:' + stripedMode,
       'pad:' + paddingMode,
       'frag:' + fragmentMode,
-      'quic:' + quicMode,
-      'win:' + windowProfile,
       carriers + 'c'
     ];
     if (chaffMode && chaffMode !== 'off') summaryParts.push('chaff:' + chaffMode);
     if (rotatePaths) summaryParts.push('rot-path');
+    if (connRotateSec > 0) summaryParts.push('rot:' + connRotateSec + 's');
     if (idlePower) summaryParts.push('idle-pwr');
 
     var summaryEl = document.getElementById('provProfileSummary');
@@ -2907,15 +3071,24 @@ const dashboardHTML = `<!doctype html>
       fingerprint: fingerprint,
       padding_mode: paddingMode,
       fragment_mode: fragmentMode,
+      frag_delay_ms: fragDelayMs,
+      ua_profile: uaProfile,
+      alpn_mode: alpnMode,
       quic_mode: quicMode,
       window_profile: windowProfile,
+      striped_mode: stripedMode,
       custom_path: customPath,
       chaff_mode: chaffMode,
       rotate_paths: rotatePaths,
+      conn_rotate_sec: connRotateSec,
+      ping_interval_sec: pingIntervalSec,
+      rekey_interval_min: rekeyIntervalMin,
+      dial_timeout_sec: dialTimeoutSec,
       idle_power: idlePower
     };
     if (sniHost) obj.sni_host = sniHost;
     if (hostHeader) obj.host_header = hostHeader;
+    if (customReferer) obj.custom_referer = customReferer;
     if (fb) obj.fallback_url = fb;
     if (cip) obj.cf_clean_ip = cip;
 
@@ -2928,12 +3101,21 @@ const dashboardHTML = `<!doctype html>
       ' -fingerprint ' + fingerprint +
       ' -padding ' + paddingMode;
     if (fragmentMode && fragmentMode !== 'off') cliFlags += ' -fragment ' + fragmentMode;
+    if (fragDelayMs > 0) cliFlags += ' -frag-delay ' + fragDelayMs;
+    if (uaProfile && uaProfile !== 'auto') cliFlags += ' -ua ' + uaProfile;
+    if (alpnMode && alpnMode !== 'auto') cliFlags += ' -alpn ' + alpnMode;
     if (windowProfile && windowProfile !== 'max') cliFlags += ' -window ' + windowProfile;
+    if (stripedMode && stripedMode !== 'pinned') cliFlags += ' -striped ' + stripedMode;
     if (customPath && customPath !== defaultPath) cliFlags += ' -path ' + sq(customPath);
     if (sniHost) cliFlags += ' -sni ' + sq(sniHost);
     if (hostHeader) cliFlags += ' -host ' + sq(hostHeader);
+    if (customReferer) cliFlags += ' -referer ' + sq(customReferer);
     if (rotatePaths) cliFlags += ' -rotate-paths';
     if (chaffMode && chaffMode !== 'off') cliFlags += ' -chaff ' + chaffMode;
+    if (connRotateSec !== 0) cliFlags += ' -conn-rotate ' + connRotateSec;
+    if (pingIntervalSec !== 15) cliFlags += ' -ping-interval ' + pingIntervalSec;
+    if (rekeyIntervalMin !== 10) cliFlags += ' -rekey-min ' + rekeyIntervalMin;
+    if (dialTimeoutSec !== 8) cliFlags += ' -dial-timeout ' + dialTimeoutSec;
     if (idlePower) cliFlags += ' -idle-power';
     if (fb) cliFlags += ' -fallback ' + sq(fb);
 
@@ -2959,11 +3141,27 @@ const dashboardHTML = `<!doctype html>
   }
 
   // ── API Actions ─────────────────────────────────────────────────────────
+  var intSyncFields = {
+    carriers: true,
+    frag_delay_ms: true,
+    conn_rotate_sec: true,
+    ping_interval_sec: true,
+    rekey_interval_min: true,
+    dial_timeout_sec: true,
+    session_ttl_sec: true
+  };
+  var boolSyncFields = {
+    idle_power: true,
+    rotate_paths: true,
+    filter_aaaa: true,
+    auto_return_primary: true
+  };
+
   async function setSyncField(field, rawVal, settingLabel) {
     lastLocalMutationAt = Date.now();
-    var val = field === 'carriers'
+    var val = intSyncFields[field]
       ? parseInt(rawVal, 10)
-      : ((field === 'idle_power' || field === 'rotate_paths') ? Boolean(rawVal) : rawVal);
+      : (boolSyncFields[field] ? Boolean(rawVal) : rawVal);
     var payload = {};
     payload[field] = val;
 
@@ -3270,13 +3468,26 @@ const dashboardHTML = `<!doctype html>
           sc.fingerprint || '',
           sc.padding_mode || '',
           sc.fragment_mode || '',
+          sc.frag_delay_ms || 0,
+          sc.ua_profile || '',
+          sc.custom_referer || '',
+          sc.alpn_mode || '',
           sc.quic_mode || '',
           sc.window_profile || '',
+          sc.striped_mode || '',
           sc.custom_path || '',
           sc.sni_host || '',
           sc.host_header || '',
           sc.rotate_paths ? '1' : '0',
           sc.chaff_mode || '',
+          sc.conn_rotate_sec || 0,
+          sc.ping_interval_sec || 0,
+          sc.rekey_interval_min || 0,
+          sc.dial_timeout_sec || 0,
+          sc.auto_return_primary ? '1' : '0',
+          sc.filter_aaaa ? '1' : '0',
+          sc.session_ttl_sec || 0,
+          sc.decoy_url || '',
           sc.idle_power ? '1' : '0',
           sc.carriers || '',
           d.fallback_default || ''
@@ -3356,9 +3567,18 @@ const dashboardHTML = `<!doctype html>
     { name: 'fingerprint', title: 'Fingerprint' },
     { name: 'padding_mode', title: 'Padding' },
     { name: 'fragment_mode', title: 'TLS Fragmentation' },
+    { name: 'frag_delay_ms', title: 'Frag Delay' },
+    { name: 'ua_profile', title: 'HTTP Persona' },
+    { name: 'alpn_mode', title: 'ALPN Mode' },
     { name: 'quic_mode', title: 'QUIC / UDP' },
     { name: 'window_profile', title: 'Chunk & Window' },
+    { name: 'striped_mode', title: 'Stream Striping' },
     { name: 'chaff_mode', title: 'Chaff Mode' },
+    { name: 'conn_rotate_sec', title: 'Conn Auto-Rotate' },
+    { name: 'ping_interval_sec', title: 'Keepalive Ping' },
+    { name: 'rekey_interval_min', title: 'AEAD Rekey' },
+    { name: 'dial_timeout_sec', title: 'Dial Timeout' },
+    { name: 'session_ttl_sec', title: 'Session Idle TTL' },
     { name: 'carriers', title: 'Carriers' }
   ];
   for (var sg = 0; sg < syncGroups.length; sg++) {
@@ -3382,19 +3602,28 @@ const dashboardHTML = `<!doctype html>
     setSyncField('rotate_paths', ev.target.checked, 'Rotate Paths (' + (ev.target.checked ? 'On' : 'Off') + ')');
   });
 
+  document.getElementById('chkFilterAaaa').addEventListener('change', function (ev) {
+    setSyncField('filter_aaaa', ev.target.checked, 'IPv6 AAAA Filter (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkAutoReturn').addEventListener('change', function (ev) {
+    setSyncField('auto_return_primary', ev.target.checked, 'Auto-Return Primary (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
   document.getElementById('sniHostForm').addEventListener('submit', async function (ev) {
     ev.preventDefault();
     lastLocalMutationAt = Date.now();
     var sniVal = (document.getElementById('sniHostInput').value || '').trim();
     var hostVal = (document.getElementById('hostHeaderInput').value || '').trim();
+    var refVal = (document.getElementById('refererInput').value || '').trim();
     try {
       var r = await fetch(base + '/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sni_host: sniVal, host_header: hostVal })
+        body: JSON.stringify({ sni_host: sniVal, host_header: hostVal, custom_referer: refVal })
       });
       if (!r.ok) {
-        toast('Failed to sync SNI / Host header', 'error');
+        toast('Failed to sync SNI / Host / Referer', 'error');
         return;
       }
       var res = await r.json();
@@ -3403,11 +3632,17 @@ const dashboardHTML = `<!doctype html>
         syncProfileControls(res.sync_config);
         renderLinks();
       }
-      toast('Synced SNI & Host Header to server & clients', 'ok');
+      toast('Synced SNI, Host & Referer to server & clients', 'ok');
       poll(false);
     } catch (e) {
-      toast('Network error syncing SNI / Host header', 'error');
+      toast('Network error syncing SNI / Host / Referer', 'error');
     }
+  });
+
+  document.getElementById('decoyUrlForm').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var val = (document.getElementById('decoyUrlInput').value || '').trim();
+    setSyncField('decoy_url', val, val ? ('Decoy Proxy (' + val + ')') : 'Decoy Proxy (Default HTML)');
   });
 
   function applyCustomPath(raw) {

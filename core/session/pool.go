@@ -27,20 +27,31 @@ var rotatePathsList = []string{
 	"/v1/chat/stream",
 }
 
+var (
+	hybridTCPTransports  = []string{"ws", "grpc", "xhttp", "sse"}
+	hybridQUICTransports = []string{"ws", "grpc", "h3", "sse"}
+)
+
 // ClientConfig configures the multi-endpoint Aether client manager.
 type ClientConfig struct {
-	PSK           string             `json:"psk"`
-	Endpoints     []carrier.Endpoint `json:"endpoints"`      // Ordered by priority: Railway (0), CF Worker / Render (1)
-	Carriers      int                `json:"carriers"`       // Parallel carriers per session (default 4)
-	Cipher        string             `json:"cipher"`         // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
-	PaddingMode   string             `json:"padding_mode"`   // balanced (default) | stealth | off
-	WindowProfile string             `json:"window_profile"` // max (default) | balanced | gaming
-	ChaffMode     string             `json:"chaff_mode"`     // off (default) | light | heavy
-	RotatePaths   bool               `json:"rotate_paths"`   // Rotate camouflage endpoint path per carrier
-	IdlePower     bool               `json:"idle_power"`     // Auto-scale carriers 4->1 when idle >60s
-	DialTimeout   time.Duration      `json:"-"`
-	MaxPad        int                `json:"max_pad"`
-	OnConfigSync  ConfigSyncHandler  `json:"-"`
+	PSK               string             `json:"psk"`
+	Endpoints         []carrier.Endpoint `json:"endpoints"`            // Ordered by priority: Railway (0), CF Worker / Render (1)
+	Carriers          int                `json:"carriers"`             // Parallel carriers per session (1..8, default 4)
+	Cipher            string             `json:"cipher"`               // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
+	PaddingMode       string             `json:"padding_mode"`         // balanced (default) | stealth | off
+	WindowProfile     string             `json:"window_profile"`       // max (default) | balanced | gaming
+	StripedMode       string             `json:"striped_mode"`         // pinned (default) | smart | striped
+	ChaffMode         string             `json:"chaff_mode"`           // off (default) | light | heavy
+	RotatePaths       bool               `json:"rotate_paths"`         // Rotate camouflage endpoint path per carrier
+	ConnRotateSec     int                `json:"conn_rotate_sec"`      // 0=auto (75s for SSE only), -1=off, >0=rotate ALL protocols every N sec
+	PingIntervalSec   int                `json:"ping_interval_sec"`    // 10 | 15 (default) | 30 | 60
+	RekeyIntervalMin  int                `json:"rekey_interval_min"`   // 0=off, 2 | 5 | 10 (default) | 30
+	DialTimeoutSec    int                `json:"dial_timeout_sec"`     // 5 | 8 (default) | 15
+	AutoReturnPrimary *bool              `json:"auto_return_primary"`  // Auto-switch back to primary when it recovers (default true)
+	IdlePower         bool               `json:"idle_power"`           // Auto-scale carriers N->1 when idle >60s
+	DialTimeout       time.Duration      `json:"-"`
+	MaxPad            int                `json:"max_pad"`
+	OnConfigSync      ConfigSyncHandler  `json:"-"`
 }
 
 func paddingBytesForMode(mode string, fallback int) int {
@@ -71,12 +82,17 @@ type ClientManager struct {
 	sess       *Session
 	epIndex    int
 
-	lastActivity atomic.Int64
-	idleMode     atomic.Bool
-	idlePower    atomic.Bool
-	chaffMode    atomic.Value // string: off | light | heavy
-	chaffWakeCh  chan struct{}
-	pathSeq      atomic.Uint64
+	lastActivity      atomic.Int64
+	idleMode          atomic.Bool
+	idlePower         atomic.Bool
+	autoReturnPrimary atomic.Bool
+	connRotateSec     atomic.Int64
+	pingIntervalSec   atomic.Int64
+	rekeyIntervalMin  atomic.Int64
+	chaffMode         atomic.Value // string: off | light | heavy
+	chaffWakeCh       chan struct{}
+	pathSeq           atomic.Uint64
+	hybridSeq         atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -98,7 +114,18 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 		cfg.Carriers = 8
 	}
 	if cfg.DialTimeout <= 0 {
-		cfg.DialTimeout = 8 * time.Second
+		if cfg.DialTimeoutSec > 0 {
+			sec := cfg.DialTimeoutSec
+			if sec < 3 {
+				sec = 3
+			}
+			if sec > 30 {
+				sec = 30
+			}
+			cfg.DialTimeout = time.Duration(sec) * time.Second
+		} else {
+			cfg.DialTimeout = 8 * time.Second
+		}
 	}
 
 	eps := make([]carrier.Endpoint, len(cfg.Endpoints))
@@ -119,6 +146,20 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 	}
 	cm.lastActivity.Store(time.Now().Unix())
 	cm.idlePower.Store(cfg.IdlePower)
+	cm.autoReturnPrimary.Store(cfg.AutoReturnPrimary == nil || *cfg.AutoReturnPrimary)
+	cm.connRotateSec.Store(int64(cfg.ConnRotateSec))
+	pingSec := cfg.PingIntervalSec
+	if pingSec <= 0 {
+		pingSec = 15
+	}
+	cm.pingIntervalSec.Store(int64(pingSec))
+	rekeyMin := cfg.RekeyIntervalMin
+	if rekeyMin == 0 {
+		rekeyMin = 10
+	} else if rekeyMin < 0 {
+		rekeyMin = 0
+	}
+	cm.rekeyIntervalMin.Store(int64(rekeyMin))
 	cm.chaffMode.Store(normalizeChaffMode(cfg.ChaffMode))
 	return cm, nil
 }
@@ -155,12 +196,60 @@ func (m *ClientManager) SetChaffMode(mode string) {
 	}
 }
 
-func (m *ClientManager) endpointForDial(ep carrier.Endpoint) carrier.Endpoint {
-	if !m.cfg.RotatePaths {
-		return ep
+// SetStripedMode updates single-stream multi-carrier striping live (pinned | smart | striped).
+func (m *ClientManager) SetStripedMode(mode string) {
+	m.mu.Lock()
+	m.cfg.StripedMode = mode
+	s := m.sess
+	m.mu.Unlock()
+	if s != nil {
+		s.SetStripedMode(mode)
 	}
-	idx := int(m.pathSeq.Add(1)-1) % len(rotatePathsList)
-	ep.CustomPath = rotatePathsList[idx]
+}
+
+// SetConnRotateSec updates seamless connection rotation interval live (0=SSE-only 75s, -1=off, >0=all protocols).
+func (m *ClientManager) SetConnRotateSec(sec int) {
+	m.connRotateSec.Store(int64(sec))
+}
+
+// SetPingIntervalSec updates keepalive ping cadence live (10..60s).
+func (m *ClientManager) SetPingIntervalSec(sec int) {
+	if sec < 5 {
+		sec = 5
+	}
+	if sec > 120 {
+		sec = 120
+	}
+	m.pingIntervalSec.Store(int64(sec))
+}
+
+// SetRekeyIntervalMin updates live AEAD forward-secret rotation interval (<=0 disables, else minutes).
+func (m *ClientManager) SetRekeyIntervalMin(min int) {
+	if min < 0 {
+		min = 0
+	}
+	m.rekeyIntervalMin.Store(int64(min))
+}
+
+// SetAutoReturnPrimary toggles automatic switchback to primary endpoint after failover recovery.
+func (m *ClientManager) SetAutoReturnPrimary(enabled bool) {
+	m.autoReturnPrimary.Store(enabled)
+}
+
+func (m *ClientManager) endpointForDial(ep carrier.Endpoint) carrier.Endpoint {
+	if strings.EqualFold(strings.TrimSpace(ep.Transport), "hybrid") {
+		pool := hybridQUICTransports
+		lowURL := strings.ToLower(ep.URL)
+		if strings.Contains(lowURL, "railway.app") || strings.Contains(lowURL, "onrender.com") || strings.HasPrefix(lowURL, "ws://") || strings.HasPrefix(lowURL, "http://") {
+			pool = hybridTCPTransports
+		}
+		idx := int(m.hybridSeq.Add(1)-1) % len(pool)
+		ep.Transport = pool[idx]
+	}
+	if m.cfg.RotatePaths {
+		idx := int(m.pathSeq.Add(1)-1) % len(rotatePathsList)
+		ep.CustomPath = rotatePathsList[idx]
+	}
 	return ep
 }
 
@@ -430,11 +519,13 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	m.mu.RLock()
 	padMode := m.cfg.PaddingMode
 	winProf := m.cfg.WindowProfile
+	stripeMode := m.cfg.StripedMode
 	m.mu.RUnlock()
 
 	s := New(sessID, cipher, false, nil, m.onUDP)
 	s.SetMaxPad(paddingBytesForMode(padMode, m.cfg.MaxPad))
 	s.SetWindowProfile(winProf)
+	s.SetStripedMode(stripeMode)
 	if m.cfg.OnConfigSync != nil {
 		s.SetConfigSyncHandler(m.cfg.OnConfigSync)
 	}
@@ -574,104 +665,113 @@ func (m *ClientManager) probeHealth(ep carrier.Endpoint) bool {
 }
 
 func (m *ClientManager) watchdogLoop() {
-	pingTicker := time.NewTicker(15 * time.Second)
-	healTicker := time.NewTicker(5 * time.Second)
-	primaryProbeTicker := time.NewTicker(30 * time.Second)
-	rekeyTicker := time.NewTicker(10 * time.Minute)
-	sseRotateTicker := time.NewTicker(75 * time.Second)
-	defer pingTicker.Stop()
-	defer healTicker.Stop()
-	defer primaryProbeTicker.Stop()
-	defer rekeyTicker.Stop()
-	defer sseRotateTicker.Stop()
+	baseTicker := time.NewTicker(5 * time.Second)
+	defer baseTicker.Stop()
+
+	now := time.Now()
+	lastPingAt := now
+	lastPrimaryProbeAt := now
+	lastRekeyAt := now
+	lastRotateAt := now
 
 	for {
 		select {
-		case <-rekeyTicker.C:
-			if s, err := m.Session(); err == nil {
-				_ = s.RotateKeys()
+		case tickNow := <-baseTicker.C:
+			// 1. Live configurable forward-secret AEAD key rotation (FrameRekey)
+			if rekeyMin := m.rekeyIntervalMin.Load(); rekeyMin > 0 && tickNow.Sub(lastRekeyAt) >= time.Duration(rekeyMin)*time.Minute {
+				lastRekeyAt = tickNow
+				if s, err := m.Session(); err == nil {
+					_ = s.RotateKeys()
+				}
 			}
-		case <-sseRotateTicker.C:
-			// Anti-duration-throttle rotation for Aether-SSE: periodically rotate streams with zero dropped sessions!
+
+			// 2. Seamless zero-drop connection rotation (applies to ALL protocols when connRotateSec > 0,
+			// or defaults to 75s on Aether-SSE when connRotateSec == 0)
 			m.mu.RLock()
 			s := m.sess
 			epIdx := m.epIndex
 			targetCarriers := m.cfg.Carriers
 			m.mu.RUnlock()
-			if s != nil && epIdx < len(m.cfg.Endpoints) && strings.EqualFold(m.cfg.Endpoints[epIdx].Transport, "sse") {
+			if s != nil && epIdx < len(m.cfg.Endpoints) {
 				ep := m.cfg.Endpoints[epIdx]
-				go func() {
-					if firstNewID, err := m.attachExtraCarrierWithID(s, ep); err == nil {
-						s.ReplaceOldCarriers(firstNewID)
-						missing := targetCarriers - s.ActiveCarriers()
-						for k := 0; k < missing; k++ {
-							go func() { _, _ = m.attachExtraCarrierWithID(s, ep) }()
-						}
-					}
-				}()
-			}
-		case <-pingTicker.C:
-			if s, err := m.Session(); err == nil {
-				if m.idleMode.Load() {
-					// In idle power mode, ping every 3rd tick (~45s) to save phone battery!
-					if (time.Now().Unix()/15)%3 != 0 {
-						continue
-					}
+				rotSec := m.connRotateSec.Load()
+				if rotSec == 0 && strings.EqualFold(ep.Transport, "sse") {
+					rotSec = 75
 				}
-				_ = s.Ping()
-			}
-		case <-healTicker.C:
-			m.mu.RLock()
-			s := m.sess
-			epIdx := m.epIndex
-			m.mu.RUnlock()
-			if s == nil {
-				continue
-			}
-			active := s.ActiveCarriers()
-			if active == 0 {
-				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-				_ = m.failover(ctx)
-				cancel()
-				continue
-			}
-			// Idle Power Mode: when no streams are active for >60s, scale carriers 4 -> 1!
-			if m.idlePower.Load() && s.Stats().ActiveStreams == 0 && time.Now().Unix()-m.lastActivity.Load() > 60 {
-				if !m.idleMode.Swap(true) && active > 1 {
-					s.ScaleDownCarriers(1)
-					log.Printf("[aether] idle power mode active — scaled carriers %d -> 1", active)
+				if rotSec > 0 && !strings.EqualFold(ep.Transport, "pulse") && tickNow.Sub(lastRotateAt) >= time.Duration(rotSec)*time.Second {
+					lastRotateAt = tickNow
+					go func(targetSess *Session, targetEp carrier.Endpoint, count int) {
+						if firstNewID, err := m.attachExtraCarrierWithID(targetSess, targetEp); err == nil {
+							targetSess.ReplaceOldCarriers(firstNewID)
+							missing := count - targetSess.ActiveCarriers()
+							for k := 0; k < missing; k++ {
+								go func() { _, _ = m.attachExtraCarrierWithID(targetSess, targetEp) }()
+							}
+						}
+					}(s, ep, targetCarriers)
 				}
-				continue
 			}
-			if !m.idleMode.Load() && active < m.cfg.Carriers {
-				ep := m.cfg.Endpoints[epIdx]
-				go m.attachExtraCarrier(s, ep)
+
+			// 3. Configurable keepalive Ping (scales 3x slower in Idle Power Mode)
+			pingSec := m.pingIntervalSec.Load()
+			if pingSec < 5 {
+				pingSec = 15
 			}
-		case <-primaryProbeTicker.C:
-			// Auto-return to primary endpoint (e.g. Railway) once it recovers after a fallback!
-			m.mu.RLock()
-			epIdx := m.epIndex
-			m.mu.RUnlock()
-			if epIdx > 0 && len(m.cfg.Endpoints) > 0 {
-				primary := m.cfg.Endpoints[0]
-				if m.probeHealth(primary) {
-					ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
-					if s, err := m.dialNewSession(ctx, primary); err == nil {
-						m.mu.Lock()
-						old := m.sess
-						m.sess = s
-						m.epIndex = 0
-						m.mu.Unlock()
-						if old != nil {
-							s.RecordFailover()
-							_ = old.Close()
-						}
-						log.Printf("[aether] primary %s recovered — switched back automatically", primary.Name)
-						for k := 1; k < m.cfg.Carriers; k++ {
-							go m.attachExtraCarrier(s, primary)
-						}
-					}
+			effPing := time.Duration(pingSec) * time.Second
+			if m.idleMode.Load() {
+				effPing *= 3
+			}
+			if tickNow.Sub(lastPingAt) >= effPing {
+				lastPingAt = tickNow
+				if s != nil {
+					_ = s.Ping()
+				}
+			}
+
+			// 4. Carrier pool healing & Idle Power Mode scaling
+			if s != nil {
+				active := s.ActiveCarriers()
+				if active == 0 {
+					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+					_ = m.failover(ctx)
 					cancel()
+					continue
+				}
+				if m.idlePower.Load() && s.Stats().ActiveStreams == 0 && time.Now().Unix()-m.lastActivity.Load() > 60 {
+					if !m.idleMode.Swap(true) && active > 1 {
+						s.ScaleDownCarriers(1)
+						log.Printf("[aether] idle power mode active — scaled carriers %d -> 1", active)
+					}
+				} else if !m.idleMode.Load() && active < targetCarriers && epIdx < len(m.cfg.Endpoints) {
+					ep := m.cfg.Endpoints[epIdx]
+					go m.attachExtraCarrier(s, ep)
+				}
+			}
+
+			// 5. Auto-return to primary endpoint when recovered (if enabled)
+			if m.autoReturnPrimary.Load() && tickNow.Sub(lastPrimaryProbeAt) >= 30*time.Second {
+				lastPrimaryProbeAt = tickNow
+				if epIdx > 0 && len(m.cfg.Endpoints) > 0 {
+					primary := m.cfg.Endpoints[0]
+					if m.probeHealth(primary) {
+						ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
+						if newS, err := m.dialNewSession(ctx, primary); err == nil {
+							m.mu.Lock()
+							old := m.sess
+							m.sess = newS
+							m.epIndex = 0
+							m.mu.Unlock()
+							if old != nil {
+								newS.RecordFailover()
+								_ = old.Close()
+							}
+							log.Printf("[aether] primary %s recovered — switched back automatically", primary.Name)
+							for k := 1; k < targetCarriers; k++ {
+								go m.attachExtraCarrier(newS, primary)
+							}
+						}
+						cancel()
+					}
 				}
 			}
 		case <-m.ctx.Done():

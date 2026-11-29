@@ -124,7 +124,7 @@ func DialPulse(ctx context.Context, ep Endpoint, timeout time.Duration) (*PulseC
 			if u.Scheme == "http" {
 				return rawConn, nil
 			}
-			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"h2"})
+			return dialUTLSEndpoint(dctx, rawConn, effectiveSNI(ep, host), ep, []string{"h2"})
 		},
 	}
 
@@ -135,7 +135,7 @@ func DialPulse(ctx context.Context, ep Endpoint, timeout time.Duration) (*PulseC
 	}
 	applyHostHeader(initReq, ep)
 	initReq.Header.Set("Content-Type", "application/octet-stream")
-	initReq.Header.Set("User-Agent", defaultUserAgent)
+	applyStealthHeaders(initReq.Header, ep)
 
 	resp, err := tr.RoundTrip(initReq)
 	if err != nil {
@@ -221,7 +221,7 @@ func (c *PulseCarrier) writerLoop() {
 		}
 		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("User-Agent", defaultUserAgent)
+		applyStealthHeaders(req.Header, c.endpoint)
 		resp, err := c.tr.RoundTrip(req)
 		if err != nil {
 			cancel()
@@ -310,7 +310,7 @@ func (c *PulseCarrier) pollLoop() {
 		}
 		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("User-Agent", defaultUserAgent)
+		applyStealthHeaders(req.Header, c.endpoint)
 
 		// Cancel in-flight poll immediately when carrier closes
 		stopCancel := make(chan struct{})

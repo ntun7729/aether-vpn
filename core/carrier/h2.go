@@ -90,7 +90,7 @@ func DialH2(ctx context.Context, ep Endpoint, timeout time.Duration) (*H2Carrier
 			if u.Scheme == "http" {
 				return rawConn, nil
 			}
-			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"h2"})
+			return dialUTLSEndpoint(dctx, rawConn, effectiveSNI(ep, host), ep, []string{"h2"})
 		},
 	}
 
@@ -102,7 +102,7 @@ func DialH2(ctx context.Context, ep Endpoint, timeout time.Duration) (*H2Carrier
 	}
 	applyHostHeader(getReq, ep)
 	getReq.Header.Set("Content-Type", "application/octet-stream")
-	getReq.Header.Set("User-Agent", defaultUserAgent)
+	applyStealthHeaders(getReq.Header, ep)
 
 	type doResult struct {
 		resp *http.Response
@@ -200,7 +200,7 @@ func (c *H2Carrier) writerLoop() {
 		}
 		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("User-Agent", defaultUserAgent)
+		applyStealthHeaders(req.Header, c.endpoint)
 		resp, err := c.tr.RoundTrip(req)
 		cancel()
 		if err != nil {

@@ -137,7 +137,7 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 			if u.Scheme == "http" {
 				return rawConn, nil
 			}
-			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"h2"})
+			return dialUTLSEndpoint(dctx, rawConn, effectiveSNI(ep, host), ep, []string{"h2"})
 		},
 	}
 
@@ -148,7 +148,7 @@ func DialSSE(ctx context.Context, ep Endpoint, timeout time.Duration) (*SSECarri
 		return nil, err
 	}
 	applyHostHeader(getReq, ep)
-	getReq.Header.Set("User-Agent", defaultUserAgent)
+	applyStealthHeaders(getReq.Header, ep)
 	getReq.Header.Set("Accept", "text/event-stream")
 	getReq.Header.Set("Cache-Control", "no-cache")
 
@@ -231,7 +231,7 @@ func (c *SSECarrier) uplinkWorker() {
 			applyHostHeader(req, c.endpoint)
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Accept", "application/json")
-			req.Header.Set("User-Agent", defaultUserAgent)
+			applyStealthHeaders(req.Header, c.endpoint)
 			resp, err := c.tr.RoundTrip(req)
 			cancel()
 			if err != nil {

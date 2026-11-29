@@ -160,6 +160,7 @@ type Session struct {
 	maxPad       atomic.Int32
 	chunkSize    atomic.Int32
 	initWindow   atomic.Int64
+	stripedMode  atomic.Value // "pinned" (default) | "smart" | "striped"
 
 	// Carrier pool
 	carrierMu   sync.RWMutex
@@ -211,7 +212,30 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 	s.maxPad.Store(DefaultMaxPad)
 	s.chunkSize.Store(StreamChunkSize)
 	s.initWindow.Store(InitialStreamWindow)
+	s.stripedMode.Store("pinned")
 	return s
+}
+
+// SetStripedMode controls single-stream multi-carrier striping live:
+//   - "pinned":  each stream stays pinned to 1 carrier (lowest latency for manhua/web)
+//   - "smart":   small requests/images (seq <= 4) stay pinned; large streams (>240 KB) bond ALL carriers!
+//   - "striped": every stream bonds ALL parallel carriers via ordered reassembly
+func (s *Session) SetStripedMode(mode string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "smart", "auto":
+		s.stripedMode.Store("smart")
+	case "striped", "always", "on":
+		s.stripedMode.Store("striped")
+	default:
+		s.stripedMode.Store("pinned")
+	}
+}
+
+func (s *Session) getStripedMode() string {
+	if v, ok := s.stripedMode.Load().(string); ok && v != "" {
+		return v
+	}
+	return "pinned"
 }
 
 // SetWindowProfile adjusts chunk size & initial per-stream flow window live:
@@ -532,6 +556,9 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 			return
 		}
 		st := s.registerStream(f.StreamID, src, f.Seq > 0)
+		if f.Seq == 2 {
+			st.smartStriped = true
+		}
 		go func() {
 			if err := s.onStreamOpen(s.ctx, st, addr); err != nil {
 				_ = s.sendOnCarrier(st.getPinnedOrHealthy(), &proto.Frame{Type: proto.FrameStreamRst, StreamID: f.StreamID}, 0, true)
@@ -698,12 +725,26 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 	}
 
 	id := s.nextStreamID.Add(1)
-	st := s.registerStream(id, c, false) // Strictly pinned to least-loaded carrier: zero cross-carrier HoL blocking!
+	mode := s.getStripedMode()
+	var openSeq uint64
+	striped := false
+	smart := false
+	switch mode {
+	case "striped":
+		striped = true
+		openSeq = 1
+	case "smart":
+		striped = true
+		smart = true
+		openSeq = 2
+	}
+	st := s.registerStream(id, c, striped)
+	st.smartStriped = smart
 
 	err := s.sendOnCarrier(c, &proto.Frame{
 		Type:     proto.FrameStreamOpen,
 		StreamID: id,
-		Seq:      0,
+		Seq:      openSeq,
 		Payload:  proto.EncodeAddress(host, port),
 	}, s.getMaxPad(), true) // High-priority express lane: strictly precedes seq=1 data on highCh & never stalls behind bulk downloads!
 	if err != nil {
@@ -796,9 +837,10 @@ func (s *Session) Close() error {
 
 // Stream implements net.Conn with ordered multi-carrier striping and zero-thrash ringBuffer.
 type Stream struct {
-	ID      uint32
-	sess    *Session
-	striped bool
+	ID           uint32
+	sess         *Session
+	striped      bool
+	smartStriped bool
 
 	pinMu  sync.RWMutex
 	pinned carrier.Conn
@@ -1064,10 +1106,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 		st.nextSendSeq++
 		seq := st.nextSendSeq
 
-		// Legacy non-striped peers (or client's first Seq==1 chunk behind StreamOpen) stay on st.pinned.
-		// Striped bulk chunks round-robin across ALL healthy carriers!
+		// Pinned streams, smart-striped initial chunks (seq <= 4 for fast manhua/web tiles),
+		// and client's first Seq==1 chunk stay on st.pinned. Bulk chunks stripe across ALL healthy carriers!
 		var c carrier.Conn
-		if !st.striped || (!st.sess.IsServer && seq == 1) {
+		if !st.striped || (st.smartStriped && seq <= 4) || (!st.sess.IsServer && seq == 1) {
 			c = st.getPinnedOrHealthy()
 		} else {
 			c = st.sess.pickHealthyCarrier()

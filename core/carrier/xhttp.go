@@ -121,7 +121,7 @@ func DialXHTTP(ctx context.Context, ep Endpoint, timeout time.Duration) (*XHTTPC
 			if tc, ok := rawConn.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)
 			}
-			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"http/1.1"})
+			return dialUTLSEndpoint(dctx, rawConn, effectiveSNI(ep, host), ep, []string{"http/1.1"})
 		},
 		TLSClientConfig: &tls.Config{ServerName: effectiveSNI(ep, host)},
 	}
@@ -136,7 +136,7 @@ func DialXHTTP(ctx context.Context, ep Endpoint, timeout time.Duration) (*XHTTPC
 		return nil, err
 	}
 	applyHostHeader(getReq, ep)
-	getReq.Header.Set("User-Agent", defaultUserAgent)
+	applyStealthHeaders(getReq.Header, ep)
 	getReq.Header.Set("Accept", "text/event-stream, application/octet-stream")
 	getReq.Header.Set("Cache-Control", "no-cache")
 
@@ -218,7 +218,7 @@ func (c *XHTTPCarrier) writerLoop() {
 		}
 		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("User-Agent", defaultUserAgent)
+		applyStealthHeaders(req.Header, c.endpoint)
 		resp, err := c.client.Do(req)
 		cancel()
 		if err != nil {

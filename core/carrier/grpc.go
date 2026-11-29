@@ -108,7 +108,7 @@ func DialGRPC(ctx context.Context, ep Endpoint, timeout time.Duration) (*GRPCCar
 			if u.Scheme == "http" {
 				return rawConn, nil
 			}
-			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"h2"})
+			return dialUTLSEndpoint(dctx, rawConn, effectiveSNI(ep, host), ep, []string{"h2"})
 		},
 	}
 
@@ -121,7 +121,14 @@ func DialGRPC(ctx context.Context, ep Endpoint, timeout time.Duration) (*GRPCCar
 	applyHostHeader(getReq, ep)
 	getReq.Header.Set("Content-Type", "application/grpc")
 	getReq.Header.Set("TE", "trailers")
-	getReq.Header.Set("User-Agent", "grpc-go/1.69.0")
+	if strings.TrimSpace(ep.UAProfile) != "" && !strings.EqualFold(strings.TrimSpace(ep.UAProfile), "auto") {
+		applyStealthHeaders(getReq.Header, ep)
+	} else {
+		getReq.Header.Set("User-Agent", "grpc-go/1.69.0")
+		if ref := strings.TrimSpace(ep.CustomReferer); ref != "" {
+			getReq.Header.Set("Referer", ref)
+		}
+	}
 
 	type doRes struct {
 		resp *http.Response
@@ -221,7 +228,14 @@ func (c *GRPCCarrier) writerLoop() {
 		applyHostHeader(req, c.endpoint)
 		req.Header.Set("Content-Type", "application/grpc")
 		req.Header.Set("TE", "trailers")
-		req.Header.Set("User-Agent", "grpc-go/1.69.0")
+		if strings.TrimSpace(c.endpoint.UAProfile) != "" && !strings.EqualFold(strings.TrimSpace(c.endpoint.UAProfile), "auto") {
+			applyStealthHeaders(req.Header, c.endpoint)
+		} else {
+			req.Header.Set("User-Agent", "grpc-go/1.69.0")
+			if ref := strings.TrimSpace(c.endpoint.CustomReferer); ref != "" {
+				req.Header.Set("Referer", ref)
+			}
+		}
 		resp, err := c.tr.RoundTrip(req)
 		cancel()
 		if err != nil {

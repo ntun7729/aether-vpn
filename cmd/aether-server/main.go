@@ -63,51 +63,77 @@ type udpRelay struct {
 }
 
 type SyncConfig struct {
-	UpdatedAt       int64    `json:"updated_at"`
-	ProtocolProfile string   `json:"protocol_profile"` // mux | fast | ghost | custom
-	DNSPreset       string   `json:"dns_preset"`
-	UpstreamDNS     []string `json:"upstream_dns"`
-	CustomDNS       string   `json:"custom_dns,omitempty"`
-	BlockDoT        bool     `json:"block_dot"`
-	AdblockSNI      bool     `json:"adblock_sni"`
-	Cipher          string   `json:"cipher"`
-	Transport       string   `json:"transport"`
-	Fingerprint     string   `json:"fingerprint"`
-	PaddingMode     string   `json:"padding_mode"`
-	FragmentMode    string   `json:"fragment_mode"`   // off | balanced | strict
-	QUICMode        string   `json:"quic_mode"`       // full | force_tcp | dns_only
-	WindowProfile   string   `json:"window_profile"`  // max | balanced | gaming
-	CustomPath      string   `json:"custom_path"`     // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
-	SNIHost         string   `json:"sni_host"`        // optional custom TLS SNI hostname
-	HostHeader      string   `json:"host_header"`     // optional custom HTTP Host header
-	RotatePaths     bool     `json:"rotate_paths"`    // rotate camouflage endpoint path per carrier
-	ChaffMode       string   `json:"chaff_mode"`      // off | light | heavy
-	IdlePower       bool     `json:"idle_power"`
-	Carriers        int      `json:"carriers"`
-	FallbackURL     string   `json:"fallback_url"`
+	UpdatedAt         int64    `json:"updated_at"`
+	ProtocolProfile   string   `json:"protocol_profile"` // mux | fast | ghost | custom
+	DNSPreset         string   `json:"dns_preset"`
+	UpstreamDNS       []string `json:"upstream_dns"`
+	CustomDNS         string   `json:"custom_dns,omitempty"`
+	BlockDoT          bool     `json:"block_dot"`
+	AdblockSNI        bool     `json:"adblock_sni"`
+	FilterAAAA        bool     `json:"filter_aaaa"`
+	Cipher            string   `json:"cipher"`
+	Transport         string   `json:"transport"`
+	Fingerprint       string   `json:"fingerprint"`
+	PaddingMode       string   `json:"padding_mode"`
+	FragmentMode      string   `json:"fragment_mode"`   // off | balanced | strict
+	FragDelayMs       int      `json:"frag_delay_ms"`   // 0 | 5 | 20
+	UAProfile         string   `json:"ua_profile"`      // auto | chrome | firefox | safari | ios | api_sdk | random
+	CustomReferer     string   `json:"custom_referer"`  // optional custom Referer / Origin
+	ALPNMode          string   `json:"alpn_mode"`       // auto | h2 | http/1.1
+	QUICMode          string   `json:"quic_mode"`       // full | force_tcp | dns_only
+	WindowProfile     string   `json:"window_profile"`  // max | balanced | gaming
+	StripedMode       string   `json:"striped_mode"`    // pinned | smart | striped
+	CustomPath        string   `json:"custom_path"`     // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
+	SNIHost           string   `json:"sni_host"`        // optional custom TLS SNI hostname
+	HostHeader        string   `json:"host_header"`     // optional custom HTTP Host header
+	RotatePaths       bool     `json:"rotate_paths"`    // rotate camouflage endpoint path per carrier
+	ChaffMode         string   `json:"chaff_mode"`      // off | light | heavy
+	ConnRotateSec     int      `json:"conn_rotate_sec"` // 0=auto(SSE 75s), -1=off, 75|180|300
+	PingIntervalSec   int      `json:"ping_interval_sec"`
+	RekeyIntervalMin  int      `json:"rekey_interval_min"` // -1=off, 2|5|10|30
+	DialTimeoutSec    int      `json:"dial_timeout_sec"`   // 5|8|15
+	AutoReturnPrimary bool     `json:"auto_return_primary"`
+	SessionTTLSec     int      `json:"session_ttl_sec"`    // 60|90|180
+	DecoyURL          string   `json:"decoy_url"`          // live reverse-proxy decoy website URL
+	IdlePower         bool     `json:"idle_power"`
+	Carriers          int      `json:"carriers"` // 1..8
+	FallbackURL       string   `json:"fallback_url"`
 }
 
 type SyncPatch struct {
-	ProtocolProfile string  `json:"protocol_profile"`
-	DNSPreset       string  `json:"dns_preset"`
-	CustomDNS       string  `json:"custom_dns"`
-	BlockDoT        *bool   `json:"block_dot"`
-	AdblockSNI      *bool   `json:"adblock_sni"`
-	Cipher          string  `json:"cipher"`
-	Transport       string  `json:"transport"`
-	Fingerprint     string  `json:"fingerprint"`
-	PaddingMode     string  `json:"padding_mode"`
-	FragmentMode    string  `json:"fragment_mode"`
-	QUICMode        string  `json:"quic_mode"`
-	WindowProfile   string  `json:"window_profile"`
-	CustomPath      *string `json:"custom_path"`
-	SNIHost         *string `json:"sni_host"`
-	HostHeader      *string `json:"host_header"`
-	RotatePaths     *bool   `json:"rotate_paths"`
-	ChaffMode       string  `json:"chaff_mode"`
-	IdlePower       *bool   `json:"idle_power"`
-	Carriers        *int    `json:"carriers"`
-	FallbackURL     *string `json:"fallback_url"`
+	ProtocolProfile   string  `json:"protocol_profile"`
+	DNSPreset         string  `json:"dns_preset"`
+	CustomDNS         string  `json:"custom_dns"`
+	BlockDoT          *bool   `json:"block_dot"`
+	AdblockSNI        *bool   `json:"adblock_sni"`
+	FilterAAAA        *bool   `json:"filter_aaaa"`
+	Cipher            string  `json:"cipher"`
+	Transport         string  `json:"transport"`
+	Fingerprint       string  `json:"fingerprint"`
+	PaddingMode       string  `json:"padding_mode"`
+	FragmentMode      string  `json:"fragment_mode"`
+	FragDelayMs       *int    `json:"frag_delay_ms"`
+	UAProfile         string  `json:"ua_profile"`
+	CustomReferer     *string `json:"custom_referer"`
+	ALPNMode          string  `json:"alpn_mode"`
+	QUICMode          string  `json:"quic_mode"`
+	WindowProfile     string  `json:"window_profile"`
+	StripedMode       string  `json:"striped_mode"`
+	CustomPath        *string `json:"custom_path"`
+	SNIHost           *string `json:"sni_host"`
+	HostHeader        *string `json:"host_header"`
+	RotatePaths       *bool   `json:"rotate_paths"`
+	ChaffMode         string  `json:"chaff_mode"`
+	ConnRotateSec     *int    `json:"conn_rotate_sec"`
+	PingIntervalSec   *int    `json:"ping_interval_sec"`
+	RekeyIntervalMin  *int    `json:"rekey_interval_min"`
+	DialTimeoutSec    *int    `json:"dial_timeout_sec"`
+	AutoReturnPrimary *bool   `json:"auto_return_primary"`
+	SessionTTLSec     *int    `json:"session_ttl_sec"`
+	DecoyURL          *string `json:"decoy_url"`
+	IdlePower         *bool   `json:"idle_power"`
+	Carriers          *int    `json:"carriers"`
+	FallbackURL       *string `json:"fallback_url"`
 }
 
 type rateSample struct {
@@ -130,31 +156,44 @@ type Server struct {
 	upgrader    websocket.Upgrader
 
 	// Runtime-configurable settings protected by cfgMu (synced bidirectionally with clients!)
-	cfgMu           sync.RWMutex
-	upstreamDNS     []string
-	dnsPreset       string
-	customDNS       string
-	blockDoT        bool
-	adblockSNI      bool
-	blocker         *adblock.Blocker
-	protocolProfile string
-	cipherName      string
-	transport       string
-	fingerprint     string
-	paddingMode     string
-	fragmentMode    string
-	quicMode        string
-	windowProfile   string
-	customPath      string
-	sniHost         string
-	hostHeader      string
-	rotatePaths     bool
-	chaffMode       string
-	idlePower       bool
-	carriers        int
-	fallbackURL     string
-	cfgUpdated      int64
-	cfgModified     bool
+	cfgMu             sync.RWMutex
+	upstreamDNS       []string
+	dnsPreset         string
+	customDNS         string
+	blockDoT          bool
+	adblockSNI        bool
+	filterAAAA        bool
+	blocker           *adblock.Blocker
+	protocolProfile   string
+	cipherName        string
+	transport         string
+	fingerprint       string
+	paddingMode       string
+	fragmentMode      string
+	fragDelayMs       int
+	uaProfile         string
+	customReferer     string
+	alpnMode          string
+	quicMode          string
+	windowProfile     string
+	stripedMode       string
+	customPath        string
+	sniHost           string
+	hostHeader        string
+	rotatePaths       bool
+	chaffMode         string
+	connRotateSec     int
+	pingIntervalSec   int
+	rekeyIntervalMin  int
+	dialTimeoutSec    int
+	autoReturnPrimary bool
+	sessionTTLSec     int
+	decoyURL          string
+	idlePower         bool
+	carriers          int
+	fallbackURL       string
+	cfgUpdated        int64
+	cfgModified       bool
 
 	// Smooth 3-second rolling throughput meter (eliminates Envoy burst & browser poll jitter!)
 	rateMu       sync.RWMutex
@@ -181,21 +220,29 @@ type Server struct {
 	sessions map[[16]byte]*serverSession
 }
 
+func buildDecoyProxy(decoyURL string) *httputil.ReverseProxy {
+	raw := strings.TrimSpace(decoyURL)
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil
+	}
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	orig := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		orig(req)
+		req.Host = u.Host
+	}
+	return proxy
+}
+
 func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, blockDoT bool, upstreamDNS []string, decoyURL string) *Server {
 	if adminKey == "" {
 		adminKey = psk
 	}
-	var proxy *httputil.ReverseProxy
-	if decoyURL != "" {
-		if u, err := url.Parse(decoyURL); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-			proxy = httputil.NewSingleHostReverseProxy(u)
-			orig := proxy.Director
-			proxy.Director = func(req *http.Request) {
-				orig(req)
-				req.Host = u.Host
-			}
-		}
-	}
+	proxy := buildDecoyProxy(decoyURL)
 
 	dnsCache := adns.NewCache(60 * time.Second)
 	preset := "adguard"
@@ -209,35 +256,47 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		fallback = "wss://sync.novv.tech/ws/sync"
 	}
 	s := &Server{
-		psk:         []byte(psk),
-		adminKey:    []byte(adminKey),
-		path:        tunnelPath,
-		h2Path:      strings.TrimSuffix(tunnelPath, "/") + "/h2",
-		xhttpPath:   strings.TrimSuffix(tunnelPath, "/") + "/xhttp",
-		startedAt:   time.Now(),
-		guard:       &netguard.Guard{AllowPrivate: allowPrivate, LookupFn: dnsCache.LookupIP},
-		dnsCache:    dnsCache,
-		udpDNSCache: adns.NewUDPCache(60 * time.Second),
-		upstreamDNS: upstreamDNS,
-		dnsPreset:   preset,
-		blockDoT:        blockDoT,
-		adblockSNI:      adblockSNI,
-		blocker:         adblock.New(adblockSNI),
-		protocolProfile: "mux",
-		cipherName:      "xchacha20-poly1305",
-		transport:       "auto",
-		fingerprint:     "chrome",
-		paddingMode:     "balanced",
-		fragmentMode:    "off",
-		quicMode:        "full",
-		windowProfile:   "max",
-		customPath:      tunnelPath,
-		chaffMode:       "off",
-		idlePower:       false,
-		carriers:        4,
-		fallbackURL:     fallback,
-		cfgUpdated:      time.Now().UnixMilli(),
-		decoyProxy:  proxy,
+		psk:               []byte(psk),
+		adminKey:          []byte(adminKey),
+		path:              tunnelPath,
+		h2Path:            strings.TrimSuffix(tunnelPath, "/") + "/h2",
+		xhttpPath:         strings.TrimSuffix(tunnelPath, "/") + "/xhttp",
+		startedAt:         time.Now(),
+		guard:             &netguard.Guard{AllowPrivate: allowPrivate, LookupFn: dnsCache.LookupIP},
+		dnsCache:          dnsCache,
+		udpDNSCache:       adns.NewUDPCache(60 * time.Second),
+		upstreamDNS:       upstreamDNS,
+		dnsPreset:         preset,
+		blockDoT:          blockDoT,
+		adblockSNI:        adblockSNI,
+		filterAAAA:        true,
+		blocker:           adblock.New(adblockSNI),
+		protocolProfile:   "mux",
+		cipherName:        "xchacha20-poly1305",
+		transport:         "auto",
+		fingerprint:       "chrome",
+		paddingMode:       "balanced",
+		fragmentMode:      "off",
+		fragDelayMs:       0,
+		uaProfile:         "auto",
+		alpnMode:          "auto",
+		quicMode:          "full",
+		windowProfile:     "max",
+		stripedMode:       "pinned",
+		customPath:        tunnelPath,
+		chaffMode:         "off",
+		connRotateSec:     0,
+		pingIntervalSec:   15,
+		rekeyIntervalMin:  10,
+		dialTimeoutSec:    8,
+		autoReturnPrimary: true,
+		sessionTTLSec:     90,
+		decoyURL:          strings.TrimSpace(decoyURL),
+		idlePower:         false,
+		carriers:          4,
+		fallbackURL:       fallback,
+		cfgUpdated:        time.Now().UnixMilli(),
+		decoyProxy:        proxy,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:    256 * 1024,
 			WriteBufferSize:   256 * 1024,
@@ -296,28 +355,41 @@ func (s *Server) getSyncConfig() SyncConfig {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
 	return SyncConfig{
-		UpdatedAt:       s.cfgUpdated,
-		ProtocolProfile: s.protocolProfile,
-		DNSPreset:       s.dnsPreset,
-		UpstreamDNS:     append([]string(nil), s.upstreamDNS...),
-		CustomDNS:       s.customDNS,
-		BlockDoT:        s.blockDoT,
-		AdblockSNI:      s.adblockSNI,
-		Cipher:          s.cipherName,
-		Transport:       s.transport,
-		Fingerprint:     s.fingerprint,
-		PaddingMode:     s.paddingMode,
-		FragmentMode:    s.fragmentMode,
-		QUICMode:        s.quicMode,
-		WindowProfile:   s.windowProfile,
-		CustomPath:      s.customPath,
-		SNIHost:         s.sniHost,
-		HostHeader:      s.hostHeader,
-		RotatePaths:     s.rotatePaths,
-		ChaffMode:       s.chaffMode,
-		IdlePower:       s.idlePower,
-		Carriers:        s.carriers,
-		FallbackURL:     s.fallbackURL,
+		UpdatedAt:         s.cfgUpdated,
+		ProtocolProfile:   s.protocolProfile,
+		DNSPreset:         s.dnsPreset,
+		UpstreamDNS:       append([]string(nil), s.upstreamDNS...),
+		CustomDNS:         s.customDNS,
+		BlockDoT:          s.blockDoT,
+		AdblockSNI:        s.adblockSNI,
+		FilterAAAA:        s.filterAAAA,
+		Cipher:            s.cipherName,
+		Transport:         s.transport,
+		Fingerprint:       s.fingerprint,
+		PaddingMode:       s.paddingMode,
+		FragmentMode:      s.fragmentMode,
+		FragDelayMs:       s.fragDelayMs,
+		UAProfile:         s.uaProfile,
+		CustomReferer:     s.customReferer,
+		ALPNMode:          s.alpnMode,
+		QUICMode:          s.quicMode,
+		WindowProfile:     s.windowProfile,
+		StripedMode:       s.stripedMode,
+		CustomPath:        s.customPath,
+		SNIHost:           s.sniHost,
+		HostHeader:        s.hostHeader,
+		RotatePaths:       s.rotatePaths,
+		ChaffMode:         s.chaffMode,
+		ConnRotateSec:     s.connRotateSec,
+		PingIntervalSec:   s.pingIntervalSec,
+		RekeyIntervalMin:  s.rekeyIntervalMin,
+		DialTimeoutSec:    s.dialTimeoutSec,
+		AutoReturnPrimary: s.autoReturnPrimary,
+		SessionTTLSec:     s.sessionTTLSec,
+		DecoyURL:          s.decoyURL,
+		IdlePower:         s.idlePower,
+		Carriers:          s.carriers,
+		FallbackURL:       s.fallbackURL,
 	}
 }
 
@@ -431,12 +503,16 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 		s.adblockSNI = *patch.AdblockSNI
 		s.blocker = adblock.New(*patch.AdblockSNI)
 	}
+	if patch.FilterAAAA != nil {
+		s.filterAAAA = *patch.FilterAAAA
+		s.udpDNSCache.Flush()
+	}
 	if patch.Cipher != "" {
 		s.cipherName = acrypto.CipherName(acrypto.ParseCipher(patch.Cipher))
 	}
 	if patch.Transport != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.Transport)) {
-		case "auto", "ws", "xhttp", "grpc", "h2", "sse", "pulse":
+		case "auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", "hybrid":
 			s.transport = strings.ToLower(strings.TrimSpace(patch.Transport))
 		}
 	}
@@ -458,6 +534,31 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 			s.fragmentMode = strings.ToLower(strings.TrimSpace(patch.FragmentMode))
 		}
 	}
+	if patch.FragDelayMs != nil {
+		d := *patch.FragDelayMs
+		if d < 0 {
+			d = 0
+		}
+		if d > 100 {
+			d = 100
+		}
+		s.fragDelayMs = d
+	}
+	if patch.UAProfile != "" {
+		switch strings.ToLower(strings.TrimSpace(patch.UAProfile)) {
+		case "auto", "chrome", "firefox", "safari", "ios", "api_sdk", "random":
+			s.uaProfile = strings.ToLower(strings.TrimSpace(patch.UAProfile))
+		}
+	}
+	if patch.CustomReferer != nil {
+		s.customReferer = strings.TrimSpace(*patch.CustomReferer)
+	}
+	if patch.ALPNMode != "" {
+		switch strings.ToLower(strings.TrimSpace(patch.ALPNMode)) {
+		case "auto", "h2", "http/1.1":
+			s.alpnMode = strings.ToLower(strings.TrimSpace(patch.ALPNMode))
+		}
+	}
 	if patch.QUICMode != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.QUICMode)) {
 		case "full", "force_tcp", "dns_only":
@@ -468,6 +569,12 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 		switch strings.ToLower(strings.TrimSpace(patch.WindowProfile)) {
 		case "max", "balanced", "gaming":
 			s.windowProfile = strings.ToLower(strings.TrimSpace(patch.WindowProfile))
+		}
+	}
+	if patch.StripedMode != "" {
+		switch strings.ToLower(strings.TrimSpace(patch.StripedMode)) {
+		case "pinned", "smart", "striped":
+			s.stripedMode = strings.ToLower(strings.TrimSpace(patch.StripedMode))
 		}
 	}
 	if patch.CustomPath != nil {
@@ -490,6 +597,64 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 			s.chaffMode = strings.ToLower(strings.TrimSpace(patch.ChaffMode))
 		}
 	}
+	if patch.ConnRotateSec != nil {
+		v := *patch.ConnRotateSec
+		if v < -1 {
+			v = -1
+		}
+		if v > 3600 {
+			v = 3600
+		}
+		s.connRotateSec = v
+	}
+	if patch.PingIntervalSec != nil {
+		v := *patch.PingIntervalSec
+		if v < 5 {
+			v = 5
+		}
+		if v > 120 {
+			v = 120
+		}
+		s.pingIntervalSec = v
+	}
+	if patch.RekeyIntervalMin != nil {
+		v := *patch.RekeyIntervalMin
+		if v < -1 {
+			v = -1
+		}
+		if v > 120 {
+			v = 120
+		}
+		s.rekeyIntervalMin = v
+	}
+	if patch.DialTimeoutSec != nil {
+		v := *patch.DialTimeoutSec
+		if v < 3 {
+			v = 3
+		}
+		if v > 30 {
+			v = 30
+		}
+		s.dialTimeoutSec = v
+	}
+	if patch.AutoReturnPrimary != nil {
+		s.autoReturnPrimary = *patch.AutoReturnPrimary
+	}
+	if patch.SessionTTLSec != nil {
+		v := *patch.SessionTTLSec
+		if v < 30 {
+			v = 30
+		}
+		if v > 600 {
+			v = 600
+		}
+		s.sessionTTLSec = v
+	}
+	if patch.DecoyURL != nil {
+		raw := strings.TrimSpace(*patch.DecoyURL)
+		s.decoyURL = raw
+		s.decoyProxy = buildDecoyProxy(raw)
+	}
 	if patch.IdlePower != nil {
 		s.idlePower = *patch.IdlePower
 	}
@@ -498,8 +663,8 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 		if n < 1 {
 			n = 1
 		}
-		if n > 6 {
-			n = 6
+		if n > 8 {
+			n = 8
 		}
 		s.carriers = n
 	}
@@ -554,7 +719,7 @@ func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isGRPC, 
 		switch reqPath {
 		case b:
 			return true, false, false, false, false, false
-		case b + "/h2":
+		case b + "/h2", b + "/h3":
 			return false, true, false, false, false, false
 		case b + "/xhttp":
 			return false, false, true, false, false, false
@@ -873,8 +1038,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.decoyProxy != nil {
-		s.decoyProxy.ServeHTTP(w, r)
+	s.cfgMu.RLock()
+	dp := s.decoyProxy
+	s.cfgMu.RUnlock()
+	if dp != nil {
+		dp.ServeHTTP(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1089,7 +1257,10 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.Address, query []byte, upstreams []string) {
 	s.dnsQueries.Add(1)
 
-	if adns.IsAAAAQuery(query) {
+	s.cfgMu.RLock()
+	filterAAAA := s.filterAAAA
+	s.cfgMu.RUnlock()
+	if filterAAAA && adns.IsAAAAQuery(query) {
 		s.dnsAAAAFiltered.Add(1)
 		if empty := adns.BuildEmptyNoError(query); empty != nil {
 			_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, empty)
@@ -1266,9 +1437,16 @@ func (s *Server) gcLoop() {
 	defer ticker.Stop()
 	for range ticker.C {
 		now := time.Now()
+		s.cfgMu.RLock()
+		ttlSec := s.sessionTTLSec
+		s.cfgMu.RUnlock()
+		if ttlSec < 30 {
+			ttlSec = 90
+		}
+		ttl := time.Duration(ttlSec) * time.Second
 		s.mu.Lock()
 		for id, ss := range s.sessions {
-			if ss.sess.ActiveCarriers() == 0 && now.Sub(ss.lastActive) > 90*time.Second {
+			if ss.sess.ActiveCarriers() == 0 && now.Sub(ss.lastActive) > ttl {
 				delete(s.sessions, id)
 				st := ss.sess.Stats()
 				s.archivedTx.Add(st.TxBytes)

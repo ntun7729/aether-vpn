@@ -2,7 +2,9 @@ package aethermobile
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,17 +53,24 @@ var udpBufPool = sync.Pool{
 }
 
 type MobileConfig struct {
-	PSK           string             `json:"psk"`
-	Carriers      int                `json:"carriers"`
-	Cipher        string             `json:"cipher"`
-	PaddingMode   string             `json:"padding_mode"`
-	WindowProfile string             `json:"window_profile"`
-	QUICMode      string             `json:"quic_mode"`
-	ChaffMode     string             `json:"chaff_mode"`
-	RotatePaths   bool               `json:"rotate_paths"`
-	IdlePower     bool               `json:"idle_power"`
-	AutoSync      *bool              `json:"auto_sync,omitempty"`
-	Endpoints     []carrier.Endpoint `json:"endpoints"`
+	PSK               string             `json:"psk"`
+	Carriers          int                `json:"carriers"`
+	Cipher            string             `json:"cipher"`
+	PaddingMode       string             `json:"padding_mode"`
+	WindowProfile     string             `json:"window_profile"`
+	StripedMode       string             `json:"striped_mode"`
+	QUICMode          string             `json:"quic_mode"`
+	ChaffMode         string             `json:"chaff_mode"`
+	RotatePaths       bool               `json:"rotate_paths"`
+	ConnRotateSec     int                `json:"conn_rotate_sec"`
+	PingIntervalSec   int                `json:"ping_interval_sec"`
+	RekeyIntervalMin  int                `json:"rekey_interval_min"`
+	DialTimeoutSec    int                `json:"dial_timeout_sec"`
+	AutoReturnPrimary *bool              `json:"auto_return_primary,omitempty"`
+	FilterAAAA        *bool              `json:"filter_aaaa,omitempty"`
+	IdlePower         bool               `json:"idle_power"`
+	AutoSync          *bool              `json:"auto_sync,omitempty"`
+	Endpoints         []carrier.Endpoint `json:"endpoints"`
 }
 
 type udpFlowEntry struct {
@@ -80,8 +89,9 @@ type vpnInstance struct {
 	udpMu     sync.RWMutex
 	udpFlows  map[uint32]*udpFlowEntry
 	nextFlow  atomic.Uint32
-	quicMode  atomic.Value // string: full | force_tcp | dns_only
-	autoSync  atomic.Bool
+	quicMode   atomic.Value // string: full | force_tcp | dns_only
+	filterAAAA atomic.Bool
+	autoSync   atomic.Bool
 	syncMu    sync.RWMutex
 	syncJSON  string
 	syncSeq   atomic.Int64
@@ -117,7 +127,11 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	starting = true
 	startGen++
 	myGen := startGen
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	dialWindow := 15 * time.Second
+	if cfg.DialTimeoutSec > 8 {
+		dialWindow = time.Duration(cfg.DialTimeoutSec*2) * time.Second
+	}
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), dialWindow)
 	startCancel = dialCancel
 	instMu.Unlock()
 
@@ -139,33 +153,50 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		cfg.QUICMode = "full"
 	}
 	inst.quicMode.Store(cfg.QUICMode)
+	inst.filterAAAA.Store(cfg.FilterAAAA == nil || *cfg.FilterAAAA)
 	inst.autoSync.Store(cfg.AutoSync == nil || *cfg.AutoSync)
 
 	var mgrPtr atomic.Pointer[session.ClientManager]
 	mgr, err := session.NewClientManager(session.ClientConfig{
-		PSK:           cfg.PSK,
-		Endpoints:     cfg.Endpoints,
-		Carriers:      cfg.Carriers,
-		Cipher:        cfg.Cipher,
-		PaddingMode:   cfg.PaddingMode,
-		WindowProfile: cfg.WindowProfile,
-		ChaffMode:     cfg.ChaffMode,
-		RotatePaths:   cfg.RotatePaths,
-		IdlePower:     cfg.IdlePower,
+		PSK:               cfg.PSK,
+		Endpoints:         cfg.Endpoints,
+		Carriers:          cfg.Carriers,
+		Cipher:            cfg.Cipher,
+		PaddingMode:       cfg.PaddingMode,
+		WindowProfile:     cfg.WindowProfile,
+		StripedMode:       cfg.StripedMode,
+		ChaffMode:         cfg.ChaffMode,
+		RotatePaths:       cfg.RotatePaths,
+		ConnRotateSec:     cfg.ConnRotateSec,
+		PingIntervalSec:   cfg.PingIntervalSec,
+		RekeyIntervalMin:  cfg.RekeyIntervalMin,
+		DialTimeoutSec:    cfg.DialTimeoutSec,
+		AutoReturnPrimary: cfg.AutoReturnPrimary,
+		IdlePower:         cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
 			if inst.autoSync.Load() {
 				var p struct {
-					PaddingMode   string `json:"padding_mode"`
-					WindowProfile string `json:"window_profile"`
-					ChaffMode     string `json:"chaff_mode"`
-					QUICMode      string `json:"quic_mode"`
-					DNSPreset     string `json:"dns_preset"`
-					CustomDNS     string `json:"custom_dns"`
-					IdlePower     *bool  `json:"idle_power"`
+					PaddingMode       string `json:"padding_mode"`
+					WindowProfile     string `json:"window_profile"`
+					StripedMode       string `json:"striped_mode"`
+					ChaffMode         string `json:"chaff_mode"`
+					QUICMode          string `json:"quic_mode"`
+					DNSPreset         string `json:"dns_preset"`
+					CustomDNS         string `json:"custom_dns"`
+					FilterAAAA        *bool  `json:"filter_aaaa"`
+					ConnRotateSec     *int   `json:"conn_rotate_sec"`
+					PingIntervalSec   *int   `json:"ping_interval_sec"`
+					RekeyIntervalMin  *int   `json:"rekey_interval_min"`
+					AutoReturnPrimary *bool  `json:"auto_return_primary"`
+					IdlePower         *bool  `json:"idle_power"`
 				}
 				if json.Unmarshal(payload, &p) == nil {
 					if p.QUICMode != "" {
 						inst.quicMode.Store(p.QUICMode)
+					}
+					if p.FilterAAAA != nil {
+						inst.filterAAAA.Store(*p.FilterAAAA)
+						inst.dnsCache.Flush()
 					}
 					if p.DNSPreset != "" || p.CustomDNS != "" {
 						inst.dnsCache.Flush()
@@ -177,8 +208,23 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 						if p.WindowProfile != "" {
 							m.SetWindowProfile(p.WindowProfile)
 						}
+						if p.StripedMode != "" {
+							m.SetStripedMode(p.StripedMode)
+						}
 						if p.ChaffMode != "" {
 							m.SetChaffMode(p.ChaffMode)
+						}
+						if p.ConnRotateSec != nil {
+							m.SetConnRotateSec(*p.ConnRotateSec)
+						}
+						if p.PingIntervalSec != nil {
+							m.SetPingIntervalSec(*p.PingIntervalSec)
+						}
+						if p.RekeyIntervalMin != nil {
+							m.SetRekeyIntervalMin(*p.RekeyIntervalMin)
+						}
+						if p.AutoReturnPrimary != nil {
+							m.SetAutoReturnPrimary(*p.AutoReturnPrimary)
 						}
 						if p.IdlePower != nil {
 							m.SetIdlePower(*p.IdlePower)
@@ -361,8 +407,8 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				}
 				pkt := buf[:n]
 				if isDNS {
-					// Answer AAAA locally in 0.1ms (Railway is IPv4-only)
-					if adns.IsAAAAQuery(pkt) {
+					// Answer AAAA locally in 0.1ms when AAAA filtering is enabled (Railway is IPv4-only)
+					if inst.filterAAAA.Load() && adns.IsAAAAQuery(pkt) {
 						if empty := adns.BuildEmptyNoError(pkt); empty != nil {
 							_, _ = localUDP.Write(empty)
 						}
@@ -572,14 +618,20 @@ func PushConfigJSON(configJSON string) error {
 		return errors.New("vpn is not running")
 	}
 	var p struct {
-		PaddingMode   string `json:"padding_mode"`
-		WindowProfile string `json:"window_profile"`
-		ChaffMode     string `json:"chaff_mode"`
-		QUICMode      string `json:"quic_mode"`
-		DNSPreset     string `json:"dns_preset"`
-		CustomDNS     string `json:"custom_dns"`
-		IdlePower     *bool  `json:"idle_power"`
-		AutoSync      *bool  `json:"auto_sync"`
+		PaddingMode       string `json:"padding_mode"`
+		WindowProfile     string `json:"window_profile"`
+		StripedMode       string `json:"striped_mode"`
+		ChaffMode         string `json:"chaff_mode"`
+		QUICMode          string `json:"quic_mode"`
+		DNSPreset         string `json:"dns_preset"`
+		CustomDNS         string `json:"custom_dns"`
+		FilterAAAA        *bool  `json:"filter_aaaa"`
+		ConnRotateSec     *int   `json:"conn_rotate_sec"`
+		PingIntervalSec   *int   `json:"ping_interval_sec"`
+		RekeyIntervalMin  *int   `json:"rekey_interval_min"`
+		AutoReturnPrimary *bool  `json:"auto_return_primary"`
+		IdlePower         *bool  `json:"idle_power"`
+		AutoSync          *bool  `json:"auto_sync"`
 	}
 	if err := json.Unmarshal([]byte(configJSON), &p); err == nil {
 		if p.PaddingMode != "" {
@@ -588,14 +640,33 @@ func PushConfigJSON(configJSON string) error {
 		if p.WindowProfile != "" {
 			inst.mgr.SetWindowProfile(p.WindowProfile)
 		}
+		if p.StripedMode != "" {
+			inst.mgr.SetStripedMode(p.StripedMode)
+		}
 		if p.ChaffMode != "" {
 			inst.mgr.SetChaffMode(p.ChaffMode)
 		}
 		if p.QUICMode != "" {
 			inst.quicMode.Store(p.QUICMode)
 		}
+		if p.FilterAAAA != nil {
+			inst.filterAAAA.Store(*p.FilterAAAA)
+			inst.dnsCache.Flush()
+		}
 		if p.DNSPreset != "" || p.CustomDNS != "" {
 			inst.dnsCache.Flush()
+		}
+		if p.ConnRotateSec != nil {
+			inst.mgr.SetConnRotateSec(*p.ConnRotateSec)
+		}
+		if p.PingIntervalSec != nil {
+			inst.mgr.SetPingIntervalSec(*p.PingIntervalSec)
+		}
+		if p.RekeyIntervalMin != nil {
+			inst.mgr.SetRekeyIntervalMin(*p.RekeyIntervalMin)
+		}
+		if p.AutoReturnPrimary != nil {
+			inst.mgr.SetAutoReturnPrimary(*p.AutoReturnPrimary)
 		}
 		if p.IdlePower != nil {
 			inst.mgr.SetIdlePower(*p.IdlePower)
@@ -683,27 +754,22 @@ func PingEndpointWithIP(rawURL, resolveIP, sniHost string) int64 {
 	return time.Since(t0).Milliseconds()
 }
 
-var cfCleanCandidates = []string{
-	"104.16.132.229",
-	"104.16.133.229",
-	"104.16.51.111",
-	"104.17.2.81",
-	"104.17.3.81",
-	"104.18.2.161",
-	"104.18.3.161",
-	"104.18.26.120",
-	"104.18.27.120",
-	"104.21.16.1",
-	"104.21.48.1",
-	"104.21.64.1",
-	"172.67.130.1",
-	"172.67.160.1",
-	"172.67.182.1",
-	"162.159.135.42",
-	"162.159.136.42",
-	"162.159.137.42",
-	"188.114.96.3",
-	"198.41.200.13",
+// Official Cloudflare IPv4 Anycast CIDRs used for randomized Clean IP CIDR scanning.
+var defaultCloudflareCIDRs = []string{
+	"104.16.0.0/13",
+	"104.24.0.0/14",
+	"172.64.0.0/13",
+	"162.159.0.0/16",
+	"188.114.96.0/20",
+	"198.41.128.0/17",
+	"141.101.64.0/18",
+	"190.93.240.0/20",
+	"108.162.192.0/18",
+	"103.21.244.0/22",
+	"103.22.200.0/22",
+	"103.31.4.0/22",
+	"131.0.72.0/22",
+	"197.234.240.0/22",
 }
 
 type cfScanResult struct {
@@ -711,10 +777,127 @@ type cfScanResult struct {
 	RTTMs int64  `json:"rtt_ms"`
 }
 
-// ScanCloudflareIPs probes 20 diverse Cloudflare Anycast IPs concurrently with real TLS SNI +
-// HTTP /health verification against the user's Cloudflare Worker host (e.g. "sync.novv.tech"),
-// returning a JSON array sorted from fastest to slowest: [{"ip":"...","rtt_ms":42}, ...].
+func sampleUniqueIPsFromCIDRs(cidrInputs []string, count int) []string {
+	type ipRange struct {
+		base uint32
+		mask uint32
+		size uint32
+	}
+	var ranges []ipRange
+	var singles []string
+	for _, raw := range cidrInputs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "/") {
+			if ip := net.ParseIP(s).To4(); ip != nil {
+				singles = append(singles, ip.String())
+			}
+			continue
+		}
+		_, ipnet, err := net.ParseCIDR(s)
+		if err != nil {
+			continue
+		}
+		ip4 := ipnet.IP.To4()
+		if ip4 == nil {
+			continue
+		}
+		ones, bits := ipnet.Mask.Size()
+		if bits != 32 || ones < 8 || ones > 32 {
+			continue
+		}
+		base := binary.BigEndian.Uint32(ip4)
+		hostBits := uint32(32 - ones)
+		var size uint32
+		if hostBits >= 31 {
+			size = 1 << 30
+		} else {
+			size = uint32(1) << hostBits
+		}
+		ranges = append(ranges, ipRange{base: base, mask: ^uint32(0) << hostBits, size: size})
+	}
+
+	seen := make(map[string]struct{}, count)
+	out := make([]string, 0, count)
+	for _, ip := range singles {
+		if _, dup := seen[ip]; !dup && len(out) < count {
+			seen[ip] = struct{}{}
+			out = append(out, ip)
+		}
+	}
+	if len(ranges) == 0 {
+		return out
+	}
+
+	var rnd [8]byte
+	maxAttempts := count * 6
+	for attempt := 0; attempt < maxAttempts && len(out) < count; attempt++ {
+		_, _ = rand.Read(rnd[:])
+		rIdx := int(binary.BigEndian.Uint32(rnd[0:4])) % len(ranges)
+		rg := ranges[rIdx]
+		var offset uint32
+		if rg.size > 2 {
+			// Skip .0 network & .255 broadcast where applicable
+			offset = 1 + (binary.BigEndian.Uint32(rnd[4:8]) % (rg.size - 2))
+		}
+		ipNum := (rg.base & rg.mask) | offset
+		if ipNum&0xff == 0 || ipNum&0xff == 255 {
+			ipNum = (ipNum & 0xffffff00) | 1
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], ipNum)
+		ipStr := net.IPv4(b[0], b[1], b[2], b[3]).String()
+		if _, dup := seen[ipStr]; !dup {
+			seen[ipStr] = struct{}{}
+			out = append(out, ipStr)
+		}
+	}
+	return out
+}
+
+func probeCFIPFast(healthURL, host, ip string) int64 {
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig: &tls.Config{
+			ServerName: host,
+			MinVersion: tls.VersionTLS12,
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 2200 * time.Millisecond}
+			return d.DialContext(ctx, "tcp4", net.JoinHostPort(ip, "443"))
+		},
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 2800 * time.Millisecond, Transport: tr}
+	req, err := http.NewRequest(http.MethodGet, healthURL, nil)
+	if err != nil {
+		return -1
+	}
+	req.Host = host
+	t0 := time.Now()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return -1
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return -1
+	}
+	return time.Since(t0).Milliseconds()
+}
+
+// ScanCloudflareIPs scans 30 random IPs across all official Cloudflare Anycast CIDRs (backward-compatible wrapper).
 func ScanCloudflareIPs(hostOrURL string) string {
+	return ScanCloudflareCIDRs(hostOrURL, "", 30)
+}
+
+// ScanCloudflareCIDRs randomly samples `count` unique IPs (10..500) across official Cloudflare Anycast CIDRs
+// (or optional comma/newline-separated custom CIDRs), verifies real TLS SNI + HTTP 200 /health concurrently,
+// and returns JSON: {"scanned":N,"found":M,"results":[{"ip":"...","rtt_ms":42},...]}.
+func ScanCloudflareCIDRs(hostOrURL, customCIDRs string, count int) string {
 	host := strings.TrimSpace(hostOrURL)
 	if host == "" {
 		host = "sync.novv.tech"
@@ -729,21 +912,44 @@ func ScanCloudflareIPs(hostOrURL string) string {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+
+	if count < 10 {
+		count = 10
+	}
+	if count > 500 {
+		count = 500
+	}
+
+	var cidrs []string
+	if strings.TrimSpace(customCIDRs) != "" {
+		for _, tok := range strings.FieldsFunc(customCIDRs, func(r rune) bool {
+			return r == ',' || r == '\n' || r == '\r' || r == ' ' || r == ';'
+		}) {
+			if t := strings.TrimSpace(tok); t != "" {
+				cidrs = append(cidrs, t)
+			}
+		}
+	}
+	if len(cidrs) == 0 {
+		cidrs = defaultCloudflareCIDRs
+	}
+
+	candidates := sampleUniqueIPsFromCIDRs(cidrs, count)
 	probeURL := "https://" + host + "/health"
 
 	var (
 		mu      sync.Mutex
-		results = make([]cfScanResult, 0, len(cfCleanCandidates))
+		results = make([]cfScanResult, 0, len(candidates))
 		wg      sync.WaitGroup
-		sem     = make(chan struct{}, 8)
+		sem     = make(chan struct{}, 24)
 	)
-	for _, candidate := range cfCleanCandidates {
+	for _, candidate := range candidates {
 		wg.Add(1)
 		go func(ip string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			rtt := PingEndpointWithIP(probeURL, ip, host)
+			rtt := probeCFIPFast(probeURL, host, ip)
 			if rtt >= 0 {
 				mu.Lock()
 				results = append(results, cfScanResult{IP: ip, RTTMs: rtt})
@@ -756,10 +962,20 @@ func ScanCloudflareIPs(hostOrURL string) string {
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].RTTMs < results[j].RTTMs
 	})
-	if len(results) > 8 {
-		results = results[:8]
+	found := len(results)
+	if len(results) > 15 {
+		results = results[:15]
 	}
-	b, _ := json.Marshal(results)
+	payload := struct {
+		Scanned int            `json:"scanned"`
+		Found   int            `json:"found"`
+		Results []cfScanResult `json:"results"`
+	}{
+		Scanned: len(candidates),
+		Found:   found,
+		Results: results,
+	}
+	b, _ := json.Marshal(payload)
 	return string(b)
 }
 

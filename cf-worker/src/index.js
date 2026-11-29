@@ -11,7 +11,7 @@ export default {
     }
 
     const isRealtime = (request.headers.get("Upgrade") || "").toLowerCase() === "websocket";
-    const isBatch = url.pathname.endsWith("/h2") && (request.method === "GET" || request.method === "POST");
+    const isBatch = (url.pathname.endsWith("/h2") || url.pathname.endsWith("/h3")) && (request.method === "GET" || request.method === "POST");
     const isSplit = url.pathname.endsWith("/xhttp") && (request.method === "GET" || request.method === "POST");
     const isStream = url.pathname.endsWith("/sse") && (request.method === "GET" || request.method === "POST");
     const isPoll = url.pathname.endsWith("/pulse") && request.method === "POST";

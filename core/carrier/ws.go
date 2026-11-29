@@ -59,16 +59,20 @@ type Conn interface {
 // Endpoint describes a server URL (Railway, Render, or Cloudflare Worker relay).
 type Endpoint struct {
 	Name          string `json:"name"`
-	URL           string `json:"url"`                      // e.g. wss://my-app.up.railway.app/ws/sync
-	ResolveIP     string `json:"resolve_ip,omitempty"`     // Optional Cloudflare clean IP override
-	SNIHost       string `json:"sni_host,omitempty"`       // Optional custom TLS ClientHello SNI override
-	HostHeader    string `json:"host_header,omitempty"`    // Optional custom HTTP Host header override
-	Transport     string `json:"transport,omitempty"`      // "auto", "ws", "xhttp", "grpc", "h2", "sse", or "pulse"
-	Fingerprint   string `json:"fingerprint,omitempty"`    // "chrome" (default), "firefox", "safari", "ios", "randomized"
-	FragmentMode  string `json:"fragment_mode,omitempty"`  // "off" (default), "balanced", "strict"
-	CustomPath    string `json:"custom_path,omitempty"`    // Optional custom camouflage path (e.g. "/api/v2/events")
-	Priority      int    `json:"priority,omitempty"`       // Lower = preferred (0=primary, 1=fallback)
-	BindInterface string `json:"bind_interface,omitempty"` // Optional Linux interface (e.g. "eth0") to bypass local TUN
+	URL           string `json:"url"`                       // e.g. wss://my-app.up.railway.app/ws/sync
+	ResolveIP     string `json:"resolve_ip,omitempty"`      // Optional Cloudflare clean IP override
+	SNIHost       string `json:"sni_host,omitempty"`        // Optional custom TLS ClientHello SNI override
+	HostHeader    string `json:"host_header,omitempty"`     // Optional custom HTTP Host header override
+	Transport     string `json:"transport,omitempty"`       // "auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", "hybrid"
+	Fingerprint   string `json:"fingerprint,omitempty"`     // "chrome" (default), "firefox", "safari", "ios", "randomized"
+	FragmentMode  string `json:"fragment_mode,omitempty"`   // "off" (default), "balanced", "strict"
+	FragDelayMs   int    `json:"frag_delay_ms,omitempty"`   // Optional micro-delay (0/5/20ms) between TLS fragment chunks
+	UAProfile     string `json:"ua_profile,omitempty"`      // "auto" (match uTLS), "chrome", "firefox", "safari", "ios", "api_sdk", "random"
+	CustomReferer string `json:"custom_referer,omitempty"`  // Optional custom Referer / Origin disguise header
+	ALPNMode      string `json:"alpn_mode,omitempty"`       // "auto" (default), "h2", "http/1.1"
+	CustomPath    string `json:"custom_path,omitempty"`     // Optional custom camouflage path (e.g. "/api/v2/events")
+	Priority      int    `json:"priority,omitempty"`        // Lower = preferred (0=primary, 1=fallback)
+	BindInterface string `json:"bind_interface,omitempty"`  // Optional Linux interface (e.g. "eth0") to bypass local TUN
 }
 
 func effectiveSNI(ep Endpoint, fallbackHost string) string {
@@ -81,6 +85,58 @@ func effectiveSNI(ep Endpoint, fallbackHost string) string {
 func applyHostHeader(req *http.Request, ep Endpoint) {
 	if h := strings.TrimSpace(ep.HostHeader); h != "" {
 		req.Host = h
+	}
+}
+
+func effectiveALPN(ep Endpoint, defaultALPN []string) []string {
+	switch strings.ToLower(strings.TrimSpace(ep.ALPNMode)) {
+	case "h2":
+		return []string{"h2"}
+	case "http/1.1", "http1", "h1":
+		return []string{"http/1.1"}
+	default:
+		return defaultALPN
+	}
+}
+
+// applyStealthHeaders aligns User-Agent, Sec-Ch-Ua, Accept-Language, and optional Referer/Origin
+// with the chosen HTTP persona (or automatically matches the active uTLS browser fingerprint).
+func applyStealthHeaders(h http.Header, ep Endpoint) {
+	profile := strings.ToLower(strings.TrimSpace(ep.UAProfile))
+	if profile == "" || profile == "auto" {
+		profile = strings.ToLower(strings.TrimSpace(ep.Fingerprint))
+	}
+	if profile == "random" || profile == "randomized" {
+		opts := []string{"chrome", "firefox", "safari", "ios", "api_sdk"}
+		var rb [1]byte
+		_, _ = rand.Read(rb[:])
+		profile = opts[int(rb[0])%len(opts)]
+	}
+	switch profile {
+	case "firefox":
+		h.Set("User-Agent", "Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0")
+		h.Set("Accept-Language", "en-US,en;q=0.5")
+	case "safari":
+		h.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15")
+		h.Set("Accept-Language", "en-US,en;q=0.9")
+	case "ios":
+		h.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1")
+		h.Set("Accept-Language", "en-US,en;q=0.9")
+	case "api_sdk":
+		h.Set("User-Agent", "OpenAI/JS 4.89.0")
+		h.Set("Accept-Language", "en-US")
+	default: // chrome
+		h.Set("User-Agent", defaultUserAgent)
+		h.Set("Accept-Language", "en-US,en;q=0.9")
+		h.Set("Sec-Ch-Ua", `"Chromium";v="135", "Not-A.Brand";v="8", "Google Chrome";v="135"`)
+		h.Set("Sec-Ch-Ua-Mobile", "?1")
+		h.Set("Sec-Ch-Ua-Platform", `"Android"`)
+	}
+	if ref := strings.TrimSpace(ep.CustomReferer); ref != "" {
+		h.Set("Referer", ref)
+		if ru, err := url.Parse(ref); err == nil && ru.Scheme != "" && ru.Host != "" {
+			h.Set("Origin", ru.Scheme+"://"+ru.Host)
+		}
 	}
 }
 
@@ -323,8 +379,16 @@ func (c *Carrier) writerLoop() {
 
 // dialUTLS performs a TLS handshake impersonating the selected browser fingerprint (chrome/firefox/safari/ios/randomized)
 // with optional TLS ClientHello fragmentation (off/balanced/strict) to defeat SNI-based DPI on port 443.
+func dialUTLSEndpoint(ctx context.Context, rawConn net.Conn, serverName string, ep Endpoint, defaultALPN []string) (net.Conn, error) {
+	return dialUTLSWithDelay(ctx, rawConn, serverName, ep.Fingerprint, ep.FragmentMode, ep.FragDelayMs, effectiveALPN(ep, defaultALPN))
+}
+
 func dialUTLS(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fragmentMode string, alpn []string) (net.Conn, error) {
-	connForTLS := wrapTLSFragment(rawConn, fragmentMode)
+	return dialUTLSWithDelay(ctx, rawConn, serverName, fingerprint, fragmentMode, 0, alpn)
+}
+
+func dialUTLSWithDelay(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fragmentMode string, fragDelayMs int, alpn []string) (net.Conn, error) {
+	connForTLS := wrapTLSFragmentWithDelay(rawConn, fragmentMode, fragDelayMs)
 	var helloID utls.ClientHelloID
 	switch strings.ToLower(strings.TrimSpace(fingerprint)) {
 	case "firefox":
@@ -373,7 +437,7 @@ func dialUTLS(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fr
 	return uConn, nil
 }
 
-// Dial connects a carrier using Endpoint.Transport ("auto", "ws", "xhttp", "grpc", "h2", "sse", or "pulse").
+// Dial connects a carrier using Endpoint.Transport ("auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", or "hybrid").
 func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
 	switch strings.ToLower(strings.TrimSpace(ep.Transport)) {
 	case "xhttp":
@@ -382,13 +446,15 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		return DialGRPC(ctx, ep, timeout)
 	case "h2":
 		return DialH2(ctx, ep, timeout)
+	case "h3", "quic":
+		return DialH3(ctx, ep, timeout)
 	case "sse":
 		return DialSSE(ctx, ep, timeout)
 	case "pulse":
 		return DialPulse(ctx, ep, timeout)
 	case "ws":
 		return DialWS(ctx, ep, timeout)
-	default: // "auto": WS -> XHTTP -> gRPC -> H2 -> SSE -> Pulse (capped per-transport timeout so fallback isn't starved)
+	default: // "auto": WS -> XHTTP -> gRPC -> H2 -> H3 -> SSE -> Pulse (capped per-transport timeout so fallback isn't starved)
 		perTry := timeout
 		if perTry > 4*time.Second {
 			perTry = 4 * time.Second
@@ -410,6 +476,9 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		if h2c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH2(c, e, t) }); err == nil {
 			return h2c, nil
 		}
+		if h3c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH3(c, e, t) }); err == nil {
+			return h3c, nil
+		}
 		if ssec, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialSSE(c, e, t) }); err == nil {
 			return ssec, nil
 		}
@@ -417,7 +486,7 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		if pErr == nil {
 			return pc, nil
 		}
-		return nil, fmt.Errorf("all transports (ws, xhttp, grpc, h2, sse, pulse) failed: %w", pErr)
+		return nil, fmt.Errorf("all transports (ws, xhttp, grpc, h2, h3, sse, pulse) failed: %w", pErr)
 	}
 }
 
@@ -472,14 +541,12 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 			if tc, ok := rawConn.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)
 			}
-			return dialUTLS(dctx, rawConn, effectiveSNI(ep, host), ep.Fingerprint, ep.FragmentMode, []string{"http/1.1"})
+			return dialUTLSEndpoint(dctx, rawConn, effectiveSNI(ep, host), ep, []string{"http/1.1"})
 		},
 	}
 
-	headers := http.Header{
-		"User-Agent":      []string{defaultUserAgent},
-		"Accept-Language": []string{"en-US,en;q=0.9"},
-	}
+	headers := http.Header{}
+	applyStealthHeaders(headers, ep)
 	if hh := strings.TrimSpace(ep.HostHeader); hh != "" {
 		headers.Set("Host", hh)
 	}

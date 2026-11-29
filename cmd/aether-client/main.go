@@ -323,20 +323,30 @@ func main() {
 	listen := flag.String("listen", "", "Local SOCKS5/HTTP proxy address (overrides config)")
 	serverURL := flag.String("server", "", "Primary server URL (e.g. wss://app.up.railway.app/ws/sync)")
 	fallbackURL := flag.String("fallback", "", "Optional fallback URL (e.g. Render or CF Worker)")
-	transport := flag.String("transport", "auto", "Carrier transport: auto, ws, xhttp, grpc, h2, sse, or pulse")
+	transport := flag.String("transport", "auto", "Carrier transport: auto, ws, xhttp, grpc, h2, h3, sse, pulse, or hybrid")
 	cipherName := flag.String("cipher", "xchacha20-poly1305", "AEAD cipher: xchacha20-poly1305, aes-256-gcm, aes-128-gcm, chacha20-poly1305, or none")
 	fingerprint := flag.String("fingerprint", "chrome", "uTLS fingerprint: chrome, firefox, safari, ios, or randomized")
 	fragmentMode := flag.String("fragment", "off", "TLS ClientHello fragmentation: off, balanced, or strict")
+	fragDelayMs := flag.Int("frag-delay", 0, "Optional micro-delay (ms) between TLS fragment chunks (0, 5, 20)")
+	uaProfile := flag.String("ua", "auto", "HTTP User-Agent persona: auto, chrome, firefox, safari, ios, api_sdk, or random")
+	customReferer := flag.String("referer", "", "Optional custom HTTP Referer / Origin header")
+	alpnMode := flag.String("alpn", "auto", "TLS ALPN override: auto, h2, or http/1.1")
 	paddingMode := flag.String("padding", "balanced", "Anti-DPI padding: balanced, stealth, or off")
 	windowProfile := flag.String("window", "max", "Chunk/window profile: max, balanced, or gaming")
+	stripedMode := flag.String("striped", "pinned", "Single-stream carrier striping: pinned, smart, or striped")
 	customPath := flag.String("path", "", "Optional custom camouflage tunnel path (e.g. /api/v2/events)")
 	sniHost := flag.String("sni", "", "Optional custom TLS SNI hostname")
 	hostHeader := flag.String("host", "", "Optional custom HTTP Host header")
 	rotatePaths := flag.Bool("rotate-paths", false, "Rotate camouflage endpoint path per carrier")
 	chaffMode := flag.String("chaff", "off", "Traffic-shaping chaff mode: off, light, or heavy")
+	connRotateSec := flag.Int("conn-rotate", 0, "Seamless carrier rotation interval in seconds (0=SSE-only 75s, -1=off, 75/180/300=all)")
+	pingIntervalSec := flag.Int("ping-interval", 15, "Keepalive ping interval in seconds (10, 15, 30, 60)")
+	rekeyIntervalMin := flag.Int("rekey-min", 10, "Live AEAD key rotation interval in minutes (-1=off, 2/5/10/30)")
+	dialTimeoutSec := flag.Int("dial-timeout", 8, "Carrier dial timeout in seconds (5, 8, 15)")
+	autoReturnPrimary := flag.Bool("auto-return", true, "Auto-return to primary endpoint after failover recovery")
 	idlePower := flag.Bool("idle-power", false, "Auto-scale carriers down to 1 when idle >60s")
 	psk := flag.String("psk", "", "Pre-shared secret key")
-	carriers := flag.Int("carriers", 4, "Number of parallel carriers")
+	carriers := flag.Int("carriers", 4, "Number of parallel carriers (1..8)")
 	bindIface := flag.String("iface", "", "Optional Linux network interface (e.g. eth0) to bypass local TUN VPN")
 	exportURI := flag.Bool("export-uri", false, "Print aether:// share URI for 1-tap Android import and exit")
 	flag.Parse()
@@ -364,10 +374,10 @@ func main() {
 			RotatePaths: *rotatePaths,
 		}
 		if *serverURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
 		}
 		if *fallbackURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
 		}
 	}
 	if *bindIface != "" {
@@ -437,15 +447,21 @@ func main() {
 	var proxy *ProxyServer
 	var mgr *session.ClientManager
 	mgr, err := session.NewClientManager(session.ClientConfig{
-		PSK:           cfg.PSK,
-		Endpoints:     cfg.Endpoints,
-		Carriers:      cfg.Carriers,
-		Cipher:        cfg.Cipher,
-		PaddingMode:   cfg.PaddingMode,
-		WindowProfile: *windowProfile,
-		ChaffMode:     cfg.ChaffMode,
-		RotatePaths:   cfg.RotatePaths,
-		IdlePower:     *idlePower,
+		PSK:               cfg.PSK,
+		Endpoints:         cfg.Endpoints,
+		Carriers:          cfg.Carriers,
+		Cipher:            cfg.Cipher,
+		PaddingMode:       cfg.PaddingMode,
+		WindowProfile:     *windowProfile,
+		StripedMode:       *stripedMode,
+		ChaffMode:         cfg.ChaffMode,
+		RotatePaths:       cfg.RotatePaths,
+		ConnRotateSec:     *connRotateSec,
+		PingIntervalSec:   *pingIntervalSec,
+		RekeyIntervalMin:  *rekeyIntervalMin,
+		DialTimeoutSec:    *dialTimeoutSec,
+		AutoReturnPrimary: autoReturnPrimary,
+		IdlePower:         *idlePower,
 		OnConfigSync: func(payload []byte) {
 			var sc struct {
 				PaddingMode   string `json:"padding_mode"`

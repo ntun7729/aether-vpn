@@ -21,14 +21,34 @@ type fragConn struct {
 }
 
 func wrapTLSFragment(conn net.Conn, mode string) net.Conn {
+	return wrapTLSFragmentWithDelay(conn, mode, 0)
+}
+
+func wrapTLSFragmentWithDelay(conn net.Conn, mode string, delayMs int) net.Conn {
+	var minSz, maxSz, minMs, maxMs int
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "balanced", "fast":
-		return &fragConn{Conn: conn, minSize: 40, maxSize: 80, minMs: 1, maxMs: 3}
+		minSz, maxSz, minMs, maxMs = 40, 80, 1, 3
 	case "strict", "stealth", "aggressive":
-		return &fragConn{Conn: conn, minSize: 10, maxSize: 30, minMs: 2, maxMs: 6}
+		minSz, maxSz, minMs, maxMs = 10, 30, 2, 6
 	default:
 		return conn
 	}
+	if delayMs > 0 {
+		if delayMs > 100 {
+			delayMs = 100
+		}
+		lo := (delayMs * 7) / 10
+		if lo < 1 {
+			lo = 1
+		}
+		hi := (delayMs * 13) / 10
+		if hi < lo {
+			hi = lo
+		}
+		minMs, maxMs = lo, hi
+	}
+	return &fragConn{Conn: conn, minSize: minSz, maxSize: maxSz, minMs: minMs, maxMs: maxMs}
 }
 
 func randBetween(lo, hi int) int {
