@@ -526,33 +526,39 @@ var wsWritePool = &sync.Pool{}
 
 // Dial connects a carrier using Endpoint.Transport ("auto", "ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh", or "hybrid").
 func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
+	wrap := func(c Conn, err error) (Conn, error) {
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
+	}
 	switch strings.ToLower(strings.TrimSpace(ep.Transport)) {
 	case "xhttp":
-		return DialXHTTP(ctx, ep, timeout)
+		return wrap(DialXHTTP(ctx, ep, timeout))
 	case "grpc":
-		return DialGRPC(ctx, ep, timeout)
+		return wrap(DialGRPC(ctx, ep, timeout))
 	case "h2":
-		return DialH2(ctx, ep, timeout)
+		return wrap(DialH2(ctx, ep, timeout))
 	case "h3":
 		return DialH3(ctx, ep, timeout)
 	case "quic", "quic_multi":
 		return DialQUICMulti(ctx, ep, timeout)
 	case "range", "sse": // Legacy "sse" transparently upgraded to Aether-Range (206 Partial Content)
-		return DialRange(ctx, ep, timeout)
+		return wrap(DialRange(ctx, ep, timeout))
 	case "rpc":
-		return DialRPC(ctx, ep, timeout)
+		return wrap(DialRPC(ctx, ep, timeout))
 	case "wsh2", "ws_h2":
-		return DialWSH2(ctx, ep, timeout)
+		return wrap(DialWSH2(ctx, ep, timeout))
 	case "doh":
-		return DialDoH(ctx, ep, timeout)
+		return wrap(DialDoH(ctx, ep, timeout))
 	case "asset":
-		return DialAsset(ctx, ep, timeout)
+		return wrap(DialAsset(ctx, ep, timeout))
 	case "pulse":
-		return DialPulse(ctx, ep, timeout)
+		return wrap(DialPulse(ctx, ep, timeout))
 	case "media", "video", "stream":
-		return DialMedia(ctx, ep, timeout)
+		return wrap(DialMedia(ctx, ep, timeout))
 	case "ws":
-		return DialWS(ctx, ep, timeout)
+		return wrap(DialWS(ctx, ep, timeout))
 	default: // "auto": Happy-Eyeballs staggered parallel racer (wins in <300ms even if primary transport is blocked!)
 		perTry := timeout
 		if perTry > 4*time.Second {
@@ -603,7 +609,7 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 							go func(n int) {
 								for k := 0; k < n; k++ {
 									lr := <-ch
-									if lr.conn != nil {
+									if lr.err == nil && lr.conn != nil {
 										_ = lr.conn.Close()
 									}
 								}
