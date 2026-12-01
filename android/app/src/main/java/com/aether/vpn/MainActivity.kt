@@ -416,13 +416,18 @@ private fun extractHost(url: String): String {
 
 private fun transportLabel(transport: String): String = when (transport.lowercase(Locale.US)) {
     "ws" -> "WebSocket"
+    "media", "video", "stream" -> "Media"
+    "range", "sse" -> "Range 206"
+    "h3" -> "H3 QUIC"
+    "quic", "quic_multi" -> "QUIC Multi"
     "xhttp" -> "XHTTP"
     "grpc" -> "gRPC"
     "h2" -> "HTTP/2"
-    "h3", "quic" -> "H3 QUIC"
-    "sse" -> "SSE"
-    "media", "video", "stream" -> "Media"
+    "rpc" -> "RPC Proto"
+    "wsh2", "ws_h2" -> "WS-H2"
+    "asset" -> "Asset WebP"
     "pulse" -> "Pulse"
+    "doh" -> "DoH"
     "hybrid" -> "Hybrid"
     else -> "AUTO"
 }
@@ -457,8 +462,7 @@ private fun alpnModeLabel(mode: String): String = when (mode.lowercase(Locale.US
 }
 
 private fun connRotateLabel(sec: Int): String = when {
-    sec < 0 -> "Off"
-    sec == 0 -> "Auto"
+    sec <= 0 -> "Off"
     sec % 60 == 0 -> "${sec / 60}m"
     else -> "${sec}s"
 }
@@ -521,9 +525,9 @@ private fun windowProfileShort(profile: String): String = when (profile.lowercas
 }
 
 private fun windowProfileDetail(profile: String): String = when (profile.lowercase(Locale.US)) {
-    "balanced" -> "32KB / 4MB"
+    "balanced" -> "32KB / 8MB"
     "gaming" -> "16KB / 1MB"
-    else -> "60KB / 8MB"
+    else -> "60KB / 16MB"
 }
 
 private fun normalizedPath(path: String): String {
@@ -1422,7 +1426,7 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "v5.4",
+                    text = "v5.5",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -2624,7 +2628,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Access Key & Appearance",
-            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v5.4",
+            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v5.5",
             icon = { KeyIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ACCESS_KEY) }
         )
@@ -3201,8 +3205,9 @@ private fun RoutesSubScreen(
                         color = TextDim
                     )
                     listOf(
-                        listOf("" to "Inherit", "ws" to "WS", "grpc" to "gRPC", "h3" to "H3"),
-                        listOf("media" to "Media", "xhttp" to "XHTTP", "sse" to "SSE", "hybrid" to "Hybrid")
+                        listOf("" to "Inherit", "ws" to "WS", "media" to "Media", "range" to "Range"),
+                        listOf("h3" to "H3", "quic" to "QUIC", "rpc" to "RPC", "wsh2" to "WS-H2"),
+                        listOf("grpc" to "gRPC", "xhttp" to "XHTTP", "asset" to "Asset", "hybrid" to "Hybrid")
                     ).forEach { row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -3889,16 +3894,21 @@ private fun ProtocolSubScreen(
 
     data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
-        TransportBento("auto", "AUTO", "SMART", "WS → XHTTP → gRPC → H2 → H3 → SSE → Pulse"),
-        TransportBento("ws", "WebSocket", "FASTEST", "Primary on Railway & CF"),
+        TransportBento("auto", "AUTO", "SMART", "WS → Media → Range → H3 → XHTTP → H2 → gRPC → RPC → DoH"),
+        TransportBento("ws", "WebSocket", "FASTEST", "0-alloc pool · Railway & CF"),
         TransportBento("media", "Aether-Media", "VIDEO-CDN", "4×DL/6×UL fMP4·WebM·RTC"),
-        TransportBento("grpc", "gRPC", "H2-RPC", "HTTP/2 binary stream"),
-        TransportBento("h3", "H3 / QUIC", "UDP-443", "QUIC on CF · H2 fallback"),
-        TransportBento("hybrid", "Aether-Hybrid", "4-IN-1", "WS+gRPC+H3/XHTTP+SSE"),
-        TransportBento("xhttp", "XHTTP", "SPLIT", "SplitHTTP GET + POST"),
-        TransportBento("h2", "HTTP/2", "BINARY", "Multiplexed H2 tunnel"),
-        TransportBento("sse", "Aether-SSE", "AI-STREAM", "v4 Turbo (4×DL / 6×UL)"),
-        TransportBento("pulse", "Aether-Pulse", "STATELESS", "Short H2 micro-bursts")
+        TransportBento("range", "Aether-Range", "206-CDN", "Stateless 206 Range bursts"),
+        TransportBento("h3", "H3 / QUIC", "UDP-443", "4×/6× QUIC + 0-RTT + ECH"),
+        TransportBento("quic", "QUIC-Multi", "0-RTT", "4G/5G multi-stream QUIC"),
+        TransportBento("hybrid", "Aether-Hybrid", "4-IN-1", "WS + H3/RPC + Media + Range"),
+        TransportBento("xhttp", "XHTTP", "H2+H1.1", "Dual-stack 4×DL/6×UL"),
+        TransportBento("grpc", "gRPC", "TURBO", "4×DL/6×UL H2 gRPC frames"),
+        TransportBento("h2", "HTTP/2", "TURBO", "4×DL/6×UL binary H2"),
+        TransportBento("rpc", "Aether-RPC", "PROTOBUF", "Cloud API Protobuf H2"),
+        TransportBento("wsh2", "Aether-WS-H2", "ALPN-H2", "RFC 6455 frames inside H2"),
+        TransportBento("asset", "Aether-Asset", "WEBP-CDN", "RIFF WebP/WASM pipeline"),
+        TransportBento("pulse", "Aether-Pulse", "STATELESS", "4× overlapping H2 bursts"),
+        TransportBento("doh", "Aether-DoH", "DNS-MSG", "RFC 8484 DNS-over-HTTPS")
     )
 
     val mediaPersonas = listOf(
@@ -3909,8 +3919,8 @@ private fun ProtocolSubScreen(
     )
 
     val windows = listOf(
-        Triple("max", "Max Speed", "60KB / 8MB"),
-        Triple("balanced", "Balanced", "32KB / 4MB"),
+        Triple("max", "Max Speed", "60KB / 16MB"),
+        Triple("balanced", "Balanced", "32KB / 8MB"),
         Triple("gaming", "Gaming", "16KB / 1MB")
     )
 
@@ -3921,8 +3931,7 @@ private fun ProtocolSubScreen(
     )
 
     val rotateOptions = listOf(
-        0 to "Auto",
-        -1 to "Off",
+        0 to "Off",
         75 to "75s",
         180 to "3m",
         300 to "5m"
@@ -4157,7 +4166,7 @@ private fun ProtocolSubScreen(
             }
         ) {
             Text(
-                text = "Proactively rotates idle/long-lived carrier sockets (WS, gRPC, H3, XHTTP, H2, SSE, Hybrid) with zero stream drops to defeat stateful DPI & proxy idle caps.",
+                text = "Proactively rotates long-lived carrier sockets (WS, Media, gRPC, H3, QUIC, XHTTP, H2, RPC, WS-H2, Asset, Hybrid) with zero stream drops to defeat stateful DPI & proxy idle caps.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = TextSecondary
@@ -4769,7 +4778,7 @@ private fun EncryptionSubScreen(
         SectionCard(title = "CAMOUFLAGE PATH & ROTATION") {
             SwitchSettingRow(
                 title = "Rotate Path per Carrier",
-                subtitle = "Cycle 5 realistic HTTPS paths across parallel carriers (works on WS, XHTTP, gRPC, H2, H3, SSE, Pulse & Hybrid)",
+                subtitle = "Cycle 5 realistic HTTPS paths across parallel carriers (works across all 14 Aether transports & Hybrid)",
                 checked = rotatePaths,
                 onCheckedChange = { rotatePaths = it }
             )
@@ -5616,7 +5625,7 @@ private fun AccessKeySubScreen(
 
         SectionCard(title = "ENGINE SPECIFICATION") {
             val specs = listOf(
-                "Protocol" to "Aether v5.4 · ${protocolProfileLabel(cfg.protocolProfile)}",
+                "Protocol" to "Aether v5.5 · ${protocolProfileLabel(cfg.protocolProfile)}",
                 "Active Cipher" to "${fullCipherName(cfg.cipher)} · Rekey ${rekeyLabel(cfg.rekeyIntervalMin)}",
                 "Transport" to "${transportLabel(cfg.transport)} · ${cfg.carriers}C · ${stripedLabel(cfg.stripedMode)}",
                 "Media Persona" to "${mediaProfileLabel(cfg.mediaProfile)} · 4×DL / 6×UL Binary",
@@ -5627,7 +5636,7 @@ private fun AccessKeySubScreen(
                 "Camouflage Path" to if (cfg.rotatePaths) "Rotating (5 paths)" else normalizedPath(cfg.customPath),
                 "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.filterAaaa) "AAAA Filtered" else "Dual-Stack"}",
                 "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v5.4.0 (26)"
+                "Build" to "v5.5.0 (27)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

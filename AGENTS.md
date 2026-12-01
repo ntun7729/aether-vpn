@@ -1,0 +1,60 @@
+# AetherVPN — Agent Guidelines
+
+Custom multi-path encrypted VPN (`Aether v1`: X25519 + XChaCha20-Poly1305 + PSK) with stealth multi-transport carriers, desktop proxy client, native Android `VpnService` (gVisor netstack), and Cloudflare Worker clean-IP relay.
+
+## Repository Map
+
+- `core/` — Shared Go protocol & transport library (`github.com/aether-vpn/aether`, Go 1.26+):
+  - `core/proto/` — Binary frame encoding/decoding (`frame.go`).
+  - `core/crypto/` — X25519 handshake, XChaCha20-Poly1305 AEAD, PSK auth, key rotation/rekeying.
+  - `core/carrier/` — Stealth transports (`ws`, `h2`, `h3`, `grpc`, `sse`, `xhttp`, `media`, `pulse`), ECH (`ech.go`), TLS fragmentation (`fragment.go`), replay protection (`replay.go`), platform socket binding (`bind_linux.go`, `bind_other.go`).
+  - `core/session/` — Multi-path carrier striping, stream multiplexing, failover pool (`session.go`, `pool.go`).
+  - `core/dns/`, `core/adblock/`, `core/netguard/` — DNS cache, adblock filtering, SSRF protection (`ssrf.go`).
+- `cmd/aether-server/` — Server binary (`main.go`, `dashboard.go`) deployed via `Dockerfile` to Railway/Render/GHCR.
+- `cmd/aether-client/` — Desktop SOCKS5 + HTTP proxy client.
+- `mobile/` — Separate Go module (`github.com/aether-vpn/aether/mobile`) wrapping `core/` + `gvisor.dev/gvisor` TUN netstack for `gomobile` (`aether.aar`).
+- `android/` — Native Kotlin/Gradle Android `VpnService` app consuming `android/app/libs/aether.aar`.
+- `cf-worker/` — Plain ES-module Cloudflare Worker (`src/index.js`, `wrangler.toml`) acting as clean-IP failover front.
+- `.github/workflows/` — CI for Android APK (`build-apk.yml`) and multi-arch server Docker image (`publish-ghcr.yml`).
+
+## Critical Invariants (Do Not Break)
+
+1. **Wire & Cross-Platform Compatibility:**
+   - Any change to framing (`core/proto`), crypto/handshake/rekey (`core/crypto`), or carrier endpoints (`core/carrier`) must stay synchronized across `cmd/aether-server`, `cmd/aether-client`, `mobile/mobile.go`, `android/`, and `cf-worker/src/index.js`.
+2. **Carrier Route Parity in `cf-worker/src/index.js`:**
+   - If you add or rename a carrier path or HTTP method, update the route matchers in `cf-worker/src/index.js` (currently WebSocket upgrade, `/h2`, `/h3`, `/xhttp`, `/sse`, `/media`, `/pulse`, `/grpc`, `/aether.v1.SyncService/Tunnel`).
+   - Preserve streaming behavior for single-origin POSTs; only buffer `request.arrayBuffer()` when multiple failover origins exist in `ORIGIN_POOL`.
+3. **Active-Probe Resistance & Healthchecks:**
+   - Never break `GET /health` returning `200 OK` (required by `railway.json` and `render.yaml`).
+   - Unauthenticated or non-matching HTTP requests must return normal decoy responses without leaking VPN/proxy fingerprints, stack traces, or internal headers.
+4. **Security & SSRF Protection:**
+   - Keep `core/netguard` SSRF checks enforced on server-side outbound dials.
+   - Never weaken PSK/AEAD verification, nonce uniqueness, or replay-window checks in `core/crypto` and `core/carrier/replay.go`.
+5. **`gomobile` API Constraints (`mobile/`):**
+   - `mobile/` is a separate module with `replace github.com/aether-vpn/aether => ..` built via `gomobile bind -androidapi 26 -target=android/arm64`.
+   - Exported functions/methods/structs in `package aethermobile` must use only `gomobile`-supported types (primitives, `string`, `[]byte`, exported structs/interfaces, `error` — no generics, maps, slices of structs, or `uint64` in exported signatures).
+6. **Dockerfile Scope:**
+   - `Dockerfile` only copies `go.mod`, `go.sum*`, `core/`, and `cmd/aether-server/`. Do not make `cmd/aether-server` depend on `mobile/` or `cmd/aether-client/`.
+
+## Secrets & Sensitive Files
+
+- **NEVER** commit, print, log, or paste secrets from `aether.local.json`, `.env`, `AETHER_PSK`, or `*.keystore`/`*.jks`.
+- Do not modify `cf-worker/wrangler.toml` production routes or `ORIGIN_POOL` unless explicitly requested.
+
+## Verification & Build Commands
+
+Run the relevant checks before claiming any change is complete:
+
+- **Go tests (with race detector):** `go test -race ./...`
+- **Go static checks:** `go vet ./...`
+- **Build server & client:** `go build ./cmd/aether-server && go build ./cmd/aether-client`
+- **Verify mobile module compiles:** `cd mobile && go vet ./...` (full `.aar` + APK build runs in `.github/workflows/build-apk.yml`)
+- **Cloudflare Worker syntax/dry-run:** `cd cf-worker && npx wrangler deploy --dry-run` (or `node --check src/index.js`)
+- If `go` or Android/Gradle toolchains are not installed in the current environment, state that explicitly rather than claiming tests passed.
+
+## Code & Concurrency Conventions
+
+- Prefer standard library and existing dependencies in `go.mod`; avoid adding heavy dependencies to `core/` (it ships in both the minimal Alpine container and Android `.aar`).
+- Guard all shared connection/session/carrier state against races; avoid unbounded goroutines or unclosed channels/timers on carrier drop or failover.
+- Reuse buffers (`sync.Pool`) on hot packet/frame paths (`core/proto`, `core/session`, `mobile/mobile.go`) to keep mobile memory/GC overhead low.
+- Keep `cf-worker/src/index.js` dependency-free plain ES module JavaScript with neutral, non-VPN naming in public comments/responses.

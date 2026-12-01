@@ -6,14 +6,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/binary"
 	"encoding/hex"
-	"fmt"
+	"errors"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,25 +23,41 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-// H3Carrier implements Aether-H3: genuine HTTP/3 over UDP/443 QUIC (RFC 9114) using
-// a persistent streaming GET downlink paired with priority-coalesced binary POST uplinks
-// multiplexed over a single QUIC connection (zero TCP head-of-line blocking!).
+// Shared TLS 1.3 LRU session cache enables fast QUIC session resumption / 0-RTT across reconnects.
+var quicSessionCache = tls.NewLRUClientSessionCache(64)
+
+// H3Carrier implements Aether-H3 and Aether-QUIC-Multi: genuine HTTP/3 over UDP/443 QUIC (RFC 9114)
+// upgraded in v5.5.0 to Turbo-Duplex:
+//   - Downlink: 4x independent QUIC GET streams (zero TCP or QUIC Head-of-Line blocking!)
+//   - Uplink:   6x pipelined concurrent QUIC POST streams (512 KB coalesced binary batches)
+//   - Security: TLS 1.3 + ECH (with RFC 9849 RetryConfigList auto-retry) + 0-RTT session resumption
 type H3Carrier struct {
 	id        uint64
 	endpoint  Endpoint
-	postURL   string
+	baseURL   string
 	tr        *http3.Transport
 	qtr       *quic.Transport
 	udpConn   *net.UDPConn
-	respBody  io.ReadCloser
-	br        *bufio.Reader
+	turboSeq  bool
 	highCh    chan []byte
 	bulkCh    chan []byte
+	jobsCh    chan turboSendJob
 	onWritten atomic.Value // func(int)
 	degraded  atomic.Bool
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeCh   chan struct{}
+
+	downMu      sync.Mutex
+	downCond    *sync.Cond
+	nextDownSeq uint64
+	pendingDown map[uint64][]byte
+	downReady   [][]byte
+	downHead    int
+	downErr     error
+
+	bodiesMu sync.Mutex
+	bodies   []io.ReadCloser
 }
 
 func (c *H3Carrier) CarrierID() uint64     { return c.id }
@@ -62,22 +78,40 @@ func (c *H3Carrier) notifyWritten(n int) {
 	}
 }
 
-// DialH3 establishes a genuine HTTP/3 (QUIC over UDP/443) carrier (ideal for Cloudflare edge
-// & Clean IPs). If the target is TCP-only (e.g. Railway Direct without UDP/443), it cleanly
-// falls back to HTTP/2 so the user is never locked out.
+func (c *H3Carrier) trackBody(rc io.ReadCloser) {
+	c.bodiesMu.Lock()
+	if c.closed.Load() {
+		c.bodiesMu.Unlock()
+		_ = rc.Close()
+		return
+	}
+	c.bodies = append(c.bodies, rc)
+	c.bodiesMu.Unlock()
+}
+
+// DialH3 establishes an upgraded Aether-H3 Turbo-Duplex HTTP/3 QUIC carrier.
 func DialH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
+	return dialH3Internal(ctx, ep, timeout, "/h3", false)
+}
+
+// DialQUICMulti establishes Aether-QUIC-Multi: 4x independent QUIC streams + 6x pipelined uplinks +
+// aggressive 10s mobile keepalive & 0-RTT session resumption for unstable 4G/5G networks.
+func DialQUICMulti(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
+	return dialH3Internal(ctx, ep, timeout, "/quic", true)
+}
+
+func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suffix string, mobileTurbo bool) (Conn, error) {
 	rawURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
 	rawURL = strings.Replace(rawURL, "ws://", "http://", 1)
-	if !strings.HasSuffix(rawURL, "/h3") {
-		rawURL = strings.TrimSuffix(rawURL, "/") + "/h3"
+	if !strings.HasSuffix(rawURL, suffix) {
+		rawURL = strings.TrimSuffix(rawURL, "/") + suffix
 	}
 
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	// Plain HTTP cannot run QUIC/HTTP3 — cleanly route through H2C
 	if u.Scheme != "https" {
 		return DialH2(ctx, ep, timeout)
 	}
@@ -93,8 +127,9 @@ func DialH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, erro
 	streamID := hex.EncodeToString(idBytes[:])
 	q := u.Query()
 	q.Set("id", streamID)
+	q.Set("v", "2")
 	u.RawQuery = q.Encode()
-	fullURL := u.String()
+	baseURL := u.String()
 
 	udpConn, err := listenUDPInterface(ep.BindInterface)
 	if err != nil {
@@ -108,46 +143,66 @@ func DialH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, erro
 	}
 
 	sni := effectiveSNI(ep, host)
-	tlsCfg := &tls.Config{
-		ServerName: sni,
-		MinVersion: tls.VersionTLS13,
-		NextProtos: []string{http3.NextProtoH3},
+	keepAlive := 15 * time.Second
+	if mobileTurbo {
+		keepAlive = 10 * time.Second
 	}
+
+	var echList []byte
 	if ep.ECHEnabled {
-		if echList, _, eerr := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(echList) >= 16 {
-			tlsCfg.EncryptedClientHelloConfigList = echList
+		if cfgList, _, eerr := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(cfgList) >= 16 {
+			echList = cfgList
 		} else if eerr != nil {
 			log.Printf("[aether/h3] ECH config lookup failed (%v) — continuing QUIC without ECH", eerr)
 		}
 	}
-	quicCfg := &quic.Config{
-		HandshakeIdleTimeout: hsTimeout,
-		MaxIdleTimeout:       90 * time.Second,
-		KeepAlivePeriod:      15 * time.Second,
-		MaxIncomingStreams:   256,
-		InitialStreamReceiveWindow:     2 * 1024 * 1024,
-		MaxStreamReceiveWindow:         8 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     16 * 1024 * 1024,
+
+	buildH3Transport := func(useECH []byte) *http3.Transport {
+		tlsCfg := &tls.Config{
+			ServerName:                     sni,
+			MinVersion:                     tls.VersionTLS13,
+			NextProtos:                     []string{http3.NextProtoH3},
+			ClientSessionCache:             quicSessionCache,
+			EncryptedClientHelloConfigList: useECH,
+		}
+		quicCfg := &quic.Config{
+			HandshakeIdleTimeout:           hsTimeout,
+			MaxIdleTimeout:                 90 * time.Second,
+			KeepAlivePeriod:                keepAlive,
+			MaxIncomingStreams:             256,
+			InitialStreamReceiveWindow:     4 * 1024 * 1024,
+			MaxStreamReceiveWindow:         12 * 1024 * 1024,
+			InitialConnectionReceiveWindow: 8 * 1024 * 1024,
+			MaxConnectionReceiveWindow:     24 * 1024 * 1024,
+		}
+		return &http3.Transport{
+			DisableCompression: true,
+			TLSClientConfig:    tlsCfg,
+			QUICConfig:         quicCfg,
+			Dial: func(dctx context.Context, addr string, tcfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
+				dialTarget := addr
+				if ep.ResolveIP != "" {
+					dialTarget = net.JoinHostPort(ep.ResolveIP, port)
+				}
+				udpAddr, rerr := net.ResolveUDPAddr("udp4", dialTarget)
+				if rerr != nil {
+					return nil, rerr
+				}
+				qconn, qerr := qtr.Dial(dctx, udpAddr, tcfg, qcfg)
+				if qerr != nil && len(tcfg.EncryptedClientHelloConfigList) > 0 {
+					var echRej *tls.ECHRejectionError
+					if errors.As(qerr, &echRej) && len(echRej.RetryConfigList) > 0 {
+						retryCfg := tcfg.Clone()
+						retryCfg.EncryptedClientHelloConfigList = echRej.RetryConfigList
+						return qtr.Dial(dctx, udpAddr, retryCfg, qcfg)
+					}
+				}
+				return qconn, qerr
+			},
+		}
 	}
 
-	h3tr := &http3.Transport{
-		DisableCompression: true,
-		TLSClientConfig:    tlsCfg,
-		QUICConfig:         quicCfg,
-		Dial: func(dctx context.Context, addr string, tcfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
-			dialTarget := addr
-			if ep.ResolveIP != "" {
-				dialTarget = net.JoinHostPort(ep.ResolveIP, port)
-			}
-			udpAddr, rerr := net.ResolveUDPAddr("udp4", dialTarget)
-			if rerr != nil {
-				return nil, rerr
-			}
-			return qtr.Dial(dctx, udpAddr, tcfg, qcfg)
-		},
-	}
-
+	h3tr := buildH3Transport(echList)
 	cleanupTransport := func() {
 		_ = h3tr.Close()
 		_ = qtr.Close()
@@ -155,7 +210,7 @@ func DialH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, erro
 	}
 
 	reqCtx, reqCancel := context.WithCancel(context.Background())
-	getReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fullURL, nil)
+	getReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL, nil)
 	if err != nil {
 		reqCancel()
 		cleanupTransport()
@@ -205,105 +260,198 @@ func DialH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, erro
 		return DialH2(ctx, ep, timeout)
 	}
 
-	c := &H3Carrier{
-		id:       nextCarrierID.Add(1),
-		endpoint: ep,
-		postURL:  fullURL,
-		tr:       h3tr,
-		qtr:      qtr,
-		udpConn:  udpConn,
-		respBody: resp.Body,
-		br:       bufio.NewReaderSize(resp.Body, 256*1024),
-		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 16),
-		closeCh:  make(chan struct{}),
+	serverLanes := 1
+	turboSeq := false
+	if hdr := strings.TrimSpace(resp.Header.Get("X-Turbo-Streams")); hdr != "" {
+		turboSeq = true
+		if n, perr := strconv.Atoi(hdr); perr == nil && n > 1 {
+			if n > turboDownlinkLanes {
+				n = turboDownlinkLanes
+			}
+			serverLanes = n
+		}
 	}
+
+	c := &H3Carrier{
+		id:          nextCarrierID.Add(1),
+		endpoint:    ep,
+		baseURL:     baseURL,
+		tr:          h3tr,
+		qtr:         qtr,
+		udpConn:     udpConn,
+		turboSeq:    turboSeq,
+		highCh:      make(chan []byte, 256),
+		bulkCh:      make(chan []byte, 32),
+		jobsCh:      make(chan turboSendJob),
+		closeCh:     make(chan struct{}),
+		nextDownSeq: 1,
+		pendingDown: make(map[uint64][]byte, 32),
+	}
+	c.downCond = sync.NewCond(&c.downMu)
+	c.trackBody(resp.Body)
+
 	go func() {
 		<-c.closeCh
 		reqCancel()
 		cleanupTransport()
 	}()
-	go c.postWriterLoop()
+
+	go c.readLaneLoop(resp.Body, true)
+	for lane := 1; lane < serverLanes; lane++ {
+		go c.maintainExtraLane(reqCtx, lane)
+	}
+	for w := 0; w < turboUplinkWorkers; w++ {
+		go c.uplinkWorker()
+	}
+	go c.batcherLoop()
 	return c, nil
 }
 
-func (c *H3Carrier) postWriterLoop() {
-	var batch bytes.Buffer
-	batch.Grow(128 * 1024)
-	var lb [4]byte
-
-	appendPkt := func(pkt []byte) {
-		binary.BigEndian.PutUint32(lb[:], uint32(len(pkt)))
-		batch.Write(lb[:])
-		batch.Write(pkt)
-	}
-
-	flushBatch := func(payloadBytes int) bool {
-		if batch.Len() == 0 {
-			return true
+func (c *H3Carrier) maintainExtraLane(reqCtx context.Context, lane int) {
+	for attempt := 0; attempt < 8 && !c.closed.Load(); attempt++ {
+		if attempt > 0 {
+			select {
+			case <-c.closeCh:
+				return
+			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+			}
 		}
-		t0 := time.Now()
-		pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		req, err := http.NewRequestWithContext(pctx, http.MethodPost, c.postURL, bytes.NewReader(batch.Bytes()))
+		laneURL := c.baseURL + "&lane=" + strconv.Itoa(lane) + "&r=" + strconv.Itoa(attempt)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, laneURL, nil)
 		if err != nil {
-			cancel()
-			_ = c.Close()
-			return false
+			return
 		}
 		applyHostHeader(req, c.endpoint)
 		applyStealthHeaders(req.Header, c.endpoint)
-		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Accept", "application/octet-stream")
 		resp, err := c.tr.RoundTrip(req)
-		cancel()
 		if err != nil {
-			_ = c.Close()
-			return false
+			continue
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			_ = c.Close()
-			return false
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusGone {
+				return
+			}
+			continue
 		}
-		c.degraded.Store(time.Since(t0) > 1200*time.Millisecond)
-		c.notifyWritten(payloadBytes)
-		batch.Reset()
-		return true
+		c.trackBody(resp.Body)
+		c.readLaneLoop(resp.Body, false)
 	}
+}
 
+func (c *H3Carrier) readLaneLoop(body io.ReadCloser, isPrimary bool) {
+	defer func() { _ = body.Close() }()
+	br := bufio.NewReaderSize(body, 256*1024)
 	for {
-		batch.Reset()
+		seq, pkt, err := readTurboFrame(br, FrameLen4, c.turboSeq)
+		if err != nil {
+			if isPrimary {
+				c.failDownlink(err)
+			}
+			return
+		}
+		c.deliverDownlinkPacket(seq, pkt)
+	}
+}
+
+func (c *H3Carrier) deliverDownlinkPacket(seq uint64, pkt []byte) {
+	c.downMu.Lock()
+	defer c.downMu.Unlock()
+	if c.closed.Load() || c.downErr != nil {
+		return
+	}
+	if !c.turboSeq || seq == 0 {
+		for len(c.downReady)-c.downHead >= turboMaxDownQueue && !c.closed.Load() && c.downErr == nil {
+			c.downCond.Wait()
+		}
+		if c.closed.Load() || c.downErr != nil {
+			return
+		}
+		c.downReady = append(c.downReady, pkt)
+		c.downCond.Signal()
+		return
+	}
+	if seq < c.nextDownSeq {
+		return
+	}
+	if seq == c.nextDownSeq {
+		for len(c.downReady)-c.downHead >= turboMaxDownQueue && !c.closed.Load() && c.downErr == nil {
+			c.downCond.Wait()
+		}
+		if c.closed.Load() || c.downErr != nil {
+			return
+		}
+		c.downReady = append(c.downReady, pkt)
+		c.nextDownSeq++
+		for {
+			nextPkt, ok := c.pendingDown[c.nextDownSeq]
+			if !ok {
+				break
+			}
+			delete(c.pendingDown, c.nextDownSeq)
+			c.downReady = append(c.downReady, nextPkt)
+			c.nextDownSeq++
+		}
+		c.downCond.Broadcast()
+		return
+	}
+	if len(c.pendingDown) > 4096 {
+		c.downErr = errors.New("aether/h3: downlink reorder gap overflow")
+		c.downCond.Broadcast()
+		go func() { _ = c.Close() }()
+		return
+	}
+	c.pendingDown[seq] = pkt
+}
+
+func (c *H3Carrier) failDownlink(err error) {
+	c.downMu.Lock()
+	if c.downErr == nil {
+		c.downErr = err
+	}
+	c.downCond.Broadcast()
+	c.downMu.Unlock()
+	_ = c.Close()
+}
+
+func (c *H3Carrier) batcherLoop() {
+	var seq uint64
+	for {
+		buf := acquireBuf()
 		payloadBytes := 0
 		select {
 		case <-c.closeCh:
+			releaseBuf(buf)
 			return
 		case pkt := <-c.highCh:
-			appendPkt(pkt)
+			appendTurboFrame(buf, FrameLen4, 0, pkt, false)
 			payloadBytes += len(pkt)
 		default:
 			select {
 			case <-c.closeCh:
+				releaseBuf(buf)
 				return
 			case pkt := <-c.highCh:
-				appendPkt(pkt)
+				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
 				payloadBytes += len(pkt)
 			case pkt := <-c.bulkCh:
-				appendPkt(pkt)
+				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
 				payloadBytes += len(pkt)
 			}
 		}
 
-		for batch.Len() < 256*1024 {
+		for buf.Len() < 512*1024 {
 			select {
 			case pkt := <-c.highCh:
-				appendPkt(pkt)
+				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
 				payloadBytes += len(pkt)
 				continue
 			default:
 			}
 			select {
 			case pkt := <-c.bulkCh:
-				appendPkt(pkt)
+				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
 				payloadBytes += len(pkt)
 				continue
 			default:
@@ -311,8 +459,53 @@ func (c *H3Carrier) postWriterLoop() {
 			break
 		}
 
-		if !flushBatch(payloadBytes) {
+		bodyCopy := make([]byte, buf.Len())
+		copy(bodyCopy, buf.Bytes())
+		releaseBuf(buf)
+
+		seq++
+		select {
+		case c.jobsCh <- turboSendJob{seq: seq, body: bodyCopy, payloadBytes: payloadBytes}:
+		case <-c.closeCh:
 			return
+		}
+	}
+}
+
+func (c *H3Carrier) uplinkWorker() {
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case job := <-c.jobsCh:
+			t0 := time.Now()
+			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
+			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
+			if err != nil {
+				cancel()
+				_ = c.Close()
+				return
+			}
+			applyHostHeader(req, c.endpoint)
+			applyStealthHeaders(req.Header, c.endpoint)
+			req.Header.Set("Content-Type", "application/octet-stream")
+			req.ContentLength = int64(len(job.body))
+
+			resp, err := c.tr.RoundTrip(req)
+			cancel()
+			if err != nil {
+				_ = c.Close()
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+				_ = c.Close()
+				return
+			}
+			c.degraded.Store(time.Since(t0) > 1500*time.Millisecond)
+			c.notifyWritten(job.payloadBytes)
 		}
 	}
 }
@@ -342,27 +535,52 @@ func (c *H3Carrier) WritePacketPriority(data []byte, high bool) error {
 }
 
 func (c *H3Carrier) ReadPacket() ([]byte, error) {
-	var lenBuf [4]byte
-	if _, err := io.ReadFull(c.br, lenBuf[:]); err != nil {
+	c.downMu.Lock()
+	for len(c.downReady) == c.downHead && !c.closed.Load() && c.downErr == nil {
+		c.downCond.Wait()
+	}
+	if len(c.downReady) > c.downHead {
+		pkt := c.downReady[c.downHead]
+		c.downReady[c.downHead] = nil
+		c.downHead++
+		if c.downHead == len(c.downReady) {
+			c.downReady = c.downReady[:0]
+			c.downHead = 0
+		} else if c.downHead >= 128 && c.downHead*2 >= len(c.downReady) {
+			n := copy(c.downReady, c.downReady[c.downHead:])
+			for i := n; i < len(c.downReady); i++ {
+				c.downReady[i] = nil
+			}
+			c.downReady = c.downReady[:n]
+			c.downHead = 0
+		}
+		c.downCond.Broadcast()
+		c.downMu.Unlock()
+		return pkt, nil
+	}
+	err := c.downErr
+	c.downMu.Unlock()
+	if err != nil {
 		return nil, err
 	}
-	n := binary.BigEndian.Uint32(lenBuf[:])
-	if n == 0 || n > MaxXHTTPPacketSize {
-		return nil, fmt.Errorf("aether/h3: invalid packet size %d", n)
-	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(c.br, buf); err != nil {
-		return nil, err
-	}
-	return buf, nil
+	return nil, io.EOF
 }
 
 func (c *H3Carrier) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		close(c.closeCh)
-		if c.respBody != nil {
-			_ = c.respBody.Close()
+		c.downMu.Lock()
+		c.downCond.Broadcast()
+		c.downMu.Unlock()
+		c.bodiesMu.Lock()
+		bodies := c.bodies
+		c.bodies = nil
+		c.bodiesMu.Unlock()
+		for _, rc := range bodies {
+			if rc != nil {
+				_ = rc.Close()
+			}
 		}
 	})
 	return nil

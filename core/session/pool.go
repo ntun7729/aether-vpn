@@ -28,8 +28,8 @@ var rotatePathsList = []string{
 }
 
 var (
-	hybridTCPTransports  = []string{"ws", "grpc", "xhttp", "sse"}
-	hybridQUICTransports = []string{"ws", "grpc", "h3", "sse"}
+	hybridTCPTransports  = []string{"ws", "media", "range", "rpc"}
+	hybridQUICTransports = []string{"ws", "h3", "media", "range"}
 )
 
 // ClientConfig configures the multi-endpoint Aether client manager.
@@ -685,8 +685,7 @@ func (m *ClientManager) watchdogLoop() {
 				}
 			}
 
-			// 2. Seamless zero-drop connection rotation (applies to ALL protocols when connRotateSec > 0,
-			// or defaults to 75s on Aether-SSE when connRotateSec == 0)
+			// 2. Seamless zero-drop connection rotation (applies to ALL stateful protocols when connRotateSec > 0)
 			m.mu.RLock()
 			s := m.sess
 			epIdx := m.epIndex
@@ -695,10 +694,8 @@ func (m *ClientManager) watchdogLoop() {
 			if s != nil && epIdx < len(m.cfg.Endpoints) {
 				ep := m.cfg.Endpoints[epIdx]
 				rotSec := m.connRotateSec.Load()
-				if rotSec == 0 && strings.EqualFold(ep.Transport, "sse") {
-					rotSec = 75
-				}
-				if rotSec > 0 && !strings.EqualFold(ep.Transport, "pulse") && tickNow.Sub(lastRotateAt) >= time.Duration(rotSec)*time.Second {
+				lowTr := strings.ToLower(strings.TrimSpace(ep.Transport))
+				if rotSec > 0 && lowTr != "pulse" && lowTr != "range" && lowTr != "doh" && tickNow.Sub(lastRotateAt) >= time.Duration(rotSec)*time.Second {
 					lastRotateAt = tickNow
 					go func(targetSess *Session, targetEp carrier.Endpoint, count int) {
 						if firstNewID, err := m.attachExtraCarrierWithID(targetSess, targetEp); err == nil {

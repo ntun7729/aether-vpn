@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const serverVersion = "5.4.0"
+const serverVersion = "5.5.0"
 
 // handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.
@@ -1962,13 +1962,18 @@ const dashboardHTML = `<!doctype html>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Transport mode">
               <label class="seg-pill"><input type="radio" name="transport" value="auto" data-label="Auto" checked>Auto</label>
               <label class="seg-pill"><input type="radio" name="transport" value="ws" data-label="WebSocket">WebSocket</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="xhttp" data-label="XHTTP">XHTTP</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="grpc" data-label="gRPC">gRPC</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="h2" data-label="HTTP/2">HTTP/2</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="h3" data-label="HTTP/3 QUIC">H3 QUIC</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="sse" data-label="SSE AI-Stream">SSE</label>
               <label class="seg-pill"><input type="radio" name="transport" value="media" data-label="Media Video/Call">Media</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="range" data-label="Range 206 CDN">Range 206</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="h3" data-label="HTTP/3 QUIC">H3 QUIC</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="quic" data-label="QUIC Multi 0-RTT">QUIC Multi</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="xhttp" data-label="XHTTP Dual">XHTTP</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="grpc" data-label="gRPC Turbo">gRPC</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="h2" data-label="HTTP/2 Turbo">HTTP/2</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="rpc" data-label="RPC Protobuf">RPC</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="wsh2" data-label="WS-H2">WS-H2</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="asset" data-label="Asset WebP">Asset</label>
               <label class="seg-pill"><input type="radio" name="transport" value="pulse" data-label="Pulse Burst">Pulse</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="doh" data-label="DoH Mimic">DoH</label>
               <label class="seg-pill"><input type="radio" name="transport" value="hybrid" data-label="Hybrid 4-in-1">Hybrid</label>
             </div>
             <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="Media camouflage persona">
@@ -2051,7 +2056,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-2">
             <legend class="field-label">Conn Auto-Rotate (All)</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Connection rotation interval">
-              <label class="seg-pill"><input type="radio" name="conn_rotate_sec" value="0" data-label="Auto (SSE)" checked>Auto</label>
+              <label class="seg-pill"><input type="radio" name="conn_rotate_sec" value="0" data-label="Off" checked>Off</label>
               <label class="seg-pill"><input type="radio" name="conn_rotate_sec" value="-1" data-label="Off">Off</label>
               <label class="seg-pill mono"><input type="radio" name="conn_rotate_sec" value="75" data-label="75s">75s</label>
               <label class="seg-pill mono"><input type="radio" name="conn_rotate_sec" value="180" data-label="3m">3m</label>

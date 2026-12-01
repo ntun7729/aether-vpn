@@ -210,13 +210,11 @@ type Server struct {
 	liveDownBps  float64
 	liveUpBps    float64
 
-	// Active SplitHTTP (XHTTP / H2), gRPC, SSE, Media, and Pulse carriers keyed by stream id
+	// Active Turbo-Duplex (H2/H3/QUIC/XHTTP/gRPC/RPC/WS-H2/Asset), Media, and Burst (Range/DoH/Pulse) carriers
 	xhttpMu     sync.Mutex
-	xhttpMap    map[string]*carrier.XHTTPServerCarrier
-	grpcMap     map[string]*carrier.GRPCServerCarrier
-	sseMap      map[string]*carrier.SSEServerCarrier
+	turboMap    map[string]*carrier.TurboServerCarrier
 	mediaMap    map[string]*carrier.MediaServerCarrier
-	pulseMap    map[string]*carrier.PulseServerCarrier
+	burstMap    map[string]*carrier.BurstServerCarrier
 	replayGuard *carrier.ReplayGuard
 
 	// Telemetry counters
@@ -313,14 +311,13 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:    256 * 1024,
 			WriteBufferSize:   256 * 1024,
+			WriteBufferPool:   &sync.Pool{},
 			EnableCompression: false,
 			CheckOrigin:       func(r *http.Request) bool { return true },
 		},
-		xhttpMap:    make(map[string]*carrier.XHTTPServerCarrier),
-		grpcMap:     make(map[string]*carrier.GRPCServerCarrier),
-		sseMap:      make(map[string]*carrier.SSEServerCarrier),
+		turboMap:    make(map[string]*carrier.TurboServerCarrier),
 		mediaMap:    make(map[string]*carrier.MediaServerCarrier),
-		pulseMap:    make(map[string]*carrier.PulseServerCarrier),
+		burstMap:    make(map[string]*carrier.BurstServerCarrier),
 		replayGuard: carrier.NewReplayGuard(carrier.MaxClockSkew * 2),
 		sessions:    make(map[[16]byte]*serverSession),
 	}
@@ -528,9 +525,13 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 		s.cipherName = acrypto.CipherName(acrypto.ParseCipher(patch.Cipher))
 	}
 	if patch.Transport != "" {
-		switch strings.ToLower(strings.TrimSpace(patch.Transport)) {
-		case "auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", "media", "hybrid":
-			s.transport = strings.ToLower(strings.TrimSpace(patch.Transport))
+		tr := strings.ToLower(strings.TrimSpace(patch.Transport))
+		if tr == "sse" {
+			tr = "range" // Legacy SSE transparently upgraded to Aether-Range
+		}
+		switch tr {
+		case "auto", "ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh", "hybrid":
+			s.transport = tr
 		}
 	}
 	if patch.MediaProfile != "" {
@@ -722,15 +723,13 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	return s.getSyncConfig()
 }
 
-func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isGRPC, isSSE, isPulse, isMedia bool) {
+func (s *Server) matchTunnelRoute(reqPath string) string {
 	if reqPath == carrier.GRPCPath {
-		return false, false, false, true, false, false, false
+		return "grpc"
 	}
 	s.cfgMu.RLock()
 	cp := s.customPath
 	s.cfgMu.RUnlock()
-	// Always accept all 5 built-in camouflage presets + TUNNEL_PATH + active customPath so
-	// Railway restarts, path rotation, or unsynced client switches NEVER lock out a client!
 	bases := []string{
 		strings.TrimSuffix(s.path, "/"),
 		"/ws/sync",
@@ -748,26 +747,183 @@ func (s *Server) matchTunnelPaths(reqPath string) (isWS, isH2, isXHTTP, isGRPC, 
 		}
 		switch reqPath {
 		case b:
-			return true, false, false, false, false, false, false
-		case b + "/h2", b + "/h3":
-			return false, true, false, false, false, false, false
+			return "ws"
+		case b + "/h2", b + "/h3", b + "/quic":
+			return "h2"
 		case b + "/xhttp":
-			return false, false, true, false, false, false, false
+			return "xhttp"
 		case b + "/grpc":
-			return false, false, false, true, false, false, false
-		case b + "/sse":
-			return false, false, false, false, true, false, false
-		case b + "/pulse":
-			return false, false, false, false, false, true, false
+			return "grpc"
+		case b + "/rpc":
+			return "rpc"
+		case b + "/wsh2":
+			return "wsh2"
+		case b + "/asset":
+			return "asset"
 		case b + "/media":
-			return false, false, false, false, false, false, true
+			return "media"
+		case b + "/range":
+			return "range"
+		case b + "/doh":
+			return "doh"
+		case b + "/pulse":
+			return "pulse"
 		}
 	}
-	return false, false, false, false, false, false, false
+	return ""
+}
+
+func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof carrier.TurboProfile) {
+	id := r.URL.Query().Get("id")
+	key := prof.Name + ":" + id
+
+	if r.Method == http.MethodPost {
+		s.xhttpMu.Lock()
+		tc, ok := s.turboMap[key]
+		s.xhttpMu.Unlock()
+		if !ok {
+			http.Error(w, "unknown stream id", http.StatusGone)
+			return
+		}
+		batchSeq, _ := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
+		if err := tc.FeedPostBody(r.Body, batchSeq); err != nil {
+			http.Error(w, "stream closed", http.StatusGone)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if len(id) < 8 || len(id) > 64 {
+		http.Error(w, "bad stream id", http.StatusBadRequest)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	if r.URL.Query().Get("lane") != "" {
+		s.xhttpMu.Lock()
+		tc, exists := s.turboMap[key]
+		s.xhttpMu.Unlock()
+		if !exists {
+			http.Error(w, "unknown stream id", http.StatusGone)
+			return
+		}
+		w.Header().Set("Content-Type", prof.ContentType)
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		if len(prof.Preamble) > 0 {
+			_, _ = w.Write(prof.Preamble)
+		}
+		flusher.Flush()
+		tc.ServeExtraDownlink(r.Context(), w, flusher)
+		return
+	}
+
+	turboSeq := r.URL.Query().Get("v") == "2"
+	w.Header().Set("Content-Type", prof.ContentType)
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if turboSeq {
+		w.Header().Set("X-Turbo-Streams", "4")
+	}
+	w.WriteHeader(http.StatusOK)
+	if len(prof.Preamble) > 0 {
+		_, _ = w.Write(prof.Preamble)
+	}
+	flusher.Flush()
+
+	tc := carrier.NewTurboServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr}, prof, turboSeq)
+	s.xhttpMu.Lock()
+	prev := s.turboMap[key]
+	s.turboMap[key] = tc
+	s.xhttpMu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
+	defer func() {
+		s.xhttpMu.Lock()
+		if s.turboMap[key] == tc {
+			delete(s.turboMap, key)
+		}
+		s.xhttpMu.Unlock()
+		tc.WaitWriter()
+	}()
+	s.serveCarrier(tc)
+}
+
+func (s *Server) serveBurstRoute(w http.ResponseWriter, r *http.Request, prof carrier.BurstProfile) {
+	id := r.URL.Query().Get("id")
+	if len(id) < 8 || len(id) > 64 {
+		http.Error(w, "bad stream id", http.StatusBadRequest)
+		return
+	}
+	key := prof.Name + ":" + id
+	mode := r.URL.Query().Get("m")
+
+	if mode == "init" && r.Method == http.MethodPost {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
+		bc := carrier.NewBurstServerCarrier(carrier.Endpoint{Name: r.RemoteAddr}, prof)
+		s.xhttpMu.Lock()
+		prev := s.burstMap[key]
+		s.burstMap[key] = bc
+		s.xhttpMu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
+		}
+		go func() {
+			defer func() {
+				s.xhttpMu.Lock()
+				if s.burstMap[key] == bc {
+					delete(s.burstMap, key)
+				}
+				s.xhttpMu.Unlock()
+				_ = bc.Close()
+			}()
+			s.serveCarrier(bc)
+		}()
+		w.Header().Set("Content-Type", prof.ContentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	s.xhttpMu.Lock()
+	bc, ok := s.burstMap[key]
+	s.xhttpMu.Unlock()
+	if !ok || bc.IsClosed() {
+		http.Error(w, "unknown burst stream id", http.StatusGone)
+		return
+	}
+
+	if mode == "u" && r.Method == http.MethodPost {
+		batchSeq, _ := strconv.ParseUint(r.URL.Query().Get("s"), 10, 64)
+		if err := bc.FeedPostBody(r.Body, batchSeq); err != nil {
+			http.Error(w, "burst stream closed", http.StatusGone)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if r.Method == http.MethodPost {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
+	}
+	bc.WriteDownlinkBurst(r.Context(), w, r)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	isWSPath, isH2Path, isXHTTPPath, isGRPCPath, isSSEPath, isPulsePath, isMediaPath := s.matchTunnelPaths(r.URL.Path)
+	route := s.matchTunnelRoute(r.URL.Path)
 
 	switch {
 	case r.URL.Path == "/health":
@@ -780,7 +936,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 
-	case isWSPath && websocket.IsWebSocketUpgrade(r):
+	case route == "ws" && websocket.IsWebSocketUpgrade(r):
 		conn, err := s.upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -789,251 +945,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveCarrier(carrier.WrapConn(conn, carrier.Endpoint{Name: r.RemoteAddr}))
 		return
 
-	case isH2Path && r.Method == http.MethodGet:
-		id := r.URL.Query().Get("id")
-		if len(id) < 8 || len(id) > 64 {
-			http.Error(w, "bad stream id", http.StatusBadRequest)
-			return
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
-
-		hc := carrier.NewXHTTPServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
-		key := "h2:" + id
-		s.xhttpMu.Lock()
-		prev := s.xhttpMap[key]
-		s.xhttpMap[key] = hc
-		s.xhttpMu.Unlock()
-		if prev != nil {
-			_ = prev.Close()
-		}
-		defer func() {
-			s.xhttpMu.Lock()
-			if s.xhttpMap[key] == hc {
-				delete(s.xhttpMap, key)
-			}
-			s.xhttpMu.Unlock()
-			hc.WaitWriter()
-		}()
-		s.serveCarrier(hc)
+	case route == "h2":
+		s.serveTurboRoute(w, r, carrier.ProfileH2)
 		return
 
-	case isH2Path && r.Method == http.MethodPost:
-		if id := r.URL.Query().Get("id"); id != "" {
-			s.xhttpMu.Lock()
-			hc, ok := s.xhttpMap["h2:"+id]
-			s.xhttpMu.Unlock()
-			if !ok {
-				http.Error(w, "unknown stream id", http.StatusGone)
-				return
-			}
-			if err := hc.FeedPostBody(r.Body); err != nil {
-				http.Error(w, "stream closed", http.StatusGone)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
-		s.serveCarrier(carrier.WrapH2Server(r, w, flusher, carrier.Endpoint{Name: r.RemoteAddr}))
+	case route == "xhttp":
+		s.serveTurboRoute(w, r, carrier.ProfileXHTTP)
 		return
 
-	case isXHTTPPath && r.Method == http.MethodGet:
-		id := r.URL.Query().Get("id")
-		if len(id) < 8 || len(id) > 64 {
-			http.Error(w, "bad stream id", http.StatusBadRequest)
-			return
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
-
-		xc := carrier.NewXHTTPServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
-		s.xhttpMu.Lock()
-		prev := s.xhttpMap[id]
-		s.xhttpMap[id] = xc
-		s.xhttpMu.Unlock()
-		if prev != nil {
-			_ = prev.Close()
-		}
-		defer func() {
-			s.xhttpMu.Lock()
-			if s.xhttpMap[id] == xc {
-				delete(s.xhttpMap, id)
-			}
-			s.xhttpMu.Unlock()
-			xc.WaitWriter()
-		}()
-		s.serveCarrier(xc)
+	case route == "grpc":
+		s.serveTurboRoute(w, r, carrier.ProfileGRPC)
 		return
 
-	case isXHTTPPath && r.Method == http.MethodPost:
-		id := r.URL.Query().Get("id")
-		s.xhttpMu.Lock()
-		xc, ok := s.xhttpMap[id]
-		s.xhttpMu.Unlock()
-		if !ok {
-			http.Error(w, "unknown stream id", http.StatusGone)
-			return
-		}
-		if err := xc.FeedPostBody(r.Body); err != nil {
-			http.Error(w, "stream closed", http.StatusGone)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
+	case route == "rpc":
+		s.serveTurboRoute(w, r, carrier.ProfileRPC)
 		return
 
-	case isGRPCPath && r.Method == http.MethodGet:
-		id := r.URL.Query().Get("id")
-		if len(id) < 8 || len(id) > 64 {
-			http.Error(w, "bad stream id", http.StatusBadRequest)
-			return
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/grpc")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
-
-		gc := carrier.NewGRPCServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
-		s.xhttpMu.Lock()
-		prev := s.grpcMap[id]
-		s.grpcMap[id] = gc
-		s.xhttpMu.Unlock()
-		if prev != nil {
-			_ = prev.Close()
-		}
-		defer func() {
-			s.xhttpMu.Lock()
-			if s.grpcMap[id] == gc {
-				delete(s.grpcMap, id)
-			}
-			s.xhttpMu.Unlock()
-			gc.WaitWriter()
-		}()
-		s.serveCarrier(gc)
+	case route == "wsh2":
+		s.serveTurboRoute(w, r, carrier.ProfileWSH2)
 		return
 
-	case isGRPCPath && r.Method == http.MethodPost:
-		id := r.URL.Query().Get("id")
-		s.xhttpMu.Lock()
-		gc, ok := s.grpcMap[id]
-		s.xhttpMu.Unlock()
-		if !ok {
-			http.Error(w, "unknown grpc stream id", http.StatusGone)
-			return
-		}
-		if err := gc.FeedPostBody(r.Body); err != nil {
-			http.Error(w, "grpc stream closed", http.StatusGone)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
+	case route == "asset":
+		s.serveTurboRoute(w, r, carrier.ProfileAsset)
 		return
 
-	case isSSEPath && r.Method == http.MethodGet:
-		id := r.URL.Query().Get("id")
-		if len(id) < 8 || len(id) > 64 {
-			http.Error(w, "bad stream id", http.StatusBadRequest)
-			return
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-			return
-		}
-		if r.URL.Query().Get("lane") != "" {
-			s.xhttpMu.Lock()
-			sc, exists := s.sseMap[id]
-			s.xhttpMu.Unlock()
-			if !exists {
-				http.Error(w, "unknown sse stream id", http.StatusGone)
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-cache, no-transform")
-			w.Header().Set("X-Accel-Buffering", "no")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, ": connected\n\n")
-			flusher.Flush()
-			sc.ServeExtraDownlink(r.Context(), w, flusher)
-			return
-		}
-
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache, no-transform")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.Header().Set("X-Stream-Concurrency", "4")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, ": connected\n\n")
-		flusher.Flush()
-
-		sc := carrier.NewSSEServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr})
-		s.xhttpMu.Lock()
-		prev := s.sseMap[id]
-		s.sseMap[id] = sc
-		s.xhttpMu.Unlock()
-		if prev != nil {
-			_ = prev.Close()
-		}
-		defer func() {
-			s.xhttpMu.Lock()
-			if s.sseMap[id] == sc {
-				delete(s.sseMap, id)
-			}
-			s.xhttpMu.Unlock()
-			sc.WaitWriter()
-		}()
-		s.serveCarrier(sc)
+	case route == "range":
+		s.serveBurstRoute(w, r, carrier.ProfileRange)
 		return
 
-	case isSSEPath && r.Method == http.MethodPost:
-		id := r.URL.Query().Get("id")
-		s.xhttpMu.Lock()
-		sc, ok := s.sseMap[id]
-		s.xhttpMu.Unlock()
-		if !ok {
-			http.Error(w, "unknown sse stream id", http.StatusGone)
-			return
-		}
-		if err := sc.FeedPostBody(r.Body); err != nil {
-			http.Error(w, "sse stream closed", http.StatusGone)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"ok":true}`)
+	case route == "doh":
+		s.serveBurstRoute(w, r, carrier.ProfileDoH)
 		return
 
-	case isMediaPath && r.Method == http.MethodGet:
+	case route == "pulse":
+		s.serveBurstRoute(w, r, carrier.ProfilePulseBurst)
+		return
+
+	case route == "media" && r.Method == http.MethodGet:
 		id := r.URL.Query().Get("id")
 		if len(id) < 8 || len(id) > 64 {
 			http.Error(w, "bad media stream id", http.StatusBadRequest)
@@ -1094,7 +1042,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveCarrier(mc)
 		return
 
-	case isMediaPath && r.Method == http.MethodPost:
+	case route == "media" && r.Method == http.MethodPost:
 		id := r.URL.Query().Get("id")
 		s.xhttpMu.Lock()
 		mc, ok := s.mediaMap[id]
@@ -1110,56 +1058,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
-		return
-
-	case isPulsePath && r.Method == http.MethodPost:
-		id := r.URL.Query().Get("id")
-		if len(id) < 8 || len(id) > 64 {
-			http.Error(w, "bad pulse id", http.StatusBadRequest)
-			return
-		}
-		mode := r.URL.Query().Get("m")
-		if mode == "init" {
-			pc := carrier.NewPulseServerCarrier(carrier.Endpoint{Name: r.RemoteAddr})
-			s.xhttpMu.Lock()
-			prev := s.pulseMap[id]
-			s.pulseMap[id] = pc
-			s.xhttpMu.Unlock()
-			if prev != nil {
-				_ = prev.Close()
-			}
-			go func() {
-				defer func() {
-					s.xhttpMu.Lock()
-					if s.pulseMap[id] == pc {
-						delete(s.pulseMap, id)
-					}
-					s.xhttpMu.Unlock()
-					_ = pc.Close()
-				}()
-				s.serveCarrier(pc)
-			}()
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		s.xhttpMu.Lock()
-		pc, ok := s.pulseMap[id]
-		s.xhttpMu.Unlock()
-		if !ok || pc.IsClosed() {
-			http.Error(w, "unknown pulse id", http.StatusGone)
-			return
-		}
-		if mode == "u" {
-			if err := pc.FeedPostBody(r.Body); err != nil {
-				http.Error(w, "pulse closed", http.StatusGone)
-				return
-			}
-			pc.WriteDownlinkBurst(r.Context(), w, false)
-			return
-		}
-		pc.WriteDownlinkBurst(r.Context(), w, true)
 		return
 	}
 

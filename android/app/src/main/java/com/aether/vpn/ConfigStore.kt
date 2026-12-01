@@ -100,7 +100,7 @@ data class AetherConfig(
     val fallbackUrl: String = "wss://sync.novv.tech/ws/sync",
     val cfCleanIp: String = "",
     val protocolProfile: String = "mux", // mux | fast | ghost | custom
-    val transport: String = "auto", // auto | ws | xhttp | grpc | h2 | h3 | sse | media | pulse | hybrid
+    val transport: String = "auto", // auto | ws | media | range | h3 | quic | xhttp | grpc | h2 | rpc | wsh2 | asset | pulse | doh | hybrid
     val mediaProfile: String = "cdn_video", // cdn_video | google_video | video_call | live_stream
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
     val echDomain: String = "auto", // Third-party public ECH domain (auto | cloudflare-ech.com | steamdb.info | ...)
@@ -120,7 +120,7 @@ data class AetherConfig(
     val hostHeader: String = "", // optional custom HTTP Host header
     val rotatePaths: Boolean = false, // cycle 5 realistic HTTPS camouflage paths per carrier
     val chaffMode: String = "off", // off | light | heavy
-    val connRotateSec: Int = 0, // 0=auto(SSE 75s), -1=off, 75|180|300=all protocols
+    val connRotateSec: Int = 0, // 0=off, 75|180|300=all stateful protocols
     val pingIntervalSec: Int = 15, // 10 | 15 | 30 | 60
     val rekeyIntervalMin: Int = 10, // -1=off, 2 | 5 | 10 | 30
     val dialTimeoutSec: Int = 8, // 5 | 8 | 15
@@ -358,7 +358,8 @@ data class AetherConfig(
             }
             val nextProfile = j.optString("protocol_profile", protocolProfile).ifBlank { protocolProfile }
             val nextCipher = j.optString("cipher", cipher).ifBlank { cipher }
-            val nextTransport = j.optString("transport", transport).ifBlank { transport }
+            val rawTransport = j.optString("transport", transport).ifBlank { transport }
+            val nextTransport = if (rawTransport.equals("sse", ignoreCase = true)) "range" else rawTransport
             val nextMediaProfile = j.optString("media_profile", mediaProfile).ifBlank { mediaProfile }
             val nextEchEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", echEnabled) else echEnabled
             val nextEchDomain = if (j.has("ech_domain")) j.optString("ech_domain", echDomain).trim().ifBlank { "auto" } else echDomain
@@ -577,7 +578,7 @@ object ConfigStore {
             fallbackUrl = fallback,
             cfCleanIp = cleanIp,
             protocolProfile = p.getString("protocol_profile", "mux") ?: "mux",
-            transport = p.getString("transport", "auto") ?: "auto",
+            transport = (p.getString("transport", "auto") ?: "auto").let { if (it.equals("sse", ignoreCase = true)) "range" else it },
             mediaProfile = p.getString("media_profile", "cdn_video") ?: "cdn_video",
             echEnabled = p.getBoolean("ech_enabled", false),
             echDomain = p.getString("ech_domain", "auto") ?: "auto",

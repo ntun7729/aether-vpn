@@ -19,11 +19,11 @@ import (
 )
 
 const (
-	StreamChunkSize       = 60 * 1024 // 60 KB bulk chunks (minimizes WS framing & TLS record overhead)
+	StreamChunkSize       = 60 * 1024 // 60 KB bulk chunks (minimizes framing & TLS record overhead)
 	DefaultMaxPad         = 24
-	InitialStreamWindow   = 8 << 20   // 8 MB per-stream flow control window (saturates high-BDP links)
-	WindowUpdateThreshold = 256 << 10 // Send WINDOW_UPDATE every 256 KB drained
-	MaxStreamBuffer       = 12 << 20  // 12 MB hard cap per stream ring buffer
+	InitialStreamWindow   = 16 << 20  // 16 MB per-stream flow control window (saturates high-BDP Wi-Fi/5G links)
+	WindowUpdateThreshold = 512 << 10 // Send WINDOW_UPDATE every 512 KB drained
+	MaxStreamBuffer       = 24 << 20  // 24 MB hard cap per stream ring buffer
 	ReorderStallTimeout   = 15 * time.Second
 )
 
@@ -249,7 +249,7 @@ func (s *Session) SetWindowProfile(profile string) {
 		s.initWindow.Store(1 << 20)
 	case "balanced":
 		s.chunkSize.Store(32 * 1024)
-		s.initWindow.Store(4 << 20)
+		s.initWindow.Store(8 << 20)
 	default:
 		s.chunkSize.Store(StreamChunkSize)
 		s.initWindow.Store(InitialStreamWindow)
@@ -1158,9 +1158,9 @@ func (st *Stream) Write(p []byte) (int, error) {
 		if len(chunk) >= 1024 {
 			pad = 0
 		}
-		// Express Lane: send initial TLS handshakes & HTTP GET/response headers (seq <= 2 && <= 8 KB)
+		// Express Lane: send initial TLS handshakes, HTTP/2 settings & small GET/image headers (seq <= 4 && <= 8 KB)
 		// on highCh so concurrent image bursts (e.g. 60+ manhua panels) NEVER stall behind bulk downloads!
-		highPrio := seq <= 2 && len(chunk) <= 8192
+		highPrio := seq <= 4 && len(chunk) <= 8192
 		err := st.sess.sendOnCarrier(c, &proto.Frame{
 			Type:     proto.FrameStreamData,
 			StreamID: st.ID,

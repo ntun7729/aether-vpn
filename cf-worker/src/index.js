@@ -1,26 +1,36 @@
-// Lightweight edge sync gateway for real-time collaborative notes (WS, split/batch HTTP, RPC).
+// Lightweight edge sync gateway for real-time collaborative notes (WS, Turbo-Duplex HTTP/2+3, Range, RPC, Media, DoH).
+
+const TURBO_SUFFIXES = [
+  "/h2",
+  "/h3",
+  "/quic",
+  "/xhttp",
+  "/grpc",
+  "/rpc",
+  "/wsh2",
+  "/asset",
+  "/media",
+  "/range",
+];
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (url.pathname === "/health") {
-      return new Response(JSON.stringify({ status: "ok" }), {
+      return new Response(JSON.stringify({ status: "ok", version: "5.5.0" }), {
         headers: { "content-type": "application/json" },
       });
     }
 
     const isRealtime = (request.headers.get("Upgrade") || "").toLowerCase() === "websocket";
-    const isBatch = (url.pathname.endsWith("/h2") || url.pathname.endsWith("/h3")) && (request.method === "GET" || request.method === "POST");
-    const isSplit = url.pathname.endsWith("/xhttp") && (request.method === "GET" || request.method === "POST");
-    const isStream = url.pathname.endsWith("/sse") && (request.method === "GET" || request.method === "POST");
-    const isMedia = url.pathname.endsWith("/media") && (request.method === "GET" || request.method === "POST");
-    const isPoll = url.pathname.endsWith("/pulse") && request.method === "POST";
-    const isRpc =
-      (url.pathname === "/aether.v1.SyncService/Tunnel" || url.pathname.endsWith("/grpc")) &&
-      (request.method === "GET" || request.method === "POST");
+    const isGetOrPost = request.method === "GET" || request.method === "POST";
+    const isTurbo = isGetOrPost && TURBO_SUFFIXES.some((sfx) => url.pathname.endsWith(sfx));
+    const isPostBurst =
+      request.method === "POST" && (url.pathname.endsWith("/pulse") || url.pathname.endsWith("/doh"));
+    const isGrpcDefault = url.pathname === "/aether.v1.SyncService/Tunnel" && isGetOrPost;
 
-    if ((url.pathname !== "/" && isRealtime) || isBatch || isSplit || isStream || isMedia || isPoll || isRpc) {
+    if ((url.pathname !== "/" && isRealtime) || isTurbo || isPostBurst || isGrpcDefault) {
       const origins = (env.ORIGIN_POOL || "")
         .split(",")
         .map((s) => s.trim())
@@ -30,7 +40,6 @@ export default {
         return new Response("Origin not configured", { status: 503 });
       }
 
-      // Buffer POST body only when multiple failover origins exist (single-use ReadableStream protection)
       const bufferedBody =
         request.method === "POST" && origins.length > 1
           ? await request.arrayBuffer()
@@ -50,7 +59,8 @@ export default {
           if (isRealtime && resp.status === 101 && resp.webSocket) {
             return resp;
           }
-          if (!isRealtime && resp.ok) {
+          // Accepts 200 OK, 204 No Content (idle burst / uplink ack), and 206 Partial Content (Aether-Range)
+          if (!isRealtime && (resp.ok || resp.status === 204 || resp.status === 206)) {
             return resp;
           }
           lastErr = `HTTP ${resp.status}`;

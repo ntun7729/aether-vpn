@@ -345,7 +345,7 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 		tr.CloseIdleConnections()
 	}()
 
-	go c.readLaneLoop(resp.Body)
+	go c.readLaneLoop(resp.Body, true)
 	for lane := 1; lane < serverLanes; lane++ {
 		go c.dialExtraDownlinkLane(reqCtx, lane)
 	}
@@ -357,43 +357,60 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 }
 
 func (c *MediaCarrier) dialExtraDownlinkLane(reqCtx context.Context, lane int) {
-	laneURL := c.baseURL + "&lane=" + strconv.Itoa(lane) + "&rn=" + strconv.Itoa(lane+1)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, laneURL, nil)
-	if err != nil {
-		return
-	}
-	applyHostHeader(req, c.endpoint)
-	applyStealthHeaders(req.Header, c.endpoint)
-	req.Header.Set("Accept", c.spec.ContentType+", */*;q=0.8")
-	req.Header.Set("Sec-Fetch-Dest", c.spec.SecFetch)
-	req.Header.Set("Sec-Fetch-Mode", "no-cors")
+	for attempt := 0; attempt < 8 && !c.closed.Load(); attempt++ {
+		if attempt > 0 {
+			select {
+			case <-c.closeCh:
+				return
+			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+			}
+		}
+		laneURL := c.baseURL + "&lane=" + strconv.Itoa(lane) + "&rn=" + strconv.Itoa(lane+1+attempt*4)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, laneURL, nil)
+		if err != nil {
+			return
+		}
+		applyHostHeader(req, c.endpoint)
+		applyStealthHeaders(req.Header, c.endpoint)
+		req.Header.Set("Accept", c.spec.ContentType+", */*;q=0.8")
+		req.Header.Set("Sec-Fetch-Dest", c.spec.SecFetch)
+		req.Header.Set("Sec-Fetch-Mode", "no-cors")
 
-	resp, err := c.tr.RoundTrip(req)
-	if err != nil {
-		return
+		resp, err := c.tr.RoundTrip(req)
+		if err != nil {
+			continue
+		}
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if resp.StatusCode != http.StatusOK || (!strings.HasPrefix(ct, "video/") && !strings.HasPrefix(ct, "application/octet-stream")) {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusGone {
+				return
+			}
+			continue
+		}
+		c.trackBody(resp.Body)
+		c.readLaneLoop(resp.Body, false)
 	}
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if resp.StatusCode != http.StatusOK || (!strings.HasPrefix(ct, "video/") && !strings.HasPrefix(ct, "application/octet-stream")) {
-		_ = resp.Body.Close()
-		return
-	}
-	c.trackBody(resp.Body)
-	c.readLaneLoop(resp.Body)
 }
 
-func (c *MediaCarrier) readLaneLoop(body io.ReadCloser) {
+func (c *MediaCarrier) readLaneLoop(body io.ReadCloser, isPrimary bool) {
+	defer func() { _ = body.Close() }()
 	br := bufio.NewReaderSize(body, 256*1024)
 	// Consume the 24-byte authentic container init header (MP4 ftyp / WebM EBML / MPEG-TS sync)
 	var preamble [mediaPreambleLen]byte
 	if _, err := io.ReadFull(br, preamble[:]); err != nil {
-		c.failDownlink(err)
+		if isPrimary {
+			c.failDownlink(err)
+		}
 		return
 	}
 
 	var hdr [16]byte // [4B totalBoxLen][4B boxTag][8B seq]
 	for {
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
-			c.failDownlink(err)
+			if isPrimary {
+				c.failDownlink(err)
+			}
 			return
 		}
 		boxLen := binary.BigEndian.Uint32(hdr[0:4])
@@ -817,25 +834,26 @@ func (c *MediaServerCarrier) downlinkBatcherLoop() {
 	}
 
 	for {
-		var outBuf bytes.Buffer
-		outBuf.Grow(96 * 1024)
+		outBuf := acquireBuf()
 		payloadBytes := 0
 
 		select {
 		case <-c.closeCh:
+			releaseBuf(outBuf)
 			return
 		case pkt := <-c.highCh:
-			appendBox(&outBuf, pkt)
+			appendBox(outBuf, pkt)
 			payloadBytes += len(pkt)
 		default:
 			select {
 			case <-c.closeCh:
+				releaseBuf(outBuf)
 				return
 			case pkt := <-c.highCh:
-				appendBox(&outBuf, pkt)
+				appendBox(outBuf, pkt)
 				payloadBytes += len(pkt)
 			case pkt := <-c.bulkCh:
-				appendBox(&outBuf, pkt)
+				appendBox(outBuf, pkt)
 				payloadBytes += len(pkt)
 			}
 		}
@@ -843,14 +861,14 @@ func (c *MediaServerCarrier) downlinkBatcherLoop() {
 		for outBuf.Len() < 256*1024 {
 			select {
 			case pkt := <-c.highCh:
-				appendBox(&outBuf, pkt)
+				appendBox(outBuf, pkt)
 				payloadBytes += len(pkt)
 				continue
 			default:
 			}
 			select {
 			case pkt := <-c.bulkCh:
-				appendBox(&outBuf, pkt)
+				appendBox(outBuf, pkt)
 				payloadBytes += len(pkt)
 				continue
 			default:
@@ -858,8 +876,12 @@ func (c *MediaServerCarrier) downlinkBatcherLoop() {
 			break
 		}
 
+		wireCopy := make([]byte, outBuf.Len())
+		copy(wireCopy, outBuf.Bytes())
+		releaseBuf(outBuf)
+
 		select {
-		case c.downlinkJobCh <- mediaDownBatch{wire: outBuf.Bytes(), payloadBytes: payloadBytes}:
+		case c.downlinkJobCh <- mediaDownBatch{wire: wireCopy, payloadBytes: payloadBytes}:
 		case <-c.closeCh:
 			return
 		}

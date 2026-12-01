@@ -440,7 +440,9 @@ func dialUTLSWithDelay(ctx context.Context, rawConn net.Conn, serverName, finger
 	return uConn, nil
 }
 
-// Dial connects a carrier using Endpoint.Transport ("auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", or "hybrid").
+var wsWritePool = &sync.Pool{}
+
+// Dial connects a carrier using Endpoint.Transport ("auto", "ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh", or "hybrid").
 func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
 	switch strings.ToLower(strings.TrimSpace(ep.Transport)) {
 	case "xhttp":
@@ -449,17 +451,27 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		return DialGRPC(ctx, ep, timeout)
 	case "h2":
 		return DialH2(ctx, ep, timeout)
-	case "h3", "quic":
+	case "h3":
 		return DialH3(ctx, ep, timeout)
-	case "sse":
-		return DialSSE(ctx, ep, timeout)
+	case "quic", "quic_multi":
+		return DialQUICMulti(ctx, ep, timeout)
+	case "range", "sse": // Legacy "sse" transparently upgraded to Aether-Range (206 Partial Content)
+		return DialRange(ctx, ep, timeout)
+	case "rpc":
+		return DialRPC(ctx, ep, timeout)
+	case "wsh2", "ws_h2":
+		return DialWSH2(ctx, ep, timeout)
+	case "doh":
+		return DialDoH(ctx, ep, timeout)
+	case "asset":
+		return DialAsset(ctx, ep, timeout)
 	case "pulse":
 		return DialPulse(ctx, ep, timeout)
 	case "media", "video", "stream":
 		return DialMedia(ctx, ep, timeout)
 	case "ws":
 		return DialWS(ctx, ep, timeout)
-	default: // "auto": WS -> XHTTP -> gRPC -> H2 -> H3 -> SSE -> Pulse (capped per-transport timeout so fallback isn't starved)
+	default: // "auto": WS -> Media -> Range -> H3 -> XHTTP -> H2 -> gRPC -> RPC -> WS-H2 -> Asset -> Pulse -> DoH
 		perTry := timeout
 		if perTry > 4*time.Second {
 			perTry = 4 * time.Second
@@ -472,26 +484,41 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		if c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialWS(c, e, t) }); err == nil {
 			return c, nil
 		}
-		if xc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialXHTTP(c, e, t) }); err == nil {
-			return xc, nil
+		if mc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialMedia(c, e, t) }); err == nil {
+			return mc, nil
 		}
-		if gc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialGRPC(c, e, t) }); err == nil {
-			return gc, nil
-		}
-		if h2c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH2(c, e, t) }); err == nil {
-			return h2c, nil
+		if rc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialRange(c, e, t) }); err == nil {
+			return rc, nil
 		}
 		if h3c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH3(c, e, t) }); err == nil {
 			return h3c, nil
 		}
-		if ssec, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialSSE(c, e, t) }); err == nil {
-			return ssec, nil
+		if xc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialXHTTP(c, e, t) }); err == nil {
+			return xc, nil
 		}
-		pc, pErr := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialPulse(c, e, t) })
-		if pErr == nil {
+		if h2c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH2(c, e, t) }); err == nil {
+			return h2c, nil
+		}
+		if gc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialGRPC(c, e, t) }); err == nil {
+			return gc, nil
+		}
+		if rpcc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialRPC(c, e, t) }); err == nil {
+			return rpcc, nil
+		}
+		if w2c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialWSH2(c, e, t) }); err == nil {
+			return w2c, nil
+		}
+		if ac, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialAsset(c, e, t) }); err == nil {
+			return ac, nil
+		}
+		if pc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialPulse(c, e, t) }); err == nil {
 			return pc, nil
 		}
-		return nil, fmt.Errorf("all transports (ws, xhttp, grpc, h2, h3, sse, pulse) failed: %w", pErr)
+		dc, dErr := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialDoH(c, e, t) })
+		if dErr == nil {
+			return dc, nil
+		}
+		return nil, fmt.Errorf("all transports failed: %w", dErr)
 	}
 }
 
@@ -522,6 +549,7 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 		HandshakeTimeout:  timeout,
 		ReadBufferSize:    256 * 1024,
 		WriteBufferSize:   256 * 1024,
+		WriteBufferPool:   wsWritePool,
 		EnableCompression: false,
 		NetDialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 			target := addr
