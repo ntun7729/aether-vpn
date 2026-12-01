@@ -314,6 +314,39 @@ func ProbeECHDomain(ctx context.Context, domain, bindIface string) ECHProbeResul
 	}
 }
 
+type echStatusEntry struct {
+	accepted  bool
+	updatedAt time.Time
+}
+
+var (
+	echStatusMu  sync.RWMutex
+	echStatusMap = make(map[string]echStatusEntry)
+)
+
+// RecordECHAccepted stores whether the latest TLS 1.3 handshake to realSNI genuinely had ECHAccepted==true.
+func RecordECHAccepted(realSNI string, accepted bool) {
+	k := strings.ToLower(strings.TrimSpace(realSNI))
+	if k == "" {
+		return
+	}
+	echStatusMu.Lock()
+	echStatusMap[k] = echStatusEntry{accepted: accepted, updatedAt: time.Now()}
+	echStatusMu.Unlock()
+}
+
+// WasECHAccepted reports whether the most recent TLS handshake to host had genuine TLS 1.3 ECH accepted.
+func WasECHAccepted(host string) bool {
+	k := strings.ToLower(strings.TrimSpace(host))
+	if k == "" {
+		return false
+	}
+	echStatusMu.RLock()
+	ent, ok := echStatusMap[k]
+	echStatusMu.RUnlock()
+	return ok && ent.accepted && time.Since(ent.updatedAt) < 15*time.Minute
+}
+
 // dialTLSWithECH performs a genuine TLS 1.3 Encrypted Client Hello handshake using a third-party ECHConfigList.
 // Automatically applies RFC 9849 retry_configs if the edge rotated its HPKE key.
 func dialTLSWithECH(ctx context.Context, rawConn net.Conn, realSNI string, ep Endpoint, alpn []string) (net.Conn, error) {
@@ -337,6 +370,7 @@ func dialTLSWithECH(ctx context.Context, rawConn net.Conn, realSNI string, ep En
 		}
 		return nil, err
 	}
+	RecordECHAccepted(realSNI, tc.ConnectionState().ECHAccepted)
 	return tc, nil
 }
 
@@ -374,6 +408,7 @@ func dialTCPWithTLS(ctx context.Context, nd *net.Dialer, network, target, realSN
 		}
 	}
 
+	RecordECHAccepted(realSNI, false)
 	rawConn, err := dialRaw()
 	if err != nil {
 		return nil, err

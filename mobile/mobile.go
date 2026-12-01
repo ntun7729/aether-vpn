@@ -1,6 +1,7 @@
 package aethermobile
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -15,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 
 	"github.com/aether-vpn/aether/core/carrier"
+	acrypto "github.com/aether-vpn/aether/core/crypto"
 	adns "github.com/aether-vpn/aether/core/dns"
 	"github.com/aether-vpn/aether/core/proto"
 	"github.com/aether-vpn/aether/core/session"
@@ -67,6 +70,8 @@ type MobileConfig struct {
 	RekeyIntervalMin  int                `json:"rekey_interval_min"`
 	DialTimeoutSec    int                `json:"dial_timeout_sec"`
 	AutoReturnPrimary *bool              `json:"auto_return_primary,omitempty"`
+	PQEnabled         *bool              `json:"pq_enabled,omitempty"`
+	FakeIP            *bool              `json:"fake_ip,omitempty"`
 	FilterAAAA        *bool              `json:"filter_aaaa,omitempty"`
 	IdlePower         bool               `json:"idle_power"`
 	AutoSync          *bool              `json:"auto_sync,omitempty"`
@@ -74,27 +79,29 @@ type MobileConfig struct {
 }
 
 type udpFlowEntry struct {
-	conn       *gonet.UDPConn
-	isDNS      bool
-	lastQuery  []byte
+	conn      *gonet.UDPConn
+	isDNS     bool
+	lastQuery []byte
 }
 
 type vpnInstance struct {
-	mgr       *session.ClientManager
-	tunFile   *os.File
-	ipStack   *stack.Stack
-	linkEP    *channel.Endpoint
-	dnsCache  *adns.UDPCache
-	cancel    context.CancelFunc
-	udpMu     sync.RWMutex
-	udpFlows  map[uint32]*udpFlowEntry
-	nextFlow  atomic.Uint32
-	quicMode   atomic.Value // string: full | force_tcp | dns_only
-	filterAAAA atomic.Bool
-	autoSync   atomic.Bool
-	syncMu    sync.RWMutex
-	syncJSON  string
-	syncSeq   atomic.Int64
+	mgr           *session.ClientManager
+	tunFile       *os.File
+	ipStack       *stack.Stack
+	linkEP        *channel.Endpoint
+	dnsCache      *adns.UDPCache
+	fakeIP        *adns.FakeIPPool
+	cancel        context.CancelFunc
+	udpMu         sync.RWMutex
+	udpFlows      map[uint32]*udpFlowEntry
+	nextFlow      atomic.Uint32
+	quicMode      atomic.Value // string: full | force_tcp | dns_only
+	filterAAAA    atomic.Bool
+	fakeIPEnabled atomic.Bool
+	autoSync      atomic.Bool
+	syncMu        sync.RWMutex
+	syncJSON      string
+	syncSeq       atomic.Int64
 }
 
 var (
@@ -148,12 +155,14 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	inst := &vpnInstance{
 		udpFlows: make(map[uint32]*udpFlowEntry),
 		dnsCache: adns.NewUDPCache(60 * time.Second),
+		fakeIP:   adns.NewFakeIPPool(),
 	}
 	if cfg.QUICMode == "" {
 		cfg.QUICMode = "full"
 	}
 	inst.quicMode.Store(cfg.QUICMode)
 	inst.filterAAAA.Store(cfg.FilterAAAA == nil || *cfg.FilterAAAA)
+	inst.fakeIPEnabled.Store(cfg.FakeIP == nil || *cfg.FakeIP)
 	inst.autoSync.Store(cfg.AutoSync == nil || *cfg.AutoSync)
 
 	var mgrPtr atomic.Pointer[session.ClientManager]
@@ -172,6 +181,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		RekeyIntervalMin:  cfg.RekeyIntervalMin,
 		DialTimeoutSec:    cfg.DialTimeoutSec,
 		AutoReturnPrimary: cfg.AutoReturnPrimary,
+		PQEnabled:         cfg.PQEnabled,
 		IdlePower:         cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
 			if inst.autoSync.Load() {
@@ -326,7 +336,11 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		localConn := gonet.NewTCPConn(&wq, ep)
 		go func() {
 			defer localConn.Close()
-			st, err := mgr.OpenStream(context.Background(), id.LocalAddress.String(), id.LocalPort)
+			dstHost := id.LocalAddress.String()
+			if realDom, ok := inst.fakeIP.LookupDomain(dstHost); ok {
+				dstHost = realDom
+			}
+			st, err := mgr.OpenStream(context.Background(), dstHost, id.LocalPort)
 			if err != nil {
 				return
 			}
@@ -398,6 +412,11 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				_ = localUDP.Close()
 			}()
 			dstHost := id.LocalAddress.String()
+			if !isDNS {
+				if realDom, ok := inst.fakeIP.LookupDomain(dstHost); ok {
+					dstHost = realDom
+				}
+			}
 			dstPort := id.LocalPort
 			for {
 				_ = localUDP.SetReadDeadline(time.Now().Add(idleTTL))
@@ -413,6 +432,17 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 							_, _ = localUDP.Write(empty)
 						}
 						continue
+					}
+					// FakeIP Zero-Latency DNS (<0.5ms local A resolution -> 1-RTT TCP/QUIC open via server DNS cache!)
+					if inst.fakeIPEnabled.Load() {
+						if dom, ok := adns.ParseAQuery(pkt); ok {
+							if fakeAddr := inst.fakeIP.Allocate(dom); fakeAddr != nil {
+								if resp := adns.BuildAResponse(pkt, fakeAddr, 15); resp != nil {
+									_, _ = localUDP.Write(resp)
+									continue
+								}
+							}
+						}
 					}
 					// Serve cached AdGuard DNS answers locally in 0.1ms (zero Singapore round-trip!)
 					if cached, ok := inst.dnsCache.Get(pkt); ok {
@@ -573,16 +603,52 @@ func OnNetworkChanged() {
 	}
 }
 
-// GetStatsJSON returns live session statistics as JSON for the Android UI.
+// GetStatsJSON returns live session statistics as JSON for the Android UI (including PQ, ECH, FakeIP & active transport).
 func GetStatsJSON() string {
 	instMu.Lock()
 	inst := active
 	instMu.Unlock()
 	if inst == nil {
-		return `{"active_carriers":0,"active_streams":0,"tx_bytes":0,"rx_bytes":0,"rtt_ms":0,"endpoint":"disconnected"}`
+		return `{"active_carriers":0,"active_streams":0,"tx_bytes":0,"rx_bytes":0,"rtt_ms":0,"endpoint":"disconnected","active_transport":"","pq_active":false,"ech_accepted":false,"fake_ip_active":false,"fake_ip_entries":0}`
 	}
-	b, _ := json.Marshal(inst.mgr.Stats())
+	st := inst.mgr.Stats()
+	type mobileStats struct {
+		session.Stats
+		FakeIPActive  bool `json:"fake_ip_active"`
+		FakeIPEntries int  `json:"fake_ip_entries"`
+	}
+	b, _ := json.Marshal(mobileStats{
+		Stats:         st,
+		FakeIPActive:  inst.fakeIPEnabled.Load(),
+		FakeIPEntries: inst.fakeIP.Size(),
+	})
 	return string(b)
+}
+
+// GetConnectionsJSON returns the live Connection Inspector ring buffer (up to 80 recent streams) as JSON.
+func GetConnectionsJSON() string {
+	instMu.Lock()
+	inst := active
+	instMu.Unlock()
+	if inst == nil || inst.mgr == nil {
+		return "[]"
+	}
+	conns := inst.mgr.RecentConns()
+	if conns == nil {
+		return "[]"
+	}
+	b, _ := json.Marshal(conns)
+	return string(b)
+}
+
+// SetFakeIP toggles FakeIP zero-latency DNS live without reconnecting.
+func SetFakeIP(enabled bool) {
+	instMu.Lock()
+	inst := active
+	instMu.Unlock()
+	if inst != nil {
+		inst.fakeIPEnabled.Store(enabled)
+	}
 }
 
 // GetSyncedConfigSeq returns a monotonically increasing sequence number whenever the server pushes a config update.
@@ -985,6 +1051,346 @@ func ProbeECHDomain(domain string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	res := carrier.ProbeECHDomain(ctx, domain, "")
+	b, _ := json.Marshal(res)
+	return string(b)
+}
+
+// PingNodes concurrently measures real TLS + /health RTT (ms) for every saved server node (with optional Clean IP).
+// Input JSON: [{"name":"Railway","url":"wss://...","clean_ip":""}, ...]
+// Output JSON: [{"name":"...","url":"...","rtt_ms":42,"ok":true}, ...] sorted fastest-first.
+func PingNodes(nodesJSON string) string {
+	type nodeIn struct {
+		Name    string `json:"name"`
+		URL     string `json:"url"`
+		CleanIP string `json:"clean_ip"`
+	}
+	type nodeOut struct {
+		Name  string `json:"name"`
+		URL   string `json:"url"`
+		RTTMs int64  `json:"rtt_ms"`
+		OK    bool   `json:"ok"`
+	}
+	var nodes []nodeIn
+	if err := json.Unmarshal([]byte(nodesJSON), &nodes); err != nil || len(nodes) == 0 {
+		return "[]"
+	}
+
+	results := make([]nodeOut, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Add(1)
+		go func(idx int, node nodeIn) {
+			defer wg.Done()
+			raw := strings.TrimSpace(node.URL)
+			raw = strings.Replace(raw, "wss://", "https://", 1)
+			raw = strings.Replace(raw, "ws://", "http://", 1)
+			u, err := url.Parse(raw)
+			if err != nil || u.Hostname() == "" {
+				results[idx] = nodeOut{Name: node.Name, URL: node.URL, RTTMs: -1, OK: false}
+				return
+			}
+			host := u.Hostname()
+			port := u.Port()
+			if port == "" {
+				if u.Scheme == "https" {
+					port = "443"
+				} else {
+					port = "80"
+				}
+			}
+			healthURL := u.Scheme + "://" + u.Host + "/health"
+			dialTarget := net.JoinHostPort(host, port)
+			if ip := strings.TrimSpace(node.CleanIP); ip != "" {
+				dialTarget = net.JoinHostPort(ip, port)
+			}
+			tr := &http.Transport{
+				DisableKeepAlives: true,
+				TLSClientConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					d := &net.Dialer{Timeout: 3500 * time.Millisecond}
+					return d.DialContext(ctx, network, dialTarget)
+				},
+			}
+			defer tr.CloseIdleConnections()
+			hc := &http.Client{Timeout: 4500 * time.Millisecond, Transport: tr}
+			req, err := http.NewRequest(http.MethodGet, healthURL, nil)
+			if err != nil {
+				results[idx] = nodeOut{Name: node.Name, URL: node.URL, RTTMs: -1, OK: false}
+				return
+			}
+			req.Host = host
+			t0 := time.Now()
+			resp, err := hc.Do(req)
+			if err != nil {
+				results[idx] = nodeOut{Name: node.Name, URL: node.URL, RTTMs: -1, OK: false}
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			rtt := time.Since(t0).Milliseconds()
+			results[idx] = nodeOut{Name: node.Name, URL: node.URL, RTTMs: rtt, OK: resp.StatusCode == http.StatusOK}
+		}(i, n)
+	}
+	wg.Wait()
+
+	sort.SliceStable(results, func(i, j int) bool {
+		if results[i].OK != results[j].OK {
+			return results[i].OK
+		}
+		return results[i].RTTMs < results[j].RTTMs
+	})
+	b, _ := json.Marshal(results)
+	return string(b)
+}
+
+// BenchmarkProtocols tests all 13 Aether transports concurrently against the user's primary server
+// (real carrier dial + PQ/PSK handshake), returning ranked JSON sorted by fastest handshake RTT.
+func BenchmarkProtocols(configJSON string) string {
+	type protoRes struct {
+		Transport string `json:"transport"`
+		OK        bool   `json:"ok"`
+		DialMs    int64  `json:"dial_ms"`
+		PQ        bool   `json:"pq"`
+		ECH       bool   `json:"ech"`
+		Error     string `json:"error,omitempty"`
+	}
+	var cfg MobileConfig
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil || len(cfg.Endpoints) == 0 || cfg.PSK == "" {
+		return "[]"
+	}
+	baseEp := cfg.Endpoints[0]
+	psk := []byte(cfg.PSK)
+	cipherID := acrypto.ParseCipher(cfg.Cipher)
+	pqWanted := cfg.PQEnabled == nil || *cfg.PQEnabled
+
+	allTransports := []string{"ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh"}
+	results := make([]protoRes, len(allTransports))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+
+	for i, trName := range allTransports {
+		wg.Add(1)
+		go func(idx int, tr string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			ep := baseEp
+			ep.Transport = tr
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+
+			t0 := time.Now()
+			c, err := carrier.Dial(ctx, ep, 5*time.Second)
+			if err != nil {
+				results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: err.Error()}
+				return
+			}
+			defer c.Close()
+
+			kp, kerr := acrypto.GenerateKeyPair()
+			if kerr != nil {
+				results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: kerr.Error()}
+				return
+			}
+			var pqEncap []byte
+			if pqWanted {
+				if dk, perr := acrypto.GeneratePQKeyPair(); perr == nil {
+					pqEncap = dk.EncapsulationKey().Bytes()
+				}
+			}
+			sid := session.NewSessionID()
+			hello := carrier.EncodeClientHello(carrier.ClientHello{
+				Version:    proto.Version,
+				Mode:       carrier.ModeNewSession,
+				CipherID:   cipherID,
+				SessionID:  sid,
+				PubKey:     kp.Public,
+				Timestamp:  time.Now().Unix(),
+				PQEncapKey: pqEncap,
+			}, psk)
+			if err := c.WritePacket(hello); err != nil {
+				results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: err.Error()}
+				return
+			}
+			resp, err := c.ReadPacket()
+			if err != nil {
+				results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: err.Error()}
+				return
+			}
+			sh, err := carrier.DecodeServerHello(resp, sid, psk)
+			if err != nil || sh.Status != carrier.StatusOK {
+				results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: "handshake rejected"}
+				return
+			}
+			ms := time.Since(t0).Milliseconds()
+			host := ep.SNIHost
+			if host == "" {
+				if u, perr := url.Parse(ep.URL); perr == nil {
+					host = u.Hostname()
+				}
+			}
+			results[idx] = protoRes{
+				Transport: tr,
+				OK:        true,
+				DialMs:    ms,
+				PQ:        len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize,
+				ECH:       carrier.WasECHAccepted(host),
+			}
+		}(i, trName)
+	}
+	wg.Wait()
+
+	sort.SliceStable(results, func(i, j int) bool {
+		if results[i].OK != results[j].OK {
+			return results[i].OK
+		}
+		return results[i].DialMs < results[j].DialMs
+	})
+	b, _ := json.Marshal(results)
+	return string(b)
+}
+
+// RunSpeedTest runs a live in-app Speedtest + 24-Image Manhua Burst Test + External IP/Geo/PQ/ECH audit
+// directly through the active encrypted AetherVPN tunnel.
+func RunSpeedTest() string {
+	type speedResult struct {
+		OK            bool    `json:"ok"`
+		Error         string  `json:"error,omitempty"`
+		DownMbps      float64 `json:"down_mbps"`
+		UpMbps        float64 `json:"up_mbps"`
+		PingMs        int64   `json:"ping_ms"`
+		JitterMs      int64   `json:"jitter_ms"`
+		BurstOK       int     `json:"burst_ok"`
+		BurstTotal    int     `json:"burst_total"`
+		BurstMs       int64   `json:"burst_ms"`
+		ExternalIP    string  `json:"external_ip"`
+		Country       string  `json:"country"`
+		Colo          string  `json:"colo"`
+		Transport     string  `json:"transport"`
+		PQActive      bool    `json:"pq_active"`
+		ECHAccepted   bool    `json:"ech_accepted"`
+		FakeIPActive  bool    `json:"fake_ip_active"`
+	}
+
+	instMu.Lock()
+	inst := active
+	instMu.Unlock()
+	if inst == nil || inst.mgr == nil {
+		b, _ := json.Marshal(speedResult{OK: false, Error: "Connect VPN first to run tunnel speedtest"})
+		return string(b)
+	}
+
+	st := inst.mgr.Stats()
+	res := speedResult{
+		OK:           true,
+		BurstTotal:   24,
+		Transport:    st.ActiveTransport,
+		PQActive:     st.PQActive,
+		ECHAccepted:  st.ECHAccepted,
+		FakeIPActive: inst.fakeIPEnabled.Load(),
+	}
+
+	// Build an http.Client dialed directly through our active encrypted Aether Session!
+	tr := &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 32,
+		DisableCompression:  true,
+		ForceAttemptHTTP2:   true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			p, _ := strconv.Atoi(portStr)
+			return inst.mgr.OpenStream(ctx, host, uint16(p))
+		},
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 25 * time.Second, Transport: tr}
+
+	// 1. Ping + Jitter + External IP / Country / Colo (4 quick probes)
+	var pings []int64
+	for i := 0; i < 4; i++ {
+		t0 := time.Now()
+		resp, err := hc.Get("https://1.1.1.1/cdn-cgi/trace")
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		pings = append(pings, time.Since(t0).Milliseconds())
+		if i == 0 {
+			for _, line := range strings.Split(string(body), "\n") {
+				if strings.HasPrefix(line, "ip=") {
+					res.ExternalIP = strings.TrimPrefix(line, "ip=")
+				} else if strings.HasPrefix(line, "loc=") {
+					res.Country = strings.TrimPrefix(line, "loc=")
+				} else if strings.HasPrefix(line, "colo=") {
+					res.Colo = strings.TrimPrefix(line, "colo=")
+				}
+			}
+		}
+	}
+	if len(pings) == 0 {
+		res.OK = false
+		res.Error = "Tunnel probe failed"
+		b, _ := json.Marshal(res)
+		return string(b)
+	}
+	sort.Slice(pings, func(i, j int) bool { return pings[i] < pings[j] })
+	res.PingMs = pings[len(pings)/2]
+	if len(pings) >= 2 {
+		res.JitterMs = pings[len(pings)-1] - pings[0]
+	}
+
+	// 2. Download Throughput (4 MB)
+	tDL := time.Now()
+	if resp, err := hc.Get("https://speed.cloudflare.com/__down?bytes=4000000"); err == nil {
+		n, _ := io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		sec := time.Since(tDL).Seconds()
+		if sec > 0 && n > 0 {
+			res.DownMbps = float64(n) * 8.0 / (sec * 1e6)
+		}
+	}
+
+	// 3. Upload Throughput (1.5 MB)
+	ulPayload := make([]byte, 1500000)
+	_, _ = rand.Read(ulPayload[:4096])
+	tUL := time.Now()
+	if resp, err := hc.Post("https://speed.cloudflare.com/__up", "application/octet-stream", bytes.NewReader(ulPayload)); err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		sec := time.Since(tUL).Seconds()
+		if sec > 0 {
+			res.UpMbps = float64(len(ulPayload)) * 8.0 / (sec * 1e6)
+		}
+	}
+
+	// 4. 24-Image Manhua Concurrent Burst (24 x 35 KB simultaneously)
+	tBurst := time.Now()
+	var burstOK atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			resp, err := hc.Get("https://speed.cloudflare.com/__down?bytes=35000&img=" + strconv.Itoa(idx))
+			if err != nil {
+				return
+			}
+			n, _ := io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && n >= 35000 {
+				burstOK.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	res.BurstOK = int(burstOK.Load())
+	res.BurstMs = time.Since(tBurst).Milliseconds()
+
 	b, _ := json.Marshal(res)
 	return string(b)
 }

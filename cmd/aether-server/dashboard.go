@@ -8,9 +8,11 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "5.5.0"
+const serverVersion = "6.0.0"
 
 // handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.
@@ -76,24 +78,34 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	runtime.ReadMemStats(&ms)
 
 	type sessInfo struct {
-		ID       string `json:"id"`
-		Cipher   string `json:"cipher"`
-		Carriers int    `json:"carriers"`
-		Streams  int    `json:"streams"`
-		UDPFlows int    `json:"udp_flows"`
-		TxBytes  uint64 `json:"tx_bytes"`
-		RxBytes  uint64 `json:"rx_bytes"`
-		RTTMs    int64  `json:"rtt_ms"`
-		AgeSec   int64  `json:"age_sec"`
+		ID        string `json:"id"`
+		Cipher    string `json:"cipher"`
+		PQActive  bool   `json:"pq_active"`
+		Transport string `json:"transport"`
+		Carriers  int    `json:"carriers"`
+		Streams   int    `json:"streams"`
+		UDPFlows  int    `json:"udp_flows"`
+		TxBytes   uint64 `json:"tx_bytes"`
+		RxBytes   uint64 `json:"rx_bytes"`
+		RTTMs     int64  `json:"rtt_ms"`
+		AgeSec    int64  `json:"age_sec"`
 	}
 
 	now := time.Now()
 	s.mu.Lock()
 	sessions := make([]sessInfo, 0, len(s.sessions))
+	var recentConns []session.ConnRecord
 	var totalCarriers, totalStreams, totalUDP int
 	var liveTx, liveRx uint64
 	for id, ss := range s.sessions {
 		st := ss.sess.Stats()
+		if len(recentConns) < 60 {
+			rc := ss.sess.RecentConns()
+			if len(rc) > 30 {
+				rc = rc[:30]
+			}
+			recentConns = append(recentConns, rc...)
+		}
 		ss.udpMu.Lock()
 		uCount := len(ss.udpFlows)
 		ss.udpMu.Unlock()
@@ -103,15 +115,17 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		liveTx += st.TxBytes
 		liveRx += st.RxBytes
 		sessions = append(sessions, sessInfo{
-			ID:       fmt.Sprintf("%x", id[:6]),
-			Cipher:   st.Cipher,
-			Carriers: st.ActiveCarriers,
-			Streams:  st.ActiveStreams,
-			UDPFlows: uCount,
-			TxBytes:  st.TxBytes,
-			RxBytes:  st.RxBytes,
-			RTTMs:    st.RTTMs,
-			AgeSec:   int64(now.Sub(ss.createdAt).Seconds()),
+			ID:        fmt.Sprintf("%x", id[:6]),
+			Cipher:    st.Cipher,
+			PQActive:  st.PQActive,
+			Transport: st.ActiveTransport,
+			Carriers:  st.ActiveCarriers,
+			Streams:   st.ActiveStreams,
+			UDPFlows:  uCount,
+			TxBytes:   st.TxBytes,
+			RxBytes:   st.RxBytes,
+			RTTMs:     st.RTTMs,
+			AgeSec:    int64(now.Sub(ss.createdAt).Seconds()),
 		})
 	}
 	s.mu.Unlock()
@@ -165,6 +179,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		"ws_url":            wsURL,
 		"fallback_default":  sc.FallbackURL,
 		"psk":               string(s.psk),
+		"recent_conns":      recentConns,
 		"sync_config":       sc,
 		"config": map[string]any{
 			"tunnel_path":      s.path,

@@ -24,10 +24,12 @@ import (
 const (
 	ModeNewSession    byte = 0x00
 	ModeAttachCarrier byte = 0x01
+	FlagPQHybrid      byte = 0x08 // Set in ClientHello.Mode low nibble when 1184B ML-KEM-768 EncapKey is attached
 
 	StatusOK             byte = 0x00
 	StatusUnknownSession byte = 0x01
 	StatusAuthFailed     byte = 0x02
+	ServerFlagPQHybrid   byte = 0x80 // Set in ServerHello.Status high bit when 1088B ML-KEM-768 Ciphertext is attached
 
 	ClientHelloSize = 1 + 1 + 16 + 32 + 8 + 32 // 90 bytes
 	ServerHelloSize = 1 + 1 + 32 + 32          // 66 bytes
@@ -165,13 +167,14 @@ func resolveEndpointURL(rawURL, customPath string) string {
 
 // ClientHello is the first binary message sent on a newly established carrier.
 type ClientHello struct {
-	Version   byte
-	Mode      byte // Low nibble: ModeNewSession (0) or ModeAttachCarrier (1)
-	CipherID  byte // High nibble of wire Mode byte: 0=XChaCha20, 1=AES256GCM, 2=AES128GCM, 3=ChaCha20, 4=None
-	SessionID [16]byte
-	PubKey    [acrypto.KeySize]byte
-	Timestamp int64
-	AuthTag   [acrypto.AuthSize]byte // Verified HMAC-SHA256 tag (used by server ReplayGuard)
+	Version    byte
+	Mode       byte // Low 3 bits: ModeNewSession (0) or ModeAttachCarrier (1); bit 3 (0x08): FlagPQHybrid
+	CipherID   byte // High nibble of wire Mode byte: 0=XChaCha20, 1=AES256GCM, 2=AES128GCM, 3=ChaCha20, 4=None
+	SessionID  [16]byte
+	PubKey     [acrypto.KeySize]byte
+	Timestamp  int64
+	AuthTag    [acrypto.AuthSize]byte // Verified HMAC-SHA256 tag (used by server ReplayGuard)
+	PQEncapKey []byte                 // Optional 1184-byte ML-KEM-768 encapsulation key (NIST FIPS 203)
 }
 
 func randomPadLen(minLen, maxLen int) int {
@@ -185,33 +188,71 @@ func randomPadLen(minLen, maxLen int) int {
 	return minLen + int(b[0])%(maxLen-minLen+1)
 }
 
-// EncodeClientHello serializes and authenticates a variable-length ClientHello (129..346 bytes)
-// with randomized anti-DPI padding tail (100% backward compatible with legacy 90-byte peers).
+// EncodeClientHello serializes and authenticates a variable-length ClientHello with optional
+// Post-Quantum Hybrid ML-KEM-768 encapsulation key (100% backward compatible with legacy peers).
 func EncodeClientHello(h ClientHello, psk []byte) []byte {
+	hasPQ := len(h.PQEncapKey) == acrypto.MLKEM768EncapKeySize
 	padLen := randomPadLen(38, 255)
-	buf := make([]byte, ClientHelloSize+1+padLen)
+	total := ClientHelloSize + 1 + padLen
+	if hasPQ {
+		total += len(h.PQEncapKey)
+	}
+	buf := make([]byte, total)
 	buf[0] = h.Version
-	buf[1] = (h.CipherID << 4) | (h.Mode & 0x0F)
+	modeWire := h.Mode & 0x07
+	if hasPQ {
+		modeWire |= FlagPQHybrid
+	}
+	buf[1] = (h.CipherID << 4) | modeWire
 	copy(buf[2:18], h.SessionID[:])
 	copy(buf[18:50], h.PubKey[:])
 	binary.BigEndian.PutUint64(buf[50:58], uint64(h.Timestamp))
-	tag := acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), buf[:58])
+	var tag [acrypto.AuthSize]byte
+	if hasPQ {
+		tag = acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), buf[:58], h.PQEncapKey)
+	} else {
+		tag = acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), buf[:58])
+	}
 	copy(buf[58:90], tag[:])
 	buf[ClientHelloSize] = byte(padLen)
-	_, _ = rand.Read(buf[ClientHelloSize+1:])
+	_, _ = rand.Read(buf[ClientHelloSize+1 : ClientHelloSize+1+padLen])
+	if hasPQ {
+		copy(buf[ClientHelloSize+1+padLen:], h.PQEncapKey)
+	}
 	return buf
 }
 
-// DecodeClientHello verifies PSK HMAC and timestamp window for both legacy 90B and v2 variable-length ClientHello.
+// DecodeClientHello verifies PSK HMAC and timestamp window for legacy 90B, v2 padded, and v3 PQ ML-KEM-768 ClientHello.
 func DecodeClientHello(data, psk []byte) (ClientHello, error) {
-	if len(data) != ClientHelloSize {
-		if len(data) <= ClientHelloSize || len(data) != ClientHelloSize+1+int(data[ClientHelloSize]) {
+	if len(data) < ClientHelloSize {
+		return ClientHello{}, ErrHandshakeFail
+	}
+	hasPQ := (data[1] & FlagPQHybrid) != 0
+	var pqKey []byte
+	if hasPQ {
+		if len(data) <= ClientHelloSize {
 			return ClientHello{}, ErrHandshakeFail
 		}
-	}
-	expected := acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), data[:58])
-	if !acrypto.VerifyAuthTag(expected[:], data[58:90]) {
-		return ClientHello{}, acrypto.ErrAuthFailed
+		padLen := int(data[ClientHelloSize])
+		wantLen := ClientHelloSize + 1 + padLen + acrypto.MLKEM768EncapKeySize
+		if len(data) != wantLen {
+			return ClientHello{}, ErrHandshakeFail
+		}
+		pqKey = append([]byte(nil), data[ClientHelloSize+1+padLen:]...)
+		expected := acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), data[:58], pqKey)
+		if !acrypto.VerifyAuthTag(expected[:], data[58:90]) {
+			return ClientHello{}, acrypto.ErrAuthFailed
+		}
+	} else {
+		if len(data) != ClientHelloSize {
+			if len(data) <= ClientHelloSize || len(data) != ClientHelloSize+1+int(data[ClientHelloSize]) {
+				return ClientHello{}, ErrHandshakeFail
+			}
+		}
+		expected := acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), data[:58])
+		if !acrypto.VerifyAuthTag(expected[:], data[58:90]) {
+			return ClientHello{}, acrypto.ErrAuthFailed
+		}
 	}
 	if data[0] != proto.Version {
 		return ClientHello{}, fmt.Errorf("%w: unsupported version %d", ErrHandshakeFail, data[0])
@@ -227,51 +268,92 @@ func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 	}
 	var h ClientHello
 	h.Version = data[0]
-	h.Mode = data[1] & 0x0F
+	h.Mode = data[1] & 0x07
 	h.CipherID = (data[1] >> 4) & 0x0F
 	copy(h.SessionID[:], data[2:18])
 	copy(h.PubKey[:], data[18:50])
 	h.Timestamp = ts
 	copy(h.AuthTag[:], data[58:90])
+	h.PQEncapKey = pqKey
 	return h, nil
 }
 
 // ServerHello is the first binary message sent by the server in response to ClientHello.
 type ServerHello struct {
-	Version byte
-	Status  byte
-	PubKey  [acrypto.KeySize]byte
+	Version      byte
+	Status       byte
+	PubKey       [acrypto.KeySize]byte
+	PQCiphertext []byte // Optional 1088-byte ML-KEM-768 ciphertext
 }
 
-// EncodeServerHello serializes and authenticates a variable-length ServerHello (91..287 bytes).
+// EncodeServerHello serializes and authenticates a variable-length ServerHello with optional ML-KEM-768 ciphertext.
 func EncodeServerHello(h ServerHello, sessionID [16]byte, psk []byte) []byte {
+	hasPQ := len(h.PQCiphertext) == acrypto.MLKEM768CiphertextSize
 	padLen := randomPadLen(24, 220)
-	buf := make([]byte, ServerHelloSize+1+padLen)
+	total := ServerHelloSize + 1 + padLen
+	if hasPQ {
+		total += len(h.PQCiphertext)
+	}
+	buf := make([]byte, total)
 	buf[0] = h.Version
-	buf[1] = h.Status
+	statusWire := h.Status & 0x7F
+	if hasPQ {
+		statusWire |= ServerFlagPQHybrid
+	}
+	buf[1] = statusWire
 	copy(buf[2:34], h.PubKey[:])
-	tag := acrypto.ComputeAuthTag(psk, []byte("aether-sh-v1"), sessionID[:], buf[:34])
+	var tag [acrypto.AuthSize]byte
+	if hasPQ {
+		tag = acrypto.ComputeAuthTag(psk, []byte("aether-sh-v1"), sessionID[:], buf[:34], h.PQCiphertext)
+	} else {
+		tag = acrypto.ComputeAuthTag(psk, []byte("aether-sh-v1"), sessionID[:], buf[:34])
+	}
 	copy(buf[34:66], tag[:])
 	buf[ServerHelloSize] = byte(padLen)
-	_, _ = rand.Read(buf[ServerHelloSize+1:])
+	_, _ = rand.Read(buf[ServerHelloSize+1 : ServerHelloSize+1+padLen])
+	if hasPQ {
+		copy(buf[ServerHelloSize+1+padLen:], h.PQCiphertext)
+	}
 	return buf
 }
 
-// DecodeServerHello verifies PSK HMAC for both legacy 66B and v2 variable-length ServerHello.
+// DecodeServerHello verifies PSK HMAC for legacy 66B, v2 padded, and v3 PQ ML-KEM-768 ServerHello.
 func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello, error) {
-	if len(data) != ServerHelloSize {
-		if len(data) <= ServerHelloSize || len(data) != ServerHelloSize+1+int(data[ServerHelloSize]) {
+	if len(data) < ServerHelloSize {
+		return ServerHello{}, ErrHandshakeFail
+	}
+	hasPQ := (data[1] & ServerFlagPQHybrid) != 0
+	var pqCT []byte
+	if hasPQ {
+		if len(data) <= ServerHelloSize {
 			return ServerHello{}, ErrHandshakeFail
 		}
-	}
-	expected := acrypto.ComputeAuthTag(psk, []byte("aether-sh-v1"), sessionID[:], data[:34])
-	if !acrypto.VerifyAuthTag(expected[:], data[34:66]) {
-		return ServerHello{}, acrypto.ErrAuthFailed
+		padLen := int(data[ServerHelloSize])
+		wantLen := ServerHelloSize + 1 + padLen + acrypto.MLKEM768CiphertextSize
+		if len(data) != wantLen {
+			return ServerHello{}, ErrHandshakeFail
+		}
+		pqCT = append([]byte(nil), data[ServerHelloSize+1+padLen:]...)
+		expected := acrypto.ComputeAuthTag(psk, []byte("aether-sh-v1"), sessionID[:], data[:34], pqCT)
+		if !acrypto.VerifyAuthTag(expected[:], data[34:66]) {
+			return ServerHello{}, acrypto.ErrAuthFailed
+		}
+	} else {
+		if len(data) != ServerHelloSize {
+			if len(data) <= ServerHelloSize || len(data) != ServerHelloSize+1+int(data[ServerHelloSize]) {
+				return ServerHello{}, ErrHandshakeFail
+			}
+		}
+		expected := acrypto.ComputeAuthTag(psk, []byte("aether-sh-v1"), sessionID[:], data[:34])
+		if !acrypto.VerifyAuthTag(expected[:], data[34:66]) {
+			return ServerHello{}, acrypto.ErrAuthFailed
+		}
 	}
 	var h ServerHello
 	h.Version = data[0]
-	h.Status = data[1]
+	h.Status = data[1] & 0x7F
 	copy(h.PubKey[:], data[2:34])
+	h.PQCiphertext = pqCT
 	return h, nil
 }
 
@@ -471,59 +553,92 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		return DialMedia(ctx, ep, timeout)
 	case "ws":
 		return DialWS(ctx, ep, timeout)
-	default: // "auto": WS -> Media -> Range -> H3 -> XHTTP -> H2 -> gRPC -> RPC -> WS-H2 -> Asset -> Pulse -> DoH
+	default: // "auto": Happy-Eyeballs staggered parallel racer (wins in <300ms even if primary transport is blocked!)
 		perTry := timeout
 		if perTry > 4*time.Second {
 			perTry = 4 * time.Second
 		}
-		tryOne := func(fn func(context.Context, Endpoint, time.Duration) (Conn, error)) (Conn, error) {
-			tctx, cancel := context.WithTimeout(ctx, perTry)
-			defer cancel()
-			return fn(tctx, ep, perTry)
+		raceWave := func(names []string, stagger time.Duration) (Conn, error) {
+			wctx, wcancel := context.WithTimeout(ctx, perTry+time.Duration(len(names))*stagger)
+			defer wcancel()
+			type res struct {
+				conn Conn
+				err  error
+			}
+			ch := make(chan res, len(names))
+			for idx, trName := range names {
+				go func(i int, tr string) {
+					if i > 0 && stagger > 0 {
+						t := time.NewTimer(time.Duration(i) * stagger)
+						select {
+						case <-t.C:
+						case <-wctx.Done():
+							t.Stop()
+							ch <- res{nil, wctx.Err()}
+							return
+						}
+					}
+					epCopy := ep
+					epCopy.Transport = tr
+					c, err := Dial(wctx, epCopy, perTry)
+					if err == nil && wctx.Err() != nil {
+						_ = c.Close()
+						ch <- res{nil, wctx.Err()}
+						return
+					}
+					ch <- res{c, err}
+				}(idx, trName)
+			}
+			var lastErr error
+			var winner Conn
+			for i := 0; i < len(names); i++ {
+				r := <-ch
+				if r.err == nil && r.conn != nil {
+					if winner == nil {
+						winner = r.conn
+						wcancel()
+						// Drain late losers asynchronously so no socket ever leaks
+						rem := len(names) - i - 1
+						if rem > 0 {
+							go func(n int) {
+								for k := 0; k < n; k++ {
+									lr := <-ch
+									if lr.conn != nil {
+										_ = lr.conn.Close()
+									}
+								}
+							}(rem)
+						}
+						return winner, nil
+					}
+					_ = r.conn.Close()
+				} else if r.err != nil {
+					lastErr = r.err
+				}
+			}
+			return nil, lastErr
 		}
-		if c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialWS(c, e, t) }); err == nil {
+
+		// Wave 1: Top 4 flagship transports (staggered 200ms)
+		if c, err := raceWave([]string{"ws", "media", "range", "h3"}, 200*time.Millisecond); err == nil {
 			return c, nil
 		}
-		if mc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialMedia(c, e, t) }); err == nil {
-			return mc, nil
+		// Wave 2: Enterprise H2/RPC transports (staggered 200ms)
+		if c, err := raceWave([]string{"xhttp", "h2", "grpc", "rpc"}, 200*time.Millisecond); err == nil {
+			return c, nil
 		}
-		if rc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialRange(c, e, t) }); err == nil {
-			return rc, nil
+		// Wave 3: Deep camouflage & emergency transports
+		c, err := raceWave([]string{"wsh2", "asset", "pulse", "doh"}, 200*time.Millisecond)
+		if err == nil {
+			return c, nil
 		}
-		if h3c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH3(c, e, t) }); err == nil {
-			return h3c, nil
-		}
-		if xc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialXHTTP(c, e, t) }); err == nil {
-			return xc, nil
-		}
-		if h2c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialH2(c, e, t) }); err == nil {
-			return h2c, nil
-		}
-		if gc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialGRPC(c, e, t) }); err == nil {
-			return gc, nil
-		}
-		if rpcc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialRPC(c, e, t) }); err == nil {
-			return rpcc, nil
-		}
-		if w2c, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialWSH2(c, e, t) }); err == nil {
-			return w2c, nil
-		}
-		if ac, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialAsset(c, e, t) }); err == nil {
-			return ac, nil
-		}
-		if pc, err := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialPulse(c, e, t) }); err == nil {
-			return pc, nil
-		}
-		dc, dErr := tryOne(func(c context.Context, e Endpoint, t time.Duration) (Conn, error) { return DialDoH(c, e, t) })
-		if dErr == nil {
-			return dc, nil
-		}
-		return nil, fmt.Errorf("all transports failed: %w", dErr)
+		return nil, fmt.Errorf("all transports failed: %w", err)
 	}
 }
 
 // DialWS connects a WebSocket carrier using uTLS ClientHello fingerprint + optional TLS fragmentation + TCP_NODELAY.
 func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, error) {
+	ep.Transport = "ws"
 	dialURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	u, err := url.Parse(dialURL)
 	if err != nil {

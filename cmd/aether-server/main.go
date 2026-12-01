@@ -76,6 +76,8 @@ type SyncConfig struct {
 	MediaProfile      string   `json:"media_profile"`   // cdn_video | google_video | video_call | live_stream
 	ECHEnabled        bool     `json:"ech_enabled"`     // Genuine TLS 1.3 ECH
 	ECHDomain         string   `json:"ech_domain"`      // auto | cloudflare-ech.com | steamdb.info | ...
+	PQEnabled         bool     `json:"pq_enabled"`      // Post-Quantum Hybrid X25519 + ML-KEM-768
+	FakeIP            bool     `json:"fake_ip"`         // FakeIP zero-latency local DNS (<0.5ms)
 	Fingerprint       string   `json:"fingerprint"`
 	PaddingMode       string   `json:"padding_mode"`
 	FragmentMode      string   `json:"fragment_mode"`   // off | balanced | strict
@@ -115,6 +117,8 @@ type SyncPatch struct {
 	MediaProfile      string  `json:"media_profile"`
 	ECHEnabled        *bool   `json:"ech_enabled"`
 	ECHDomain         *string `json:"ech_domain"`
+	PQEnabled         *bool   `json:"pq_enabled"`
+	FakeIP            *bool   `json:"fake_ip"`
 	Fingerprint       string  `json:"fingerprint"`
 	PaddingMode       string  `json:"padding_mode"`
 	FragmentMode      string  `json:"fragment_mode"`
@@ -176,6 +180,8 @@ type Server struct {
 	mediaProfile      string
 	echEnabled        bool
 	echDomain         string
+	pqEnabled         bool
+	fakeIP            bool
 	fingerprint       string
 	paddingMode       string
 	fragmentMode      string
@@ -285,6 +291,8 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		mediaProfile:      "cdn_video",
 		echEnabled:        false,
 		echDomain:         "auto",
+		pqEnabled:         true,
+		fakeIP:            true,
 		fingerprint:       "chrome",
 		paddingMode:       "balanced",
 		fragmentMode:      "off",
@@ -379,6 +387,8 @@ func (s *Server) getSyncConfig() SyncConfig {
 		MediaProfile:      s.mediaProfile,
 		ECHEnabled:        s.echEnabled,
 		ECHDomain:         s.echDomain,
+		PQEnabled:         s.pqEnabled,
+		FakeIP:            s.fakeIP,
 		Fingerprint:       s.fingerprint,
 		PaddingMode:       s.paddingMode,
 		FragmentMode:      s.fragmentMode,
@@ -546,6 +556,12 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 			dom = "auto"
 		}
 		s.echDomain = dom
+	}
+	if patch.PQEnabled != nil {
+		s.pqEnabled = *patch.PQEnabled
+	}
+	if patch.FakeIP != nil {
+		s.fakeIP = *patch.FakeIP
 	}
 	if patch.Fingerprint != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.Fingerprint)) {
@@ -830,7 +846,7 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 	}
 
 	turboSeq := r.URL.Query().Get("v") == "2"
-	tc := carrier.NewTurboServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr}, prof, turboSeq)
+	tc := carrier.NewTurboServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr, Transport: prof.Name}, prof, turboSeq)
 	s.xhttpMu.Lock()
 	prev := s.turboMap[key]
 	s.turboMap[key] = tc
@@ -872,7 +888,7 @@ func (s *Server) serveBurstRoute(w http.ResponseWriter, r *http.Request, prof ca
 
 	if mode == "init" && r.Method == http.MethodPost {
 		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
-		bc := carrier.NewBurstServerCarrier(carrier.Endpoint{Name: r.RemoteAddr}, prof)
+		bc := carrier.NewBurstServerCarrier(carrier.Endpoint{Name: r.RemoteAddr, Transport: prof.Name}, prof)
 		s.xhttpMu.Lock()
 		prev := s.burstMap[key]
 		s.burstMap[key] = bc
@@ -942,7 +958,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-		s.serveCarrier(carrier.WrapConn(conn, carrier.Endpoint{Name: r.RemoteAddr}))
+		s.serveCarrier(carrier.WrapConn(conn, carrier.Endpoint{Name: r.RemoteAddr, Transport: "ws"}))
 		return
 
 	case route == "h2":
@@ -1014,7 +1030,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		profile := r.URL.Query().Get("p")
 		spec := carrier.GetMediaProfileSpec(profile)
-		mc := carrier.NewMediaServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr}, profile)
+		mc := carrier.NewMediaServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr, Transport: "media"}, profile)
 		s.xhttpMu.Lock()
 		prev := s.mediaMap[id]
 		s.mediaMap[id] = mc
@@ -1132,16 +1148,29 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 		_ = c.Close()
 		return
 	}
-	cipher, err := acrypto.DeriveSessionCipherWithID(s.psk, kp.Private, ch.PubKey, ch.SessionID, true, ch.CipherID)
+
+	var pqShared, pqCT []byte
+	if len(ch.PQEncapKey) == acrypto.MLKEM768EncapKeySize {
+		ssPQ, ctPQ, perr := acrypto.EncapsulatePQ(ch.PQEncapKey)
+		if perr != nil {
+			_ = c.Close()
+			return
+		}
+		pqShared = ssPQ
+		pqCT = ctPQ
+	}
+
+	cipher, err := acrypto.DeriveSessionCipherPQ(s.psk, kp.Private, ch.PubKey, pqShared, ch.SessionID, true, ch.CipherID)
 	if err != nil {
 		_ = c.Close()
 		return
 	}
 
 	if err := c.WritePacket(carrier.EncodeServerHello(carrier.ServerHello{
-		Version: proto.Version,
-		Status:  carrier.StatusOK,
-		PubKey:  kp.Public,
+		Version:      proto.Version,
+		Status:       carrier.StatusOK,
+		PubKey:       kp.Public,
+		PQCiphertext: pqCT,
 	}, ch.SessionID, s.psk)); err != nil {
 		_ = c.Close()
 		return
@@ -1223,6 +1252,7 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 	var firstChunk []byte
 	if adblockSNI && blocker != nil {
 		if blocker.IsBlocked(addr.Host) {
+			ss.sess.RecordBlockedConn(addr.Host, addr.Port)
 			return errors.New("blocked by adblock")
 		}
 		if addr.Port == 443 && net.ParseIP(addr.Host) != nil {
@@ -1233,6 +1263,7 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 			}
 			firstChunk = peekBuf[:n]
 			if sni, ok := adblock.ExtractTLSSNI(firstChunk); ok && blocker.IsBlocked(sni) {
+				ss.sess.RecordBlockedConn(sni, addr.Port)
 				return errors.New("blocked by sni adblock")
 			}
 		}

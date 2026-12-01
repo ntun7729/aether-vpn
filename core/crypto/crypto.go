@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -30,6 +31,10 @@ const (
 	CipherAES128GCM byte = 2
 	CipherChaCha20  byte = 3
 	CipherNone      byte = 4 // VLESS-style: relies on outer uTLS 1.3 encryption (zero double-encrypt overhead)
+
+	// Post-Quantum Hybrid ML-KEM-768 (NIST FIPS 203) wire sizes
+	MLKEM768EncapKeySize   = mlkem.EncapsulationKeySize768 // 1184 bytes
+	MLKEM768CiphertextSize = mlkem.CiphertextSize768       // 1088 bytes
 
 	// Legacy constants kept for tests/callers.
 	NonceSize = chacha20poly1305.NonceSizeX // 24 bytes
@@ -94,6 +99,21 @@ func GenerateKeyPair() (*KeyPair, error) {
 	return kp, nil
 }
 
+// GeneratePQKeyPair creates an ephemeral NIST FIPS 203 ML-KEM-768 decapsulation key pair.
+func GeneratePQKeyPair() (*mlkem.DecapsulationKey768, error) {
+	return mlkem.GenerateKey768()
+}
+
+// EncapsulatePQ generates a fresh ML-KEM-768 shared secret and 1088-byte ciphertext for a peer's 1184-byte encapsulation key.
+func EncapsulatePQ(encapKeyBytes []byte) (sharedSecret []byte, ciphertext []byte, err error) {
+	ek, err := mlkem.NewEncapsulationKey768(encapKeyBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	ss, ct := ek.Encapsulate()
+	return ss, ct, nil
+}
+
 // ComputeAuthTag computes HMAC-SHA256(psk, context || data...) to authenticate handshakes.
 func ComputeAuthTag(psk []byte, parts ...[]byte) [AuthSize]byte {
 	mac := hmac.New(sha256.New, psk)
@@ -115,6 +135,7 @@ func VerifyAuthTag(expected, actual []byte) bool {
 // per-direction salts and zero-drop forward-secret key rotation across parallel carriers.
 type SessionCipher struct {
 	CipherID  byte
+	PQActive  bool // True when keys were derived with Post-Quantum Hybrid X25519 + ML-KEM-768
 	nonceSize int
 	tagSize   int
 
@@ -141,18 +162,36 @@ func DeriveSessionCipher(psk []byte, localPriv, remotePub [KeySize]byte, session
 
 // DeriveSessionCipherWithID derives session keys for the requested CipherID via X25519 + HKDF-SHA256.
 func DeriveSessionCipherWithID(psk []byte, localPriv, remotePub [KeySize]byte, sessionID [16]byte, isServer bool, cipherID byte) (*SessionCipher, error) {
+	return DeriveSessionCipherPQ(psk, localPriv, remotePub, nil, sessionID, isServer, cipherID)
+}
+
+// DeriveSessionCipherPQ derives session keys via X25519 + optional Post-Quantum ML-KEM-768 hybrid secret + HKDF-SHA256.
+// When len(pqShared) == 0, it is 100% wire-compatible with classical X25519 peers.
+func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqShared []byte, sessionID [16]byte, isServer bool, cipherID byte) (*SessionCipher, error) {
 	shared, err := curve25519.X25519(localPriv[:], remotePub[:])
 	if err != nil {
 		return nil, err
 	}
 
-	ikm := make([]byte, 0, len(shared)+len(psk))
+	ikm := make([]byte, 0, len(shared)+len(pqShared)+len(psk))
 	ikm = append(ikm, shared...)
+	if len(pqShared) > 0 {
+		ikm = append(ikm, pqShared...)
+	}
 	ikm = append(ikm, psk...)
 
-	info := []byte("aether-vpn-v1-session-keys")
-	if cipherID != CipherXChaCha20 {
-		info = []byte(fmt.Sprintf("aether-vpn-v1-session-keys-%d", cipherID))
+	var info []byte
+	if len(pqShared) > 0 {
+		if cipherID != CipherXChaCha20 {
+			info = []byte(fmt.Sprintf("aether-vpn-v2-pq-mlkem768-keys-%d", cipherID))
+		} else {
+			info = []byte("aether-vpn-v2-pq-mlkem768-keys")
+		}
+	} else {
+		info = []byte("aether-vpn-v1-session-keys")
+		if cipherID != CipherXChaCha20 {
+			info = []byte(fmt.Sprintf("aether-vpn-v1-session-keys-%d", cipherID))
+		}
 	}
 
 	reader := hkdf.New(sha256.New, ikm, sessionID[:], info)
@@ -175,7 +214,10 @@ func DeriveSessionCipherWithID(psk []byte, localPriv, remotePub [KeySize]byte, s
 		sendSalt, recvSalt = c2sSalt, s2cSalt
 	}
 
-	sc := &SessionCipher{CipherID: cipherID}
+	sc := &SessionCipher{
+		CipherID: cipherID,
+		PQActive: len(pqShared) > 0,
+	}
 	copy(sc.sendKey[:], sendKey)
 	copy(sc.recvKey[:], recvKey)
 	copy(sc.sendSalt[:], sendSalt)

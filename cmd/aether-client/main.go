@@ -347,6 +347,7 @@ func main() {
 	rekeyIntervalMin := flag.Int("rekey-min", 10, "Live AEAD key rotation interval in minutes (-1=off, 2/5/10/30)")
 	dialTimeoutSec := flag.Int("dial-timeout", 8, "Carrier dial timeout in seconds (5, 8, 15)")
 	autoReturnPrimary := flag.Bool("auto-return", true, "Auto-return to primary endpoint after failover recovery")
+	pqEnabled := flag.Bool("pq", true, "Enable Post-Quantum Hybrid handshake (X25519 + ML-KEM-768)")
 	idlePower := flag.Bool("idle-power", false, "Auto-scale carriers down to 1 when idle >60s")
 	psk := flag.String("psk", "", "Pre-shared secret key")
 	carriers := flag.Int("carriers", 4, "Number of parallel carriers (1..8)")
@@ -464,6 +465,7 @@ func main() {
 		RekeyIntervalMin:  *rekeyIntervalMin,
 		DialTimeoutSec:    *dialTimeoutSec,
 		AutoReturnPrimary: autoReturnPrimary,
+		PQEnabled:         pqEnabled,
 		IdlePower:         *idlePower,
 		OnConfigSync: func(payload []byte) {
 			var sc struct {

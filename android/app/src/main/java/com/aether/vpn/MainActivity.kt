@@ -351,6 +351,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class MenuRoute(val title: String) {
+    DIAGNOSTICS("Diagnostics & Speedtest"),
     ROUTES("Server & Routes"),
     PROTOCOL("Protocol & Transport"),
     ENCRYPTION("Encryption & Stealth"),
@@ -371,7 +372,13 @@ private data class LiveTelemetry(
     val failovers: Long = 0,
     val downMbps: Double = 0.0,
     val upMbps: Double = 0.0,
-    val connectedSec: Long = 0
+    val connectedSec: Long = 0,
+    val activeTransport: String = "",
+    val pqActive: Boolean = false,
+    val echAccepted: Boolean = false,
+    val fakeIpActive: Boolean = false,
+    val fakeIpEntries: Int = 0,
+    val handshakeMs: Long = 0
 )
 
 private data class InstalledAppItem(
@@ -835,7 +842,13 @@ private fun AetherApp(
                         failovers = j.optLong("failovers"),
                         downMbps = smoothDown,
                         upMbps = smoothUp,
-                        connectedSec = ((nowMs - startElapsedMs) / 1000L).coerceAtLeast(0L)
+                        connectedSec = ((nowMs - startElapsedMs) / 1000L).coerceAtLeast(0L),
+                        activeTransport = j.optString("active_transport", ""),
+                        pqActive = j.optBoolean("pq_active", false),
+                        echAccepted = j.optBoolean("ech_accepted", false),
+                        fakeIpActive = j.optBoolean("fake_ip_active", false),
+                        fakeIpEntries = j.optInt("fake_ip_entries", 0),
+                        handshakeMs = j.optLong("handshake_ms", 0L)
                     )
                 } catch (_: Throwable) {
                     telemetry = telemetry.copy(running = true, connecting = false)
@@ -1202,6 +1215,7 @@ private fun AetherApp(
                                                 cfg = cfg,
                                                 onApplyAndSync = { updated ->
                                                     val reconnect = updated.cipher != cfg.cipher ||
+                                                        updated.pqEnabled != cfg.pqEnabled ||
                                                         updated.echEnabled != cfg.echEnabled ||
                                                         updated.echDomain != cfg.echDomain ||
                                                         updated.fingerprint != cfg.fingerprint ||
@@ -1222,7 +1236,12 @@ private fun AetherApp(
                                             MenuRoute.DNS_SHIELD -> DnsShieldSubScreen(
                                                 cfg = cfg,
                                                 onSyncToRailway = { updated ->
-                                                    syncToRailway(updated, reconnectIfNeeded = false)
+                                                    val fakeChanged = updated.fakeIp != cfg.fakeIp
+                                                    val ksChanged = updated.killSwitch != cfg.killSwitch
+                                                    if (fakeChanged && telemetry.running) {
+                                                        try { Aethermobile.setFakeIP(updated.fakeIp) } catch (_: Throwable) {}
+                                                    }
+                                                    syncToRailway(updated, reconnectIfNeeded = ksChanged)
                                                 },
                                                 onPullFromRailway = { onDone ->
                                                     scope.launch {
@@ -1277,6 +1296,29 @@ private fun AetherApp(
                                                 onUpdateAppearance = { updated ->
                                                     cfg = updated
                                                     onSave(updated)
+                                                }
+                                            )
+
+                                            MenuRoute.DIAGNOSTICS -> DiagnosticsSubScreen(
+                                                cfg = cfg,
+                                                isRunning = telemetry.running,
+                                                palette = DiagPalette(
+                                                    accent = SignalEmerald,
+                                                    accentBright = SignalEmeraldBright,
+                                                    card = SurfaceCard,
+                                                    recessed = SurfaceRecessed,
+                                                    border = BorderHairline,
+                                                    textPrimary = TextPrimary,
+                                                    textSecondary = TextSecondary,
+                                                    textDim = TextDim,
+                                                    onAccent = OnEmeraldDark,
+                                                    amber = SignalAmber,
+                                                    rose = SignalRose
+                                                ),
+                                                onSelectTransport = { tr ->
+                                                    val updated = cfg.copy(transport = tr)
+                                                    syncToRailway(updated, reconnectIfNeeded = true)
+                                                    Toast.makeText(context, "Switched transport to ${transportLabel(tr)}", Toast.LENGTH_SHORT).show()
                                                 }
                                             )
 
@@ -1426,7 +1468,7 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "v5.5",
+                    text = "v6.0",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -1724,7 +1766,10 @@ private fun TunnelTab(
                 )
                 Text(
                     text = when {
-                        telemetry.running -> "${telemetry.endpoint} · ${protocolProfileLabel(cfg.protocolProfile)} · ${transportLabel(cfg.transport)} · ${fmtDuration(telemetry.connectedSec)}"
+                        telemetry.running -> {
+                            val liveTr = telemetry.activeTransport.ifBlank { cfg.transport }
+                            "${telemetry.endpoint} · ${transportLabel(liveTr)} · ${fmtDuration(telemetry.connectedSec)}"
+                        }
                         telemetry.connecting -> "Dialing ${transportLabel(cfg.transport)} (${telemetry.carriers}/${cfg.carriers} carriers) · tap dial to cancel"
                         else -> "${protocolProfileLabel(cfg.protocolProfile)} · ${shortCipherName(cfg.cipher)} · ${transportLabel(cfg.transport)} · uTLS ${fingerprintLabel(cfg.fingerprint)}"
                     },
@@ -1734,6 +1779,35 @@ private fun TunnelTab(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            // Live v6.0 Cryptographic & Speed Engine Telemetry Strip (PQ ML-KEM-768, TLS 1.3 ECH, FakeIP 0ms)
+            if (telemetry.running) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val badges = buildList {
+                        add(if (telemetry.pqActive) "PQ: ML-KEM-768 ✓" else "X25519")
+                        if (telemetry.echAccepted) add("ECH ✓")
+                        if (telemetry.fakeIpActive) add("FakeIP 0ms (${telemetry.fakeIpEntries})")
+                        if (telemetry.handshakeMs > 0) add("${telemetry.handshakeMs}ms HS")
+                    }
+                    badges.forEach { badge ->
+                        Text(
+                            text = badge,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = SignalEmeraldBright,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(SignalEmerald.copy(alpha = 0.12f))
+                                .border(1.dp, SignalEmerald.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
             }
 
             // Animated Linking Shimmer Progress Bar (#7)
@@ -2597,8 +2671,14 @@ private fun MenuHubTab(
         }
 
         MenuHubRow(
+            title = "Diagnostics, Speedtest & Inspector",
+            subtitle = "In-app DL/UL + 24-img burst · 13-protocol ranker · live connections",
+            icon = { ProtocolIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
+            onClick = { onOpen(MenuRoute.DIAGNOSTICS) }
+        )
+        MenuHubRow(
             title = "Server & Routes",
-            subtitle = "${extractHost(cfg.primaryUrl)} → ${extractHost(cfg.fallbackUrl)}",
+            subtitle = "${extractHost(cfg.primaryUrl)} → ${extractHost(cfg.fallbackUrl)}${if (cfg.autoFastestNode) " · Auto-Fastest" else ""}",
             icon = { RoutesTabIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ROUTES) }
         )
@@ -2610,13 +2690,13 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Encryption & Stealth",
-            subtitle = "${shortCipherName(cfg.cipher)} · ${if (cfg.echEnabled) "ECH ON" else "uTLS ${fingerprintLabel(cfg.fingerprint)}"} · UA ${uaProfileLabel(cfg.uaProfile)} · Rekey ${rekeyLabel(cfg.rekeyIntervalMin)}",
+            subtitle = "${shortCipherName(cfg.cipher)} · ${if (cfg.pqEnabled) "PQ ML-KEM-768" else "X25519"} · ${if (cfg.echEnabled) "ECH ON" else "uTLS ${fingerprintLabel(cfg.fingerprint)}"}",
             icon = { ShieldLockIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ENCRYPTION) }
         )
         MenuHubRow(
             title = "DNS & Shield",
-            subtitle = "${dnsLabel(cfg.dnsPreset)} · ${quicLabel(cfg.quicMode)} · ${if (cfg.filterAaaa) "IPv4-Only" else "IPv4+6"}",
+            subtitle = "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.fakeIp) "FakeIP 0ms" else "Standard DNS"}${if (cfg.killSwitch) " · KillSwitch" else ""}",
             icon = { DnsGlobeIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.DNS_SHIELD) }
         )
@@ -2628,7 +2708,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Access Key & Appearance",
-            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v5.5",
+            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v6.0",
             icon = { KeyIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ACCESS_KEY) }
         )
@@ -2716,6 +2796,7 @@ private fun RoutesSubScreen(
     var nodes by remember(cfg.savedNodes) { mutableStateOf(cfg.savedNodes) }
     var dialTimeoutSec by remember(cfg.dialTimeoutSec) { mutableIntStateOf(if (cfg.dialTimeoutSec in listOf(5, 8, 15)) cfg.dialTimeoutSec else 8) }
     var autoReturnPrimary by remember(cfg.autoReturnPrimary) { mutableStateOf(cfg.autoReturnPrimary) }
+    var autoFastestNode by remember(cfg.autoFastestNode) { mutableStateOf(cfg.autoFastestNode) }
     var sessionTtlSec by remember(cfg.sessionTtlSec) { mutableIntStateOf(if (cfg.sessionTtlSec in listOf(60, 90, 180)) cfg.sessionTtlSec else 90) }
     var decoyUrl by remember(cfg.decoyUrl) { mutableStateOf(cfg.decoyUrl) }
     var scanCidrsDraft by remember(cfg.cfScanCidrs) { mutableStateOf(cfg.cfScanCidrs) }
@@ -2737,6 +2818,7 @@ private fun RoutesSubScreen(
             savedNodes = overrideNodes,
             dialTimeoutSec = dialTimeoutSec,
             autoReturnPrimary = autoReturnPrimary,
+            autoFastestNode = autoFastestNode,
             sessionTtlSec = sessionTtlSec,
             decoyUrl = decoyUrl.trim(),
             cfScanCidrs = scanCidrsDraft.trim(),
@@ -2761,6 +2843,7 @@ private fun RoutesSubScreen(
         cfCleanIp.trim() != cfg.cfCleanIp.trim() ||
         dialTimeoutSec != cfg.dialTimeoutSec ||
         autoReturnPrimary != cfg.autoReturnPrimary ||
+        autoFastestNode != cfg.autoFastestNode ||
         sessionTtlSec != cfg.sessionTtlSec ||
         decoyUrl.trim() != cfg.decoyUrl.trim() ||
         scanCidrsDraft.trim() != cfg.cfScanCidrs.trim() ||
@@ -2768,7 +2851,7 @@ private fun RoutesSubScreen(
 
     LaunchedEffect(
         isDirty, primaryUrl, fallbackUrl, cfCleanIp, nodes,
-        dialTimeoutSec, autoReturnPrimary, sessionTtlSec, decoyUrl, scanCidrsDraft, scanCount, customCountDraft, cfg
+        dialTimeoutSec, autoReturnPrimary, autoFastestNode, sessionTtlSec, decoyUrl, scanCidrsDraft, scanCount, customCountDraft, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
@@ -3754,6 +3837,15 @@ private fun RoutesSubScreen(
 
             HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
 
+            SwitchSettingRow(
+                title = "Auto-Fastest Node on Connect",
+                subtitle = "Concurrently ping all saved nodes before connecting and pick the lowest-latency server",
+                checked = autoFastestNode,
+                onCheckedChange = { autoFastestNode = it }
+            )
+
+            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
+
             Text(
                 text = "SERVER SESSION IDLE TTL",
                 fontSize = 9.5.sp,
@@ -4274,6 +4366,7 @@ private fun EncryptionSubScreen(
 ) {
     val scope = rememberCoroutineScope()
     var selectedCipher by remember(cfg.cipher) { mutableStateOf(cfg.cipher.ifBlank { "xchacha20-poly1305" }) }
+    var pqEnabled by remember(cfg.pqEnabled) { mutableStateOf(cfg.pqEnabled) }
     var echEnabled by remember(cfg.echEnabled) { mutableStateOf(cfg.echEnabled) }
     var echDomainDraft by remember(cfg.echDomain) { mutableStateOf(cfg.echDomain.ifBlank { "auto" }) }
     var probingEch by remember { mutableStateOf(false) }
@@ -4298,6 +4391,7 @@ private fun EncryptionSubScreen(
     ): AetherConfig {
         val next = cfg.copy(
             cipher = selectedCipher,
+            pqEnabled = pqEnabled,
             echEnabled = echEnabled,
             echDomain = echDomainDraft.trim().ifBlank { "auto" },
             fingerprint = selectedFingerprint,
@@ -4318,6 +4412,7 @@ private fun EncryptionSubScreen(
     }
 
     val isDirty = !selectedCipher.equals(cfg.cipher.ifBlank { "xchacha20-poly1305" }, ignoreCase = true) ||
+        pqEnabled != cfg.pqEnabled ||
         echEnabled != cfg.echEnabled ||
         !echDomainDraft.trim().ifBlank { "auto" }.equals(cfg.echDomain.ifBlank { "auto" }, ignoreCase = true) ||
         !selectedFingerprint.equals(cfg.fingerprint.ifBlank { "chrome" }, ignoreCase = true) ||
@@ -4335,7 +4430,7 @@ private fun EncryptionSubScreen(
         hostHeaderDraft.trim() != cfg.hostHeader.trim()
 
     LaunchedEffect(
-        isDirty, selectedCipher, echEnabled, echDomainDraft, selectedFingerprint, selectedPadding,
+        isDirty, selectedCipher, pqEnabled, echEnabled, echDomainDraft, selectedFingerprint, selectedPadding,
         selectedFragment, selectedFragDelay, selectedUa, customRefererDraft, selectedAlpn, selectedRekeyMin,
         selectedChaff, rotatePaths, customPathDraft, sniHostDraft, hostHeaderDraft, cfg
     ) {
@@ -4431,6 +4526,27 @@ private fun EncryptionSubScreen(
                 selected = selectedCipher.equals(vless.key, ignoreCase = true),
                 onClick = { selectedCipher = vless.key },
                 modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        // Post-Quantum Hybrid Key Exchange (NIST FIPS 203 ML-KEM-768 + X25519)
+        SectionCard(
+            title = "POST-QUANTUM HYBRID HANDSHAKE",
+            trailing = {
+                Text(
+                    text = if (pqEnabled) "ML-KEM-768 ✓" else "X25519 ONLY",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = if (pqEnabled) SignalEmeraldBright else TextDim
+                )
+            }
+        ) {
+            SwitchSettingRow(
+                title = "Quantum-Resistant X25519 + ML-KEM-768",
+                subtitle = "Combines NIST FIPS 203 ML-KEM-768 with X25519 in every session handshake to defeat Harvest-Now-Decrypt-Later attacks",
+                checked = pqEnabled,
+                onCheckedChange = { pqEnabled = it }
             )
         }
 
@@ -4909,6 +5025,9 @@ private fun DnsShieldSubScreen(
     var blockDot by remember(cfg.blockDot) { mutableStateOf(cfg.blockDot) }
     var adblockSni by remember(cfg.adblockSni) { mutableStateOf(cfg.adblockSni) }
     var filterAaaa by remember(cfg.filterAaaa) { mutableStateOf(cfg.filterAaaa) }
+    var fakeIp by remember(cfg.fakeIp) { mutableStateOf(cfg.fakeIp) }
+    var killSwitch by remember(cfg.killSwitch) { mutableStateOf(cfg.killSwitch) }
+    var autoConnectBoot by remember(cfg.autoConnectBoot) { mutableStateOf(cfg.autoConnectBoot) }
     var autoSync by remember(cfg.autoSync) { mutableStateOf(cfg.autoSync) }
     var pulling by remember { mutableStateOf(false) }
 
@@ -4918,9 +5037,12 @@ private fun DnsShieldSubScreen(
         blockDot != cfg.blockDot ||
         adblockSni != cfg.adblockSni ||
         filterAaaa != cfg.filterAaaa ||
+        fakeIp != cfg.fakeIp ||
+        killSwitch != cfg.killSwitch ||
+        autoConnectBoot != cfg.autoConnectBoot ||
         autoSync != cfg.autoSync
 
-    LaunchedEffect(isDirty, selectedDns, customDns, selectedQuic, blockDot, adblockSni, filterAaaa, autoSync, cfg) {
+    LaunchedEffect(isDirty, selectedDns, customDns, selectedQuic, blockDot, adblockSni, filterAaaa, fakeIp, killSwitch, autoConnectBoot, autoSync, cfg) {
         onFloatingSave(
             if (isDirty) {
                 FloatingSaveState("Sync to Railway") {
@@ -4932,6 +5054,9 @@ private fun DnsShieldSubScreen(
                             blockDot = blockDot,
                             adblockSni = adblockSni,
                             filterAaaa = filterAaaa,
+                            fakeIp = fakeIp,
+                            killSwitch = killSwitch,
+                            autoConnectBoot = autoConnectBoot,
                             autoSync = autoSync
                         )
                     )
@@ -5016,7 +5141,28 @@ private fun DnsShieldSubScreen(
             }
         }
 
-        SectionCard(title = "SHIELD & LIVE SYNC") {
+        SectionCard(title = "SHIELD, FAKEIP & KILL SWITCH") {
+            SwitchSettingRow(
+                title = "FakeIP Zero-Latency DNS (<0.5ms)",
+                subtitle = "Answer DNS locally & open streams in 1 RTT (massive speedup for manhua & image-heavy sites)",
+                checked = fakeIp,
+                onCheckedChange = { fakeIp = it }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "Strict Kill Switch",
+                subtitle = "Block non-VPN leaks via VpnService.setBlocking(true) while tunnel is active",
+                checked = killSwitch,
+                onCheckedChange = { killSwitch = it }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "Auto-Connect on Boot",
+                subtitle = "Automatically start AetherVPN when your phone restarts",
+                checked = autoConnectBoot,
+                onCheckedChange = { autoConnectBoot = it }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "Block DoT (Port 853)",
                 subtitle = "Force apps through tunnel DNS without silent bypass",
@@ -5057,6 +5203,9 @@ private fun DnsShieldSubScreen(
                         blockDot = blockDot,
                         adblockSni = adblockSni,
                         filterAaaa = filterAaaa,
+                        fakeIp = fakeIp,
+                        killSwitch = killSwitch,
+                        autoConnectBoot = autoConnectBoot,
                         autoSync = autoSync
                     )
                 )
@@ -5625,18 +5774,17 @@ private fun AccessKeySubScreen(
 
         SectionCard(title = "ENGINE SPECIFICATION") {
             val specs = listOf(
-                "Protocol" to "Aether v5.5 · ${protocolProfileLabel(cfg.protocolProfile)}",
+                "Protocol" to "Aether v6.0 · ${protocolProfileLabel(cfg.protocolProfile)}",
+                "Post-Quantum" to if (cfg.pqEnabled) "X25519 + ML-KEM-768 (FIPS 203)" else "Classical X25519",
                 "Active Cipher" to "${fullCipherName(cfg.cipher)} · Rekey ${rekeyLabel(cfg.rekeyIntervalMin)}",
                 "Transport" to "${transportLabel(cfg.transport)} · ${cfg.carriers}C · ${stripedLabel(cfg.stripedMode)}",
                 "Media Persona" to "${mediaProfileLabel(cfg.mediaProfile)} · 4×DL / 6×UL Binary",
                 "TLS 1.3 ECH" to if (cfg.echEnabled) "ON (${cfg.echDomain.ifBlank { "auto" }})" else "OFF (uTLS ${fingerprintLabel(cfg.fingerprint)})",
+                "DNS & FakeIP" to "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.fakeIp) "FakeIP 0ms" else "Standard"} · ${if (cfg.filterAaaa) "IPv4" else "Dual"}",
+                "Protection" to "KillSwitch ${if (cfg.killSwitch) "ON" else "OFF"} · Boot ${if (cfg.autoConnectBoot) "ON" else "OFF"}",
                 "Rotation & Ping" to "Rotate ${connRotateLabel(cfg.connRotateSec)} · Ping ${cfg.pingIntervalSec}s · Dial ${cfg.dialTimeoutSec}s",
                 "Window & Power" to "${windowProfileShort(cfg.windowProfile)} (${windowProfileDetail(cfg.windowProfile)}) · ${if (cfg.idlePower) "Idle Save" else "Full Pool"}",
-                "Stealth & ALPN" to "ALPN ${alpnModeLabel(cfg.alpnMode)} · UA ${uaProfileLabel(cfg.uaProfile)}",
-                "Camouflage Path" to if (cfg.rotatePaths) "Rotating (5 paths)" else normalizedPath(cfg.customPath),
-                "DNS Cache" to "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.filterAaaa) "AAAA Filtered" else "Dual-Stack"}",
-                "UDP / QUIC" to "${quicLabel(cfg.quicMode)} · MTU 1500",
-                "Build" to "v5.5.0 (27)"
+                "Build" to "v6.0.0 (28)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

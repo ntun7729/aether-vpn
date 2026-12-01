@@ -41,18 +41,34 @@ var (
 	ErrStreamReset   = errors.New("aether/session: stream reset by peer")
 )
 
+// ConnRecord captures a live or recently closed tunneled connection for the Connection Inspector.
+type ConnRecord struct {
+	ID        uint32 `json:"id"`
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+	Transport string `json:"transport"`
+	Status    string `json:"status"` // "OPEN" | "CLOSED" | "BLOCKED"
+	TxBytes   uint64 `json:"tx_bytes"`
+	RxBytes   uint64 `json:"rx_bytes"`
+	StartedAt int64  `json:"started_at"`
+}
+
 // Stats holds live session telemetry.
 type Stats struct {
-	SessionID      string `json:"session_id"`
-	ActiveCarriers int    `json:"active_carriers"`
-	ActiveStreams  int    `json:"active_streams"`
-	TxBytes        uint64 `json:"tx_bytes"`
-	RxBytes        uint64 `json:"rx_bytes"`
-	RTTMs          int64  `json:"rtt_ms"`
-	Replays        uint64 `json:"replays"`
-	Failovers      uint64 `json:"failovers"`
-	Endpoint       string `json:"endpoint"`
-	Cipher         string `json:"cipher"`
+	SessionID       string `json:"session_id"`
+	ActiveCarriers  int    `json:"active_carriers"`
+	ActiveStreams   int    `json:"active_streams"`
+	TxBytes         uint64 `json:"tx_bytes"`
+	RxBytes         uint64 `json:"rx_bytes"`
+	RTTMs           int64  `json:"rtt_ms"`
+	Replays         uint64 `json:"replays"`
+	Failovers       uint64 `json:"failovers"`
+	Endpoint        string `json:"endpoint"`
+	Cipher          string `json:"cipher"`
+	ActiveTransport string `json:"active_transport"`
+	PQActive        bool   `json:"pq_active"`
+	ECHAccepted     bool   `json:"ech_accepted"`
+	HandshakeMs     int64  `json:"handshake_ms"`
 }
 
 // ConfigSyncHandler is invoked when a peer pushes a live encrypted JSON config update.
@@ -174,12 +190,20 @@ type Session struct {
 	nextStreamID atomic.Uint32
 
 	// Telemetry
-	txBytes   atomic.Uint64
-	rxBytes   atomic.Uint64
-	rttMs     atomic.Int64
-	replays   atomic.Uint64
-	failovers atomic.Uint64
-	endpoint  atomic.Value // string
+	txBytes         atomic.Uint64
+	rxBytes         atomic.Uint64
+	rttMs           atomic.Int64
+	replays         atomic.Uint64
+	failovers       atomic.Uint64
+	handshakeMs     atomic.Int64
+	echAccepted     atomic.Bool
+	endpoint        atomic.Value // string
+	activeTransport atomic.Value // string
+
+	// Live Connection Inspector ring buffer (last 80 streams, zero unbounded growth)
+	connLogMu sync.Mutex
+	connLog   []*ConnRecord
+	connByID  map[uint32]*ConnRecord
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -205,15 +229,110 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		onUDP:        onUDP,
 		carrierWait:  make(chan struct{}, 1),
 		streams:      make(map[uint32]*Stream),
+		connByID:     make(map[uint32]*ConnRecord, 80),
 		ctx:          ctx,
 		cancel:       cancel,
 	}
 	s.endpoint.Store("")
+	s.activeTransport.Store("")
 	s.maxPad.Store(DefaultMaxPad)
 	s.chunkSize.Store(StreamChunkSize)
 	s.initWindow.Store(InitialStreamWindow)
 	s.stripedMode.Store("pinned")
 	return s
+}
+
+// SetHandshakeMs records initial handshake latency in milliseconds for live telemetry.
+func (s *Session) SetHandshakeMs(ms int64) {
+	if ms >= 0 {
+		s.handshakeMs.Store(ms)
+	}
+}
+
+func (s *Session) recordConnOpen(id uint32, host string, port uint16, transport string) {
+	if host == "" {
+		return
+	}
+	rec := &ConnRecord{
+		ID:        id,
+		Host:      host,
+		Port:      port,
+		Transport: transport,
+		Status:    "OPEN",
+		StartedAt: time.Now().UnixMilli(),
+	}
+	s.connLogMu.Lock()
+	if len(s.connLog) >= 80 {
+		evicted := s.connLog[0]
+		copy(s.connLog, s.connLog[1:])
+		s.connLog[len(s.connLog)-1] = rec
+		if evicted != nil && s.connByID[evicted.ID] == evicted {
+			delete(s.connByID, evicted.ID)
+		}
+	} else {
+		s.connLog = append(s.connLog, rec)
+	}
+	s.connByID[id] = rec
+	s.connLogMu.Unlock()
+}
+
+func (s *Session) recordConnClose(id uint32, tx, rx uint64) {
+	s.connLogMu.Lock()
+	if rec, ok := s.connByID[id]; ok {
+		rec.Status = "CLOSED"
+		rec.TxBytes = tx
+		rec.RxBytes = rx
+	}
+	s.connLogMu.Unlock()
+}
+
+// RecordBlockedConn records a domain blocked by SNI Adblock into the Connection Inspector feed.
+func (s *Session) RecordBlockedConn(host string, port uint16) {
+	if host == "" {
+		return
+	}
+	rec := &ConnRecord{
+		ID:        0,
+		Host:      host,
+		Port:      port,
+		Transport: "adblock",
+		Status:    "BLOCKED",
+		StartedAt: time.Now().UnixMilli(),
+	}
+	s.connLogMu.Lock()
+	if len(s.connLog) >= 80 {
+		copy(s.connLog, s.connLog[1:])
+		s.connLog[len(s.connLog)-1] = rec
+	} else {
+		s.connLog = append(s.connLog, rec)
+	}
+	s.connLogMu.Unlock()
+}
+
+// RecentConns returns a snapshot of the most recent active & closed connections (newest first).
+func (s *Session) RecentConns() []ConnRecord {
+	s.connLogMu.Lock()
+	n := len(s.connLog)
+	out := make([]ConnRecord, 0, n)
+	for i := n - 1; i >= 0; i-- {
+		if rec := s.connLog[i]; rec != nil {
+			cp := *rec
+			out = append(out, cp)
+		}
+	}
+	s.connLogMu.Unlock()
+	// Overlay live stream byte counters for OPEN streams
+	s.streamMu.RLock()
+	for i := range out {
+		if out[i].Status == "OPEN" && out[i].ID != 0 {
+			if st, ok := s.streams[out[i].ID]; ok {
+				out[i].TxBytes = st.txBytes.Load()
+				out[i].RxBytes = st.rxBytes.Load()
+			}
+		}
+	}
+	s.streamMu.RUnlock()
+	return out
 }
 
 // SetStripedMode controls single-stream multi-carrier striping live:
@@ -331,6 +450,28 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 		return
 	}
 	ep := c.GetEndpoint()
+	if tr := strings.TrimSpace(ep.Transport); tr != "" {
+		s.activeTransport.Store(tr)
+	}
+	if !s.IsServer {
+		host := ep.SNIHost
+		if host == "" {
+			raw := ep.URL
+			if idx := strings.Index(raw, "://"); idx >= 0 {
+				raw = raw[idx+3:]
+			}
+			if slash := strings.IndexByte(raw, '/'); slash >= 0 {
+				raw = raw[:slash]
+			}
+			if colon := strings.IndexByte(raw, ':'); colon >= 0 {
+				raw = raw[:colon]
+			}
+			host = raw
+		}
+		if carrier.WasECHAccepted(host) {
+			s.echAccepted.Store(true)
+		}
+	}
 	// Count txBytes AFTER actual socket write inside carrier (prevents fake RAM-queue Mbps spikes!)
 	c.SetOnWritten(func(n int) {
 		if n > 0 {
@@ -598,6 +739,7 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 		if f.Seq == 2 {
 			st.smartStriped = true
 		}
+		s.recordConnOpen(f.StreamID, addr.Host, addr.Port, src.GetEndpoint().Transport)
 		go func() {
 			if err := s.onStreamOpen(s.ctx, st, addr); err != nil {
 				_ = s.sendOnCarrier(st.getPinnedOrHealthy(), &proto.Frame{Type: proto.FrameStreamRst, StreamID: f.StreamID}, 0, true)
@@ -779,6 +921,7 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 	}
 	st := s.registerStream(id, c, striped)
 	st.smartStriped = smart
+	s.recordConnOpen(id, host, port, c.GetEndpoint().Transport)
 
 	err := s.sendOnCarrier(c, &proto.Frame{
 		Type:     proto.FrameStreamOpen,
@@ -813,8 +956,12 @@ func (s *Session) getStream(id uint32) *Stream {
 
 func (s *Session) removeStream(id uint32) {
 	s.streamMu.Lock()
+	st := s.streams[id]
 	delete(s.streams, id)
 	s.streamMu.Unlock()
+	if st != nil {
+		s.recordConnClose(id, st.txBytes.Load(), st.rxBytes.Load())
+	}
 }
 
 // RecordFailover increments the failover counter.
@@ -828,21 +975,28 @@ func (s *Session) Stats() Stats {
 	activeStreams := len(s.streams)
 	s.streamMu.RUnlock()
 	ep, _ := s.endpoint.Load().(string)
+	activeTr, _ := s.activeTransport.Load().(string)
 	cipherName := ""
+	pqActive := false
 	if s.Cipher != nil {
 		cipherName = acrypto.CipherName(s.Cipher.CipherID)
+		pqActive = s.Cipher.PQActive
 	}
 	return Stats{
-		SessionID:      fmt.Sprintf("%x", s.ID[:6]),
-		ActiveCarriers: s.ActiveCarriers(),
-		ActiveStreams:  activeStreams,
-		TxBytes:        s.txBytes.Load(),
-		RxBytes:        s.rxBytes.Load(),
-		RTTMs:          s.rttMs.Load(),
-		Replays:        s.replays.Load(),
-		Failovers:      s.failovers.Load(),
-		Endpoint:       ep,
-		Cipher:         cipherName,
+		SessionID:       fmt.Sprintf("%x", s.ID[:6]),
+		ActiveCarriers:  s.ActiveCarriers(),
+		ActiveStreams:   activeStreams,
+		TxBytes:         s.txBytes.Load(),
+		RxBytes:         s.rxBytes.Load(),
+		RTTMs:           s.rttMs.Load(),
+		Replays:         s.replays.Load(),
+		Failovers:       s.failovers.Load(),
+		Endpoint:        ep,
+		Cipher:          cipherName,
+		ActiveTransport: activeTr,
+		PQActive:        pqActive,
+		ECHAccepted:     s.echAccepted.Load(),
+		HandshakeMs:     s.handshakeMs.Load(),
 	}
 }
 
@@ -906,6 +1060,8 @@ type Stream struct {
 	winCond    *sync.Cond
 	sendWindow int64
 
+	txBytes     atomic.Uint64
+	rxBytes     atomic.Uint64
 	writeClosed atomic.Bool
 	closed      atomic.Bool
 }
@@ -1106,6 +1262,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 		if credit > 0 {
 			st.sess.sendWindowUpdate(st, credit)
 		}
+		st.rxBytes.Add(uint64(n))
 		return n, nil
 	}
 	reset := st.readReset.Load()
@@ -1171,6 +1328,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 			return total, err
 		}
 		total += len(chunk)
+		st.txBytes.Add(uint64(len(chunk)))
 		p = p[len(chunk):]
 	}
 	return total, nil

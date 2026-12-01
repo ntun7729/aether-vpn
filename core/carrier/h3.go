@@ -101,6 +101,11 @@ func DialQUICMulti(ctx context.Context, ep Endpoint, timeout time.Duration) (Con
 }
 
 func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suffix string, mobileTurbo bool) (Conn, error) {
+	if mobileTurbo {
+		ep.Transport = "quic"
+	} else {
+		ep.Transport = "h3"
+	}
 	rawURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
 	rawURL = strings.Replace(rawURL, "ws://", "http://", 1)
@@ -194,8 +199,11 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 					if errors.As(qerr, &echRej) && len(echRej.RetryConfigList) > 0 {
 						retryCfg := tcfg.Clone()
 						retryCfg.EncryptedClientHelloConfigList = echRej.RetryConfigList
-						return qtr.Dial(dctx, udpAddr, retryCfg, qcfg)
+						qconn, qerr = qtr.Dial(dctx, udpAddr, retryCfg, qcfg)
 					}
+				}
+				if qerr == nil && qconn != nil {
+					RecordECHAccepted(sni, qconn.ConnectionState().TLS.ECHAccepted)
 				}
 				return qconn, qerr
 			},

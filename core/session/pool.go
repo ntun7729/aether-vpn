@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -48,6 +49,7 @@ type ClientConfig struct {
 	RekeyIntervalMin  int                `json:"rekey_interval_min"`   // 0=off, 2 | 5 | 10 (default) | 30
 	DialTimeoutSec    int                `json:"dial_timeout_sec"`     // 5 | 8 (default) | 15
 	AutoReturnPrimary *bool              `json:"auto_return_primary"`  // Auto-switch back to primary when it recovers (default true)
+	PQEnabled         *bool              `json:"pq_enabled"`           // Post-Quantum Hybrid X25519 + ML-KEM-768 (default true)
 	IdlePower         bool               `json:"idle_power"`           // Auto-scale carriers N->1 when idle >60s
 	DialTimeout       time.Duration      `json:"-"`
 	MaxPad            int                `json:"max_pad"`
@@ -417,6 +419,17 @@ func (m *ClientManager) SetPaddingMode(mode string) {
 }
 
 // Stats returns live telemetry for the active session.
+// RecentConns returns the live Connection Inspector ring buffer from the active session.
+func (m *ClientManager) RecentConns() []ConnRecord {
+	m.mu.RLock()
+	s := m.sess
+	m.mu.RUnlock()
+	if s == nil {
+		return nil
+	}
+	return s.RecentConns()
+}
+
 func (m *ClientManager) Stats() Stats {
 	m.mu.RLock()
 	s := m.sess
@@ -471,6 +484,7 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 }
 
 func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint) (*Session, error) {
+	t0 := time.Now()
 	c, err := carrier.Dial(ctx, m.endpointForDial(ep), m.cfg.DialTimeout)
 	if err != nil {
 		return nil, err
@@ -481,15 +495,27 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 		_ = c.Close()
 		return nil, err
 	}
+
+	pqWanted := m.cfg.PQEnabled == nil || *m.cfg.PQEnabled
+	var pqDK *mlkem.DecapsulationKey768
+	var pqEncapKey []byte
+	if pqWanted {
+		if dk, perr := acrypto.GeneratePQKeyPair(); perr == nil {
+			pqDK = dk
+			pqEncapKey = dk.EncapsulationKey().Bytes()
+		}
+	}
+
 	cipherID := acrypto.ParseCipher(m.cfg.Cipher)
 	sessID := NewSessionID()
 	hello := carrier.EncodeClientHello(carrier.ClientHello{
-		Version:   proto.Version,
-		Mode:      carrier.ModeNewSession,
-		CipherID:  cipherID,
-		SessionID: sessID,
-		PubKey:    kp.Public,
-		Timestamp: time.Now().Unix(),
+		Version:    proto.Version,
+		Mode:       carrier.ModeNewSession,
+		CipherID:   cipherID,
+		SessionID:  sessID,
+		PubKey:     kp.Public,
+		Timestamp:  time.Now().Unix(),
+		PQEncapKey: pqEncapKey,
 	}, m.psk)
 
 	if err := c.WritePacket(hello); err != nil {
@@ -510,7 +536,17 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 		return nil, err
 	}
 
-	cipher, err := acrypto.DeriveSessionCipherWithID(m.psk, kp.Private, sh.PubKey, sessID, false, cipherID)
+	var pqShared []byte
+	if pqDK != nil && len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize {
+		ss, derr := pqDK.Decapsulate(sh.PQCiphertext)
+		if derr != nil {
+			_ = c.Close()
+			return nil, fmt.Errorf("pq ml-kem-768 decapsulate failed: %w", derr)
+		}
+		pqShared = ss
+	}
+
+	cipher, err := acrypto.DeriveSessionCipherPQ(m.psk, kp.Private, sh.PubKey, pqShared, sessID, false, cipherID)
 	if err != nil {
 		_ = c.Close()
 		return nil, err
@@ -523,6 +559,7 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	m.mu.RUnlock()
 
 	s := New(sessID, cipher, false, nil, m.onUDP)
+	s.SetHandshakeMs(time.Since(t0).Milliseconds())
 	s.SetMaxPad(paddingBytesForMode(padMode, m.cfg.MaxPad))
 	s.SetWindowProfile(winProf)
 	s.SetStripedMode(stripeMode)

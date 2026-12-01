@@ -32,7 +32,7 @@ class AetherTileService : TileService() {
                     action = AetherVpnService.ACTION_STOP
                 }
                 startService(intent)
-                updateTileUi(active = false)
+                updateTileUi(active = false, subtitle = "Disconnected")
             } else {
                 if (VpnService.prepare(this) != null) {
                     val ui = Intent(this, MainActivity::class.java).apply {
@@ -56,7 +56,7 @@ class AetherTileService : TileService() {
                     action = AetherVpnService.ACTION_START
                 }
                 startForegroundService(intent)
-                updateTileUi(active = true)
+                updateTileUi(active = true, subtitle = "Connecting...")
             }
         }
     }
@@ -68,14 +68,23 @@ class AetherTileService : TileService() {
             } catch (_: Throwable) {
                 false
             }
-            updateTileUi(active = running || AetherVpnService.isConnecting)
+            val active = running || AetherVpnService.isConnecting
+            val sub = when {
+                AetherVpnService.isConnecting -> "Connecting..."
+                running -> AetherVpnService.liveTileSubtitle.ifBlank { "Connected" }
+                else -> "Tap to connect"
+            }
+            updateTileUi(active = active, subtitle = sub)
         }
     }
 
-    private fun updateTileUi(active: Boolean) {
+    private fun updateTileUi(active: Boolean, subtitle: String) {
         val tile = qsTile ?: return
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "AetherVPN"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = subtitle
+        }
         tile.updateTile()
     }
 

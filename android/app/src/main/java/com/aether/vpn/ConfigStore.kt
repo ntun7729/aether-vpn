@@ -104,6 +104,11 @@ data class AetherConfig(
     val mediaProfile: String = "cdn_video", // cdn_video | google_video | video_call | live_stream
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
     val echDomain: String = "auto", // Third-party public ECH domain (auto | cloudflare-ech.com | steamdb.info | ...)
+    val pqEnabled: Boolean = true, // Post-Quantum Hybrid handshake (X25519 + ML-KEM-768, NIST FIPS 203)
+    val fakeIp: Boolean = true, // FakeIP zero-latency local DNS (<0.5ms -> 1-RTT stream open)
+    val killSwitch: Boolean = false, // Strict Kill Switch (VpnService.Builder.setBlocking(true))
+    val autoConnectBoot: Boolean = false, // Auto-connect VPN on device boot
+    val autoFastestNode: Boolean = false, // Auto-select lowest-latency healthy saved node on connect
     val cipher: String = "xchacha20-poly1305", // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
     val fingerprint: String = "chrome", // chrome | firefox | safari | ios | randomized
     val paddingMode: String = "balanced", // balanced | stealth | off
@@ -261,6 +266,8 @@ data class AetherConfig(
             put("rekey_interval_min", rekeyIntervalMin)
             put("dial_timeout_sec", dialTimeoutSec.coerceIn(3, 30))
             put("auto_return_primary", autoReturnPrimary)
+            put("pq_enabled", pqEnabled)
+            put("fake_ip", fakeIp)
             put("filter_aaaa", filterAaaa)
             put("idle_power", idlePower)
             put("auto_sync", autoSync)
@@ -280,6 +287,8 @@ data class AetherConfig(
         put("media_profile", mediaProfile.ifBlank { "cdn_video" })
         put("ech_enabled", echEnabled)
         put("ech_domain", echDomain.trim().ifBlank { "auto" })
+        put("pq_enabled", pqEnabled)
+        put("fake_ip", fakeIp)
         put("fingerprint", fingerprint.ifBlank { "chrome" })
         put("padding_mode", paddingMode.ifBlank { "balanced" })
         put("fragment_mode", fragmentMode.ifBlank { "off" })
@@ -318,6 +327,8 @@ data class AetherConfig(
             mediaProfile == other.mediaProfile &&
             echEnabled == other.echEnabled &&
             echDomain == other.echDomain &&
+            pqEnabled == other.pqEnabled &&
+            fakeIp == other.fakeIp &&
             fingerprint == other.fingerprint &&
             paddingMode == other.paddingMode &&
             fragmentMode == other.fragmentMode &&
@@ -363,6 +374,8 @@ data class AetherConfig(
             val nextMediaProfile = j.optString("media_profile", mediaProfile).ifBlank { mediaProfile }
             val nextEchEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", echEnabled) else echEnabled
             val nextEchDomain = if (j.has("ech_domain")) j.optString("ech_domain", echDomain).trim().ifBlank { "auto" } else echDomain
+            val nextPqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", pqEnabled) else pqEnabled
+            val nextFakeIp = if (j.has("fake_ip")) j.optBoolean("fake_ip", fakeIp) else fakeIp
             val nextFingerprint = j.optString("fingerprint", fingerprint).ifBlank { fingerprint }
             val nextPadding = j.optString("padding_mode", paddingMode).ifBlank { paddingMode }
             val nextFragment = j.optString("fragment_mode", fragmentMode).ifBlank { fragmentMode }
@@ -402,6 +415,7 @@ data class AetherConfig(
                 nextMediaProfile != mediaProfile ||
                 nextEchEnabled != echEnabled ||
                 nextEchDomain != echDomain ||
+                nextPqEnabled != pqEnabled ||
                 nextFingerprint != fingerprint ||
                 nextFragment != fragmentMode ||
                 nextFragDelay != fragDelayMs ||
@@ -423,6 +437,8 @@ data class AetherConfig(
                 mediaProfile = nextMediaProfile,
                 echEnabled = nextEchEnabled,
                 echDomain = nextEchDomain,
+                pqEnabled = nextPqEnabled,
+                fakeIp = nextFakeIp,
                 fingerprint = nextFingerprint,
                 paddingMode = nextPadding,
                 fragmentMode = nextFragment,
@@ -582,6 +598,11 @@ object ConfigStore {
             mediaProfile = p.getString("media_profile", "cdn_video") ?: "cdn_video",
             echEnabled = p.getBoolean("ech_enabled", false),
             echDomain = p.getString("ech_domain", "auto") ?: "auto",
+            pqEnabled = p.getBoolean("pq_enabled", true),
+            fakeIp = p.getBoolean("fake_ip", true),
+            killSwitch = p.getBoolean("kill_switch", false),
+            autoConnectBoot = p.getBoolean("auto_connect_boot", false),
+            autoFastestNode = p.getBoolean("auto_fastest_node", false),
             cipher = p.getString("cipher", "xchacha20-poly1305") ?: "xchacha20-poly1305",
             fingerprint = p.getString("fingerprint", "chrome") ?: "chrome",
             paddingMode = p.getString("padding_mode", "balanced") ?: "balanced",
@@ -635,6 +656,11 @@ object ConfigStore {
             .putString("media_profile", cfg.mediaProfile)
             .putBoolean("ech_enabled", cfg.echEnabled)
             .putString("ech_domain", cfg.echDomain.trim().ifBlank { "auto" })
+            .putBoolean("pq_enabled", cfg.pqEnabled)
+            .putBoolean("fake_ip", cfg.fakeIp)
+            .putBoolean("kill_switch", cfg.killSwitch)
+            .putBoolean("auto_connect_boot", cfg.autoConnectBoot)
+            .putBoolean("auto_fastest_node", cfg.autoFastestNode)
             .putString("cipher", cfg.cipher)
             .putString("fingerprint", cfg.fingerprint)
             .putString("padding_mode", cfg.paddingMode)
