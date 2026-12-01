@@ -116,7 +116,7 @@ data class AetherConfig(
     val fragDelayMs: Int = 0, // 0 | 5 | 20
     val uaProfile: String = "auto", // auto | chrome | firefox | safari | ios | api_sdk | random
     val customReferer: String = "",
-    val alpnMode: String = "auto", // auto | h2 | http/1.1
+    val alpnMode: String = "auto", // auto | http/1.1 | h2 | h3
     val quicMode: String = "full", // full | force_tcp | dns_only
     val windowProfile: String = "max", // max | balanced | gaming
     val stripedMode: String = "pinned", // pinned | smart | striped

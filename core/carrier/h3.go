@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -118,14 +119,37 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	if err != nil {
 		return nil, err
 	}
-	if u.Scheme != "https" {
-		return DialH2(ctx, ep, timeout)
-	}
-
 	host := u.Hostname()
 	port := u.Port()
 	if port == "" {
 		port = "443"
+	}
+
+	strictH3 := false
+	switch strings.ToLower(strings.TrimSpace(ep.ALPNMode)) {
+	case "h3", "http/3", "http3", "quic":
+		strictH3 = true
+	}
+
+	fallbackTCP := func(reason string) (Conn, error) {
+		if strictH3 {
+			return nil, fmt.Errorf("aether/h3: strict ALPN=h3 failed on %s: %s", host, reason)
+		}
+		log.Printf("[aether/h3] UDP/443 QUIC unavailable on %s (%s) — falling back to HTTP/1.1 XHTTP", host, reason)
+		epFB := ep
+		epFB.ALPNMode = "http/1.1"
+		return DialXHTTP(ctx, epFB, timeout)
+	}
+
+	if u.Scheme != "https" {
+		return fallbackTCP("non-https scheme")
+	}
+
+	// Fast-fail on known TCP-only origins (Railway/Render) when user selected strict ALPN=h3
+	// so ClientManager immediately connects to Cloudflare UDP/443 QUIC without waiting 4s for a UDP timeout!
+	lowHost := strings.ToLower(host)
+	if strictH3 && (strings.HasSuffix(lowHost, ".railway.app") || strings.HasSuffix(lowHost, ".onrender.com")) {
+		return nil, fmt.Errorf("aether/h3: %s does not expose UDP/443 QUIC (skipping to QUIC endpoint)", host)
 	}
 
 	var idBytes [8]byte
@@ -139,7 +163,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 
 	udpConn, err := listenUDPInterface(ep.BindInterface)
 	if err != nil {
-		return DialH2(ctx, ep, timeout)
+		return fallbackTCP(err.Error())
 	}
 
 	qtr := &quic.Transport{Conn: udpConn}
@@ -246,15 +270,13 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		if out.err != nil {
 			reqCancel()
 			cleanupTransport()
-			log.Printf("[aether/h3] UDP/443 QUIC unavailable on %s (%v) — falling back to HTTP/2", host, out.err)
-			return DialH2(ctx, ep, timeout)
+			return fallbackTCP(out.err.Error())
 		}
 		resp = out.resp
 	case <-time.After(hsTimeout + 1500*time.Millisecond):
 		reqCancel()
 		cleanupTransport()
-		log.Printf("[aether/h3] UDP/443 QUIC timed out on %s — falling back to HTTP/2", host)
-		return DialH2(ctx, ep, timeout)
+		return fallbackTCP("UDP/443 handshake timeout")
 	case <-ctx.Done():
 		reqCancel()
 		cleanupTransport()
@@ -265,8 +287,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		_ = resp.Body.Close()
 		reqCancel()
 		cleanupTransport()
-		log.Printf("[aether/h3] HTTP/3 returned %d on %s — falling back to HTTP/2", resp.StatusCode, host)
-		return DialH2(ctx, ep, timeout)
+		return fallbackTCP(fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
 
 	serverLanes := 1

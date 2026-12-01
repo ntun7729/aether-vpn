@@ -1,0 +1,371 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	wintunAdapterName  = "AetherVPN"
+	wintunTunnelType   = "AetherVPN"
+	wintunLocalIP      = "10.233.0.2"
+	wintunGatewayIP    = "10.233.0.1"
+	wintunDNSIP        = "198.18.0.1"
+	wintunRingCapacity = 0x400000 // 4 MiB ring buffer for zero-drop throughput
+	wintunMTU          = 1420
+)
+
+var (
+	modIPHlpAPI      = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetBestRoute = modIPHlpAPI.NewProc("GetBestRoute")
+
+	wintunLoadOnce sync.Once
+	wintunLoadErr  error
+	wintunDLL      *windows.LazyDLL
+
+	procWintunCreateAdapter        *windows.LazyProc
+	procWintunOpenAdapter          *windows.LazyProc
+	procWintunCloseAdapter         *windows.LazyProc
+	procWintunStartSession         *windows.LazyProc
+	procWintunEndSession           *windows.LazyProc
+	procWintunGetReadWaitEvent     *windows.LazyProc
+	procWintunReceivePacket        *windows.LazyProc
+	procWintunReleaseReceivePacket *windows.LazyProc
+	procWintunAllocateSendPacket   *windows.LazyProc
+	procWintunSendPacket           *windows.LazyProc
+)
+
+// Fixed deterministic GUID for the AetherVPN Wintun adapter so Windows reuses the same clean interface.
+var aetherAdapterGUID = windows.GUID{
+	Data1: 0xAE74E801,
+	Data2: 0x6100,
+	Data3: 0x4A2E,
+	Data4: [8]byte{0x9F, 0x3B, 0x11, 0xA0, 0xE7, 0x20, 0x26, 0x01},
+}
+
+type mibIPForwardRow struct {
+	ForwardDest      uint32
+	ForwardMask      uint32
+	ForwardPolicy    uint32
+	ForwardNextHop   uint32
+	ForwardIfIndex   uint32
+	ForwardType      uint32
+	ForwardProto     uint32
+	ForwardAge       uint32
+	ForwardNextHopAS uint32
+	ForwardMetric1   uint32
+	ForwardMetric2   uint32
+	ForwardMetric3   uint32
+	ForwardMetric4   uint32
+	ForwardMetric5   uint32
+}
+
+type physicalRoute struct {
+	Gateway string
+	IfIndex uint32
+}
+
+func detectPhysicalRoute() (*physicalRoute, error) {
+	// Query best route to 1.1.1.1 (0x01010101)
+	var row mibIPForwardRow
+	dst := uint32(0x01010101)
+	r1, _, _ := procGetBestRoute.Call(uintptr(dst), 0, uintptr(unsafe.Pointer(&row)))
+	if r1 != 0 {
+		return nil, fmt.Errorf("GetBestRoute failed (code %d)", r1)
+	}
+	var gwBytes [4]byte
+	binary.LittleEndian.PutUint32(gwBytes[:], row.ForwardNextHop)
+	gw := net.IPv4(gwBytes[0], gwBytes[1], gwBytes[2], gwBytes[3]).String()
+	return &physicalRoute{
+		Gateway: gw,
+		IfIndex: row.ForwardIfIndex,
+	}, nil
+}
+
+func ensureWintunLoaded() error {
+	wintunLoadOnce.Do(func() {
+		dir := appDataDir()
+		dllPath := filepath.Join(dir, "wintun.dll")
+		needWrite := true
+		if existing, err := os.ReadFile(dllPath); err == nil && len(existing) == len(embeddedWintunDLL) {
+			if sha256.Sum256(existing) == sha256.Sum256(embeddedWintunDLL) {
+				needWrite = false
+			}
+		}
+		if needWrite {
+			if err := os.WriteFile(dllPath, embeddedWintunDLL, 0644); err != nil {
+				wintunLoadErr = fmt.Errorf("extract wintun.dll: %w", err)
+				return
+			}
+		}
+		wintunDLL = windows.NewLazyDLL(dllPath)
+		if err := wintunDLL.Load(); err != nil {
+			wintunLoadErr = fmt.Errorf("load wintun.dll: %w", err)
+			return
+		}
+		procWintunCreateAdapter = wintunDLL.NewProc("WintunCreateAdapter")
+		procWintunOpenAdapter = wintunDLL.NewProc("WintunOpenAdapter")
+		procWintunCloseAdapter = wintunDLL.NewProc("WintunCloseAdapter")
+		procWintunStartSession = wintunDLL.NewProc("WintunStartSession")
+		procWintunEndSession = wintunDLL.NewProc("WintunEndSession")
+		procWintunGetReadWaitEvent = wintunDLL.NewProc("WintunGetReadWaitEvent")
+		procWintunReceivePacket = wintunDLL.NewProc("WintunReceivePacket")
+		procWintunReleaseReceivePacket = wintunDLL.NewProc("WintunReleaseReceivePacket")
+		procWintunAllocateSendPacket = wintunDLL.NewProc("WintunAllocateSendPacket")
+		procWintunSendPacket = wintunDLL.NewProc("WintunSendPacket")
+	})
+	return wintunLoadErr
+}
+
+func runHiddenCmd(name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+type windowsTunDevice struct {
+	adapter     uintptr
+	session     uintptr
+	readEvent   windows.Handle
+	closeEvent  windows.Handle
+	closed      atomic.Bool
+	closeOnce   sync.Once
+	tunIfIndex  int
+	origRoute   *physicalRoute
+	bypassIPs   []string
+	routesAdded bool
+	logf        func(string, ...any)
+}
+
+func isTUNSupported() bool { return true }
+
+// preTUNDetect inspects the active physical NIC before connecting so carriers can pin sockets via IP_UNICAST_IF.
+func preTUNDetect() (bindIface string, phys *physicalRoute, err error) {
+	if !IsAdmin() {
+		return "", nil, errors.New("Full TUN mode requires Administrator privileges — click 'Restart as Admin'")
+	}
+	phys, err = detectPhysicalRoute()
+	if err != nil {
+		return "", nil, fmt.Errorf("detect active network interface: %w", err)
+	}
+	return strconv.FormatUint(uint64(phys.IfIndex), 10), phys, nil
+}
+
+func openPlatformTUN(phys *physicalRoute, bypassIPs []string, logf func(string, ...any)) (tunDevice, int, error) {
+	if err := ensureWintunLoaded(); err != nil {
+		return nil, 0, err
+	}
+
+	namePtr, _ := windows.UTF16PtrFromString(wintunAdapterName)
+	typePtr, _ := windows.UTF16PtrFromString(wintunTunnelType)
+
+	// Try creating (or reopening if stale) the Wintun adapter
+	adapter, _, callErr := procWintunCreateAdapter.Call(
+		uintptr(unsafe.Pointer(namePtr)),
+		uintptr(unsafe.Pointer(typePtr)),
+		uintptr(unsafe.Pointer(&aetherAdapterGUID)),
+	)
+	if adapter == 0 {
+		adapter, _, _ = procWintunOpenAdapter.Call(uintptr(unsafe.Pointer(namePtr)))
+		if adapter == 0 {
+			return nil, 0, fmt.Errorf("WintunCreateAdapter failed (ensure Administrator): %v", callErr)
+		}
+	}
+
+	sess, _, sessErr := procWintunStartSession.Call(adapter, uintptr(wintunRingCapacity))
+	if sess == 0 {
+		_, _, _ = procWintunCloseAdapter.Call(adapter)
+		return nil, 0, fmt.Errorf("WintunStartSession failed: %v", sessErr)
+	}
+
+	readEv, _, _ := procWintunGetReadWaitEvent.Call(sess)
+	closeEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_, _, _ = procWintunEndSession.Call(sess)
+		_, _, _ = procWintunCloseAdapter.Call(adapter)
+		return nil, 0, err
+	}
+
+	dev := &windowsTunDevice{
+		adapter:    adapter,
+		session:    sess,
+		readEvent:  windows.Handle(readEv),
+		closeEvent: closeEv,
+		origRoute:  phys,
+		bypassIPs:  bypassIPs,
+		logf:       logf,
+	}
+
+	if err := dev.configureWindowsNetwork(); err != nil {
+		_ = dev.Close()
+		return nil, 0, err
+	}
+	return dev, wintunMTU, nil
+}
+
+func (d *windowsTunDevice) configureWindowsNetwork() error {
+	// Wait briefly for Windows to register the Wintun interface in IP Helper
+	var tunIf *net.Interface
+	for i := 0; i < 25; i++ {
+		if iface, err := net.InterfaceByName(wintunAdapterName); err == nil && iface.Index > 0 {
+			tunIf = iface
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if tunIf == nil {
+		return errors.New("Wintun interface did not appear in Windows network stack")
+	}
+	d.tunIfIndex = tunIf.Index
+
+	if out, err := runHiddenCmd("netsh", "interface", "ip", "set", "address", "name="+wintunAdapterName, "static", wintunLocalIP, "255.255.255.0", "none"); err != nil {
+		return fmt.Errorf("netsh set address failed: %v (%s)", err, out)
+	}
+	if out, err := runHiddenCmd("netsh", "interface", "ip", "set", "dns", "name="+wintunAdapterName, "static", wintunDNSIP, "validate=no"); err != nil {
+		d.logf("TUN DNS warning: %v (%s)", err, out)
+	}
+	_, _ = runHiddenCmd("netsh", "interface", "ipv4", "set", "subinterface", wintunAdapterName, "mtu="+strconv.Itoa(wintunMTU), "store=active")
+
+	// Add /32 physical bypass routes for every VPN server & ECH DoH IP BEFORE adding default TUN routes!
+	if d.origRoute != nil && d.origRoute.Gateway != "" && d.origRoute.Gateway != "0.0.0.0" {
+		origIf := strconv.FormatUint(uint64(d.origRoute.IfIndex), 10)
+		seen := make(map[string]struct{})
+		for _, ip := range d.bypassIPs {
+			parsed := net.ParseIP(strings.TrimSpace(ip)).To4()
+			if parsed == nil || parsed.IsLoopback() || parsed.IsPrivate() {
+				continue
+			}
+			s := parsed.String()
+			if _, ok := seen[s]; ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			_, _ = runHiddenCmd("route", "add", s, "mask", "255.255.255.255", d.origRoute.Gateway, "metric", "1", "if", origIf)
+		}
+	}
+
+	tunIfStr := strconv.Itoa(d.tunIfIndex)
+	// Route FakeIP + Virtual DNS (198.18.0.0/15) + full IPv4 (0.0.0.0/1 + 128.0.0.0/1) through Wintun!
+	_, _ = runHiddenCmd("route", "add", "198.18.0.0", "mask", "255.254.0.0", wintunGatewayIP, "metric", "1", "if", tunIfStr)
+	if out, err := runHiddenCmd("route", "add", "0.0.0.0", "mask", "128.0.0.0", wintunGatewayIP, "metric", "5", "if", tunIfStr); err != nil {
+		return fmt.Errorf("route add 0.0.0.0/1 failed: %v (%s)", err, out)
+	}
+	if out, err := runHiddenCmd("route", "add", "128.0.0.0", "mask", "128.0.0.0", wintunGatewayIP, "metric", "5", "if", tunIfStr); err != nil {
+		return fmt.Errorf("route add 128.0.0.0/1 failed: %v (%s)", err, out)
+	}
+	d.routesAdded = true
+	_, _ = runHiddenCmd("ipconfig", "/flushdns")
+	d.logf("Wintun TUN active (%s, MTU %d, if=%d, physIf=%d)", wintunLocalIP, wintunMTU, d.tunIfIndex, d.origRoute.IfIndex)
+	return nil
+}
+
+func nativeBytesSlice(addr uintptr, n int) []byte {
+	// Convert DLL-allocated ring buffer address (outside Go heap) into a byte slice cleanly for go vet.
+	var p *byte
+	*(*uintptr)(unsafe.Pointer(&p)) = addr
+	return unsafe.Slice(p, n)
+}
+
+func (d *windowsTunDevice) ReadPacket(dst []byte) (int, error) {
+	handles := [2]windows.Handle{d.readEvent, d.closeEvent}
+	for {
+		if d.closed.Load() {
+			return 0, net.ErrClosed
+		}
+		var pktSize uint32
+		ptr, _, callErr := procWintunReceivePacket.Call(d.session, uintptr(unsafe.Pointer(&pktSize)))
+		if ptr != 0 {
+			n := int(pktSize)
+			if n > len(dst) {
+				n = len(dst)
+			}
+			src := nativeBytesSlice(ptr, n)
+			copy(dst[:n], src)
+			_, _, _ = procWintunReleaseReceivePacket.Call(d.session, ptr)
+			return n, nil
+		}
+		if callErr != windows.ERROR_NO_MORE_ITEMS {
+			if d.closed.Load() {
+				return 0, net.ErrClosed
+			}
+			return 0, fmt.Errorf("WintunReceivePacket: %w", callErr)
+		}
+		ev, err := windows.WaitForMultipleObjects(handles[:], false, windows.INFINITE)
+		if err != nil || ev == windows.WAIT_OBJECT_0+1 {
+			return 0, net.ErrClosed
+		}
+	}
+}
+
+func (d *windowsTunDevice) WritePacket(pkt []byte) error {
+	if d.closed.Load() || len(pkt) == 0 {
+		return net.ErrClosed
+	}
+	ptr, _, callErr := procWintunAllocateSendPacket.Call(d.session, uintptr(uint32(len(pkt))))
+	if ptr == 0 {
+		if callErr == windows.ERROR_BUFFER_OVERFLOW {
+			// Ring temporarily full under extreme burst: drop packet like a real NIC (TCP handles congestion)
+			return nil
+		}
+		return fmt.Errorf("WintunAllocateSendPacket: %w", callErr)
+	}
+	dst := nativeBytesSlice(ptr, len(pkt))
+	copy(dst, pkt)
+	_, _, _ = procWintunSendPacket.Call(d.session, ptr)
+	return nil
+}
+
+func (d *windowsTunDevice) Close() error {
+	d.closeOnce.Do(func() {
+		d.closed.Store(true)
+		_ = windows.SetEvent(d.closeEvent)
+
+		if d.routesAdded {
+			_, _ = runHiddenCmd("route", "delete", "0.0.0.0", "mask", "128.0.0.0", wintunGatewayIP)
+			_, _ = runHiddenCmd("route", "delete", "128.0.0.0", "mask", "128.0.0.0", wintunGatewayIP)
+			_, _ = runHiddenCmd("route", "delete", "198.18.0.0", "mask", "255.254.0.0", wintunGatewayIP)
+			seen := make(map[string]struct{})
+			for _, ip := range d.bypassIPs {
+				if parsed := net.ParseIP(strings.TrimSpace(ip)).To4(); parsed != nil {
+					s := parsed.String()
+					if _, ok := seen[s]; !ok {
+						seen[s] = struct{}{}
+						_, _ = runHiddenCmd("route", "delete", s, "mask", "255.255.255.255")
+					}
+				}
+			}
+			_, _ = runHiddenCmd("ipconfig", "/flushdns")
+		}
+		if d.session != 0 {
+			_, _, _ = procWintunEndSession.Call(d.session)
+			d.session = 0
+		}
+		if d.adapter != 0 {
+			_, _, _ = procWintunCloseAdapter.Call(d.adapter)
+			d.adapter = 0
+		}
+		_ = windows.CloseHandle(d.closeEvent)
+	})
+	return nil
+}

@@ -147,7 +147,9 @@ type MediaCarrier struct {
 	endpoint   Endpoint
 	spec       MediaProfileSpec
 	baseURL    string
-	tr         *http2.Transport
+	tr         http.RoundTripper
+	postTR     http.RoundTripper
+	closeTR    func()
 	highCh     chan []byte
 	bulkCh     chan []byte
 	jobsCh     chan mediaSendJob
@@ -235,29 +237,82 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 	}
 	setDialerInterface(netDialer, ep.BindInterface)
 
-	tr := &http2.Transport{
-		AllowHTTP:          true,
-		DisableCompression: true,
-		MaxReadFrameSize:   256 * 1024,
-		ReadIdleTimeout:    30 * time.Second,
-		PingTimeout:        10 * time.Second,
-		DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			target := addr
-			if ep.ResolveIP != "" {
-				target = net.JoinHostPort(ep.ResolveIP, port)
-			}
-			if u.Scheme == "http" {
-				rawConn, err := netDialer.DialContext(dctx, network, target)
-				if err != nil {
-					return nil, err
+	var tr http.RoundTripper
+	var postTR http.RoundTripper
+	var closeTR func()
+
+	// Default to HTTP/1.1 Dual-Socket (dedicated GET video stream + dedicated POST keepalive socket)
+	// to match WebSocket sustained speed & avoid ISP HTTP/2 throttling; switches to Dual-Conn H2 when ALPN="h2".
+	useH2 := strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2")
+	if !useH2 {
+		h1tr := &http.Transport{
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     60 * time.Second,
+			DisableCompression:  true,
+			ForceAttemptHTTP2:   false,
+			ReadBufferSize:      256 * 1024,
+			WriteBufferSize:     256 * 1024,
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				target := addr
+				if ep.ResolveIP != "" {
+					target = net.JoinHostPort(ep.ResolveIP, port)
 				}
+				rawConn, derr := netDialer.DialContext(dctx, network, target)
 				if tc, ok := rawConn.(*net.TCPConn); ok {
 					_ = tc.SetNoDelay(true)
 				}
-				return rawConn, nil
+				return rawConn, derr
+			},
+			DialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				target := addr
+				if ep.ResolveIP != "" {
+					target = net.JoinHostPort(ep.ResolveIP, port)
+				}
+				epH1 := ep
+				epH1.ALPNMode = "http/1.1"
+				return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), epH1, []string{"http/1.1"})
+			},
+			TLSClientConfig: &tls.Config{ServerName: effectiveSNI(ep, host)},
+		}
+		tr = h1tr
+		postTR = h1tr
+		closeTR = h1tr.CloseIdleConnections
+	} else {
+		makeH2 := func() *http2.Transport {
+			return &http2.Transport{
+				AllowHTTP:          true,
+				DisableCompression: true,
+				MaxReadFrameSize:   256 * 1024,
+				ReadIdleTimeout:    30 * time.Second,
+				PingTimeout:        10 * time.Second,
+				DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+					target := addr
+					if ep.ResolveIP != "" {
+						target = net.JoinHostPort(ep.ResolveIP, port)
+					}
+					if u.Scheme == "http" {
+						rawConn, err := netDialer.DialContext(dctx, network, target)
+						if err != nil {
+							return nil, err
+						}
+						if tc, ok := rawConn.(*net.TCPConn); ok {
+							_ = tc.SetNoDelay(true)
+						}
+						return rawConn, nil
+					}
+					return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"h2"})
+				},
 			}
-			return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"h2"})
-		},
+		}
+		h2Get := makeH2()
+		h2Post := makeH2()
+		tr = h2Get
+		postTR = h2Post
+		closeTR = func() {
+			h2Get.CloseIdleConnections()
+			h2Post.CloseIdleConnections()
+		}
 	}
 
 	reqCtx, reqCancel := context.WithCancel(context.Background())
@@ -287,27 +342,27 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 	case out := <-ch:
 		if out.err != nil {
 			reqCancel()
-			tr.CloseIdleConnections()
+			closeTR()
 			return nil, fmt.Errorf("media dial %s failed: %w", rawURL, out.err)
 		}
 		resp = out.resp
 	case <-ctx.Done():
 		reqCancel()
-		tr.CloseIdleConnections()
+		closeTR()
 		return nil, ctx.Err()
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
 		reqCancel()
-		tr.CloseIdleConnections()
+		closeTR()
 		return nil, fmt.Errorf("media dial %s returned HTTP %d", rawURL, resp.StatusCode)
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if !strings.HasPrefix(ct, "video/") && !strings.HasPrefix(ct, "application/octet-stream") {
 		_ = resp.Body.Close()
 		reqCancel()
-		tr.CloseIdleConnections()
+		closeTR()
 		return nil, fmt.Errorf("media dial %s unexpected content-type %q", rawURL, ct)
 	}
 
@@ -327,6 +382,8 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 		spec:        spec,
 		baseURL:     baseURL,
 		tr:          tr,
+		postTR:      postTR,
+		closeTR:     closeTR,
 		highCh:      make(chan []byte, 256),
 		bulkCh:      make(chan []byte, 16),
 		jobsCh:      make(chan mediaSendJob),
@@ -340,7 +397,7 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 	go func() {
 		<-c.closeCh
 		reqCancel()
-		tr.CloseIdleConnections()
+		closeTR()
 	}()
 
 	go c.readLaneLoop(resp.Body, true)
@@ -533,7 +590,7 @@ func (c *MediaCarrier) uplinkWorker() {
 			req.Header.Set("Sec-Fetch-Dest", c.spec.SecFetch)
 			req.Header.Set("Sec-Fetch-Mode", "no-cors")
 			applyStealthHeaders(req.Header, c.endpoint)
-			resp, err := c.tr.RoundTrip(req)
+			resp, err := c.postTR.RoundTrip(req)
 			cancel()
 			c.inFlightUL.Add(-1)
 			if err != nil {

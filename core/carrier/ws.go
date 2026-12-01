@@ -95,6 +95,14 @@ func applyHostHeader(req *http.Request, ep Endpoint) {
 
 func effectiveALPN(ep Endpoint, defaultALPN []string) []string {
 	switch strings.ToLower(strings.TrimSpace(ep.ALPNMode)) {
+	case "h3", "http/3", "http3", "quic":
+		// On TCP-only transports (defaultALPN without h3), keep defaultALPN so TLS handshake succeeds cleanly.
+		for _, p := range defaultALPN {
+			if p == "h3" {
+				return []string{"h3"}
+			}
+		}
+		return defaultALPN
 	case "h2":
 		return []string{"h2"}
 	case "http/1.1", "http1", "h1":
@@ -532,7 +540,13 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		}
 		return c, nil
 	}
-	switch strings.ToLower(strings.TrimSpace(ep.Transport)) {
+	trMode := strings.ToLower(strings.TrimSpace(ep.Transport))
+	alpnMode := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
+	// When user explicitly forces ALPN=h3 on any HTTP transport, upgrade directly to genuine UDP/443 HTTP/3 QUIC!
+	if (alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3") && trMode != "ws" && trMode != "" && trMode != "auto" && trMode != "h3" && trMode != "quic" && trMode != "quic_multi" {
+		return DialH3(ctx, ep, timeout)
+	}
+	switch trMode {
 	case "xhttp":
 		return wrap(DialXHTTP(ctx, ep, timeout))
 	case "grpc":

@@ -78,6 +78,7 @@ type TurboProfile struct {
 	Preamble        []byte
 	FrameMode       TurboFrameMode
 	AllowH1Fallback bool
+	PreferH1        bool   // Use dedicated HTTP/1.1 Dual-Socket by default in ALPN=auto (matches WS sustained speed & bypasses ISP H2 shaping!)
 	DefaultUA       string // Optional UA override when UAProfile is "auto" (e.g. grpc-go)
 }
 
@@ -86,11 +87,12 @@ var webpRiffPreamble = []byte{'R', 'I', 'F', 'F', 0xFF, 0xFF, 0xFF, 0x7F, 'W', '
 
 var (
 	ProfileH2 = TurboProfile{
-		Name:        "h2",
-		PathSuffix:  "/h2",
-		ContentType: "application/octet-stream",
-		Accept:      "application/octet-stream",
-		FrameMode:   FrameLen4,
+		Name:            "h2",
+		PathSuffix:      "/h2",
+		ContentType:     "application/octet-stream",
+		Accept:          "application/octet-stream",
+		FrameMode:       FrameLen4,
+		AllowH1Fallback: true,
 	}
 	ProfileXHTTP = TurboProfile{
 		Name:            "xhttp",
@@ -99,18 +101,20 @@ var (
 		Accept:          "application/octet-stream, */*;q=0.8",
 		FrameMode:       FrameLen4,
 		AllowH1Fallback: true,
+		PreferH1:        true,
 	}
 	ProfileGRPC = TurboProfile{
-		Name:        "grpc",
-		PathSuffix:  "/grpc",
-		DefaultPath: GRPCPath,
-		ContentType: "application/grpc",
-		Accept:      "application/grpc",
+		Name:            "grpc",
+		PathSuffix:      "/grpc",
+		DefaultPath:     GRPCPath,
+		ContentType:     "application/grpc",
+		Accept:          "application/grpc",
 		ExtraHeaders: map[string]string{
 			"TE": "trailers",
 		},
-		FrameMode: FrameGRPC5,
-		DefaultUA: "grpc-go/1.71.0",
+		FrameMode:       FrameGRPC5,
+		AllowH1Fallback: true,
+		DefaultUA:       "grpc-go/1.71.0",
 	}
 	ProfileRPC = TurboProfile{
 		Name:        "rpc",
@@ -118,11 +122,13 @@ var (
 		ContentType: "application/x-protobuf",
 		Accept:      "application/x-protobuf, application/cbor;q=0.9",
 		ExtraHeaders: map[string]string{
-			"X-Rpc-Version": "2",
+			"X-Rpc-Version":  "2",
 			"Sec-Fetch-Dest": "empty",
 			"Sec-Fetch-Mode": "cors",
 		},
-		FrameMode: FrameProtobuf,
+		FrameMode:       FrameProtobuf,
+		AllowH1Fallback: true,
+		PreferH1:        true,
 	}
 	ProfileWSH2 = TurboProfile{
 		Name:        "wsh2",
@@ -134,7 +140,9 @@ var (
 			"Sec-Fetch-Dest":         "empty",
 			"Sec-Fetch-Mode":         "cors",
 		},
-		FrameMode: FrameWSBinary,
+		FrameMode:       FrameWSBinary,
+		AllowH1Fallback: true,
+		PreferH1:        true,
 	}
 	ProfileAsset = TurboProfile{
 		Name:        "asset",
@@ -145,8 +153,10 @@ var (
 			"Sec-Fetch-Dest": "image",
 			"Sec-Fetch-Mode": "no-cors",
 		},
-		Preamble:  webpRiffPreamble,
-		FrameMode: FrameRIFFChunk,
+		Preamble:        webpRiffPreamble,
+		FrameMode:       FrameRIFFChunk,
+		AllowH1Fallback: true,
+		PreferH1:        true,
 	}
 )
 
@@ -387,6 +397,7 @@ type TurboCarrier struct {
 	profile    TurboProfile
 	baseURL    string
 	rt         http.RoundTripper
+	postRT     http.RoundTripper // Dedicated uplink transport (decouples POST ACKs/WindowUpdates from streaming GET downlink!)
 	closeRT    func()
 	turboSeq   bool // true only when legacy server responds with X-Turbo-Streams
 	highCh     chan []byte
@@ -526,57 +537,90 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 	setDialerInterface(netDialer, ep.BindInterface)
 
 	var rt http.RoundTripper
+	var postRT http.RoundTripper
 	var closeRT func()
 
-	if prof.AllowH1Fallback && u.Scheme == "https" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "http/1.1") {
+	alpnNorm := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
+	useH1 := false
+	switch alpnNorm {
+	case "http/1.1", "http1", "h1":
+		useH1 = true
+	case "h2":
+		useH1 = false
+	default:
+		useH1 = prof.PreferH1
+	}
+
+	if useH1 {
 		h1tr := &http.Transport{
-			MaxIdleConns:        12,
-			MaxIdleConnsPerHost: 12,
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 16,
 			IdleConnTimeout:     60 * time.Second,
 			DisableCompression:  true,
 			ForceAttemptHTTP2:   false,
+			ReadBufferSize:      256 * 1024,
+			WriteBufferSize:     256 * 1024,
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				target := addr
+				if ep.ResolveIP != "" {
+					target = net.JoinHostPort(ep.ResolveIP, port)
+				}
+				rawConn, derr := netDialer.DialContext(dctx, network, target)
+				if tc, ok := rawConn.(*net.TCPConn); ok {
+					_ = tc.SetNoDelay(true)
+				}
+				return rawConn, derr
+			},
 			DialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 				target := addr
 				if ep.ResolveIP != "" {
 					target = net.JoinHostPort(ep.ResolveIP, port)
 				}
-				return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"http/1.1"})
+				epH1 := ep
+				epH1.ALPNMode = "http/1.1"
+				return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), epH1, []string{"http/1.1"})
 			},
 			TLSClientConfig: &tls.Config{ServerName: effectiveSNI(ep, host)},
 		}
 		rt = h1tr
+		postRT = h1tr
 		closeRT = h1tr.CloseIdleConnections
 	} else {
-		h2tr := &http2.Transport{
-			AllowHTTP:          u.Scheme == "http",
-			DisableCompression: true,
-			MaxReadFrameSize:   256 * 1024,
-			ReadIdleTimeout:    30 * time.Second,
-			PingTimeout:        10 * time.Second,
-			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				target := addr
-				if ep.ResolveIP != "" {
-					target = net.JoinHostPort(ep.ResolveIP, port)
-				}
-				if u.Scheme == "http" {
-					rawConn, derr := netDialer.DialContext(dctx, network, target)
-					if derr != nil {
-						return nil, derr
+		makeH2 := func() *http2.Transport {
+			return &http2.Transport{
+				AllowHTTP:          u.Scheme == "http",
+				DisableCompression: true,
+				MaxReadFrameSize:   256 * 1024,
+				ReadIdleTimeout:    30 * time.Second,
+				PingTimeout:        10 * time.Second,
+				DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+					target := addr
+					if ep.ResolveIP != "" {
+						target = net.JoinHostPort(ep.ResolveIP, port)
 					}
-					if tc, ok := rawConn.(*net.TCPConn); ok {
-						_ = tc.SetNoDelay(true)
+					if u.Scheme == "http" {
+						rawConn, derr := netDialer.DialContext(dctx, network, target)
+						if derr != nil {
+							return nil, derr
+						}
+						if tc, ok := rawConn.(*net.TCPConn); ok {
+							_ = tc.SetNoDelay(true)
+						}
+						return rawConn, nil
 					}
-					return rawConn, nil
-				}
-				alpn := []string{"h2"}
-				if prof.AllowH1Fallback {
-					alpn = []string{"h2", "http/1.1"}
-				}
-				return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, alpn)
-			},
+					return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"h2"})
+				},
+			}
 		}
-		rt = h2tr
-		closeRT = h2tr.CloseIdleConnections
+		// Dual-Conn HTTP/2: separate H2 transport for GET downlink vs POST uplinks eliminates ClientConn write/flow contention!
+		h2Get := makeH2()
+		h2Post := makeH2()
+		rt = h2Get
+		postRT = h2Post
+		closeRT = func() {
+			h2Get.CloseIdleConnections()
+			h2Post.CloseIdleConnections()
+		}
 	}
 
 	reqCtx, reqCancel := context.WithCancel(context.Background())
@@ -652,6 +696,7 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		profile:     prof,
 		baseURL:     baseURL,
 		rt:          rt,
+		postRT:      postRT,
 		closeRT:     closeRT,
 		turboSeq:    turboSeq,
 		highCh:      make(chan []byte, 256),
@@ -936,7 +981,7 @@ func (c *TurboCarrier) uplinkWorker() {
 			applyTurboHeaders(req.Header, c.endpoint, c.profile, true)
 			req.ContentLength = int64(len(job.body))
 
-			resp, err := c.rt.RoundTrip(req)
+			resp, err := c.postRT.RoundTrip(req)
 			cancel()
 			c.inFlightUL.Add(-1)
 			if err != nil {

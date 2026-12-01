@@ -463,6 +463,7 @@ private fun uaProfileLabel(ua: String): String = when (ua.lowercase(Locale.US)) 
 }
 
 private fun alpnModeLabel(mode: String): String = when (mode.lowercase(Locale.US)) {
+    "h3", "http/3", "http3" -> "H3"
     "h2" -> "H2"
     "http/1.1" -> "HTTP/1.1"
     else -> "Auto"
@@ -4766,7 +4767,7 @@ private fun EncryptionSubScreen(
             }
         }
 
-        // TLS ALPN Mode Override
+        // TLS ALPN Mode Override (Auto / HTTP/1.1 / Force H2 / Force H3)
         SectionCard(
             title = "TLS ALPN NEGOTIATION",
             trailing = {
@@ -4779,22 +4780,40 @@ private fun EncryptionSubScreen(
                 )
             }
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(
-                    Triple("auto", "Auto", "Transport Default"),
-                    Triple("h2", "Force H2", "HTTP/2 ALPN"),
-                    Triple("http/1.1", "HTTP/1.1", "DPI Bypass")
-                ).forEach { (key, label, sub) ->
-                    SegmentedChipWithSub(
-                        label = label,
-                        sublabel = sub,
-                        selected = selectedAlpn.equals(key, ignoreCase = true),
-                        onClick = { selectedAlpn = key },
-                        modifier = Modifier.weight(1f)
-                    )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        Triple("auto", "Auto", "Fast H1.1 / Default"),
+                        Triple("http/1.1", "HTTP/1.1", "No H2 Drop")
+                    ).forEach { (key, label, sub) ->
+                        SegmentedChipWithSub(
+                            label = label,
+                            sublabel = sub,
+                            selected = selectedAlpn.equals(key, ignoreCase = true),
+                            onClick = { selectedAlpn = key },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        Triple("h2", "Force H2", "HTTP/2 Dual-Conn"),
+                        Triple("h3", "Force H3", "UDP/443 QUIC")
+                    ).forEach { (key, label, sub) ->
+                        SegmentedChipWithSub(
+                            label = label,
+                            sublabel = sub,
+                            selected = selectedAlpn.equals(key, ignoreCase = true),
+                            onClick = { selectedAlpn = key },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }
@@ -5784,7 +5803,7 @@ private fun AccessKeySubScreen(
                 "Protection" to "KillSwitch ${if (cfg.killSwitch) "ON" else "OFF"} · Boot ${if (cfg.autoConnectBoot) "ON" else "OFF"}",
                 "Rotation & Ping" to "Rotate ${connRotateLabel(cfg.connRotateSec)} · Ping ${cfg.pingIntervalSec}s · Dial ${cfg.dialTimeoutSec}s",
                 "Window & Power" to "${windowProfileShort(cfg.windowProfile)} (${windowProfileDetail(cfg.windowProfile)}) · ${if (cfg.idlePower) "Idle Save" else "Full Pool"}",
-                "Build" to "v6.1.0 (29)"
+                "Build" to "v6.2.0 (30)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

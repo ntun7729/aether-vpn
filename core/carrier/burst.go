@@ -113,7 +113,8 @@ type BurstCarrier struct {
 	endpoint   Endpoint
 	profile    BurstProfile
 	baseURL    string
-	tr         *http2.Transport
+	tr         http.RoundTripper
+	closeTR    func()
 	highCh     chan []byte
 	bulkCh     chan []byte
 	jobsCh     chan burstSendJob
@@ -249,29 +250,69 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 	netDialer := &net.Dialer{Timeout: timeout, KeepAlive: 25 * time.Second}
 	setDialerInterface(netDialer, ep.BindInterface)
 
-	tr := &http2.Transport{
-		AllowHTTP:          u.Scheme == "http",
-		DisableCompression: true,
-		MaxReadFrameSize:   256 * 1024,
-		ReadIdleTimeout:    30 * time.Second,
-		PingTimeout:        10 * time.Second,
-		DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			target := addr
-			if ep.ResolveIP != "" {
-				target = net.JoinHostPort(ep.ResolveIP, port)
-			}
-			if u.Scheme == "http" {
-				rawConn, derr := netDialer.DialContext(dctx, network, target)
-				if derr != nil {
-					return nil, derr
+	var tr http.RoundTripper
+	var closeTR func()
+	useH2 := strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2")
+	if !useH2 {
+		h1tr := &http.Transport{
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     60 * time.Second,
+			DisableCompression:  true,
+			ForceAttemptHTTP2:   false,
+			ReadBufferSize:      256 * 1024,
+			WriteBufferSize:     256 * 1024,
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				target := addr
+				if ep.ResolveIP != "" {
+					target = net.JoinHostPort(ep.ResolveIP, port)
 				}
+				rawConn, derr := netDialer.DialContext(dctx, network, target)
 				if tc, ok := rawConn.(*net.TCPConn); ok {
 					_ = tc.SetNoDelay(true)
 				}
-				return rawConn, nil
-			}
-			return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"h2"})
-		},
+				return rawConn, derr
+			},
+			DialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				target := addr
+				if ep.ResolveIP != "" {
+					target = net.JoinHostPort(ep.ResolveIP, port)
+				}
+				epH1 := ep
+				epH1.ALPNMode = "http/1.1"
+				return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), epH1, []string{"http/1.1"})
+			},
+			TLSClientConfig: &tls.Config{ServerName: effectiveSNI(ep, host)},
+		}
+		tr = h1tr
+		closeTR = h1tr.CloseIdleConnections
+	} else {
+		h2tr := &http2.Transport{
+			AllowHTTP:          u.Scheme == "http",
+			DisableCompression: true,
+			MaxReadFrameSize:   256 * 1024,
+			ReadIdleTimeout:    30 * time.Second,
+			PingTimeout:        10 * time.Second,
+			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				target := addr
+				if ep.ResolveIP != "" {
+					target = net.JoinHostPort(ep.ResolveIP, port)
+				}
+				if u.Scheme == "http" {
+					rawConn, derr := netDialer.DialContext(dctx, network, target)
+					if derr != nil {
+						return nil, derr
+					}
+					if tc, ok := rawConn.(*net.TCPConn); ok {
+						_ = tc.SetNoDelay(true)
+					}
+					return rawConn, nil
+				}
+				return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"h2"})
+			},
+		}
+		tr = h2tr
+		closeTR = h2tr.CloseIdleConnections
 	}
 
 	// Lightweight init handshake to register session & reject decoy HTML immediately
@@ -293,17 +334,17 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 
 	resp, err := tr.RoundTrip(initReq)
 	if err != nil {
-		tr.CloseIdleConnections()
+		closeTR()
 		return nil, fmt.Errorf("%s dial %s failed: %w", prof.Name, rawURL, err)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		tr.CloseIdleConnections()
+		closeTR()
 		return nil, fmt.Errorf("%s dial %s returned HTTP %d", prof.Name, rawURL, resp.StatusCode)
 	}
 	if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.HasPrefix(ct, "text/html") {
-		tr.CloseIdleConnections()
+		closeTR()
 		return nil, fmt.Errorf("%s dial %s hit decoy HTML (%q)", prof.Name, rawURL, ct)
 	}
 
@@ -313,6 +354,7 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 		profile:     prof,
 		baseURL:     baseURL,
 		tr:          tr,
+		closeTR:     closeTR,
 		highCh:      make(chan []byte, 256),
 		bulkCh:      make(chan []byte, 16),
 		jobsCh:      make(chan burstSendJob),
@@ -325,7 +367,7 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 
 	go func() {
 		<-c.closeCh
-		tr.CloseIdleConnections()
+		closeTR()
 	}()
 
 	for w := 0; w < burstUplinkWorkers; w++ {

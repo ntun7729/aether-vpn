@@ -135,6 +135,25 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 	sort.SliceStable(eps, func(i, j int) bool {
 		return eps[i].Priority < eps[j].Priority
 	})
+	// When the user explicitly chose QUIC/HTTP3 (h3, quic, or ALPN=h3), automatically prioritize
+	// UDP/443 QUIC-capable endpoints (e.g. Cloudflare) ahead of TCP-only PaaS hosts (Railway/Render)
+	// so QUIC runs natively over UDP/443 instead of timing out on Railway and downgrading!
+	if len(eps) > 1 {
+		wantQUIC := func(e carrier.Endpoint) bool {
+			tr := strings.ToLower(strings.TrimSpace(e.Transport))
+			al := strings.ToLower(strings.TrimSpace(e.ALPNMode))
+			return tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
+		}
+		isTCPOnly := func(e carrier.Endpoint) bool {
+			low := strings.ToLower(e.URL)
+			return strings.Contains(low, ".railway.app") || strings.Contains(low, ".onrender.com") || strings.HasPrefix(low, "ws://") || strings.HasPrefix(low, "http://")
+		}
+		if wantQUIC(eps[0]) {
+			sort.SliceStable(eps, func(i, j int) bool {
+				return !isTCPOnly(eps[i]) && isTCPOnly(eps[j])
+			})
+		}
+	}
 	cfg.Endpoints = eps
 
 	ctx, cancel := context.WithCancel(context.Background())

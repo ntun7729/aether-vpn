@@ -333,7 +333,7 @@ func main() {
 	fragDelayMs := flag.Int("frag-delay", 0, "Optional micro-delay (ms) between TLS fragment chunks (0, 5, 20)")
 	uaProfile := flag.String("ua", "auto", "HTTP User-Agent persona: auto, chrome, firefox, safari, ios, api_sdk, or random")
 	customReferer := flag.String("referer", "", "Optional custom HTTP Referer / Origin header")
-	alpnMode := flag.String("alpn", "auto", "TLS ALPN override: auto, h2, or http/1.1")
+	alpnMode := flag.String("alpn", "auto", "TLS ALPN override: auto, http/1.1, h2, or h3")
 	paddingMode := flag.String("padding", "balanced", "Anti-DPI padding: balanced, stealth, or off")
 	windowProfile := flag.String("window", "max", "Chunk/window profile: max, balanced, or gaming")
 	stripedMode := flag.String("striped", "pinned", "Single-stream carrier striping: pinned, smart, or striped")

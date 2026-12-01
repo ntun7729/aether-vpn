@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AetherVPN v6.1.0</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --bg2: #0d1424;
+    --card: rgba(17, 25, 43, 0.88);
+    --card-border: rgba(148, 163, 184, 0.14);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --emerald: #10b981;
+    --emerald-glow: rgba(16, 185, 129, 0.32);
+    --cyan: #06b6d4;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --purple: #8b5cf6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    background: radial-gradient(circle at 50% -15%, #112240 0%, var(--bg) 55%);
+    color: var(--text);
+    min-height: 100vh;
+    overflow-x: hidden;
+    user-select: none;
+  }
+  .app { max-width: 520px; margin: 0 auto; padding: 14px 14px 76px; }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 2px 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-logo {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, #10b981, #06b6d4);
+    display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #04121b;
+    box-shadow: 0 4px 16px rgba(16,185,129,0.28);
+  }
+  .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand small { color: var(--muted); font-size: 11px; display: block; }
+  .top-badges { display: flex; align-items: center; gap: 6px; }
+  .pill {
+    font-size: 10px; font-weight: 600; padding: 3px 8px; border-radius: 999px;
+    border: 1px solid var(--card-border); background: rgba(15, 23, 42, 0.8); color: var(--muted);
+  }
+  .pill.ok { color: #34d399; border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.12); }
+  .pill.warn { color: #fbbf24; border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.12); }
+  .pill.cyan { color: #22d3ee; border-color: rgba(6,182,212,0.35); background: rgba(6,182,212,0.12); }
+  .pill.purple { color: #c4b5fd; border-color: rgba(139,92,246,0.35); background: rgba(139,92,246,0.14); }
+  .quit-btn {
+    border: 1px solid rgba(244,63,94,0.3); background: rgba(244,63,94,0.1); color: #fda4af;
+    border-radius: 8px; padding: 4px 9px; font-size: 11px; cursor: pointer; font-weight: 600;
+  }
+  .quit-btn:hover { background: rgba(244,63,94,0.22); }
+
+  .card {
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 16px; padding: 14px; margin-bottom: 12px;
+    backdrop-filter: blur(12px);
+  }
+  .card-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.9px;
+    color: var(--muted); font-weight: 700; margin-bottom: 10px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+
+  /* Power Orb */
+  .hero { text-align: center; padding: 14px 12px 16px; position: relative; }
+  .orb-wrap { display: grid; place-items: center; margin: 6px 0 12px; }
+  .orb {
+    width: 132px; height: 132px; border-radius: 50%; cursor: pointer;
+    border: 2px solid rgba(148,163,184,0.25);
+    background: radial-gradient(circle at 35% 30%, #1e293b, #0b1222);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 4px; transition: all 0.25s ease; position: relative;
+    box-shadow: 0 10px 34px rgba(0,0,0,0.45);
+  }
+  .orb:hover { transform: scale(1.03); }
+  .orb.connected {
+    border-color: var(--emerald);
+    background: radial-gradient(circle at 35% 30%, #0f5132, #06251c);
+    box-shadow: 0 0 0 8px rgba(16,185,129,0.12), 0 0 38px var(--emerald-glow);
+  }
+  .orb.connecting {
+    border-color: var(--amber);
+    background: radial-gradient(circle at 35% 30%, #633d08, #1f1404);
+    box-shadow: 0 0 0 8px rgba(245,158,11,0.14), 0 0 30px rgba(245,158,11,0.3);
+    animation: pulse 1.3s infinite ease-in-out;
+  }
+  @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.04); } }
+  .orb-icon { font-size: 36px; line-height: 1; }
+  .orb-label { font-size: 11px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; }
+  .status-line { font-size: 14px; font-weight: 700; margin-bottom: 3px; }
+  .sub-status { font-size: 12px; color: var(--muted); }
+  .err-banner {
+    margin-top: 10px; padding: 8px 10px; border-radius: 10px; font-size: 12px;
+    background: rgba(244,63,94,0.14); border: 1px solid rgba(244,63,94,0.35); color: #fecdd3;
+    display: none; text-align: left;
+  }
+
+  /* Routing Mode Segmented Switch */
+  .seg {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+    background: rgba(7,11,20,0.75); padding: 4px; border-radius: 12px;
+    border: 1px solid var(--card-border);
+  }
+  .seg button {
+    border: none; border-radius: 9px; padding: 9px 8px; cursor: pointer;
+    background: transparent; color: var(--muted); font-weight: 600; font-size: 12px;
+    transition: all 0.18s;
+  }
+  .seg button.active {
+    background: linear-gradient(135deg, rgba(16,185,129,0.22), rgba(6,182,212,0.18));
+    color: var(--text); border: 1px solid rgba(16,185,129,0.45);
+  }
+  .uac-bar {
+    margin-top: 8px; padding: 9px 10px; border-radius: 10px;
+    background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.35);
+    display: none; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: #fde68a;
+  }
+  .uac-bar button {
+    background: #f59e0b; color: #111827; border: none; border-radius: 8px;
+    padding: 6px 10px; font-weight: 700; font-size: 11px; cursor: pointer; white-space: nowrap;
+  }
+
+  /* Crypto & Telemetry Strip */
+  .crypto-strip { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 10px; }
+  .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }
+  .metric {
+    background: rgba(7,11,20,0.65); border: 1px solid var(--card-border);
+    border-radius: 12px; padding: 9px 6px; text-align: center;
+  }
+  .metric .v { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .metric .k { font-size: 10px; color: var(--muted); margin-top: 2px; }
+  canvas#spark { width: 100%; height: 64px; display: block; border-radius: 10px; background: rgba(7,11,20,0.55); }
+
+  /* Node Cards */
+  .node-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 12px; border-radius: 12px; border: 1px solid var(--card-border);
+    background: rgba(7,11,20,0.55); margin-bottom: 7px; cursor: pointer; transition: 0.15s;
+  }
+  .node-row:hover { border-color: rgba(6,182,212,0.45); }
+  .node-row.active { border-color: var(--emerald); background: rgba(16,185,129,0.1); }
+  .node-name { font-size: 13px; font-weight: 700; }
+  .node-url { font-size: 11px; color: var(--muted); max-width: 270px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Forms & Controls */
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .field { margin-bottom: 9px; }
+  .field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  input[type=text], input[type=number], input[type=password], select, textarea {
+    width: 100%; padding: 8px 10px; border-radius: 10px;
+    border: 1px solid var(--card-border); background: rgba(7,11,20,0.85);
+    color: var(--text); font-size: 12.5px; outline: none; font-family: inherit;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--cyan); }
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 0; border-bottom: 1px solid rgba(148,163,184,0.08);
+    font-size: 12.5px;
+  }
+  .toggle-row:last-child { border-bottom: none; }
+  .toggle-row small { display: block; font-size: 10.5px; color: var(--muted); }
+  input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--emerald); cursor: pointer; }
+
+  .btn {
+    border: 1px solid var(--card-border); background: rgba(30,41,59,0.9); color: var(--text);
+    border-radius: 10px; padding: 8px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: 0.15s;
+  }
+  .btn:hover { border-color: var(--cyan); background: rgba(30,41,59,1); }
+  .btn.primary {
+    background: linear-gradient(135deg, #10b981, #06b6d4); color: #04121b; border: none; font-weight: 700;
+  }
+  .btn.sm { padding: 5px 9px; font-size: 11px; }
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+
+  /* Protocol Grid */
+  .proto-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 10px; }
+  .proto-chip {
+    padding: 8px 6px; border-radius: 10px; border: 1px solid var(--card-border);
+    background: rgba(7,11,20,0.6); text-align: center; cursor: pointer; font-size: 11.5px; font-weight: 600;
+    color: var(--muted);
+  }
+  .proto-chip.active {
+    border-color: var(--emerald); background: rgba(16,185,129,0.16); color: #6ee7b7;
+  }
+  .proto-chip small { display: block; font-size: 9.5px; font-weight: 400; opacity: 0.8; margin-top: 2px; }
+
+  /* Tables & Logs */
+  .list-box {
+    max-height: 220px; overflow-y: auto; font-size: 11.5px;
+    background: rgba(7,11,20,0.7); border-radius: 10px; border: 1px solid var(--card-border); padding: 8px;
+  }
+  .log-box { font-family: Consolas, monospace; font-size: 11px; line-height: 1.5; color: #cbd5e1; white-space: pre-wrap; user-select: text; }
+  .conn-item {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 5px 4px; border-bottom: 1px solid rgba(148,163,184,0.08);
+  }
+  .conn-item:last-child { border-bottom: none; }
+
+  /* Bottom Nav */
+  .nav {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    background: rgba(7, 11, 20, 0.94); border-top: 1px solid var(--card-border);
+    backdrop-filter: blur(14px);
+    display: flex; justify-content: center; gap: 6px; padding: 8px 10px;
+  }
+  .nav button {
+    flex: 1; max-width: 120px; border: none; background: transparent; color: var(--muted);
+    padding: 7px 6px; border-radius: 10px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+  }
+  .nav button.active { background: rgba(16,185,129,0.16); color: #34d399; }
+  .tab { display: none; }
+  .tab.active { display: block; }
+  .toast {
+    position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+    background: #0f172a; border: 1px solid var(--emerald); color: #ecfdf5;
+    padding: 8px 14px; border-radius: 10px; font-size: 12px; font-weight: 600;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.5); display: none; z-index: 99;
+  }
+</style>
+</head>
+<body>
+<div id="toast" class="toast"></div>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-logo">A</div>
+      <div>
+        <h1>AetherVPN</h1>
+        <small id="verLine">v6.1.0 · Smooth-Stream Desktop</small>
+      </div>
+    </div>
+    <div class="top-badges">
+      <span id="adminBadge" class="pill">User</span>
+      <button class="quit-btn" onclick="quitApp()">Quit</button>
+    </div>
+  </div>
+
+  <!-- TAB 1: HOME -->
+  <div id="tab-home" class="tab active">
+    <div class="card hero">
+      <div class="seg" style="margin-bottom:10px">
+        <button id="modeProxyBtn" class="active" onclick="selectMode('proxy')">⚡ System Proxy (No Admin)</button>
+        <button id="modeTunBtn" onclick="selectMode('tun')">🛡️ Full TUN (Wintun)</button>
+      </div>
+      <div id="uacBar" class="uac-bar">
+        <span>Full TUN needs Administrator rights to create Wintun routes.</span>
+        <button onclick="elevateForTUN()">Restart as Admin</button>
+      </div>
+
+      <div class="orb-wrap">
+        <div id="orb" class="orb" onclick="toggleConnect()">
+          <div id="orbIcon" class="orb-icon">⏻</div>
+          <div id="orbLabel" class="orb-label">Connect</div>
+        </div>
+      </div>
+
+      <div id="statusText" class="status-line">Disconnected</div>
+      <div id="subStatus" class="sub-status">Ready · Select a node or tap Connect</div>
+
+      <div id="cryptoStrip" class="crypto-strip">
+        <span id="pillTransport" class="pill cyan">AUTO</span>
+        <span id="pillPQ" class="pill purple">PQ: ML-KEM-768</span>
+        <span id="pillECH" class="pill">ECH: OFF</span>
+        <span id="pillFakeIP" class="pill">FakeIP</span>
+        <span id="pillProxy" class="pill">127.0.0.1:10809</span>
+      </div>
+      <div id="errBanner" class="err-banner"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Live Throughput</span>
+        <span id="uptimeBadge" class="pill">00:00:00</span>
+      </div>
+      <div class="metrics">
+        <div class="metric"><div id="mDown" class="v" style="color:#34d399">0.00</div><div class="k">↓ Mbps</div></div>
+        <div class="metric"><div id="mUp" class="v" style="color:#38bdf8">0.00</div><div class="k">↑ Mbps</div></div>
+        <div class="metric"><div id="mPing" class="v">--</div><div class="k">Ping ms</div></div>
+        <div class="metric"><div id="mTotal" class="v">0 MB</div><div class="k">Total RX/TX</div></div>
+      </div>
+      <canvas id="spark" width="460" height="64"></canvas>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Server Nodes</span>
+        <button class="btn sm" onclick="pingAllNodes()">Ping All</button>
+      </div>
+      <div id="homeNodes"></div>
+    </div>
+  </div>
+
+  <!-- TAB 2: PROTOCOLS & STEALTH -->
+  <div id="tab-proto" class="tab">
+    <div class="card">
+      <div class="card-title"><span>Transport Protocol (Smooth-Stream v6.1)</span></div>
+      <div id="protoGrid" class="proto-grid"></div>
+      <div class="grid2">
+        <div class="field">
+          <label>Aether-Media Persona</label>
+          <select id="cfgMediaProfile" onchange="pushConfig()">
+            <option value="cdn_video">CDN Video (MP4)</option>
+            <option value="google_video">Google Video (DASH)</option>
+            <option value="video_call">Zoom / Meet (WebM)</option>
+            <option value="live_stream">HLS Live (MPEG-TS)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Parallel Carriers (1–8)</label>
+          <input id="cfgCarriers" type="number" min="1" max="8" onchange="pushConfig()" />
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>TLS 1.3 ECH & Post-Quantum Stealth</span></div>
+      <div class="toggle-row">
+        <div><strong>Post-Quantum Hybrid (ML-KEM-768)</strong><small>X25519 + NIST FIPS 203 quantum-safe handshake</small></div>
+        <input id="cfgPQ" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="toggle-row">
+        <div><strong>TLS 1.3 ECH (Encrypted Client Hello)</strong><small>Encrypts SNI via third-party public ECH config</small></div>
+        <input id="cfgECH" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="grid2" style="margin-top:8px">
+        <div class="field">
+          <label>Third-Party ECH Domain</label>
+          <select id="cfgECHDomain" onchange="pushConfig()"></select>
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end">
+          <button class="btn" style="width:100%" onclick="probeECH()">Probe ECH Domain</button>
+        </div>
+      </div>
+      <div id="echProbeOut" style="font-size:11px;color:var(--muted);margin-bottom:6px"></div>
+
+      <div class="grid2">
+        <div class="field">
+          <label>TLS ALPN Negotiation</label>
+          <select id="cfgALPN" onchange="pushConfig()">
+            <option value="auto">Auto (Fast HTTP/1.1 Default)</option>
+            <option value="http/1.1">Force HTTP/1.1 (No H2 Drop)</option>
+            <option value="h2">Force H2 (Dual-Conn HTTP/2)</option>
+            <option value="h3">Force H3 (UDP/443 QUIC)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>uTLS Fingerprint</label>
+          <select id="cfgFP" onchange="pushConfig()">
+            <option value="chrome">Chrome</option>
+            <option value="firefox">Firefox</option>
+            <option value="safari">Safari</option>
+            <option value="ios">iOS</option>
+            <option value="randomized">Randomized</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label>TLS Fragmentation</label>
+          <select id="cfgFrag" onchange="pushConfig()">
+            <option value="off">Off (Fastest)</option>
+            <option value="balanced">Balanced</option>
+            <option value="strict">Strict Anti-DPI</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Cipher</label>
+          <select id="cfgCipher" onchange="pushConfig()">
+            <option value="xchacha20-poly1305">XChaCha20-Poly1305</option>
+            <option value="aes-256-gcm">AES-256-GCM (AES-NI)</option>
+            <option value="aes-128-gcm">AES-128-GCM</option>
+            <option value="chacha20-poly1305">ChaCha20-Poly1305</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>Window / Chunk Profile</label>
+        <select id="cfgWindow" onchange="pushConfig()">
+          <option value="max">Max Throughput (16 MB)</option>
+          <option value="balanced">Balanced</option>
+          <option value="gaming">Gaming (Low Jitter)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>TUN & Desktop Engine Options</span></div>
+      <div class="toggle-row">
+        <div><strong>FakeIP Zero-Latency DNS (TUN)</strong><small>&lt;0.5ms local DNS → 1-RTT connection open</small></div>
+        <input id="cfgFakeIP" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="toggle-row">
+        <div><strong>Filter IPv6 AAAA (TUN)</strong><small>Prevents IPv6 timeout stalls on IPv4-only origins</small></div>
+        <input id="cfgFilterAAAA" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="toggle-row">
+        <div><strong>Auto-Set Windows System Proxy</strong><small>Automatically configures Windows proxy in Proxy mode</small></div>
+        <input id="cfgAutoSysProxy" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="toggle-row">
+        <div><strong>Auto-Connect on Launch</strong><small>Connect immediately when AetherVPN starts</small></div>
+        <input id="cfgAutoConnect" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="grid2" style="margin-top:8px">
+        <div class="field">
+          <label>Local Proxy Port (SOCKS5 + HTTP)</label>
+          <input id="cfgPort" type="number" min="1024" max="65535" onchange="pushConfig()" />
+        </div>
+        <div class="field">
+          <label>UDP / QUIC Mode (TUN)</label>
+          <select id="cfgQUIC" onchange="pushConfig()">
+            <option value="full">Full UDP + QUIC</option>
+            <option value="force_tcp">Force TCP (Block QUIC/443)</option>
+            <option value="dns_only">DNS Only</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 3: SERVERS & SYNC -->
+  <div id="tab-servers" class="tab">
+    <div class="card">
+      <div class="card-title"><span>1-Tap aether:// Sync (Phone ↔ Laptop)</span></div>
+      <div class="field">
+        <textarea id="uriInput" rows="2" placeholder="Paste aether://... link from your phone or Railway dashboard"></textarea>
+      </div>
+      <div class="btn-row">
+        <button class="btn primary" onclick="importURI()">Import aether://</button>
+        <button class="btn" onclick="exportURI()">Copy Export URI</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Pre-Shared Key (PSK) & Nodes</span></div>
+      <div class="field">
+        <label>AETHER_PSK</label>
+        <input id="cfgPSK" type="password" onchange="pushConfig()" />
+      </div>
+      <div id="serverEditor"></div>
+      <button class="btn" style="width:100%;margin-top:6px" onclick="addNode()">+ Add Server Node</button>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Cloudflare Clean IP Scanner</span>
+        <button class="btn sm primary" onclick="runCFScan()">Scan 24 IPs</button>
+      </div>
+      <div id="cfScanOut" class="list-box">Click "Scan 24 IPs" to find the lowest-latency Cloudflare Clean IP for sync.novv.tech.</div>
+    </div>
+  </div>
+
+  <!-- TAB 4: DIAGNOSTICS -->
+  <div id="tab-diag" class="tab">
+    <div class="card">
+      <div class="card-title">
+        <span>In-App Tunneled Speedtest</span>
+        <button id="btnSpeed" class="btn sm primary" onclick="runSpeedtest()">Run Speedtest</button>
+      </div>
+      <div id="speedOut" style="font-size:12px;color:var(--muted)">Runs a 10 MB sustained download + 24-image concurrent burst through the active tunnel.</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Live 12-Protocol Benchmarker</span>
+        <button id="btnBench" class="btn sm" onclick="runBench()">Test All Protocols</button>
+      </div>
+      <div id="benchOut" class="list-box">Tap "Test All Protocols" to live-probe every transport against your active node.</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Live Connection Inspector</span>
+        <span id="connCount" class="pill">0</span>
+      </div>
+      <div id="connList" class="list-box">No active streams yet.</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Engine Logs</span></div>
+      <div id="logBox" class="list-box log-box"></div>
+    </div>
+  </div>
+</div>
+
+<div class="nav">
+  <button class="active" onclick="showTab('home',this)">⚡ Home</button>
+  <button onclick="showTab('proto',this)">🛡️ Stealth</button>
+  <button onclick="showTab('servers',this)">🌐 Servers</button>
+  <button onclick="showTab('diag',this)">📊 Diag</button>
+</div>
+
+<script>
+const PROTOS = [
+  ['auto','Auto Race'],['ws','WebSocket'],['media','Aether-Media'],
+  ['range','Range 206'],['h2','HTTP/2'],['grpc','gRPC'],
+  ['rpc','Protobuf'],['xhttp','XHTTP'],['wsh2','WS-H2'],
+  ['asset','WebP Asset'],['h3','HTTP/3 QUIC'],['pulse','Pulse Burst'],
+  ['doh','DNS-HTTPS'],['hybrid','Hybrid']
+];
+
+let state = null;
+let cfgLoaded = false;
+let pingMap = {};
+let speedHistory = new Array(40).fill(0);
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.style.display = 'none', 2600);
+}
+
+function showTab(name, btn) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.nav button').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  btn.classList.add('active');
+  if (name === 'diag') refreshDiag();
+}
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b/1024).toFixed(1) + ' KB';
+  if (b < 1073741824) return (b/1048576).toFixed(1) + ' MB';
+  return (b/1073741824).toFixed(2) + ' GB';
+}
+
+function fmtUptime(s) {
+  const h = String(Math.floor(s/3600)).padStart(2,'0');
+  const m = String(Math.floor((s%3600)/60)).padStart(2,'0');
+  const sc = String(s%60).padStart(2,'0');
+  return `${h}:${m}:${sc}`;
+}
+
+function drawSpark() {
+  const c = document.getElementById('spark');
+  const ctx = c.getContext('2d');
+  const w = c.width, h = c.height;
+  ctx.clearRect(0,0,w,h);
+  const maxV = Math.max(5, ...speedHistory) * 1.15;
+  ctx.beginPath();
+  speedHistory.forEach((v, i) => {
+    const x = (i / (speedHistory.length - 1)) * w;
+    const y = h - 6 - (v / maxV) * (h - 14);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = '#10b981';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, 'rgba(16,185,129,0.32)');
+  grad.addColorStop(1, 'rgba(16,185,129,0.0)');
+  ctx.fillStyle = grad;
+  ctx.fill();
+}
+
+function renderProtoGrid(activeTr) {
+  const g = document.getElementById('protoGrid');
+  g.innerHTML = PROTOS.map(([k, lbl]) => `
+    <div class="proto-chip ${activeTr===k?'active':''}" onclick="setProto('${k}')">
+      ${k.toUpperCase()}<small>${lbl}</small>
+    </div>`).join('');
+}
+
+function renderNodes() {
+  if (!state) return;
+  const eps = state.config.endpoints || [];
+  const activeIdx = state.config.active_node_idx || 0;
+  document.getElementById('homeNodes').innerHTML = eps.map((ep, i) => {
+    const p = pingMap[i];
+    const pBadge = p === undefined ? '' : (p >= 0 ? `<span class="pill ok">${p} ms</span>` : `<span class="pill warn">timeout</span>`);
+    return `
+      <div class="node-row ${i===activeIdx?'active':''}" onclick="selectNode(${i})">
+        <div>
+          <div class="node-name">${ep.name || 'Node '+(i+1)} ${ep.resolve_ip ? '<span class="pill cyan">'+ep.resolve_ip+'</span>' : ''}</div>
+          <div class="node-url">${ep.url}</div>
+        </div>
+        ${pBadge}
+      </div>`;
+  }).join('');
+
+  document.getElementById('serverEditor').innerHTML = eps.map((ep, i) => `
+    <div style="border:1px solid var(--card-border);border-radius:12px;padding:10px;margin-bottom:8px;background:rgba(7,11,20,0.45)">
+      <div class="grid2">
+        <div class="field"><label>Name</label><input type="text" value="${ep.name||''}" onchange="editNode(${i},'name',this.value)" /></div>
+        <div class="field"><label>CF Clean IP (optional)</label><input type="text" value="${ep.resolve_ip||''}" placeholder="e.g. 104.16.x.x" onchange="editNode(${i},'resolve_ip',this.value)" /></div>
+      </div>
+      <div class="field"><label>Server URL</label><input type="text" value="${ep.url||''}" onchange="editNode(${i},'url',this.value)" /></div>
+      <div class="grid2">
+        <div class="field"><label>Custom SNI (optional)</label><input type="text" value="${ep.sni_host||''}" onchange="editNode(${i},'sni_host',this.value)" /></div>
+        <div class="field" style="display:flex;align-items:flex-end;justify-content:flex-end">
+          ${eps.length>1 ? `<button class="btn sm" style="color:#fda4af" onclick="removeNode(${i})">Remove</button>` : ''}
+        </div>
+      </div>
+    </div>`).join('');
+}
+
+function hydrateFormOnce() {
+  if (!state || cfgLoaded) return;
+  cfgLoaded = true;
+  const c = state.config;
+  renderProtoGrid(c.transport);
+  document.getElementById('cfgMediaProfile').value = c.media_profile || 'cdn_video';
+  document.getElementById('cfgCarriers').value = c.carriers || 4;
+  document.getElementById('cfgPQ').checked = !!c.pq_enabled;
+  document.getElementById('cfgECH').checked = !!c.ech_enabled;
+  const echSel = document.getElementById('cfgECHDomain');
+  const doms = ['auto', ...(state.ech_domains || [])];
+  echSel.innerHTML = doms.map(d => `<option value="${d}">${d === 'auto' ? 'Auto (Curated Public ECH)' : d}</option>`).join('');
+  echSel.value = c.ech_domain || 'auto';
+  document.getElementById('cfgALPN').value = c.alpn_mode || 'auto';
+  document.getElementById('cfgFP').value = c.fingerprint || 'chrome';
+  document.getElementById('cfgFrag').value = c.fragment_mode || 'off';
+  document.getElementById('cfgCipher').value = c.cipher || 'xchacha20-poly1305';
+  document.getElementById('cfgWindow').value = c.window_profile || 'max';
+  document.getElementById('cfgFakeIP').checked = !!c.fake_ip;
+  document.getElementById('cfgFilterAAAA').checked = !!c.filter_aaaa;
+  document.getElementById('cfgAutoSysProxy').checked = !!c.auto_system_proxy;
+  document.getElementById('cfgAutoConnect').checked = !!c.auto_connect;
+  document.getElementById('cfgPort').value = c.proxy_port || 10809;
+  document.getElementById('cfgQUIC').value = c.quic_mode || 'full';
+  document.getElementById('cfgPSK').value = c.psk || '';
+  renderNodes();
+}
+
+function updateUI() {
+  if (!state) return;
+  hydrateFormOnce();
+  const c = state.config;
+  const st = state.stats || {};
+
+  document.getElementById('verLine').textContent = `v${state.version} · Smooth-Stream (${state.os})`;
+  const adm = document.getElementById('adminBadge');
+  adm.textContent = state.is_admin ? 'Admin ✓' : 'Standard';
+  adm.className = 'pill ' + (state.is_admin ? 'ok' : '');
+
+  document.getElementById('modeProxyBtn').className = c.routing_mode !== 'tun' ? 'active' : '';
+  document.getElementById('modeTunBtn').className = c.routing_mode === 'tun' ? 'active' : '';
+  document.getElementById('uacBar').style.display = (c.routing_mode === 'tun' && !state.is_admin && state.tun_supported) ? 'flex' : 'none';
+
+  const orb = document.getElementById('orb');
+  orb.className = 'orb ' + (state.status === 'connected' ? 'connected' : (state.status === 'connecting' ? 'connecting' : ''));
+  document.getElementById('orbLabel').textContent = state.status === 'connected' ? 'Connected' : (state.status === 'connecting' ? 'Cancel' : 'Connect');
+  document.getElementById('statusText').textContent =
+    state.status === 'connected' ? `Connected · ${(st.active_transport || c.transport).toUpperCase()}` :
+    state.status === 'connecting' ? 'Establishing Encrypted Tunnel...' : 'Disconnected';
+  document.getElementById('subStatus').textContent =
+    state.status === 'connected'
+      ? `${st.endpoint || ''} · ${state.tun_active ? 'Full TUN (Wintun)' : (state.sys_proxy_active ? 'System Proxy Active' : 'Local Proxy Only')} · ${st.active_carriers || 0} carriers`
+      : `Mode: ${c.routing_mode === 'tun' ? 'Full TUN (Wintun)' : 'System Proxy'} · Ready`;
+
+  const errEl = document.getElementById('errBanner');
+  if (state.error) { errEl.textContent = state.error; errEl.style.display = 'block'; }
+  else { errEl.style.display = 'none'; }
+
+  document.getElementById('pillTransport').textContent = (st.active_transport || c.transport || 'AUTO').toUpperCase();
+  const pqEl = document.getElementById('pillPQ');
+  pqEl.textContent = st.pq_active ? 'PQ: ML-KEM-768 ✓' : (c.pq_enabled ? 'PQ: Ready' : 'PQ: OFF');
+  pqEl.className = 'pill ' + (st.pq_active ? 'purple' : '');
+  const echEl = document.getElementById('pillECH');
+  echEl.textContent = st.ech_accepted ? 'ECH ✓' : (c.ech_enabled ? 'ECH: ON' : 'ECH: OFF');
+  echEl.className = 'pill ' + (st.ech_accepted ? 'ok' : '');
+  const fip = document.getElementById('pillFakeIP');
+  fip.textContent = state.fake_ip_active ? `FakeIP (${state.fake_ip_entries})` : (c.routing_mode==='tun'?'FakeIP: Ready':'Proxy Mode');
+  fip.className = 'pill ' + (state.fake_ip_active ? 'cyan' : '');
+  document.getElementById('pillProxy').textContent = state.proxy_addr || ('127.0.0.1:' + c.proxy_port);
+
+  document.getElementById('mDown').textContent = (state.down_mbps || 0).toFixed(2);
+  document.getElementById('mUp').textContent = (state.up_mbps || 0).toFixed(2);
+  document.getElementById('mPing').textContent = state.status === 'connected' ? (st.rtt_ms || 0) : '--';
+  document.getElementById('mTotal').textContent = fmtBytes((st.rx_bytes || 0) + (st.tx_bytes || 0));
+  document.getElementById('uptimeBadge').textContent = fmtUptime(state.uptime_sec || 0);
+
+  speedHistory.push(state.down_mbps || 0);
+  if (speedHistory.length > 40) speedHistory.shift();
+  drawSpark();
+}
+
+async function pollState() {
+  try {
+    const r = await fetch('/api/state');
+    state = await r.json();
+    updateUI();
+  } catch (_) {}
+}
+
+async function toggleConnect() {
+  if (!state) return;
+  if (state.status === 'disconnected') {
+    await fetch('/api/connect', { method: 'POST' });
+  } else {
+    await fetch('/api/disconnect', { method: 'POST' });
+  }
+  setTimeout(pollState, 150);
+}
+
+async function selectMode(mode) {
+  if (!state) return;
+  state.config.routing_mode = mode;
+  await saveCfg(state.config);
+  toast(mode === 'tun' ? 'Switched to Full TUN (Wintun) mode' : 'Switched to System Proxy mode');
+}
+
+async function elevateForTUN() {
+  const r = await fetch('/api/elevate', { method: 'POST' });
+  const d = await r.json();
+  if (!d.ok) toast('Elevation cancelled: ' + (d.error || ''));
+  else toast('Relaunching as Administrator...');
+}
+
+async function setProto(tr) {
+  if (!state) return;
+  state.config.transport = tr;
+  renderProtoGrid(tr);
+  await saveCfg(state.config);
+  toast('Transport set to ' + tr.toUpperCase());
+}
+
+async function selectNode(idx) {
+  if (!state) return;
+  state.config.active_node_idx = idx;
+  await saveCfg(state.config);
+  renderNodes();
+  toast('Selected ' + (state.config.endpoints[idx]?.name || 'Node'));
+}
+
+async function pushConfig() {
+  if (!state) return;
+  const c = state.config;
+  c.media_profile = document.getElementById('cfgMediaProfile').value;
+  c.carriers = parseInt(document.getElementById('cfgCarriers').value, 10) || 4;
+  c.pq_enabled = document.getElementById('cfgPQ').checked;
+  c.ech_enabled = document.getElementById('cfgECH').checked;
+  c.ech_domain = document.getElementById('cfgECHDomain').value;
+  c.alpn_mode = document.getElementById('cfgALPN').value;
+  c.fingerprint = document.getElementById('cfgFP').value;
+  c.fragment_mode = document.getElementById('cfgFrag').value;
+  c.cipher = document.getElementById('cfgCipher').value;
+  c.window_profile = document.getElementById('cfgWindow').value;
+  c.fake_ip = document.getElementById('cfgFakeIP').checked;
+  c.filter_aaaa = document.getElementById('cfgFilterAAAA').checked;
+  c.auto_system_proxy = document.getElementById('cfgAutoSysProxy').checked;
+  c.auto_connect = document.getElementById('cfgAutoConnect').checked;
+  c.proxy_port = parseInt(document.getElementById('cfgPort').value, 10) || 10809;
+  c.quic_mode = document.getElementById('cfgQUIC').value;
+  c.psk = document.getElementById('cfgPSK').value.trim();
+  await saveCfg(c);
+  toast('Settings saved');
+}
+
+async function saveCfg(c) {
+  const r = await fetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(c) });
+  const d = await r.json();
+  if (d.ok && state) { state.config = d.config; updateUI(); }
+}
+
+function editNode(i, field, val) {
+  state.config.endpoints[i][field] = val.trim();
+  saveCfg(state.config);
+  renderNodes();
+}
+
+function addNode() {
+  state.config.endpoints.push({ name: 'Custom Node', url: 'wss://example.com/ws/sync', priority: state.config.endpoints.length });
+  saveCfg(state.config);
+  renderNodes();
+}
+
+function removeNode(i) {
+  state.config.endpoints.splice(i, 1);
+  if (state.config.active_node_idx >= state.config.endpoints.length) state.config.active_node_idx = 0;
+  saveCfg(state.config);
+  renderNodes();
+}
+
+async function importURI() {
+  const uri = document.getElementById('uriInput').value.trim();
+  if (!uri) return;
+  const r = await fetch('/api/import-uri', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({uri}) });
+  const d = await r.json();
+  if (!d.ok) { toast('Import failed: ' + d.error); return; }
+  cfgLoaded = false;
+  await pollState();
+  document.getElementById('uriInput').value = '';
+  toast('Imported aether:// config!');
+}
+
+async function exportURI() {
+  const r = await fetch('/api/export-uri');
+  const d = await r.json();
+  await navigator.clipboard.writeText(d.uri);
+  toast('Copied aether:// URI to clipboard!');
+}
+
+async function pingAllNodes() {
+  toast('Pinging nodes...');
+  const r = await fetch('/api/ping');
+  const list = await r.json();
+  list.forEach(item => { pingMap[item.index] = item.rtt_ms; });
+  renderNodes();
+}
+
+async function probeECH() {
+  const dom = document.getElementById('cfgECHDomain').value;
+  document.getElementById('echProbeOut').textContent = 'Probing HTTPS/ECH DNS record...';
+  const r = await fetch('/api/ech-probe?domain=' + encodeURIComponent(dom));
+  const d = await r.json();
+  document.getElementById('echProbeOut').textContent = d.ok
+    ? `✓ ${d.domain} · outer=${d.public_name} (${d.bytes} B, ${d.rtt_ms} ms)`
+    : `✗ ${d.domain}: ${d.error}`;
+}
+
+async function runCFScan() {
+  const box = document.getElementById('cfScanOut');
+  box.textContent = 'Scanning 24 random Cloudflare Anycast IPs...';
+  const r = await fetch('/api/cf-scan');
+  const list = await r.json();
+  if (!list || !list.length) { box.textContent = 'No reachable Cloudflare IPs found.'; return; }
+  box.innerHTML = list.map(it => `
+    <div class="conn-item">
+      <span><strong>${it.ip}</strong></span>
+      <span><span class="pill ok">${it.rtt_ms} ms</span>
+      <button class="btn sm" style="margin-left:6px" onclick="applyCFIP('${it.ip}')">Use</button></span>
+    </div>`).join('');
+}
+
+function applyCFIP(ip) {
+  const idx = state.config.endpoints.findIndex(e => (e.name||'').toLowerCase().includes('cloudflare') || (e.url||'').includes('novv.tech'));
+  const target = idx >= 0 ? idx : state.config.active_node_idx;
+  state.config.endpoints[target].resolve_ip = ip;
+  saveCfg(state.config);
+  renderNodes();
+  toast(`Applied Clean IP ${ip}`);
+}
+
+async function runSpeedtest() {
+  const btn = document.getElementById('btnSpeed');
+  const out = document.getElementById('speedOut');
+  btn.disabled = true; btn.textContent = 'Testing...';
+  out.textContent = 'Running 10 MB download + 24-image burst through tunnel...';
+  try {
+    const r = await fetch('/api/speedtest');
+    const d = await r.json();
+    if (!d.ok) out.innerHTML = `<span style="color:#fda4af">✗ ${d.error}</span>`;
+    else out.innerHTML = `
+      <div class="metrics" style="grid-template-columns:repeat(3,1fr);margin-top:6px">
+        <div class="metric"><div class="v" style="color:#34d399">${d.down_mbps.toFixed(2)}</div><div class="k">Mbps (10 MB)</div></div>
+        <div class="metric"><div class="v" style="color:#38bdf8">${d.latency_ms} ms</div><div class="k">Latency</div></div>
+        <div class="metric"><div class="v" style="color:#c4b5fd">${d.burst24_ms} ms</div><div class="k">24-Img (${d.burst24_ok}/24)</div></div>
+      </div>`;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Run Speedtest';
+  }
+}
+
+async function runBench() {
+  const btn = document.getElementById('btnBench');
+  const out = document.getElementById('benchOut');
+  btn.disabled = true; btn.textContent = 'Probing...';
+  out.textContent = 'Dialing all 12 Aether transports in parallel...';
+  try {
+    const r = await fetch('/api/bench');
+    const list = await r.json();
+    out.innerHTML = list.map(it => `
+      <div class="conn-item">
+        <strong>${it.transport.toUpperCase()}</strong>
+        <span>${it.ok ? `<span class="pill ok">${it.rtt_ms} ms</span> <button class="btn sm" onclick="setProto('${it.transport}')">Use</button>` : `<span class="pill warn">Blocked/Fail</span>`}</span>
+      </div>`).join('');
+  } finally {
+    btn.disabled = false; btn.textContent = 'Test All Protocols';
+  }
+}
+
+async function refreshDiag() {
+  try {
+    const [cr, lr] = await Promise.all([fetch('/api/connections'), fetch('/api/logs')]);
+    const conns = await cr.json();
+    const logs = await lr.json();
+    document.getElementById('connCount').textContent = conns.length;
+    document.getElementById('connList').innerHTML = conns.length
+      ? conns.slice(-40).reverse().map(c => `
+          <div class="conn-item">
+            <span style="overflow:hidden;text-overflow:ellipsis;max-width:250px;white-space:nowrap"><strong>${c.host}</strong>:${c.port}</span>
+            <span class="pill ${c.status==='OPEN'?'ok':''}">${(c.transport||'').toUpperCase()} · ${fmtBytes((c.rx_bytes||0)+(c.tx_bytes||0))}</span>
+          </div>`).join('')
+      : 'No active streams yet.';
+    const lb = document.getElementById('logBox');
+    lb.textContent = logs.join('\n');
+    lb.scrollTop = lb.scrollHeight;
+  } catch (_) {}
+}
+
+async function quitApp() {
+  await fetch('/api/quit', { method: 'POST' });
+  window.close();
+}
+
+pollState();
+setInterval(() => {
+  pollState();
+  if (document.getElementById('tab-diag').classList.contains('active')) refreshDiag();
+}, 1000);
+</script>
+</body>
+</html>
