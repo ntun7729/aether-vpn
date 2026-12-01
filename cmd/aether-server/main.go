@@ -830,18 +830,6 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 	}
 
 	turboSeq := r.URL.Query().Get("v") == "2"
-	w.Header().Set("Content-Type", prof.ContentType)
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("X-Accel-Buffering", "no")
-	if turboSeq {
-		w.Header().Set("X-Turbo-Streams", "4")
-	}
-	w.WriteHeader(http.StatusOK)
-	if len(prof.Preamble) > 0 {
-		_, _ = w.Write(prof.Preamble)
-	}
-	flusher.Flush()
-
 	tc := carrier.NewTurboServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr}, prof, turboSeq)
 	s.xhttpMu.Lock()
 	prev := s.turboMap[key]
@@ -858,6 +846,18 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 		s.xhttpMu.Unlock()
 		tc.WaitWriter()
 	}()
+
+	w.Header().Set("Content-Type", prof.ContentType)
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if turboSeq {
+		w.Header().Set("X-Turbo-Streams", "4")
+	}
+	w.WriteHeader(http.StatusOK)
+	if len(prof.Preamble) > 0 {
+		_, _ = w.Write(prof.Preamble)
+	}
+	flusher.Flush()
 	s.serveCarrier(tc)
 }
 
@@ -1014,15 +1014,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		profile := r.URL.Query().Get("p")
 		spec := carrier.GetMediaProfileSpec(profile)
-		w.Header().Set("Content-Type", spec.ContentType)
-		w.Header().Set("Accept-Ranges", "bytes")
-		w.Header().Set("Cache-Control", "no-cache, no-transform")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.Header().Set("X-Media-Streams", "4")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(spec.Preamble[:])
-		flusher.Flush()
-
 		mc := carrier.NewMediaServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr}, profile)
 		s.xhttpMu.Lock()
 		prev := s.mediaMap[id]
@@ -1039,6 +1030,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.xhttpMu.Unlock()
 			mc.WaitWriter()
 		}()
+
+		w.Header().Set("Content-Type", spec.ContentType)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Set("X-Media-Streams", "4")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(spec.Preamble[:])
+		flusher.Flush()
 		s.serveCarrier(mc)
 		return
 
