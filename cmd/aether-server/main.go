@@ -1548,9 +1548,18 @@ func parseUpstreams(raw string) []string {
 }
 
 func main() {
+	// Keep production container stdout/stderr completely silent unless DEBUG_LOGS=1 is explicitly set.
+	debugLogs, _ := strconv.ParseBool(os.Getenv("DEBUG_LOGS"))
+	if !debugLogs {
+		log.SetOutput(io.Discard)
+	}
+
 	psk := os.Getenv("AETHER_PSK")
 	if psk == "" {
-		log.Fatal("AETHER_PSK environment variable is required")
+		if debugLogs {
+			log.Fatal("AETHER_PSK environment variable is required")
+		}
+		os.Exit(1)
 	}
 	adminKey := os.Getenv("ADMIN_KEY")
 	port := os.Getenv("PORT")
@@ -1583,13 +1592,21 @@ func main() {
 		Addr:              "0.0.0.0:" + port,
 		Handler:           h2c.NewHandler(srv, h2s),
 		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          log.New(io.Discard, "", 0),
+	}
+	if debugLogs {
+		httpSrv.ErrorLog = nil
 	}
 
 	go func() {
-		log.Printf("[aether-server] v%s listening on 0.0.0.0:%s (ws=%s, h2=%s, dns=%v, block_dot=%v, sni_adblock=%v)",
-			serverVersion, port, tunnelPath, srv.h2Path, upstreamDNS, blockDoT, adblockSNI)
+		if debugLogs {
+			log.Printf("[service] v%s listening on 0.0.0.0:%s", serverVersion, port)
+		}
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("server error: %v", err)
+			if debugLogs {
+				log.Fatalf("server error: %v", err)
+			}
+			os.Exit(1)
 		}
 	}()
 
