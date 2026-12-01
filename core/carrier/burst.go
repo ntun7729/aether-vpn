@@ -29,7 +29,8 @@ const (
 	burstPollWait      = 3000 * time.Millisecond
 	burstIdleTimeout   = 60 * time.Second
 	burstUplinkWorkers = 6
-	burstDownWorkers   = 4
+	burstDownWorkers   = 2 // 2 pipelined workers: 1 transferring + 1 pre-armed (eliminates 4-way H2 interleaving & 0.0 Mbps stalls!)
+	burstDownChunkCap  = 192 * 1024
 	burstMaxDownQueue  = 512
 )
 
@@ -116,6 +117,7 @@ type BurstCarrier struct {
 	highCh     chan []byte
 	bulkCh     chan []byte
 	jobsCh     chan burstSendJob
+	inFlightUL atomic.Int32
 	onWritten  atomic.Value // func(int)
 	degraded   atomic.Bool
 	closed     atomic.Bool
@@ -312,7 +314,7 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 		baseURL:     baseURL,
 		tr:          tr,
 		highCh:      make(chan []byte, 256),
-		bulkCh:      make(chan []byte, 32),
+		bulkCh:      make(chan []byte, 16),
 		jobsCh:      make(chan burstSendJob),
 		closeCh:     make(chan struct{}),
 		nextDownSeq: 1,
@@ -339,7 +341,7 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 }
 
 func (c *BurstCarrier) bumpDownlinkActive() {
-	c.activeDown.Store(time.Now().Add(4 * time.Second).UnixMilli())
+	c.activeDown.Store(time.Now().Add(8 * time.Second).UnixMilli())
 	for i := 0; i < burstDownWorkers-1; i++ {
 		select {
 		case c.wakeBurstCh <- struct{}{}:
@@ -369,9 +371,9 @@ func (c *BurstCarrier) downlinkWorker(alwaysOn bool) {
 		var err error
 		if c.profile.Mode == BurstRange {
 			// Authentic CDN Range-Download request: GET /range?id=...&m=d&s=... with Range: bytes=...
-			start := (c.rangeOff.Add(524288) - 524288) % (512 * 1024 * 1024)
-			end := start + 524287
-			reqURL := fmt.Sprintf("%s&m=d&s=%d&c=%d", c.baseURL, sNum, start/524288)
+			start := (c.rangeOff.Add(262144) - 262144) % (512 * 1024 * 1024)
+			end := start + 262143
+			reqURL := fmt.Sprintf("%s&m=d&s=%d&c=%d", c.baseURL, sNum, start/262144)
 			req, err = http.NewRequestWithContext(pctx, http.MethodGet, reqURL, nil)
 			if err == nil {
 				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
@@ -528,6 +530,8 @@ func (c *BurstCarrier) batcherLoop() {
 			buf.Write(dohQueryPrefix)
 		}
 		payloadBytes := 0
+		pktCount := 0
+		hasHigh := false
 
 		select {
 		case <-c.closeCh:
@@ -536,6 +540,8 @@ func (c *BurstCarrier) batcherLoop() {
 		case pkt := <-c.highCh:
 			encodeBurstPkt(buf, pkt)
 			payloadBytes += len(pkt)
+			pktCount++
+			hasHigh = true
 		default:
 			select {
 			case <-c.closeCh:
@@ -544,28 +550,71 @@ func (c *BurstCarrier) batcherLoop() {
 			case pkt := <-c.highCh:
 				encodeBurstPkt(buf, pkt)
 				payloadBytes += len(pkt)
+				pktCount++
+				hasHigh = true
 			case pkt := <-c.bulkCh:
 				encodeBurstPkt(buf, pkt)
 				payloadBytes += len(pkt)
+				pktCount++
 			}
 		}
 
-		for buf.Len() < 512*1024 {
-			select {
-			case pkt := <-c.highCh:
-				encodeBurstPkt(buf, pkt)
-				payloadBytes += len(pkt)
-				continue
-			default:
+		drainReady := func(maxBytes int) {
+			for buf.Len() < maxBytes && pktCount < 64 {
+				select {
+				case pkt := <-c.highCh:
+					encodeBurstPkt(buf, pkt)
+					payloadBytes += len(pkt)
+					pktCount++
+					hasHigh = true
+					continue
+				default:
+				}
+				select {
+				case pkt := <-c.bulkCh:
+					encodeBurstPkt(buf, pkt)
+					payloadBytes += len(pkt)
+					pktCount++
+					continue
+				default:
+				}
+				break
 			}
-			select {
-			case pkt := <-c.bulkCh:
-				encodeBurstPkt(buf, pkt)
-				payloadBytes += len(pkt)
-				continue
-			default:
+		}
+		drainReady(256 * 1024)
+
+		if (!hasHigh || c.inFlightUL.Load() > 0) && buf.Len() < 192*1024 && pktCount < 48 {
+			timer := time.NewTimer(2500 * time.Microsecond)
+		coalesceLoop:
+			for buf.Len() < 192*1024 && pktCount < 48 {
+				select {
+				case <-c.closeCh:
+					timer.Stop()
+					releaseBuf(buf)
+					return
+				case pkt := <-c.highCh:
+					encodeBurstPkt(buf, pkt)
+					payloadBytes += len(pkt)
+					pktCount++
+					drainReady(256 * 1024)
+					if c.inFlightUL.Load() == 0 {
+						break coalesceLoop
+					}
+				case pkt := <-c.bulkCh:
+					encodeBurstPkt(buf, pkt)
+					payloadBytes += len(pkt)
+					pktCount++
+					drainReady(256 * 1024)
+				case <-timer.C:
+					break coalesceLoop
+				}
 			}
-			break
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 
 		seq++
@@ -590,12 +639,14 @@ func (c *BurstCarrier) uplinkWorker() {
 		case <-c.closeCh:
 			return
 		case job := <-c.jobsCh:
+			c.inFlightUL.Add(1)
 			t0 := time.Now()
 			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			urlStr := fmt.Sprintf("%s&m=u&s=%d", c.baseURL, job.seq)
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, urlStr, bytes.NewReader(job.body))
 			if err != nil {
 				cancel()
+				c.inFlightUL.Add(-1)
 				_ = c.Close()
 				return
 			}
@@ -606,6 +657,7 @@ func (c *BurstCarrier) uplinkWorker() {
 			req.ContentLength = int64(len(job.body))
 
 			resp, err := c.tr.RoundTrip(req)
+			c.inFlightUL.Add(-1)
 			if err != nil {
 				cancel()
 				_ = c.Close()
@@ -719,12 +771,12 @@ func NewBurstServerCarrier(ep Endpoint, prof BurstProfile) *BurstServerCarrier {
 		endpoint:   ep,
 		profile:    prof,
 		highCh:     make(chan []byte, 256),
-		bulkCh:     make(chan []byte, 32),
-		downJobCh:  make(chan burstDownBatch),
+		bulkCh:     make(chan []byte, 16),
+		downJobCh:  make(chan burstDownBatch, 2),
 		inCh:       make(chan []byte, 512),
 		closeCh:    make(chan struct{}),
 		nextSeq:    1,
-		pendingSeq: make(map[uint64][][]byte, 16),
+		pendingSeq: make(map[uint64][][]byte, 32),
 	}
 	c.lastActive.Store(time.Now().UnixNano())
 	go c.idleWatchdog()
@@ -786,7 +838,7 @@ func (c *BurstServerCarrier) downlinkBatcherLoop() {
 			}
 		}
 
-		for buf.Len() < 512*1024 {
+		for buf.Len() < burstDownChunkCap {
 			select {
 			case pkt := <-c.highCh:
 				encodeBurstPkt(buf, pkt)
@@ -844,7 +896,7 @@ func (c *BurstServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
 		return nil
 	}
 	if batchSeq > c.nextSeq {
-		if len(c.pendingSeq) < 64 {
+		if len(c.pendingSeq) < 128 {
 			c.pendingSeq[batchSeq] = pkts
 		}
 		c.seqMu.Unlock()

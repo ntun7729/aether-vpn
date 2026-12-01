@@ -867,7 +867,8 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 	if turboSeq {
-		w.Header().Set("X-Turbo-Streams", "4")
+		// Smooth-Stream v6.1: advertise 1 single un-interleaved downlink lane to legacy v=2 clients too!
+		w.Header().Set("X-Turbo-Streams", "1")
 	}
 	w.WriteHeader(http.StatusOK)
 	if len(prof.Preamble) > 0 {
@@ -1051,7 +1052,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.Header().Set("X-Accel-Buffering", "no")
-		w.Header().Set("X-Media-Streams", "4")
+		w.Header().Set("X-Media-Streams", "1")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(spec.Preamble[:])
 		flusher.Flush()

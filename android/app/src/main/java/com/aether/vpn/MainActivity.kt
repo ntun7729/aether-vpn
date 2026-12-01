@@ -5784,7 +5784,7 @@ private fun AccessKeySubScreen(
                 "Protection" to "KillSwitch ${if (cfg.killSwitch) "ON" else "OFF"} · Boot ${if (cfg.autoConnectBoot) "ON" else "OFF"}",
                 "Rotation & Ping" to "Rotate ${connRotateLabel(cfg.connRotateSec)} · Ping ${cfg.pingIntervalSec}s · Dial ${cfg.dialTimeoutSec}s",
                 "Window & Power" to "${windowProfileShort(cfg.windowProfile)} (${windowProfileDetail(cfg.windowProfile)}) · ${if (cfg.idlePower) "Idle Save" else "Full Pool"}",
-                "Build" to "v6.0.0 (28)"
+                "Build" to "v6.1.0 (29)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

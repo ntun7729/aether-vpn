@@ -32,21 +32,22 @@ var quicSessionCache = tls.NewLRUClientSessionCache(64)
 //   - Uplink:   6x pipelined concurrent QUIC POST streams (512 KB coalesced binary batches)
 //   - Security: TLS 1.3 + ECH (with RFC 9849 RetryConfigList auto-retry) + 0-RTT session resumption
 type H3Carrier struct {
-	id        uint64
-	endpoint  Endpoint
-	baseURL   string
-	tr        *http3.Transport
-	qtr       *quic.Transport
-	udpConn   *net.UDPConn
-	turboSeq  bool
-	highCh    chan []byte
-	bulkCh    chan []byte
-	jobsCh    chan turboSendJob
-	onWritten atomic.Value // func(int)
-	degraded  atomic.Bool
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeCh   chan struct{}
+	id         uint64
+	endpoint   Endpoint
+	baseURL    string
+	tr         *http3.Transport
+	qtr        *quic.Transport
+	udpConn    *net.UDPConn
+	turboSeq   bool
+	highCh     chan []byte
+	bulkCh     chan []byte
+	jobsCh     chan turboSendJob
+	inFlightUL atomic.Int32
+	onWritten  atomic.Value // func(int)
+	degraded   atomic.Bool
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeCh    chan struct{}
 
 	downMu      sync.Mutex
 	downCond    *sync.Cond
@@ -132,7 +133,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	streamID := hex.EncodeToString(idBytes[:])
 	q := u.Query()
 	q.Set("id", streamID)
-	q.Set("v", "2")
+	q.Set("v", "3")
 	u.RawQuery = q.Encode()
 	baseURL := u.String()
 
@@ -289,7 +290,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		udpConn:     udpConn,
 		turboSeq:    turboSeq,
 		highCh:      make(chan []byte, 256),
-		bulkCh:      make(chan []byte, 32),
+		bulkCh:      make(chan []byte, 16),
 		jobsCh:      make(chan turboSendJob),
 		closeCh:     make(chan struct{}),
 		nextDownSeq: 1,
@@ -428,6 +429,8 @@ func (c *H3Carrier) batcherLoop() {
 	for {
 		buf := acquireBuf()
 		payloadBytes := 0
+		pktCount := 0
+		hasHigh := false
 		select {
 		case <-c.closeCh:
 			releaseBuf(buf)
@@ -435,6 +438,8 @@ func (c *H3Carrier) batcherLoop() {
 		case pkt := <-c.highCh:
 			appendTurboFrame(buf, FrameLen4, 0, pkt, false)
 			payloadBytes += len(pkt)
+			pktCount++
+			hasHigh = true
 		default:
 			select {
 			case <-c.closeCh:
@@ -443,28 +448,71 @@ func (c *H3Carrier) batcherLoop() {
 			case pkt := <-c.highCh:
 				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
 				payloadBytes += len(pkt)
+				pktCount++
+				hasHigh = true
 			case pkt := <-c.bulkCh:
 				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
 				payloadBytes += len(pkt)
+				pktCount++
 			}
 		}
 
-		for buf.Len() < 512*1024 {
-			select {
-			case pkt := <-c.highCh:
-				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
-				payloadBytes += len(pkt)
-				continue
-			default:
+		drainReady := func(maxBytes int) {
+			for buf.Len() < maxBytes && pktCount < 64 {
+				select {
+				case pkt := <-c.highCh:
+					appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+					payloadBytes += len(pkt)
+					pktCount++
+					hasHigh = true
+					continue
+				default:
+				}
+				select {
+				case pkt := <-c.bulkCh:
+					appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+					payloadBytes += len(pkt)
+					pktCount++
+					continue
+				default:
+				}
+				break
 			}
-			select {
-			case pkt := <-c.bulkCh:
-				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
-				payloadBytes += len(pkt)
-				continue
-			default:
+		}
+		drainReady(256 * 1024)
+
+		if (!hasHigh || c.inFlightUL.Load() > 0) && buf.Len() < 192*1024 && pktCount < 48 {
+			timer := time.NewTimer(2500 * time.Microsecond)
+		coalesceLoop:
+			for buf.Len() < 192*1024 && pktCount < 48 {
+				select {
+				case <-c.closeCh:
+					timer.Stop()
+					releaseBuf(buf)
+					return
+				case pkt := <-c.highCh:
+					appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+					payloadBytes += len(pkt)
+					pktCount++
+					drainReady(256 * 1024)
+					if c.inFlightUL.Load() == 0 {
+						break coalesceLoop
+					}
+				case pkt := <-c.bulkCh:
+					appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+					payloadBytes += len(pkt)
+					pktCount++
+					drainReady(256 * 1024)
+				case <-timer.C:
+					break coalesceLoop
+				}
 			}
-			break
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 
 		bodyCopy := make([]byte, buf.Len())
@@ -486,12 +534,14 @@ func (c *H3Carrier) uplinkWorker() {
 		case <-c.closeCh:
 			return
 		case job := <-c.jobsCh:
+			c.inFlightUL.Add(1)
 			t0 := time.Now()
 			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
 			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
 			if err != nil {
 				cancel()
+				c.inFlightUL.Add(-1)
 				_ = c.Close()
 				return
 			}
@@ -502,6 +552,7 @@ func (c *H3Carrier) uplinkWorker() {
 
 			resp, err := c.tr.RoundTrip(req)
 			cancel()
+			c.inFlightUL.Add(-1)
 			if err != nil {
 				_ = c.Close()
 				return

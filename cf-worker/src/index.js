@@ -18,7 +18,7 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/health") {
-      return new Response(JSON.stringify({ status: "ok", version: "6.0.0" }), {
+      return new Response(JSON.stringify({ status: "ok", version: "6.1.0" }), {
         headers: { "content-type": "application/json" },
       });
     }

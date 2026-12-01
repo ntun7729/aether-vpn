@@ -24,11 +24,12 @@ import (
 )
 
 const (
-	MaxTurboPacketSize = 256 * 1024
-	MaxTurboPostBytes  = 4 * 1024 * 1024
-	turboUplinkWorkers = 6
-	turboDownlinkLanes = 4
-	turboMaxDownQueue  = 512
+	MaxTurboPacketSize  = 256 * 1024
+	MaxTurboPostBytes   = 4 * 1024 * 1024
+	turboUplinkWorkers  = 6
+	turboDownlinkLanes  = 1 // Smooth-Stream v6.1: 1 un-interleaved HTTP/2 GET stream eliminates 4-lane reorder sawtooth & matches WS sustained speed!
+	turboMaxDownQueue   = 512
+	turboSmoothFlushCap = 64 * 1024 // Smooth 64 KB downlink pacing (matches WS packet-by-packet flow; eliminates 300 KB microbursts)
 )
 
 // sharedBufPool reuses 96 KB bytes.Buffer instances across all Turbo-Duplex, Burst, and Media carriers
@@ -376,31 +377,27 @@ type turboSendJob struct {
 	payloadBytes int
 }
 
-type turboDownBatch struct {
-	wire         []byte
-	payloadBytes int
-}
-
 // TurboCarrier implements the unified v5.5.0 Turbo-Duplex HTTP/2 client carrier:
 //   - Downlink: 4x parallel HTTP/2 GET lanes on the SAME TCP connection (strict seq reassembly, auto-refreshing extra lanes)
 //   - Uplink:   6x pipelined concurrent HTTP/2 POST workers (512 KB coalesced binary batches)
 // Powers H2, gRPC, XHTTP (with H2+H1.1 dual-stack), Aether-RPC, Aether-WS-H2, and Aether-Asset!
 type TurboCarrier struct {
-	id        uint64
-	endpoint  Endpoint
-	profile   TurboProfile
-	baseURL   string
-	rt        http.RoundTripper
-	closeRT   func()
-	turboSeq  bool // true when server acknowledged X-Turbo-Streams (sequenced multi-lane)
-	highCh    chan []byte
-	bulkCh    chan []byte
-	jobsCh    chan turboSendJob
-	onWritten atomic.Value // func(int)
-	degraded  atomic.Bool
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeCh   chan struct{}
+	id         uint64
+	endpoint   Endpoint
+	profile    TurboProfile
+	baseURL    string
+	rt         http.RoundTripper
+	closeRT    func()
+	turboSeq   bool // true only when legacy server responds with X-Turbo-Streams
+	highCh     chan []byte
+	bulkCh     chan []byte
+	jobsCh     chan turboSendJob
+	inFlightUL atomic.Int32
+	onWritten  atomic.Value // func(int)
+	degraded   atomic.Bool
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeCh    chan struct{}
 
 	downMu      sync.Mutex
 	downCond    *sync.Cond
@@ -523,7 +520,7 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 	var sid [12]byte
 	_, _ = rand.Read(sid[:])
 	streamID := hex.EncodeToString(sid[:])
-	baseURL := baseNoQuery + "?id=" + streamID + "&v=2"
+	baseURL := baseNoQuery + "?id=" + streamID + "&v=3"
 
 	netDialer := &net.Dialer{Timeout: timeout, KeepAlive: 25 * time.Second}
 	setDialerInterface(netDialer, ep.BindInterface)
@@ -658,7 +655,7 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		closeRT:     closeRT,
 		turboSeq:    turboSeq,
 		highCh:      make(chan []byte, 256),
-		bulkCh:      make(chan []byte, 32),
+		bulkCh:      make(chan []byte, 16),
 		jobsCh:      make(chan turboSendJob),
 		closeCh:     make(chan struct{}),
 		nextDownSeq: 1,
@@ -813,6 +810,8 @@ func (c *TurboCarrier) batcherLoop() {
 	for {
 		buf := acquireBuf()
 		payloadBytes := 0
+		pktCount := 0
+		hasHigh := false
 
 		select {
 		case <-c.closeCh:
@@ -821,6 +820,8 @@ func (c *TurboCarrier) batcherLoop() {
 		case pkt := <-c.highCh:
 			appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
 			payloadBytes += len(pkt)
+			pktCount++
+			hasHigh = true
 		default:
 			select {
 			case <-c.closeCh:
@@ -829,28 +830,75 @@ func (c *TurboCarrier) batcherLoop() {
 			case pkt := <-c.highCh:
 				appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
 				payloadBytes += len(pkt)
+				pktCount++
+				hasHigh = true
 			case pkt := <-c.bulkCh:
 				appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
 				payloadBytes += len(pkt)
+				pktCount++
 			}
 		}
 
-		for buf.Len() < 512*1024 {
-			select {
-			case pkt := <-c.highCh:
-				appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
-				payloadBytes += len(pkt)
-				continue
-			default:
+		drainReady := func(maxBytes int) {
+			for buf.Len() < maxBytes && pktCount < 64 {
+				select {
+				case pkt := <-c.highCh:
+					appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+					payloadBytes += len(pkt)
+					pktCount++
+					hasHigh = true
+					continue
+				default:
+				}
+				select {
+				case pkt := <-c.bulkCh:
+					appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+					payloadBytes += len(pkt)
+					pktCount++
+					continue
+				default:
+				}
+				break
 			}
-			select {
-			case pkt := <-c.bulkCh:
-				appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
-				payloadBytes += len(pkt)
-				continue
-			default:
+		}
+		drainReady(256 * 1024)
+
+		// Smart adaptive micro-coalescing:
+		// - Idle high-priority packet (ping/DNS/first StreamOpen): 0 ms wait (fires immediately!)
+		// - Active transfer (POST already in flight) or bulk upload: 2.5 ms micro-coalesce
+		//   collapses rapid TCP ACK / WindowUpdate / bulk bursts into 1 compact HTTP/2 POST!
+		if (!hasHigh || c.inFlightUL.Load() > 0) && buf.Len() < 192*1024 && pktCount < 48 {
+			timer := time.NewTimer(2500 * time.Microsecond)
+		coalesceLoop:
+			for buf.Len() < 192*1024 && pktCount < 48 {
+				select {
+				case <-c.closeCh:
+					timer.Stop()
+					releaseBuf(buf)
+					return
+				case pkt := <-c.highCh:
+					appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+					payloadBytes += len(pkt)
+					pktCount++
+					drainReady(256 * 1024)
+					if c.inFlightUL.Load() == 0 {
+						break coalesceLoop
+					}
+				case pkt := <-c.bulkCh:
+					appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+					payloadBytes += len(pkt)
+					pktCount++
+					drainReady(256 * 1024)
+				case <-timer.C:
+					break coalesceLoop
+				}
 			}
-			break
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 
 		bodyCopy := make([]byte, buf.Len())
@@ -873,12 +921,14 @@ func (c *TurboCarrier) uplinkWorker() {
 		case <-c.closeCh:
 			return
 		case job := <-c.jobsCh:
+			c.inFlightUL.Add(1)
 			t0 := time.Now()
 			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
 			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
 			if err != nil {
 				cancel()
+				c.inFlightUL.Add(-1)
 				_ = c.Close()
 				return
 			}
@@ -888,6 +938,7 @@ func (c *TurboCarrier) uplinkWorker() {
 
 			resp, err := c.rt.RoundTrip(req)
 			cancel()
+			c.inFlightUL.Add(-1)
 			if err != nil {
 				_ = c.Close()
 				return
@@ -983,41 +1034,39 @@ func (c *TurboCarrier) Close() error {
 // TurboServerCarrier is the matching multi-lane server carrier for H2, gRPC, XHTTP, H3/QUIC, RPC, WS-H2, and Asset.
 // Supports BOTH Turbo v2 (4x sequenced GET lanes + 6x seq-ordered POSTs) and legacy v1 single-stream clients!
 type TurboServerCarrier struct {
-	id            uint64
-	endpoint      Endpoint
-	profile       TurboProfile
-	turboSeq      bool
-	highCh        chan []byte
-	bulkCh        chan []byte
-	downlinkJobCh chan turboDownBatch
-	inCh          chan []byte
-	onWritten     atomic.Value // func(int)
-	gotFirst      atomic.Bool
-	closed        atomic.Bool
-	closeOnce     sync.Once
-	closeCh       chan struct{}
-	writerDone    chan struct{}
+	id         uint64
+	endpoint   Endpoint
+	profile    TurboProfile
+	turboSeq   bool
+	highCh     chan []byte
+	bulkCh     chan []byte
+	inCh       chan []byte
+	onWritten  atomic.Value // func(int)
+	gotFirst   atomic.Bool
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeCh    chan struct{}
+	writerDone chan struct{}
 
 	seqMu      sync.Mutex
 	nextSeq    uint64
 	pendingSeq map[uint64][][]byte
 }
 
-// NewTurboServerCarrier creates a server-side Turbo-Duplex carrier for any TurboProfile.
+// NewTurboServerCarrier creates a server-side Smooth-Stream Turbo-Duplex carrier for any TurboProfile.
 func NewTurboServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint, prof TurboProfile, turboSeq bool) *TurboServerCarrier {
 	c := &TurboServerCarrier{
-		id:            nextCarrierID.Add(1),
-		endpoint:      ep,
-		profile:       prof,
-		turboSeq:      turboSeq,
-		highCh:        make(chan []byte, 256),
-		bulkCh:        make(chan []byte, 32),
-		downlinkJobCh: make(chan turboDownBatch),
-		inCh:          make(chan []byte, 512),
-		closeCh:       make(chan struct{}),
-		writerDone:    make(chan struct{}),
-		nextSeq:       1,
-		pendingSeq:    make(map[uint64][][]byte, 16),
+		id:         nextCarrierID.Add(1),
+		endpoint:   ep,
+		profile:    prof,
+		turboSeq:   turboSeq,
+		highCh:     make(chan []byte, 256),
+		bulkCh:     make(chan []byte, 16), // Matches WS bufferbloat-free pacing!
+		inCh:       make(chan []byte, 512),
+		closeCh:    make(chan struct{}),
+		writerDone: make(chan struct{}),
+		nextSeq:    1,
+		pendingSeq: make(map[uint64][][]byte, 32),
 	}
 	if ctx != nil {
 		go func() {
@@ -1028,19 +1077,24 @@ func NewTurboServerCarrier(ctx context.Context, w http.ResponseWriter, flusher h
 			}
 		}()
 	}
-	go c.downlinkBatcherLoop()
 	go func() {
 		defer close(c.writerDone)
-		c.serveDownlinkLane(ctx, w, flusher, true)
+		c.serveSmoothDownlink(ctx, w, flusher)
 	}()
 	return c
 }
 
 func (c *TurboServerCarrier) Profile() TurboProfile { return c.profile }
 
-// ServeExtraDownlink attaches an additional HTTP/2 or HTTP/3 GET downlink lane (lane=1..3).
-func (c *TurboServerCarrier) ServeExtraDownlink(ctx context.Context, w http.ResponseWriter, flusher http.Flusher) {
-	c.serveDownlinkLane(ctx, w, flusher, false)
+// ServeExtraDownlink is retained for legacy compatibility; Smooth-Stream v6.1 streams exclusively on the primary lane
+// to eliminate HTTP/2 multi-stream interleaving and reorder stalls.
+func (c *TurboServerCarrier) ServeExtraDownlink(ctx context.Context, _ http.ResponseWriter, _ http.Flusher) {
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+		case <-c.closeCh:
+		}
+	}
 }
 
 func (c *TurboServerCarrier) WaitWriter() {
@@ -1051,7 +1105,9 @@ func (c *TurboServerCarrier) WaitWriter() {
 	}
 }
 
-func (c *TurboServerCarrier) serveDownlinkLane(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, isPrimary bool) {
+// serveSmoothDownlink writes framed packets directly from a single pooled buffer with smooth 64 KB pacing
+// (matching WebSocket's exact TCP flow — zero 300 KB microbursts, zero wireCopy allocations, zero multi-lane reordering!).
+func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.ResponseWriter, flusher http.Flusher) {
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()
 	var ctxDone <-chan struct{}
@@ -1063,7 +1119,16 @@ func (c *TurboServerCarrier) serveDownlinkLane(ctx context.Context, w http.Respo
 	appendTurboFrame(&keepBuf, c.profile.FrameMode, 0, nil, false)
 	keepWire := keepBuf.Bytes()
 
+	buf := acquireBuf()
+	defer releaseBuf(buf)
+	var seq uint64
+
 	for {
+		buf.Reset()
+		payloadBytes := 0
+		hasHigh := false
+
+		// Strict priority: always drain high-priority lane (Ping/WindowUpdate/StreamOpenAck/DNS) first!
 		select {
 		case <-c.closeCh:
 			return
@@ -1071,52 +1136,38 @@ func (c *TurboServerCarrier) serveDownlinkLane(ctx context.Context, w http.Respo
 			return
 		case <-keepalive.C:
 			if _, err := w.Write(keepWire); err != nil {
-				if isPrimary {
-					_ = c.Close()
-				}
-				return
-			}
-			flusher.Flush()
-		case batch := <-c.downlinkJobCh:
-			if _, err := w.Write(batch.wire); err != nil {
 				_ = c.Close()
 				return
 			}
 			flusher.Flush()
-			if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
-				fn(batch.payloadBytes)
-			}
-		}
-	}
-}
-
-func (c *TurboServerCarrier) downlinkBatcherLoop() {
-	var seq uint64
-	for {
-		buf := acquireBuf()
-		payloadBytes := 0
-
-		select {
-		case <-c.closeCh:
-			releaseBuf(buf)
-			return
+			continue
 		case pkt := <-c.highCh:
 			if c.turboSeq {
 				seq++
 			}
 			appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
 			payloadBytes += len(pkt)
+			hasHigh = true
 		default:
 			select {
 			case <-c.closeCh:
-				releaseBuf(buf)
 				return
+			case <-ctxDone:
+				return
+			case <-keepalive.C:
+				if _, err := w.Write(keepWire); err != nil {
+					_ = c.Close()
+					return
+				}
+				flusher.Flush()
+				continue
 			case pkt := <-c.highCh:
 				if c.turboSeq {
 					seq++
 				}
 				appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
 				payloadBytes += len(pkt)
+				hasHigh = true
 			case pkt := <-c.bulkCh:
 				if c.turboSeq {
 					seq++
@@ -1126,38 +1177,54 @@ func (c *TurboServerCarrier) downlinkBatcherLoop() {
 			}
 		}
 
-		for buf.Len() < 256*1024 {
-			select {
-			case pkt := <-c.highCh:
-				if c.turboSeq {
-					seq++
+		// Coalesce only tiny already-queued packets up to 64 KB so 60 KB bulk packets flush immediately like WebSocket.
+		if hasHigh {
+			for buf.Len() < turboSmoothFlushCap {
+				select {
+				case pkt := <-c.highCh:
+					if c.turboSeq {
+						seq++
+					}
+					appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
+					payloadBytes += len(pkt)
+					continue
+				default:
 				}
-				appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
-				payloadBytes += len(pkt)
-				continue
-			default:
+				break
 			}
-			select {
-			case pkt := <-c.bulkCh:
-				if c.turboSeq {
-					seq++
+		} else {
+			for buf.Len() < turboSmoothFlushCap {
+				select {
+				case pkt := <-c.highCh:
+					if c.turboSeq {
+						seq++
+					}
+					appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
+					payloadBytes += len(pkt)
+					goto flushNow
+				default:
 				}
-				appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
-				payloadBytes += len(pkt)
-				continue
-			default:
+				select {
+				case pkt := <-c.bulkCh:
+					if c.turboSeq {
+						seq++
+					}
+					appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
+					payloadBytes += len(pkt)
+					continue
+				default:
+				}
+				break
 			}
-			break
 		}
-
-		wireCopy := make([]byte, buf.Len())
-		copy(wireCopy, buf.Bytes())
-		releaseBuf(buf)
-
-		select {
-		case c.downlinkJobCh <- turboDownBatch{wire: wireCopy, payloadBytes: payloadBytes}:
-		case <-c.closeCh:
+	flushNow:
+		if _, err := w.Write(buf.Bytes()); err != nil {
+			_ = c.Close()
 			return
+		}
+		flusher.Flush()
+		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
+			fn(payloadBytes)
 		}
 	}
 }
@@ -1192,7 +1259,7 @@ func (c *TurboServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
 		return nil
 	}
 	if batchSeq > c.nextSeq {
-		if len(c.pendingSeq) < 64 {
+		if len(c.pendingSeq) < 128 {
 			c.pendingSeq[batchSeq] = pkts
 		}
 		c.seqMu.Unlock()
