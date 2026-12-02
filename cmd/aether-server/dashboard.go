@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -14,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "7.0.1"
+const serverVersion = "7.1.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -50,7 +51,9 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) bool {
 		keyPart = trimmed
 		subPath = "/"
 	}
-	if subtle.ConstantTimeCompare([]byte(keyPart), s.adminKey) != 1 {
+	gotHash := sha256.Sum256([]byte(keyPart))
+	expHash := sha256.Sum256(s.adminKey)
+	if subtle.ConstantTimeCompare(gotHash[:], expHash[:]) != 1 {
 		return false
 	}
 
@@ -179,10 +182,15 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scheme := "wss"
-	if r.TLS == nil && (strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost") || strings.HasPrefix(r.Host, "[::1]")) {
+	xfp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")))
+	if xfp == "http" || (xfp == "" && r.TLS == nil && (strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost") || strings.HasPrefix(r.Host, "[::1]"))) {
 		scheme = "ws"
 	}
-	wsURL := fmt.Sprintf("%s://%s%s", scheme, r.Host, s.path)
+	activeTunnelPath := sc.CustomPath
+	if activeTunnelPath == "" {
+		activeTunnelPath = s.path
+	}
+	wsURL := fmt.Sprintf("%s://%s%s", scheme, r.Host, activeTunnelPath)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":           serverVersion,
@@ -220,6 +228,11 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"filter_aaaa":         sc.FilterAAAA,
 			"cipher":              sc.Cipher,
 			"transport":           sc.Transport,
+			"media_profile":       sc.MediaProfile,
+			"ech_enabled":         sc.ECHEnabled,
+			"ech_domain":          sc.ECHDomain,
+			"pq_enabled":          sc.PQEnabled,
+			"fake_ip":             sc.FakeIP,
 			"fingerprint":         sc.Fingerprint,
 			"padding_mode":        sc.PaddingMode,
 			"fragment_mode":       sc.FragmentMode,
@@ -1868,7 +1881,7 @@ const dashboardHTML = `<!doctype html>
         </svg>
       </div>
       <h1 class="brand-name">AetherVPN</h1>
-      <span class="pill pill-mono" id="verPill">v5.3.0</span>
+      <span class="pill pill-mono" id="verPill">v7.1.0</span>
       <span class="status-pill" id="statusPill" data-state="ok">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="statusText">OPERATIONAL</span>
@@ -1983,6 +1996,7 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="mux" data-label="Aether-Mux" checked>Aether-Mux</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="fast" data-label="Aether-Fast">Aether-Fast</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="ghost" data-label="Aether-Ghost">Aether-Ghost</label>
+              <label class="seg-pill"><input type="radio" name="protocol_profile" value="custom" data-label="Custom">Custom</label>
             </div>
           </fieldset>
 
@@ -2051,7 +2065,9 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill mono"><input type="radio" name="carriers" value="2" data-label="2">2</label>
               <label class="seg-pill mono"><input type="radio" name="carriers" value="3" data-label="3">3</label>
               <label class="seg-pill mono"><input type="radio" name="carriers" value="4" data-label="4" checked>4</label>
+              <label class="seg-pill mono"><input type="radio" name="carriers" value="5" data-label="5">5</label>
               <label class="seg-pill mono"><input type="radio" name="carriers" value="6" data-label="6">6</label>
+              <label class="seg-pill mono"><input type="radio" name="carriers" value="7" data-label="7">7</label>
               <label class="seg-pill mono"><input type="radio" name="carriers" value="8" data-label="8">8</label>
             </div>
           </fieldset>
@@ -2137,13 +2153,22 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill mono"><input type="radio" name="alpn_mode" value="http/1.1" data-label="http/1.1">http/1.1</label>
               <label class="seg-pill mono"><input type="radio" name="alpn_mode" value="h3" data-label="h3">h3</label>
             </div>
-            <label class="switch-row" for="chkEchEnabled" style="margin-top:8px">
-              <span class="switch-copy">
-                <span class="switch-title">TLS 1.3 ECH (Encrypted Client Hello)</span>
-                <span class="switch-desc">Encrypts SNI via third-party public ECH domains (CF Edge)</span>
-              </span>
-              <input type="checkbox" role="switch" id="chkEchEnabled" class="toggle-switch">
-            </label>
+            <div class="switch-list" style="margin-top:8px" role="group" aria-label="Post-Quantum and ECH cryptography">
+              <label class="switch-row" for="chkPqEnabled">
+                <span class="switch-copy">
+                  <span class="switch-title">Post-Quantum Hybrid (ML-KEM-768)</span>
+                  <span class="switch-desc">X25519 + NIST ML-KEM-768 key exchange against HNDL</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkPqEnabled" class="toggle-switch" checked>
+              </label>
+              <label class="switch-row" for="chkEchEnabled">
+                <span class="switch-copy">
+                  <span class="switch-title">TLS 1.3 ECH (Encrypted Client Hello)</span>
+                  <span class="switch-desc">Encrypts SNI via third-party public ECH domains (CF Edge)</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkEchEnabled" class="toggle-switch">
+              </label>
+            </div>
             <form id="echDomainForm" class="inline-form" style="margin-top:6px" novalidate>
               <input id="echDomainInput" class="text-input mono" type="text" placeholder="auto (cloudflare-ech.com, steamdb.info...)" value="auto">
               <button type="submit" class="btn">Set ECH</button>
@@ -2318,6 +2343,14 @@ const dashboardHTML = `<!doctype html>
             <input type="checkbox" role="switch" id="chkFilterAaaa" class="toggle-switch" checked>
           </label>
 
+          <label class="switch-row" for="chkFakeIp">
+            <span class="switch-copy">
+              <span class="switch-title">FakeIP Instant DNS</span>
+              <span class="switch-desc">Resolve domains in &lt;0.1ms locally and tunnel SNI to exit</span>
+            </span>
+            <input type="checkbox" role="switch" id="chkFakeIp" class="toggle-switch" checked>
+          </label>
+
           <label class="switch-row" for="chkAutoReturn">
             <span class="switch-copy">
               <span class="switch-title">Auto-Return to Primary</span>
@@ -2386,15 +2419,18 @@ const dashboardHTML = `<!doctype html>
       <div class="panel-body">
         <div>
           <label class="field-label" for="fallbackInput">Fallback Tunnel URL</label>
-          <input
-            type="url"
-            id="fallbackInput"
-            class="text-input"
-            value=""
-            placeholder="wss://your-edge.example/ws/sync"
-            autocomplete="off"
-            spellcheck="false"
-          >
+          <form id="fallbackForm" class="inline-form" novalidate>
+            <input
+              type="url"
+              id="fallbackInput"
+              class="text-input"
+              value=""
+              placeholder="wss://your-edge.example/ws/sync"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <button type="submit" class="btn" id="btnSaveFallback">Save</button>
+          </form>
         </div>
 
         <div>
@@ -2461,6 +2497,8 @@ const dashboardHTML = `<!doctype html>
           <tr>
             <th scope="col">Session</th>
             <th scope="col">Cipher</th>
+            <th scope="col">Transport</th>
+            <th scope="col">PQ</th>
             <th scope="col">Carriers</th>
             <th scope="col">TCP</th>
             <th scope="col">UDP / QUIC</th>
@@ -2472,7 +2510,39 @@ const dashboardHTML = `<!doctype html>
           </tr>
         </thead>
         <tbody id="sessBody">
-          <tr class="empty-row"><td colspan="10" class="empty-cell">No active sessions</td></tr>
+          <tr class="empty-row"><td colspan="12" class="empty-cell">No active sessions</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Recent Connections & Blocked SNI Inspector -->
+  <section class="panel" aria-label="Recent connections and blocked SNI inspector">
+    <div class="panel-head">
+      <div class="panel-title-group">
+        <h2 class="panel-title">Connection &amp; SNI Inspector</h2>
+        <span class="panel-sub">Recent tunneled streams &amp; ad-blocked hosts</span>
+      </div>
+      <div class="seg-group" role="radiogroup" aria-label="Connection filter">
+        <label class="seg-pill"><input type="radio" name="conn_filter" value="all" checked>All</label>
+        <label class="seg-pill"><input type="radio" name="conn_filter" value="blocked">Blocked</label>
+      </div>
+    </div>
+
+    <div tabindex="0" role="region" aria-labelledby="conns-caption" class="table-wrapper">
+      <table class="sessions-table">
+        <caption id="conns-caption" class="sr-only">Recent Tunneled Connections</caption>
+        <thead>
+          <tr>
+            <th scope="col">Host / SNI</th>
+            <th scope="col">Port</th>
+            <th scope="col">Protocol</th>
+            <th scope="col">Status</th>
+            <th scope="col">When</th>
+          </tr>
+        </thead>
+        <tbody id="recentConnsBody">
+          <tr class="empty-row"><td colspan="5" class="empty-cell">No recent connections recorded</td></tr>
         </tbody>
       </table>
     </div>
@@ -2535,6 +2605,7 @@ const dashboardHTML = `<!doctype html>
   var lastSyncSig = '';
   var lastLocalMutationAt = 0;
   var inFlight = false;
+  var pendingPoll = false;
   var failCount = 0;
   var secretVisible = false;
   var fallbackTouched = false;
@@ -3020,9 +3091,9 @@ const dashboardHTML = `<!doctype html>
     if (sc.window_profile) setRadioGroup('window_profile', sc.window_profile);
     if (sc.striped_mode) setRadioGroup('striped_mode', sc.striped_mode);
     if (sc.chaff_mode) setRadioGroup('chaff_mode', sc.chaff_mode);
-    if (typeof sc.conn_rotate_sec === 'number') setRadioGroup('conn_rotate_sec', sc.conn_rotate_sec);
+    if (typeof sc.conn_rotate_sec === 'number') setRadioGroup('conn_rotate_sec', sc.conn_rotate_sec <= 0 ? 0 : sc.conn_rotate_sec);
     if (typeof sc.ping_interval_sec === 'number') setRadioGroup('ping_interval_sec', sc.ping_interval_sec);
-    if (typeof sc.rekey_interval_min === 'number') setRadioGroup('rekey_interval_min', sc.rekey_interval_min);
+    if (typeof sc.rekey_interval_min === 'number') setRadioGroup('rekey_interval_min', sc.rekey_interval_min <= 0 ? -1 : sc.rekey_interval_min);
     if (typeof sc.dial_timeout_sec === 'number') setRadioGroup('dial_timeout_sec', sc.dial_timeout_sec);
     if (typeof sc.session_ttl_sec === 'number') setRadioGroup('session_ttl_sec', sc.session_ttl_sec);
     if (sc.carriers) setRadioGroup('carriers', sc.carriers);
@@ -3038,9 +3109,17 @@ const dashboardHTML = `<!doctype html>
     if (aaaaChk && typeof sc.filter_aaaa === 'boolean') {
       aaaaChk.checked = sc.filter_aaaa;
     }
+    var fakeIpChk = document.getElementById('chkFakeIp');
+    if (fakeIpChk && typeof sc.fake_ip === 'boolean') {
+      fakeIpChk.checked = sc.fake_ip;
+    }
     var retChk = document.getElementById('chkAutoReturn');
     if (retChk && typeof sc.auto_return_primary === 'boolean') {
       retChk.checked = sc.auto_return_primary;
+    }
+    var pqChk = document.getElementById('chkPqEnabled');
+    if (pqChk && typeof sc.pq_enabled === 'boolean') {
+      pqChk.checked = sc.pq_enabled;
     }
     var echChk = document.getElementById('chkEchEnabled');
     if (echChk && typeof sc.ech_enabled === 'boolean') {
@@ -3118,6 +3197,21 @@ const dashboardHTML = `<!doctype html>
     var carriers = (Number.isFinite(sc.carriers) && sc.carriers > 0) ? sc.carriers : getSelectedCarriers();
     var mode = getProvisionMode();
 
+    var pqChk = document.getElementById('chkPqEnabled');
+    var pqEnabled = typeof sc.pq_enabled === 'boolean' ? sc.pq_enabled : (pqChk ? Boolean(pqChk.checked) : true);
+    var fakeIpChk = document.getElementById('chkFakeIp');
+    var fakeIp = typeof sc.fake_ip === 'boolean' ? sc.fake_ip : (fakeIpChk ? Boolean(fakeIpChk.checked) : true);
+    var aaaaChk = document.getElementById('chkFilterAaaa');
+    var filterAaaa = typeof sc.filter_aaaa === 'boolean' ? sc.filter_aaaa : (aaaaChk ? Boolean(aaaaChk.checked) : true);
+    var blockDotChk = document.getElementById('chkBlockDot');
+    var blockDot = typeof sc.block_dot === 'boolean' ? sc.block_dot : (blockDotChk ? Boolean(blockDotChk.checked) : true);
+    var adblockChk = document.getElementById('chkAdblockSni');
+    var adblockSni = typeof sc.adblock_sni === 'boolean' ? sc.adblock_sni : Boolean(adblockChk && adblockChk.checked);
+    var retChk = document.getElementById('chkAutoReturn');
+    var autoReturnPrimary = typeof sc.auto_return_primary === 'boolean' ? sc.auto_return_primary : (retChk ? Boolean(retChk.checked) : true);
+    var dnsPreset = sc.dns_preset || getCheckedVal('dns_preset', 'adguard');
+    var customDns = typeof sc.custom_dns === 'string' ? sc.custom_dns : '';
+
     var summaryParts = [
       protocolProfile,
       cipher,
@@ -3128,6 +3222,8 @@ const dashboardHTML = `<!doctype html>
       'frag:' + fragmentMode,
       carriers + 'c'
     ];
+    if (pqEnabled) summaryParts.push('PQ');
+    if (echEnabled) summaryParts.push('ECH');
     if (chaffMode && chaffMode !== 'off') summaryParts.push('chaff:' + chaffMode);
     if (rotatePaths) summaryParts.push('rot-path');
     if (connRotateSec > 0) summaryParts.push('rot:' + connRotateSec + 's');
@@ -3138,9 +3234,33 @@ const dashboardHTML = `<!doctype html>
       summaryEl.textContent = summaryParts.join(' · ');
     }
 
+    function isDirectPaasUrl(u) {
+      var low = String(u || '').toLowerCase();
+      return low.indexOf('.railway.app') !== -1 || low.indexOf('.onrender.com') !== -1;
+    }
+
+    var endpoints = [];
+    if (lastData.ws_url) {
+      var primaryEp = { name: 'Primary', url: lastData.ws_url, priority: 0 };
+      if (cip && !isDirectPaasUrl(lastData.ws_url)) primaryEp.resolve_ip = cip;
+      if (sniHost) primaryEp.sni_host = sniHost;
+      if (hostHeader) primaryEp.host_header = hostHeader;
+      if (customPath) primaryEp.custom_path = customPath;
+      endpoints.push(primaryEp);
+    }
+    if (fb) {
+      var fbEp = { name: 'Fallback', url: fb, priority: 1 };
+      if (cip && !isDirectPaasUrl(fb)) fbEp.resolve_ip = cip;
+      if (sniHost) fbEp.sni_host = sniHost;
+      if (hostHeader) fbEp.host_header = hostHeader;
+      if (customPath) fbEp.custom_path = customPath;
+      endpoints.push(fbEp);
+    }
+
     var obj = {
       psk: lastData.psk,
       primary_url: lastData.ws_url,
+      endpoints: endpoints,
       protocol_profile: protocolProfile,
       carriers: carriers,
       cipher: cipher,
@@ -3148,6 +3268,13 @@ const dashboardHTML = `<!doctype html>
       media_profile: mediaProfile,
       ech_enabled: echEnabled,
       ech_domain: echDomain,
+      pq_enabled: pqEnabled,
+      fake_ip: fakeIp,
+      filter_aaaa: filterAaaa,
+      block_dot: blockDot,
+      adblock_sni: adblockSni,
+      dns_preset: dnsPreset,
+      auto_return_primary: autoReturnPrimary,
       fingerprint: fingerprint,
       padding_mode: paddingMode,
       fragment_mode: fragmentMode,
@@ -3166,6 +3293,7 @@ const dashboardHTML = `<!doctype html>
       dial_timeout_sec: dialTimeoutSec,
       idle_power: idlePower
     };
+    if (customDns) obj.custom_dns = customDns;
     if (sniHost) obj.sni_host = sniHost;
     if (hostHeader) obj.host_header = hostHeader;
     if (customReferer) obj.custom_referer = customReferer;
@@ -3186,6 +3314,8 @@ const dashboardHTML = `<!doctype html>
     if (alpnMode && alpnMode !== 'auto') cliFlags += ' -alpn ' + alpnMode;
     if (mediaProfile && mediaProfile !== 'cdn_video') cliFlags += ' -media-profile ' + mediaProfile;
     if (echEnabled) cliFlags += ' -ech -ech-domain ' + sq(echDomain);
+    if (!pqEnabled) cliFlags += ' -pq=false';
+    if (!autoReturnPrimary) cliFlags += ' -auto-return=false';
     if (windowProfile && windowProfile !== 'max') cliFlags += ' -window ' + windowProfile;
     if (stripedMode && stripedMode !== 'pinned') cliFlags += ' -striped ' + stripedMode;
     if (customPath && customPath !== defaultPath) cliFlags += ' -path ' + sq(customPath);
@@ -3199,6 +3329,7 @@ const dashboardHTML = `<!doctype html>
     if (rekeyIntervalMin !== 10) cliFlags += ' -rekey-min ' + rekeyIntervalMin;
     if (dialTimeoutSec !== 8) cliFlags += ' -dial-timeout ' + dialTimeoutSec;
     if (idlePower) cliFlags += ' -idle-power';
+    if (cip) cliFlags += ' -clean-ip ' + sq(cip);
     if (fb) cliFlags += ' -fallback ' + sq(fb);
 
     rawCliCmd = './aether-client -server ' + sq(lastData.ws_url) + ' -psk ' + sq(lastData.psk) + cliFlags;
@@ -3236,7 +3367,10 @@ const dashboardHTML = `<!doctype html>
     idle_power: true,
     rotate_paths: true,
     filter_aaaa: true,
-    auto_return_primary: true
+    auto_return_primary: true,
+    ech_enabled: true,
+    pq_enabled: true,
+    fake_ip: true
   };
 
   async function setSyncField(field, rawVal, settingLabel) {
@@ -3297,12 +3431,26 @@ const dashboardHTML = `<!doctype html>
       });
       if (!r.ok) {
         toast('Failed to update DNS policy', 'error');
+        poll(false);
+        return;
+      }
+      var res = await r.json();
+      if (lastData && res && res.sync_config) {
+        lastData.sync_config = res.sync_config;
+        var dnsStr = (res.sync_config.upstream_dns || []).join(', ');
+        document.getElementById('curDnsPill').textContent = dnsStr || 'Direct';
+        renderLinks();
+      }
+      if (preset === 'custom' && res && res.sync_config && res.sync_config.dns_preset !== 'custom') {
+        toast('Rejected custom DNS: only public IPv4/IPv6 DNS servers are allowed', 'warn');
+        poll(false);
         return;
       }
       toast(preset === 'custom' ? ('Applied custom DNS: ' + customVal) : ('Switched upstream DNS to ' + preset.toUpperCase()), 'ok');
       poll(false);
     } catch (e) {
       toast('Network error updating DNS', 'error');
+      poll(false);
     }
   }
 
@@ -3310,6 +3458,10 @@ const dashboardHTML = `<!doctype html>
     lastLocalMutationAt = Date.now();
     var payload = {};
     payload[name] = nextVal;
+    if (lastData && lastData.sync_config) {
+      lastData.sync_config[name] = nextVal;
+      renderLinks();
+    }
     try {
       var r = await fetch(base + '/api/config', {
         method: 'POST',
@@ -3320,6 +3472,11 @@ const dashboardHTML = `<!doctype html>
         toast('Failed to update shield policy', 'error');
         poll(false);
         return;
+      }
+      var res = await r.json();
+      if (lastData && res && res.sync_config) {
+        lastData.sync_config = res.sync_config;
+        renderLinks();
       }
       var label = name === 'block_dot' ? 'Block DoT (853)' : 'SNI AdBlock';
       toast(label + ' ' + (nextVal ? 'enabled' : 'disabled'), 'ok');
@@ -3402,15 +3559,21 @@ const dashboardHTML = `<!doctype html>
     document.getElementById('sessCountPill').textContent = count + (count === 1 ? ' session' : ' sessions');
 
     if (!sessions || sessions.length === 0) {
-      tb.innerHTML = '<tr class="empty-row"><td colspan="10" class="empty-cell">No active sessions</td></tr>';
+      tb.innerHTML = '<tr class="empty-row"><td colspan="12" class="empty-cell">No active sessions</td></tr>';
       return;
     }
 
     tb.innerHTML = sessions.map(function (s) {
       var sid = escHtml(s.id);
+      var trLabel = escHtml(s.transport || 'ws');
+      var pqBadge = s.pq_active
+        ? '<span class="rtt-pill good">ML-KEM</span>'
+        : '<span class="rtt-pill">X25519</span>';
       return '<tr>' +
         '<th scope="row"><span class="sess-id">' + sid + '</span></th>' +
         '<td>' + renderCipherPill(s.cipher) + '</td>' +
+        '<td class="mono">' + trLabel + '</td>' +
+        '<td>' + pqBadge + '</td>' +
         '<td>' + renderCarrierDots(s.carriers) + '</td>' +
         '<td class="mono">' + s.streams + '</td>' +
         '<td class="mono">' + s.udp_flows + '</td>' +
@@ -3419,6 +3582,38 @@ const dashboardHTML = `<!doctype html>
         '<td>' + renderRttPill(s.rtt_ms) + '</td>' +
         '<td class="mono">' + fmtUptime(s.age_sec) + '</td>' +
         '<td><button type="button" class="btn btn-danger" data-kick="' + sid + '">Kick</button></td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function renderRecentConns(conns) {
+    var tb = document.getElementById('recentConnsBody');
+    if (!tb) return;
+    var filter = getCheckedVal('conn_filter', 'all');
+    var list = Array.isArray(conns) ? conns.slice() : [];
+    list.sort(function (a, b) { return (b.started_at || 0) - (a.started_at || 0); });
+    if (filter === 'blocked') {
+      list = list.filter(function (c) { return String(c.status || '').toUpperCase() === 'BLOCKED'; });
+    }
+    if (list.length === 0) {
+      tb.innerHTML = '<tr class="empty-row"><td colspan="5" class="empty-cell">' +
+        (filter === 'blocked' ? 'No blocked hosts yet' : 'No recent connections recorded') +
+        '</td></tr>';
+      return;
+    }
+    var nowMs = Date.now();
+    tb.innerHTML = list.slice(0, 40).map(function (c) {
+      var ageSec = c.started_at ? Math.max(0, Math.floor((nowMs - c.started_at) / 1000)) : 0;
+      var st = String(c.status || 'OPEN').toUpperCase();
+      var statusBadge = st === 'BLOCKED'
+        ? '<span class="rtt-pill bad">Blocked</span>'
+        : (st === 'OPEN' ? '<span class="rtt-pill good">Open</span>' : '<span class="rtt-pill">Closed</span>');
+      return '<tr>' +
+        '<th scope="row" class="mono">' + escHtml(c.host || '--') + '</th>' +
+        '<td class="mono">' + (c.port || 0) + '</td>' +
+        '<td class="mono">' + escHtml(c.transport || 'tcp') + '</td>' +
+        '<td>' + statusBadge + '</td>' +
+        '<td class="mono">' + (ageSec < 2 ? 'just now' : fmtUptime(ageSec) + ' ago') + '</td>' +
         '</tr>';
     }).join('');
   }
@@ -3433,8 +3628,12 @@ const dashboardHTML = `<!doctype html>
 
   // ── Telemetry Poll Loop ─────────────────────────────────────────────────
   async function poll(isManual) {
-    if (inFlight) return;
+    if (inFlight) {
+      pendingPoll = true;
+      return;
+    }
     inFlight = true;
+    pendingPoll = false;
     var pollStartedAt = Date.now();
     var refreshBtn = document.getElementById('btnRefresh');
     if (isManual) refreshBtn.classList.add('is-spinning');
@@ -3456,7 +3655,7 @@ const dashboardHTML = `<!doctype html>
       lastData = d;
 
       var fbInp = document.getElementById('fallbackInput');
-      if (d.fallback_default && !fallbackTouched && document.activeElement !== fbInp) {
+      if (!fallbackTouched && document.activeElement !== fbInp && typeof d.fallback_default === 'string') {
         fbInp.value = d.fallback_default;
       }
 
@@ -3550,6 +3749,12 @@ const dashboardHTML = `<!doctype html>
           sc.media_profile || '',
           sc.ech_enabled ? '1' : '0',
           sc.ech_domain || '',
+          sc.pq_enabled ? '1' : '0',
+          sc.fake_ip ? '1' : '0',
+          sc.block_dot ? '1' : '0',
+          sc.adblock_sni ? '1' : '0',
+          sc.dns_preset || '',
+          sc.custom_dns || '',
           sc.fingerprint || '',
           sc.padding_mode || '',
           sc.fragment_mode || '',
@@ -3587,6 +3792,7 @@ const dashboardHTML = `<!doctype html>
       }
 
       renderSessions(d.sessions);
+      renderRecentConns(d.recent_conns);
       if (isManual) toast('Telemetry refreshed', 'ok');
     } catch (e) {
       failCount++;
@@ -3600,6 +3806,10 @@ const dashboardHTML = `<!doctype html>
       inFlight = false;
       if (isManual) {
         setTimeout(function () { refreshBtn.classList.remove('is-spinning'); }, 220);
+      }
+      if (pendingPoll) {
+        pendingPoll = false;
+        poll(false);
       }
     }
   }
@@ -3638,10 +3848,24 @@ const dashboardHTML = `<!doctype html>
 
   document.getElementById('btnFlushDns').addEventListener('click', flushDNS);
 
+  document.getElementById('fallbackForm').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var val = (document.getElementById('fallbackInput').value || '').trim();
+    fallbackTouched = false;
+    setSyncField('fallback_url', val, val ? ('Fallback URL (' + val + ')') : 'Fallback URL (Cleared)');
+  });
+
   document.getElementById('fallbackInput').addEventListener('input', function () {
     fallbackTouched = true;
     renderLinks();
   });
+
+  var connFilterRadios = document.querySelectorAll('input[name="conn_filter"]');
+  for (var cf = 0; cf < connFilterRadios.length; cf++) {
+    connFilterRadios[cf].addEventListener('change', function () {
+      if (lastData) renderRecentConns(lastData.recent_conns);
+    });
+  }
 
   document.getElementById('cleanIpInput').addEventListener('input', renderLinks);
 
@@ -3692,8 +3916,16 @@ const dashboardHTML = `<!doctype html>
     setSyncField('filter_aaaa', ev.target.checked, 'IPv6 AAAA Filter (' + (ev.target.checked ? 'On' : 'Off') + ')');
   });
 
+  document.getElementById('chkFakeIp').addEventListener('change', function (ev) {
+    setSyncField('fake_ip', ev.target.checked, 'FakeIP Instant DNS (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
   document.getElementById('chkAutoReturn').addEventListener('change', function (ev) {
     setSyncField('auto_return_primary', ev.target.checked, 'Auto-Return Primary (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkPqEnabled').addEventListener('change', function (ev) {
+    setSyncField('pq_enabled', ev.target.checked, 'Post-Quantum ML-KEM-768 (' + (ev.target.checked ? 'On' : 'Off') + ')');
   });
 
   document.getElementById('chkEchEnabled').addEventListener('change', function (ev) {

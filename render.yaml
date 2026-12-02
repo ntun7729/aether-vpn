@@ -8,5 +8,7 @@ services:
     envVars:
       - key: AETHER_PSK
         generateValue: true
+      - key: ADMIN_KEY
+        generateValue: true
       - key: TUNNEL_PATH
         value: /ws/sync

@@ -247,7 +247,7 @@ data class AetherConfig(
                 if (ua != "auto") put("ua_profile", ua)
                 if (ref.isNotBlank()) put("custom_referer", ref)
                 if (alpn != "auto") put("alpn_mode", alpn)
-                if (effectivePath.isNotBlank() && effectivePath != "/ws/sync") put("custom_path", effectivePath)
+                if (effectivePath.isNotBlank()) put("custom_path", effectivePath)
                 put("priority", priority)
             }
         }
@@ -410,13 +410,32 @@ data class AetherConfig(
             val nextIdlePower = if (j.has("idle_power")) j.optBoolean("idle_power", idlePower) else idlePower
             val nextCarriers = j.optInt("carriers", carriers).coerceIn(1, 8)
             val nextDns = j.optString("dns_preset", dnsPreset).ifBlank { dnsPreset }
-            val nextCustomDns = j.optString("custom_dns", customDns)
+            val nextCustomDns = when {
+                j.has("custom_dns") -> j.optString("custom_dns", "").trim()
+                nextDns != "custom" -> ""
+                else -> customDns
+            }
             val nextBlockDot = if (j.has("block_dot")) j.optBoolean("block_dot", blockDot) else blockDot
             val nextAdblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", adblockSni) else adblockSni
-            val rawFb = if (j.has("fallback_url")) j.optString("fallback_url").trim() else ""
-            val nextFallback = if (rawFb.isNotBlank() && !rawFb.equals(primaryUrl.trim(), ignoreCase = true)) {
-                rawFb
-            } else fallbackUrl
+            val nextFallback = if (j.has("fallback_url")) {
+                val rawFb = j.optString("fallback_url").trim()
+                when {
+                    rawFb.isBlank() -> ""
+                    !rawFb.equals(primaryUrl.trim(), ignoreCase = true) -> rawFb
+                    else -> fallbackUrl
+                }
+            } else {
+                fallbackUrl
+            }
+            val nextSavedNodes = if (nextFallback.isNotBlank() && savedNodes.none { it.url.trim().equals(nextFallback, ignoreCase = true) }) {
+                savedNodes + ServerNode(
+                    id = "node_sync_fb_${System.currentTimeMillis()}",
+                    name = hostLabel(nextFallback, "Fallback"),
+                    url = nextFallback
+                )
+            } else {
+                savedNodes
+            }
 
             val needsReconnect = nextCipher != cipher ||
                 nextTransport != transport ||
@@ -477,6 +496,7 @@ data class AetherConfig(
                 blockDot = nextBlockDot,
                 adblockSni = nextAdblockSni,
                 fallbackUrl = nextFallback,
+                savedNodes = nextSavedNodes,
                 configUpdatedAt = if (srvUpdated > 0L) srvUpdated else System.currentTimeMillis()
             )
             updated to needsReconnect
@@ -529,6 +549,7 @@ data class AetherConfig(
             put("block_dot", blockDot)
             put("adblock_sni", adblockSni)
             put("dns_preset", dnsPreset)
+            if (customDns.isNotBlank()) put("custom_dns", customDns.trim())
             put("cipher", cipher)
             put("fingerprint", fingerprint)
             put("padding_mode", paddingMode)
@@ -571,7 +592,7 @@ data class AetherConfig(
             val trimmed = uri.trim()
             if (!trimmed.startsWith("aether://")) return null
             return try {
-                val b64 = trimmed.removePrefix("aether://")
+                val b64 = trimmed.removePrefix("aether://").substringBefore('#')
                 val raw = String(
                     Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING),
                     Charsets.UTF_8
@@ -588,6 +609,8 @@ data class AetherConfig(
                         val u = o.optString("url", "").trim()
                         if (u.isBlank()) continue
                         val hostLabel = try { java.net.URI(u).host?.takeIf { it.isNotBlank() } ?: u } catch (_: Exception) { u }
+                        val rawNodeTr = o.optString("transport", "").trim()
+                        val normNodeTr = if (rawNodeTr.equals("sse", ignoreCase = true)) "range" else rawNodeTr
                         importedNodes.add(
                             ServerNode(
                                 id = "node_imp_${System.currentTimeMillis()}_$i",
@@ -596,7 +619,7 @@ data class AetherConfig(
                                 cfCleanIp = o.optString("resolve_ip", o.optString("cf_clean_ip", "")).trim(),
                                 sniHost = o.optString("sni_host", "").trim(),
                                 hostHeader = o.optString("host_header", "").trim(),
-                                transport = o.optString("transport", "").trim(),
+                                transport = normNodeTr,
                                 customPath = o.optString("custom_path", "").trim(),
                                 fingerprint = o.optString("fingerprint", "").trim()
                             )
@@ -605,7 +628,11 @@ data class AetherConfig(
                 }
                 val rawPrimary = j.optString("primary_url", "").trim()
                 val rawFallback = j.optString("fallback_url", "").trim()
-                val importedCleanIp = j.optString("cf_clean_ip", current.cfCleanIp).trim()
+                val importedCleanIp = when {
+                    j.has("cf_clean_ip") -> j.optString("cf_clean_ip", "").trim()
+                    importedNodes.isNotEmpty() -> ""
+                    else -> current.cfCleanIp
+                }
 
                 val nextPrimary = when {
                     rawPrimary.isNotBlank() -> rawPrimary
@@ -647,7 +674,7 @@ data class AetherConfig(
                     savedNodes = mergedNodes,
                     cfCleanIp = importedCleanIp,
                     protocolProfile = j.optString("protocol_profile", current.protocolProfile).ifBlank { current.protocolProfile },
-                    transport = j.optString("transport", current.transport).ifBlank { current.transport },
+                    transport = j.optString("transport", current.transport).ifBlank { current.transport }.let { if (it.equals("sse", ignoreCase = true)) "range" else it },
                     mediaProfile = j.optString("media_profile", current.mediaProfile).ifBlank { current.mediaProfile },
                     echEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", current.echEnabled) else current.echEnabled,
                     echDomain = if (j.has("ech_domain")) j.optString("ech_domain", current.echDomain).trim().ifBlank { "auto" } else current.echDomain,
@@ -657,6 +684,7 @@ data class AetherConfig(
                     blockDot = if (j.has("block_dot")) j.optBoolean("block_dot", current.blockDot) else current.blockDot,
                     adblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", current.adblockSni) else current.adblockSni,
                     dnsPreset = j.optString("dns_preset", current.dnsPreset).ifBlank { current.dnsPreset },
+                    customDns = if (j.has("custom_dns")) j.optString("custom_dns", "").trim() else current.customDns,
                     cipher = j.optString("cipher", current.cipher).ifBlank { current.cipher },
                     fingerprint = j.optString("fingerprint", current.fingerprint).ifBlank { current.fingerprint },
                     paddingMode = j.optString("padding_mode", current.paddingMode).ifBlank { current.paddingMode },

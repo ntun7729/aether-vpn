@@ -40,7 +40,9 @@ class AetherTileService : TileService() {
                 }
                 updateTileUi(active = false, subtitle = "Disconnected")
             } else {
-                if (VpnService.prepare(this) != null) {
+                val cfg = ConfigStore.load(this)
+                val needsSetup = cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())
+                if (needsSetup || VpnService.prepare(this) != null) {
                     val ui = Intent(this, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }

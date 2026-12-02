@@ -60,6 +60,12 @@ class AetherVpnService : VpnService() {
         @Volatile
         var liveTileSubtitle: String = ""
 
+        @Volatile
+        var systemLockdownEnabled: Boolean = false
+
+        @Volatile
+        var systemAlwaysOnEnabled: Boolean = false
+
         // Non-RFC1918 IPv4 route table used when bypassLan=true on Android 8-12 (API 26-32),
         // where VpnService.Builder.excludeRoute() is unavailable.
         private val nonLanIpv4Routes = listOf(
@@ -194,9 +200,14 @@ class AetherVpnService : VpnService() {
                 arr.put(JSONObject().apply {
                     put("name", n.name)
                     put("url", n.url)
-                    if (n.cfCleanIp.isNotBlank()) put("clean_ip", n.cfCleanIp)
-                    if (n.sniHost.isNotBlank()) put("sni_host", n.sniHost.ifBlank { cfg.sniHost })
-                    if (n.hostHeader.isNotBlank()) put("host_header", n.hostHeader.ifBlank { cfg.hostHeader })
+                    val effCleanIp = n.cfCleanIp.ifBlank {
+                        if (!n.url.contains("railway.app", ignoreCase = true) && !n.url.contains("onrender.com", ignoreCase = true)) cfg.cfCleanIp else ""
+                    }
+                    val effSni = n.sniHost.ifBlank { cfg.sniHost }
+                    val effHost = n.hostHeader.ifBlank { cfg.hostHeader }
+                    if (effCleanIp.isNotBlank()) put("clean_ip", effCleanIp)
+                    if (effSni.isNotBlank()) put("sni_host", effSni)
+                    if (effHost.isNotBlank()) put("host_header", effHost)
                 })
             }
             val raw = Aethermobile.pingNodes(arr.toString())
@@ -306,6 +317,10 @@ class AetherVpnService : VpnService() {
             connectedSinceElapsedMs = SystemClock.elapsedRealtime()
             appliedBypassApps = cfg.bypassApps
             appliedBypassLan = cfg.bypassLan
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                systemLockdownEnabled = try { isLockdownEnabled } catch (_: Throwable) { false }
+                systemAlwaysOnEnabled = try { isAlwaysOn } catch (_: Throwable) { false }
+            }
             prevNotifTx = 0L
             prevNotifRx = 0L
             prevNotifAt = SystemClock.elapsedRealtime()
@@ -403,6 +418,16 @@ class AetherVpnService : VpnService() {
                 try {
                     Aethermobile.onNetworkChanged()
                 } catch (_: Throwable) {
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (lastNetwork == network) {
+                    lastNetwork = null
+                    try {
+                        setUnderlyingNetworks(null)
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }

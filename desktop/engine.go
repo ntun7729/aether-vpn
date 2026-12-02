@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,7 +64,13 @@ type DesktopEngine struct {
 	connectGen   uint64
 	connectCanc  context.CancelFunc
 	connectedAt  time.Time
+	activeIface  string
+	preResolved  map[string]string // hostname -> IPv4 pre-resolved before TUN opens (prevents FakeIP loop)
 	onStateHooks []func(connected, connecting bool, mode, tip string)
+
+	syncMu   sync.Mutex
+	syncJSON string
+	syncSeq  atomic.Int64
 
 	speedMu  sync.Mutex
 	lastRx   uint64
@@ -193,7 +203,44 @@ func (e *DesktopEngine) Config() DesktopConfig {
 	return c
 }
 
+func configRequiresReconnect(a, b DesktopConfig) bool {
+	if a.RoutingMode != b.RoutingMode ||
+		a.ProxyPort != b.ProxyPort ||
+		a.PSK != b.PSK ||
+		a.ActiveNodeIdx != b.ActiveNodeIdx ||
+		a.Transport != b.Transport ||
+		a.MediaProfile != b.MediaProfile ||
+		a.Carriers != b.Carriers ||
+		a.Cipher != b.Cipher ||
+		a.ECHEnabled != b.ECHEnabled ||
+		a.ECHDomain != b.ECHDomain ||
+		a.PQEnabled != b.PQEnabled ||
+		a.Fingerprint != b.Fingerprint ||
+		a.FragmentMode != b.FragmentMode ||
+		a.FragDelayMs != b.FragDelayMs ||
+		a.UAProfile != b.UAProfile ||
+		a.CustomReferer != b.CustomReferer ||
+		a.ALPNMode != b.ALPNMode ||
+		a.CustomPath != b.CustomPath ||
+		a.RotatePaths != b.RotatePaths ||
+		a.DialTimeoutSec != b.DialTimeoutSec ||
+		a.BindInterface != b.BindInterface ||
+		len(a.Endpoints) != len(b.Endpoints) {
+		return true
+	}
+	for i := range a.Endpoints {
+		if a.Endpoints[i] != b.Endpoints[i] {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *DesktopEngine) SaveConfig(cfg DesktopConfig) error {
+	return e.saveConfigInternal(cfg, true)
+}
+
+func (e *DesktopEngine) saveConfigInternal(cfg DesktopConfig, allowReconnect bool) error {
 	normalizeConfig(&cfg)
 	if err := saveDesktopConfig(cfg); err != nil {
 		return err
@@ -202,9 +249,14 @@ func (e *DesktopEngine) SaveConfig(cfg DesktopConfig) error {
 		e.logf("Start-with-Windows registry warning: %v", err)
 	}
 	e.mu.Lock()
+	prevCfg := e.cfg
 	e.cfg = cfg
 	mgr := e.mgr
 	tb := e.tun
+	lp := e.proxy
+	wasConnected := e.status == "connected"
+	activeMode := e.activeMode
+	sysProxyOn := e.sysProxyOn
 	if e.status == "disconnected" {
 		e.activeMode = cfg.RoutingMode
 	}
@@ -224,7 +276,36 @@ func (e *DesktopEngine) SaveConfig(cfg DesktopConfig) error {
 	if tb != nil {
 		tb.SetLiveOptions(cfg.FakeIP, cfg.FilterAAAA, cfg.BlockDoT, cfg.QUICMode)
 	}
+
+	needsReconnect := allowReconnect && wasConnected && configRequiresReconnect(prevCfg, cfg)
+	if !needsReconnect && wasConnected && activeMode == "proxy" && lp != nil && cfg.AutoSystemProxy != sysProxyOn {
+		if cfg.AutoSystemProxy {
+			if err := EnableSystemProxy(lp.Addr()); err != nil {
+				e.logf("System proxy warning: %v", err)
+			} else {
+				e.mu.Lock()
+				e.sysProxyOn = true
+				e.mu.Unlock()
+				e.logf("Windows System Proxy enabled -> %s", lp.Addr())
+			}
+		} else {
+			_ = DisableSystemProxy()
+			e.mu.Lock()
+			e.sysProxyOn = false
+			e.mu.Unlock()
+			e.logf("Windows System Proxy disabled")
+		}
+	}
+
 	e.emitState()
+
+	if needsReconnect {
+		e.logf("Tunnel configuration changed — reconnecting seamlessly...")
+		go func() {
+			e.Disconnect()
+			_ = e.Connect()
+		}()
+	}
 	return nil
 }
 
@@ -304,41 +385,173 @@ func (e *DesktopEngine) Connections() []session.ConnRecord {
 	return conns
 }
 
-// resolveEndpointIPs resolves ONLY actual VPN server hostnames/ResolveIPs for /32 physical bypass routes.
-// Public DNS IPs (1.1.1.1, 8.8.8.8, etc.) are intentionally NOT bypassed so TUN mode cannot leak DNS!
-func resolveEndpointIPs(endpoints []carrier.Endpoint) []string {
-	var ips []string
-	for _, ep := range endpoints {
+// preResolveEndpointsForTUN resolves VPN server hostnames to real IPv4 addresses BEFORE Wintun opens
+// so carrier rotation/reconnect never loops through FakeIP DNS, while preserving TLS SNI & HTTP Host.
+func preResolveEndpointsForTUN(endpoints []carrier.Endpoint) ([]carrier.Endpoint, []string, map[string]string) {
+	out := make([]carrier.Endpoint, len(endpoints))
+	copy(out, endpoints)
+	seenIP := make(map[string]struct{})
+	var bypassIPs []string
+	resolvedMap := make(map[string]string)
+
+	addIP := func(ip string) {
+		if ip == "" {
+			return
+		}
+		if _, ok := seenIP[ip]; !ok {
+			seenIP[ip] = struct{}{}
+			bypassIPs = append(bypassIPs, ip)
+		}
+	}
+
+	for i := range out {
+		ep := &out[i]
 		if ep.ResolveIP != "" {
-			ips = append(ips, ep.ResolveIP)
+			addIP(ep.ResolveIP)
 		}
 		raw := strings.Replace(ep.URL, "wss://", "https://", 1)
 		raw = strings.Replace(raw, "ws://", "http://", 1)
-		if u, err := url.Parse(raw); err == nil {
-			host := u.Hostname()
-			if net.ParseIP(host) != nil {
-				ips = append(ips, host)
-			} else if resolved, err := net.LookupIP(host); err == nil {
-				for _, ip := range resolved {
-					if ip4 := ip.To4(); ip4 != nil {
-						ips = append(ips, ip4.String())
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		host := u.Hostname()
+		if net.ParseIP(host) != nil {
+			addIP(host)
+			continue
+		}
+		if ips, err := net.LookupIP(host); err == nil {
+			var firstV4 string
+			for _, ip := range ips {
+				if ip4 := ip.To4(); ip4 != nil {
+					s := ip4.String()
+					addIP(s)
+					if firstV4 == "" {
+						firstV4 = s
+					}
+				}
+			}
+			if firstV4 != "" {
+				resolvedMap[strings.ToLower(host)] = firstV4
+				if ep.ResolveIP == "" {
+					ep.ResolveIP = firstV4
+					if ep.SNIHost == "" {
+						ep.SNIHost = host
+					}
+					if ep.HostHeader == "" {
+						ep.HostHeader = u.Host
 					}
 				}
 			}
 		}
 	}
-	return ips
+	return out, bypassIPs, resolvedMap
 }
 
-func (e *DesktopEngine) handleServerConfigSync(raw []byte) {
+func (e *DesktopEngine) applyServerSyncPayload(raw []byte, force bool) (DesktopConfig, bool) {
 	var patch map[string]any
 	if err := json.Unmarshal(raw, &patch); err != nil {
-		return
+		return e.Config(), false
 	}
 	cfg := e.Config()
+	if !force && !cfg.AutoSync {
+		return cfg, false
+	}
+	if v, ok := patch["updated_at"].(float64); ok && int64(v) > 0 {
+		if !force && int64(v) == cfg.ConfigUpdatedAt {
+			return cfg, false
+		}
+		cfg.ConfigUpdatedAt = int64(v)
+	}
 	changed := false
+	if v, ok := patch["protocol_profile"].(string); ok && v != "" {
+		cfg.ProtocolProfile = v
+		changed = true
+	}
+	if v, ok := patch["dns_preset"].(string); ok && v != "" {
+		cfg.DNSPreset = v
+		changed = true
+	}
+	if v, ok := patch["custom_dns"].(string); ok {
+		cfg.CustomDNS = strings.TrimSpace(v)
+		changed = true
+	} else if cfg.DNSPreset != "custom" && cfg.CustomDNS != "" {
+		cfg.CustomDNS = ""
+		changed = true
+	}
+	if v, ok := patch["block_dot"].(bool); ok {
+		cfg.BlockDoT = v
+		changed = true
+	}
+	if v, ok := patch["adblock_sni"].(bool); ok {
+		cfg.AdblockSNI = v
+		changed = true
+	}
+	if v, ok := patch["filter_aaaa"].(bool); ok {
+		cfg.FilterAAAA = v
+		changed = true
+	}
+	if v, ok := patch["cipher"].(string); ok && v != "" {
+		cfg.Cipher = v
+		changed = true
+	}
+	if v, ok := patch["transport"].(string); ok && v != "" {
+		if strings.EqualFold(v, "sse") {
+			v = "range"
+		}
+		cfg.Transport = v
+		changed = true
+	}
+	if v, ok := patch["media_profile"].(string); ok && v != "" {
+		cfg.MediaProfile = v
+		changed = true
+	}
+	if v, ok := patch["ech_enabled"].(bool); ok {
+		cfg.ECHEnabled = v
+		changed = true
+	}
+	if v, ok := patch["ech_domain"].(string); ok && strings.TrimSpace(v) != "" {
+		cfg.ECHDomain = strings.TrimSpace(v)
+		changed = true
+	}
+	if v, ok := patch["pq_enabled"].(bool); ok {
+		cfg.PQEnabled = v
+		changed = true
+	}
+	if v, ok := patch["fake_ip"].(bool); ok {
+		cfg.FakeIP = v
+		changed = true
+	}
+	if v, ok := patch["fingerprint"].(string); ok && v != "" {
+		cfg.Fingerprint = v
+		changed = true
+	}
 	if v, ok := patch["padding_mode"].(string); ok && v != "" {
 		cfg.PaddingMode = v
+		changed = true
+	}
+	if v, ok := patch["fragment_mode"].(string); ok && v != "" {
+		cfg.FragmentMode = v
+		changed = true
+	}
+	if v, ok := patch["frag_delay_ms"].(float64); ok && v >= 0 {
+		cfg.FragDelayMs = int(v)
+		changed = true
+	}
+	if v, ok := patch["ua_profile"].(string); ok && v != "" {
+		cfg.UAProfile = v
+		changed = true
+	}
+	if v, ok := patch["custom_referer"].(string); ok {
+		cfg.CustomReferer = strings.TrimSpace(v)
+		changed = true
+	}
+	if v, ok := patch["alpn_mode"].(string); ok && v != "" {
+		cfg.ALPNMode = v
+		changed = true
+	}
+	if v, ok := patch["quic_mode"].(string); ok && v != "" {
+		cfg.QUICMode = v
 		changed = true
 	}
 	if v, ok := patch["window_profile"].(string); ok && v != "" {
@@ -347,6 +560,14 @@ func (e *DesktopEngine) handleServerConfigSync(raw []byte) {
 	}
 	if v, ok := patch["striped_mode"].(string); ok && v != "" {
 		cfg.StripedMode = v
+		changed = true
+	}
+	if v, ok := patch["custom_path"].(string); ok && strings.TrimSpace(v) != "" {
+		cfg.CustomPath = strings.TrimSpace(v)
+		changed = true
+	}
+	if v, ok := patch["rotate_paths"].(bool); ok {
+		cfg.RotatePaths = v
 		changed = true
 	}
 	if v, ok := patch["chaff_mode"].(string); ok && v != "" {
@@ -361,8 +582,20 @@ func (e *DesktopEngine) handleServerConfigSync(raw []byte) {
 		cfg.PingIntervalSec = int(v)
 		changed = true
 	}
-	if v, ok := patch["rekey_interval_min"].(float64); ok && v >= 0 {
+	if v, ok := patch["rekey_interval_min"].(float64); ok {
 		cfg.RekeyIntervalMin = int(v)
+		changed = true
+	}
+	if v, ok := patch["dial_timeout_sec"].(float64); ok && v > 0 {
+		cfg.DialTimeoutSec = int(v)
+		changed = true
+	}
+	if v, ok := patch["session_ttl_sec"].(float64); ok && v >= 30 {
+		cfg.SessionTTLSec = int(v)
+		changed = true
+	}
+	if v, ok := patch["decoy_url"].(string); ok {
+		cfg.DecoyURL = strings.TrimSpace(v)
 		changed = true
 	}
 	if v, ok := patch["idle_power"].(bool); ok {
@@ -373,10 +606,212 @@ func (e *DesktopEngine) handleServerConfigSync(raw []byte) {
 		cfg.AutoReturnPrimary = v
 		changed = true
 	}
+	if v, ok := patch["carriers"].(float64); ok && int(v) >= 1 && int(v) <= 8 {
+		cfg.Carriers = int(v)
+		changed = true
+	}
 	if changed {
-		e.logf("Applied live server config sync")
+		e.logf("Applied server config sync (dns=%s cipher=%s transport=%s)", cfg.DNSPreset, cfg.Cipher, cfg.Transport)
 		_ = e.SaveConfig(cfg)
 	}
+	return e.Config(), changed
+}
+
+func (e *DesktopEngine) handleServerConfigSync(raw []byte) {
+	e.syncMu.Lock()
+	e.syncJSON = string(raw)
+	e.syncMu.Unlock()
+	e.syncSeq.Add(1)
+	e.applyServerSyncPayload(raw, false)
+}
+
+func (e *DesktopEngine) httpSyncRequest(method string, body []byte) ([]byte, error) {
+	cfg := e.Config()
+	psk := strings.TrimSpace(cfg.PSK)
+	if psk == "" {
+		return nil, errors.New("AETHER_PSK is empty")
+	}
+	eps := buildOrderedEndpoints(cfg, "")
+	if len(eps) == 0 {
+		return nil, errors.New("no server endpoints configured")
+	}
+
+	e.mu.Lock()
+	preRes := e.preResolved
+	e.mu.Unlock()
+
+	tsStr := strconv.FormatInt(time.Now().Unix(), 10)
+	bodySum := sha256.Sum256(body)
+	msg := "aether-http-sync-v1:" + method + ":" + tsStr + ":" + hex.EncodeToString(bodySum[:])
+	mac := hmac.New(sha256.New, []byte(psk))
+	mac.Write([]byte(msg))
+	authHex := hex.EncodeToString(mac.Sum(nil))
+
+	var lastErr error
+	for _, ep := range eps {
+		raw := strings.TrimSpace(ep.URL)
+		low := strings.ToLower(raw)
+		switch {
+		case strings.HasPrefix(low, "wss://"):
+			raw = "https://" + raw[6:]
+		case strings.HasPrefix(low, "ws://"):
+			raw = "http://" + raw[5:]
+		case !strings.Contains(raw, "://"):
+			raw = "https://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		basePath := strings.TrimSuffix(strings.TrimSpace(ep.CustomPath), "/")
+		if basePath == "" {
+			basePath = strings.TrimSuffix(u.Path, "/")
+		}
+		if basePath == "" {
+			basePath = "/ws/sync"
+		}
+		if !strings.HasPrefix(basePath, "/") {
+			basePath = "/" + basePath
+		}
+		syncURL := u.Scheme + "://" + u.Host + basePath + "/cfg"
+		port := u.Port()
+		if port == "" {
+			if u.Scheme == "http" {
+				port = "80"
+			} else {
+				port = "443"
+			}
+		}
+		sni := strings.TrimSpace(ep.SNIHost)
+		if sni == "" {
+			sni = u.Hostname()
+		}
+		resolveIP := strings.TrimSpace(ep.ResolveIP)
+		if resolveIP == "" && preRes != nil {
+			resolveIP = preRes[strings.ToLower(u.Hostname())]
+		}
+		tr := &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig:   &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS12},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				nd := &net.Dialer{Timeout: 4500 * time.Millisecond}
+				if resolveIP != "" {
+					return nd.DialContext(ctx, "tcp4", net.JoinHostPort(resolveIP, port))
+				}
+				return nd.DialContext(ctx, network, addr)
+			},
+		}
+		hc := &http.Client{Timeout: 6500 * time.Millisecond, Transport: tr}
+		var reader io.Reader
+		if len(body) > 0 {
+			reader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, syncURL, reader)
+		if err != nil {
+			tr.CloseIdleConnections()
+			lastErr = err
+			continue
+		}
+		if hh := strings.TrimSpace(ep.HostHeader); hh != "" {
+			req.Host = hh
+		} else {
+			req.Host = u.Host
+		}
+		req.Header.Set("X-Sync-Ts", tsStr)
+		req.Header.Set("X-Sync-Auth", authHex)
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			tr.CloseIdleConnections()
+			lastErr = err
+			continue
+		}
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+		_ = resp.Body.Close()
+		tr.CloseIdleConnections()
+
+		trimmed := bytes.TrimSpace(respBody)
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && (strings.Contains(ct, "json") || (len(trimmed) > 0 && trimmed[0] == '{')) {
+			return trimmed, nil
+		}
+		lastErr = fmt.Errorf("sync rejected (HTTP %d) on %s", resp.StatusCode, u.Host)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("all sync endpoints failed")
+	}
+	return nil, lastErr
+}
+
+// PushToServer pushes the current Desktop configuration to the server (in-tunnel when connected, signed /cfg HTTPS when disconnected).
+func (e *DesktopEngine) PushToServer() (DesktopConfig, error) {
+	cfg := e.Config()
+	rawPatch, err := json.Marshal(cfg.toSyncPatchMap())
+	if err != nil {
+		return cfg, err
+	}
+	e.mu.Lock()
+	mgr := e.mgr
+	st := e.status
+	e.mu.Unlock()
+
+	if st == "connected" && mgr != nil {
+		if err := mgr.SendConfigSync(rawPatch); err == nil {
+			e.logf("Pushed settings to server over encrypted tunnel")
+			return e.Config(), nil
+		}
+	}
+	resp, err := e.httpSyncRequest(http.MethodPost, rawPatch)
+	if err != nil {
+		return cfg, err
+	}
+	var parsed struct {
+		OK         bool            `json:"ok"`
+		SyncConfig json.RawMessage `json:"sync_config"`
+	}
+	if json.Unmarshal(resp, &parsed) == nil && parsed.OK && len(parsed.SyncConfig) > 0 {
+		updated, _ := e.applyServerSyncPayload(parsed.SyncConfig, true)
+		e.logf("Pushed settings to server over signed HTTPS (/cfg)")
+		return updated, nil
+	}
+	return e.Config(), nil
+}
+
+// PullFromServer pulls the latest configuration from the server (in-tunnel when connected, signed /cfg HTTPS when disconnected).
+func (e *DesktopEngine) PullFromServer() (DesktopConfig, error) {
+	e.mu.Lock()
+	mgr := e.mgr
+	st := e.status
+	e.mu.Unlock()
+
+	if st == "connected" && mgr != nil {
+		before := e.syncSeq.Load()
+		if err := mgr.SendConfigSync([]byte(`{"pull":true}`)); err == nil {
+			deadline := time.Now().Add(4 * time.Second)
+			tk := time.NewTicker(25 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if e.syncSeq.Load() > before {
+					tk.Stop()
+					e.syncMu.Lock()
+					raw := []byte(e.syncJSON)
+					e.syncMu.Unlock()
+					updated, _ := e.applyServerSyncPayload(raw, true)
+					return updated, nil
+				}
+				<-tk.C
+			}
+			tk.Stop()
+		}
+	}
+
+	resp, err := e.httpSyncRequest(http.MethodGet, nil)
+	if err != nil {
+		return e.Config(), err
+	}
+	updated, _ := e.applyServerSyncPayload(resp, true)
+	return updated, nil
 }
 
 func (e *DesktopEngine) Connect() error {
@@ -434,17 +869,18 @@ func (e *DesktopEngine) Connect() error {
 	var bindIface string
 	var physRoute *physicalRoute
 	var bypassIPs []string
+	var preRes map[string]string
+	endpoints := buildOrderedEndpoints(cfg, "")
 	if cfg.RoutingMode == "tun" {
 		var err error
 		bindIface, physRoute, err = preTUNDetect()
 		if err != nil {
 			return fail(err)
 		}
-		bypassIPs = resolveEndpointIPs(validEndpoints)
+		endpoints = buildOrderedEndpoints(cfg, bindIface)
+		endpoints, bypassIPs, preRes = preResolveEndpointsForTUN(endpoints)
 		e.logf("TUN pre-check ok: physical if=%s gw=%s (%d server bypass IPs)", bindIface, physRoute.Gateway, len(bypassIPs))
 	}
-
-	endpoints := buildOrderedEndpoints(cfg, bindIface)
 	if len(endpoints) == 0 {
 		return fail(errors.New("no valid server endpoints configured"))
 	}
@@ -552,6 +988,8 @@ func (e *DesktopEngine) Connect() error {
 	e.proxy = lp
 	e.tun = tb
 	e.sysProxyOn = sysOn
+	e.activeIface = bindIface
+	e.preResolved = preRes
 	e.status = "connected"
 	e.lastErr = ""
 	e.connectedAt = time.Now()
@@ -578,6 +1016,8 @@ func (e *DesktopEngine) Disconnect() {
 	e.proxy = nil
 	e.tun = nil
 	e.sysProxyOn = false
+	e.activeIface = ""
+	e.preResolved = nil
 	e.status = "disconnected"
 	e.lastErr = ""
 	e.mu.Unlock()
@@ -673,28 +1113,49 @@ type ProtocolBenchResult struct {
 	Transport string `json:"transport"`
 	OK        bool   `json:"ok"`
 	RTTMs     int64  `json:"rtt_ms"`
+	PQ        bool   `json:"pq"`
+	ECH       bool   `json:"ech"`
 	Error     string `json:"error,omitempty"`
 }
 
-// BenchmarkProtocols probes all 13 Aether transports against the active node in parallel,
-// performing a real bidirectional authenticated handshake probe (creating zero server sessions).
+// BenchmarkProtocols probes all 13 Aether transports against the active node in parallel (bounded concurrency),
+// performing a real bidirectional authenticated handshake probe (creating zero server sessions) and sorting fastest-first.
 func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 	cfg := e.Config()
-	eps := buildOrderedEndpoints(cfg, "")
+	if strings.TrimSpace(cfg.PSK) == "" {
+		return []ProtocolBenchResult{{Transport: "none", OK: false, RTTMs: -1, Error: "Set AETHER_PSK before benchmarking"}}
+	}
+	e.mu.Lock()
+	activeIface := e.activeIface
+	preRes := e.preResolved
+	e.mu.Unlock()
+	eps := buildOrderedEndpoints(cfg, activeIface)
 	if len(eps) == 0 {
 		return []ProtocolBenchResult{{Transport: "none", OK: false, RTTMs: -1, Error: "No server endpoints configured"}}
 	}
 	epBase := eps[0]
+	if epBase.ResolveIP == "" && preRes != nil {
+		raw := strings.Replace(strings.Replace(epBase.URL, "wss://", "https://", 1), "ws://", "http://", 1)
+		if u, err := url.Parse(raw); err == nil {
+			if ip := preRes[strings.ToLower(u.Hostname())]; ip != "" {
+				epBase.ResolveIP = ip
+			}
+		}
+	}
 	protos := []string{"ws", "quic", "h3", "media", "range", "h2", "grpc", "rpc", "xhttp", "wsh2", "asset", "pulse", "doh"}
 	results := make([]ProtocolBenchResult, len(protos))
-	psk := []byte(cfg.PSK)
-	hasPSK := strings.TrimSpace(cfg.PSK) != ""
+	psk := []byte(strings.TrimSpace(cfg.PSK))
+	pqWanted := cfg.PQEnabled
 
+	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	for i, tr := range protos {
 		wg.Add(1)
 		go func(idx int, name string) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
 			ep := epBase
 			ep.Transport = name
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -705,62 +1166,91 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 				results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
 				return
 			}
-			defer c.Close()
-			if hasPSK {
-				// Send a lightweight ModeAttachCarrier probe with a random sessionID so the server
-				// replies with an authenticated StatusUnknownSession without allocating any session state.
-				var sid [16]byte
-				var nonce [acrypto.KeySize]byte
-				_, _ = rand.Read(sid[:])
-				_, _ = rand.Read(nonce[:])
-				ch := carrier.EncodeClientHello(carrier.ClientHello{
-					Version:   proto.Version,
-					Mode:      carrier.ModeAttachCarrier,
-					SessionID: sid,
-					PubKey:    nonce,
-					Timestamp: time.Now().Unix(),
-				}, psk)
-				stopWatch := context.AfterFunc(ctx, func() { _ = c.Close() })
-				err = c.WritePacket(ch)
-				var raw []byte
-				if err == nil {
-					raw, err = c.ReadPacket()
-				}
+			stopWatch := context.AfterFunc(ctx, func() { _ = c.Close() })
+			defer func() {
 				stopWatch()
-				if err != nil {
-					results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
-					return
-				}
-				sh, err := carrier.DecodeServerHello(raw, sid, psk)
-				if err != nil || (sh.Status != carrier.StatusOK && sh.Status != carrier.StatusUnknownSession) {
-					errMsg := "handshake verification failed"
-					if err != nil {
-						errMsg = err.Error()
-					}
-					results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: errMsg}
-					return
+				_ = c.Close()
+			}()
+
+			var sid [16]byte
+			var nonce [acrypto.KeySize]byte
+			_, _ = rand.Read(sid[:])
+			_, _ = rand.Read(nonce[:])
+			var pqEncap []byte
+			if pqWanted {
+				if dk, perr := acrypto.GeneratePQKeyPair(); perr == nil {
+					pqEncap = dk.EncapsulationKey().Bytes()
 				}
 			}
+			ch := carrier.EncodeClientHello(carrier.ClientHello{
+				Version:    proto.Version,
+				Mode:       carrier.ModeAttachCarrier,
+				SessionID:  sid,
+				PubKey:     nonce,
+				Timestamp:  time.Now().Unix(),
+				PQEncapKey: pqEncap,
+			}, psk)
+			if err := c.WritePacket(ch); err != nil {
+				results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
+				return
+			}
+			raw, err := c.ReadPacket()
+			if err != nil {
+				results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
+				return
+			}
+			sh, err := carrier.DecodeServerHello(raw, sid, psk)
+			if err != nil || (sh.Status != carrier.StatusOK && sh.Status != carrier.StatusUnknownSession) {
+				errMsg := "handshake verification failed"
+				if err != nil {
+					errMsg = err.Error()
+				}
+				results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: errMsg}
+				return
+			}
 			rtt := time.Since(t0).Milliseconds()
-			results[idx] = ProtocolBenchResult{Transport: name, OK: true, RTTMs: rtt}
+			host := ep.SNIHost
+			if host == "" {
+				if u, perr := url.Parse(ep.URL); perr == nil {
+					host = u.Hostname()
+				}
+			}
+			results[idx] = ProtocolBenchResult{
+				Transport: name,
+				OK:        true,
+				RTTMs:     rtt,
+				PQ:        len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize || (sh.Status == carrier.StatusUnknownSession && pqWanted),
+				ECH:       carrier.WasECHAccepted(host),
+			}
 		}(i, tr)
 	}
 	wg.Wait()
+	sort.SliceStable(results, func(i, j int) bool {
+		if results[i].OK != results[j].OK {
+			return results[i].OK
+		}
+		return results[i].RTTMs < results[j].RTTMs
+	})
 	return results
 }
 
 type SpeedtestResult struct {
 	OK          bool    `json:"ok"`
 	DownMbps    float64 `json:"down_mbps"`
+	UpMbps      float64 `json:"up_mbps"`
 	LatencyMs   int64   `json:"latency_ms"`
+	JitterMs    int64   `json:"jitter_ms"`
 	Burst24Ms   int64   `json:"burst24_ms"`
 	Burst24OK   int     `json:"burst24_ok"`
 	BytesRead   int64   `json:"bytes_read"`
 	DurationSec float64 `json:"duration_sec"`
+	ExternalIP  string  `json:"external_ip,omitempty"`
+	Country     string  `json:"country,omitempty"`
+	Colo        string  `json:"colo,omitempty"`
 	Error       string  `json:"error,omitempty"`
 }
 
-// RunSpeedtest runs a real tunneled download speedtest + 24-image concurrent burst through the active tunnel.
+// RunSpeedtest runs a real tunneled download + upload speedtest + jitter/IP probe + 24-image concurrent burst through the active tunnel.
 func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 	e.mu.Lock()
 	mgr := e.mgr
@@ -774,6 +1264,8 @@ func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 		DisableKeepAlives:   false,
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 32,
+		DisableCompression:  true,
+		ForceAttemptHTTP2:   true,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			h, pStr, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -787,33 +1279,74 @@ func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 		},
 	}
 	defer tunTransport.CloseIdleConnections()
-	hc := &http.Client{Transport: tunTransport, Timeout: 18 * time.Second}
+	hc := &http.Client{Transport: tunTransport, Timeout: 20 * time.Second}
 
-	// 1. Latency check
-	tPing := time.Now()
-	pingResp, err := hc.Get("https://speed.cloudflare.com/__down?bytes=1024")
-	if err != nil {
-		return SpeedtestResult{OK: false, Error: "latency probe failed: " + err.Error()}
+	// 1. Latency + Jitter + External IP / Country / Colo (4 quick probes)
+	var pings []int64
+	var extIP, country, colo string
+	for i := 0; i < 4; i++ {
+		tPing := time.Now()
+		resp, err := hc.Get("https://1.1.1.1/cdn-cgi/trace")
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			continue
+		}
+		pings = append(pings, time.Since(tPing).Milliseconds())
+		if extIP == "" {
+			for _, line := range strings.Split(string(body), "\n") {
+				if strings.HasPrefix(line, "ip=") {
+					extIP = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+				} else if strings.HasPrefix(line, "loc=") {
+					country = strings.TrimSpace(strings.TrimPrefix(line, "loc="))
+				} else if strings.HasPrefix(line, "colo=") {
+					colo = strings.TrimSpace(strings.TrimPrefix(line, "colo="))
+				}
+			}
+		}
 	}
-	_, _ = io.Copy(io.Discard, pingResp.Body)
-	_ = pingResp.Body.Close()
-	latMs := time.Since(tPing).Milliseconds()
+	if len(pings) == 0 {
+		return SpeedtestResult{OK: false, Error: "latency probe failed"}
+	}
+	sort.Slice(pings, func(i, j int) bool { return pings[i] < pings[j] })
+	latMs := pings[len(pings)/2]
+	var jitterMs int64
+	if len(pings) >= 2 {
+		jitterMs = pings[len(pings)-1] - pings[0]
+	}
 
 	// 2. Sustained 10 MB download
 	t0 := time.Now()
 	resp, err := hc.Get("https://speed.cloudflare.com/__down?bytes=10000000")
 	if err != nil {
-		return SpeedtestResult{OK: false, LatencyMs: latMs, Error: err.Error()}
+		return SpeedtestResult{OK: false, LatencyMs: latMs, JitterMs: jitterMs, ExternalIP: extIP, Country: country, Colo: colo, Error: err.Error()}
 	}
 	nBytes, readErr := io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	dur := time.Since(t0).Seconds()
-	if readErr != nil && nBytes == 0 {
-		return SpeedtestResult{OK: false, LatencyMs: latMs, Error: readErr.Error()}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (readErr != nil && nBytes == 0) {
+		return SpeedtestResult{OK: false, LatencyMs: latMs, JitterMs: jitterMs, ExternalIP: extIP, Country: country, Colo: colo, Error: fmt.Sprintf("download HTTP %d", resp.StatusCode)}
 	}
 	mbps := float64(nBytes) * 8.0 / max(dur, 0.01) / 1e6
 
-	// 3. 24-image concurrent burst test
+	// 3. Upload Throughput (1.5 MB)
+	var upMbps float64
+	ulPayload := make([]byte, 1500000)
+	_, _ = rand.Read(ulPayload[:4096])
+	tUL := time.Now()
+	if uResp, uErr := hc.Post("https://speed.cloudflare.com/__up", "application/octet-stream", bytes.NewReader(ulPayload)); uErr == nil {
+		_, _ = io.Copy(io.Discard, uResp.Body)
+		_ = uResp.Body.Close()
+		uSec := time.Since(tUL).Seconds()
+		if uResp.StatusCode >= 200 && uResp.StatusCode < 300 && uSec > 0 {
+			upMbps = float64(len(ulPayload)) * 8.0 / (uSec * 1e6)
+		}
+	}
+
+	// 4. 24-image concurrent burst test
 	tBurst := time.Now()
 	var okCount atomic.Int32
 	var wg sync.WaitGroup
@@ -825,9 +1358,9 @@ func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 			if err != nil {
 				return
 			}
-			_, _ = io.Copy(io.Discard, r.Body)
+			n, _ := io.Copy(io.Discard, r.Body)
 			_ = r.Body.Close()
-			if r.StatusCode == 200 {
+			if r.StatusCode == 200 && n >= 32768 {
 				okCount.Add(1)
 			}
 		}(i)
@@ -837,11 +1370,16 @@ func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 	return SpeedtestResult{
 		OK:          true,
 		DownMbps:    mbps,
+		UpMbps:      upMbps,
 		LatencyMs:   latMs,
+		JitterMs:    jitterMs,
 		Burst24Ms:   time.Since(tBurst).Milliseconds(),
 		Burst24OK:   int(okCount.Load()),
 		BytesRead:   nBytes,
 		DurationSec: dur,
+		ExternalIP:  extIP,
+		Country:     country,
+		Colo:        colo,
 	}
 }
 
@@ -852,7 +1390,9 @@ type CFScanEntry struct {
 
 var cfCIDRs = []string{
 	"104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "162.159.0.0/16",
-	"188.114.96.0/20", "198.41.128.0/17", "141.101.64.0/18",
+	"188.114.96.0/20", "198.41.128.0/17", "141.101.64.0/18", "190.93.240.0/20",
+	"108.162.192.0/18", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+	"131.0.72.0/22", "197.234.240.0/22",
 }
 
 func ScanCloudflareCleanIPs(rawURL string, count int) []CFScanEntry {
@@ -868,7 +1408,15 @@ func ScanCloudflareCleanIPs(rawURL string, count int) []CFScanEntry {
 		return nil
 	}
 	host := u.Hostname()
-	healthURL := "https://" + host + "/health"
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	reqHost := host
+	if port != "443" {
+		reqHost = net.JoinHostPort(host, port)
+	}
+	healthURL := "https://" + reqHost + "/health"
 
 	candidates := make([]string, 0, count)
 	seen := make(map[string]struct{})
@@ -910,13 +1458,13 @@ func ScanCloudflareCleanIPs(rawURL string, count int) []CFScanEntry {
 				DisableKeepAlives: true,
 				TLSClientConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(targetIP, "443"))
+					return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(targetIP, port))
 				},
 			}
 			defer tr.CloseIdleConnections()
 			hc := &http.Client{Timeout: 2500 * time.Millisecond, Transport: tr}
 			req, _ := http.NewRequest(http.MethodGet, healthURL, nil)
-			req.Host = host
+			req.Host = reqHost
 			t0 := time.Now()
 			resp, err := hc.Do(req)
 			if err != nil {

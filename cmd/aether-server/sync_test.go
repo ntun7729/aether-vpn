@@ -216,3 +216,105 @@ func TestInTunnelPullAndDNSSync(t *testing.T) {
 		t.Fatalf("expected dnsCache updated to 8.8.8.8:53, got %v", ups)
 	}
 }
+
+func TestV71ServerFixesStripedModeTrimmedPSKCustomDNSAndUDPAdblock(t *testing.T) {
+	// 1. Trimmed PSK + custom UPSTREAM_DNS detection in NewServer
+	srv := NewServer("  trimmed-psk-v71 \n", "admin-v71", "/ws/sync", false, true, true, []string{"9.9.9.9:53"}, "")
+	defer srv.CloseAll()
+
+	sc := srv.getSyncConfig()
+	if sc.DNSPreset != "custom" || sc.CustomDNS != "9.9.9.9:53" {
+		t.Fatalf("expected custom DNS preset 9.9.9.9:53, got preset=%q custom=%q", sc.DNSPreset, sc.CustomDNS)
+	}
+	if string(srv.psk) != "trimmed-psk-v71" {
+		t.Fatalf("expected trimmed PSK, got %q", string(srv.psk))
+	}
+
+	tsrv := httptest.NewServer(srv)
+	defer tsrv.Close()
+	hc := tsrv.Client()
+
+	// 2. Signed GET /ws/sync/cfg with trimmed PSK succeeds
+	tsStr, sig := signClientSyncRequest(http.MethodGet, "trimmed-psk-v71", time.Now().Unix(), nil)
+	req, _ := http.NewRequest(http.MethodGet, tsrv.URL+"/ws/sync/cfg", nil)
+	req.Header.Set("X-Sync-Ts", tsStr)
+	req.Header.Set("X-Sync-Auth", sig)
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("GET /cfg with trimmed PSK: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("expected JSON 200 OK with trimmed PSK, got status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	// 3. Admin API auth (SHA-256 constant-time) + custom_path reflected in ws_url
+	adminResp, err := hc.Get(tsrv.URL + "/wrong-admin-key/api/stats")
+	if err != nil {
+		t.Fatalf("wrong admin GET: %v", err)
+	}
+	adminResp.Body.Close()
+	if !strings.Contains(adminResp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("wrong admin key must return stealth HTML, got %q", adminResp.Header.Get("Content-Type"))
+	}
+
+	cp := "/api/v2/events"
+	_, _ = srv.applySyncPatch(SyncPatch{CustomPath: &cp, StripedMode: "smart"}, [16]byte{}, false, true)
+	goodAdmin, err := hc.Get(tsrv.URL + "/admin-v71/api/stats")
+	if err != nil {
+		t.Fatalf("good admin GET: %v", err)
+	}
+	var statsBody struct {
+		Version string `json:"version"`
+		WSURL   string `json:"ws_url"`
+	}
+	_ = json.NewDecoder(goodAdmin.Body).Decode(&statsBody)
+	goodAdmin.Body.Close()
+	if statsBody.Version != "7.1.0" || !strings.HasSuffix(statsBody.WSURL, "/api/v2/events") {
+		t.Fatalf("unexpected statsBody: %+v", statsBody)
+	}
+
+	// 4. UDP/QUIC adblock blocks known ad host and records blocked connection
+	wsURL := "ws" + strings.TrimPrefix(tsrv.URL, "http") + "/api/v2/events"
+	mgr, err := session.NewClientManager(session.ClientConfig{
+		PSK:      "trimmed-psk-v71",
+		Carriers: 1,
+		Endpoints: []carrier.Endpoint{
+			{Name: "test", URL: wsURL, Transport: "ws", Priority: 0},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewClientManager: %v", err)
+	}
+	defer mgr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	// Send a QUIC/UDP:443 packet addressed to an ad domain (as FakeIP clients do)
+	if err := mgr.SendUDP(77, "doubleclick.net", 443, []byte("quic-client-hello")); err != nil {
+		t.Fatalf("SendUDP: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	foundBlocked := false
+	for time.Now().Before(deadline) && !foundBlocked {
+		srv.mu.Lock()
+		for _, ss := range srv.sessions {
+			for _, rec := range ss.sess.RecentConns() {
+				if rec.Status == "BLOCKED" && rec.Host == "doubleclick.net" && rec.Port == 443 {
+					foundBlocked = true
+					break
+				}
+			}
+		}
+		srv.mu.Unlock()
+		if !foundBlocked {
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	if !foundBlocked {
+		t.Fatal("expected UDP:443 ad domain doubleclick.net to be blocked and recorded by adblockSNI")
+	}
+}

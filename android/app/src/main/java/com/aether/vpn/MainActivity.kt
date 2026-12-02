@@ -280,9 +280,24 @@ private data class FloatingSaveState(
 
 class MainActivity : ComponentActivity() {
 
+    private val pendingDeepLinkUri = mutableStateOf<String?>(null)
+
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    private fun captureDeepLink(intent: Intent?) {
+        val raw = intent?.dataString?.trim() ?: return
+        if (raw.startsWith("aether://", ignoreCase = true)) {
+            pendingDeepLinkUri.value = raw
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureDeepLink(intent)
+    }
 
     private val vpnPermLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -332,6 +347,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        captureDeepLink(intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -344,6 +360,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             AetherApp(
                 initial = ConfigStore.load(this),
+                deepLinkUri = pendingDeepLinkUri.value,
+                onDeepLinkHandled = { pendingDeepLinkUri.value = null },
                 onSave = { ConfigStore.save(this, it) },
                 onConnect = { cfg ->
                     ConfigStore.save(this, cfg)
@@ -665,10 +683,33 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
     }
 }
 
+private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
+    val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+    val name = pi.versionName ?: "7.1.0"
+    val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+    name to code
+} catch (_: Throwable) {
+    "7.1.0" to 33L
+}
+
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
     val candidates = syncCandidateUrls(cfg)
     if (candidates.isEmpty() || cfg.psk.isBlank()) return null
-    val payload = cfg.toSyncPatchJson(includeFallback = includeFallback).toByteArray(Charsets.UTF_8)
+    val patchStr = cfg.toSyncPatchJson(includeFallback = includeFallback)
+    val payload = patchStr.toByteArray(Charsets.UTF_8)
+
+    // 0. Preferred Go core HTTPS sync (/cfg): honors per-node CF Clean IP, custom SNI, Host header, and CustomPath!
+    try {
+        val raw = Aethermobile.pushServerConfigHTTP(cfg.toCoreJson(), patchStr)
+        if (raw.isNotBlank()) {
+            val root = JSONObject(raw)
+            if (root.optBoolean("ok", false)) {
+                val srvTs = root.optJSONObject("sync_config")?.optLong("updated_at", 0L) ?: 0L
+                return if (srvTs > 0L) srvTs else System.currentTimeMillis()
+            }
+        }
+    } catch (_: Throwable) {
+    }
 
     // 1. Stealth PSK-HMAC client sync route (/cfg) — works both direct and behind Cloudflare Edge
     for (ep in candidates) {
@@ -737,6 +778,18 @@ private fun fetchSyncOverHttps(cfg: AetherConfig): String? {
     val candidates = syncCandidateUrls(cfg)
     if (candidates.isEmpty() || cfg.psk.isBlank()) return null
 
+    // 0. Preferred Go core HTTPS pull (/cfg): honors per-node CF Clean IP, custom SNI, Host header, and CustomPath!
+    try {
+        val raw = Aethermobile.pullServerConfigHTTP(cfg.toCoreJson())
+        if (raw.isNotBlank()) {
+            val parsed = JSONObject(raw)
+            if (parsed.has("updated_at") || parsed.has("cipher") || parsed.has("dns_preset")) {
+                return raw
+            }
+        }
+    } catch (_: Throwable) {
+    }
+
     // 1. Stealth PSK-HMAC client sync route (/cfg) — works both direct and behind Cloudflare Edge
     for (ep in candidates) {
         val urlStr = buildClientSyncUrl(ep, cfg.customPath) ?: continue
@@ -797,6 +850,8 @@ private val appIconCache = LruCache<String, ImageBitmap>(96)
 @Composable
 private fun AetherApp(
     initial: AetherConfig,
+    deepLinkUri: String?,
+    onDeepLinkHandled: () -> Unit,
     onSave: (AetherConfig) -> Unit,
     onConnect: (AetherConfig) -> Unit,
     onReconnect: (AetherConfig) -> Unit,
@@ -889,6 +944,20 @@ private fun AetherApp(
                 }
             }
         }
+    }
+
+    LaunchedEffect(deepLinkUri) {
+        val uriStr = deepLinkUri ?: return@LaunchedEffect
+        val cur = latestCfg
+        val imported = AetherConfig.fromShareUri(uriStr, cur)
+        if (imported != null) {
+            val needsReconnect = imported.toCoreJson() != cur.toCoreJson()
+            syncToRailway(imported, reconnectIfNeeded = needsReconnect)
+            Toast.makeText(context, "Imported aether:// configuration", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Invalid aether:// link", Toast.LENGTH_SHORT).show()
+        }
+        onDeepLinkHandled()
     }
 
     // System back inside Menu sub-screens returns to Menu Hub; from Menu Hub returns to Tunnel tab
@@ -1087,8 +1156,53 @@ private fun AetherApp(
     )
 
     var floatingSave by remember { mutableStateOf<FloatingSaveState?>(null) }
+    var hubPulling by remember { mutableStateOf(false) }
     LaunchedEffect(tab, menuSubPage) {
         floatingSave = null
+    }
+
+    fun pullFromServer(onDone: () -> Unit = {}) {
+        scope.launch {
+            try {
+                val current = latestCfg
+                if (current.psk.isBlank()) {
+                    Toast.makeText(context, "Set AETHER_PSK first", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val candidates = syncCandidateUrls(current)
+                if (candidates.isEmpty()) {
+                    Toast.makeText(context, "Add or import a server node first", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val raw = withContext(Dispatchers.IO) {
+                    var inTunnel: String? = null
+                    val isRunNow = try { Aethermobile.isRunning() } catch (_: Throwable) { false }
+                    if (isRunNow) {
+                        inTunnel = try {
+                            Aethermobile.pullConfigSync(4000L).takeIf { it.isNotBlank() }
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
+                    inTunnel ?: fetchSyncOverHttps(current)
+                }
+                if (raw != null && raw.isNotBlank()) {
+                    val (merged, needsReconnect) = latestCfg.mergeFromServerSync(raw, force = true)
+                    cfg = merged
+                    onSave(merged)
+                    dnsPullGen++
+                    floatingSave = null
+                    Toast.makeText(context, "Pulled settings from server", Toast.LENGTH_SHORT).show()
+                    if (needsReconnect && telemetry.running) {
+                        reconnectTunnel(merged)
+                    }
+                } else {
+                    Toast.makeText(context, "Could not reach server (check URL & PSK)", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                onDone()
+            }
+        }
     }
 
     val ambientGlowColor by animateColorAsState(
@@ -1246,7 +1360,17 @@ private fun AetherApp(
                                         Spacer(Modifier.height(4.dp))
                                         MenuHubTab(
                                             cfg = cfg,
-                                            onOpen = { menuSubPage = it }
+                                            pulling = hubPulling,
+                                            onOpen = { menuSubPage = it },
+                                            onPull = {
+                                                if (!hubPulling) {
+                                                    hubPulling = true
+                                                    pullFromServer { hubPulling = false }
+                                                }
+                                            },
+                                            onPush = {
+                                                syncToRailway(latestCfg, reconnectIfNeeded = false)
+                                            }
                                         )
                                         Spacer(Modifier.height(104.dp))
                                         Spacer(Modifier.navigationBarsPadding())
@@ -1282,6 +1406,7 @@ private fun AetherApp(
                                         when (activeSub) {
                                             MenuRoute.ROUTES -> RoutesSubScreen(
                                                 cfg = cfg,
+                                                pullGen = dnsPullGen,
                                                 onImport = {
                                                     val cm = context.getSystemService(ClipboardManager::class.java)
                                                     val primary = cm?.primaryClip
@@ -1290,27 +1415,7 @@ private fun AetherApp(
                                                     } else ""
                                                     val imported = AetherConfig.fromShareUri(clip, cfg)
                                                     if (imported != null) {
-                                                        val needsReconnect = imported.primaryUrl != cfg.primaryUrl ||
-                                                            imported.fallbackUrl != cfg.fallbackUrl ||
-                                                            imported.cfCleanIp != cfg.cfCleanIp ||
-                                                            imported.cipher != cfg.cipher ||
-                                                            imported.transport != cfg.transport ||
-                                                            imported.mediaProfile != cfg.mediaProfile ||
-                                                            imported.echEnabled != cfg.echEnabled ||
-                                                            imported.echDomain != cfg.echDomain ||
-                                                            imported.fingerprint != cfg.fingerprint ||
-                                                            imported.fragmentMode != cfg.fragmentMode ||
-                                                            imported.fragDelayMs != cfg.fragDelayMs ||
-                                                            imported.uaProfile != cfg.uaProfile ||
-                                                            imported.customReferer != cfg.customReferer ||
-                                                            imported.alpnMode != cfg.alpnMode ||
-                                                            imported.dialTimeoutSec != cfg.dialTimeoutSec ||
-                                                            imported.customPath != cfg.customPath ||
-                                                            imported.sniHost != cfg.sniHost ||
-                                                            imported.hostHeader != cfg.hostHeader ||
-                                                            imported.rotatePaths != cfg.rotatePaths ||
-                                                            imported.carriers != cfg.carriers ||
-                                                            imported.psk != cfg.psk
+                                                        val needsReconnect = imported.toCoreJson() != cfg.toCoreJson()
                                                         syncToRailway(imported, reconnectIfNeeded = needsReconnect)
                                                     } else {
                                                         Toast.makeText(context, "Copy an aether:// link first", Toast.LENGTH_SHORT).show()
@@ -1326,15 +1431,7 @@ private fun AetherApp(
                                                     syncToRailway(swapped, reconnectIfNeeded = true, includeFallback = false)
                                                 },
                                                 onSaveAndSync = { updated ->
-                                                    val reconnect = updated.primaryUrl != cfg.primaryUrl ||
-                                                        updated.fallbackUrl != cfg.fallbackUrl ||
-                                                        updated.cfCleanIp != cfg.cfCleanIp ||
-                                                        updated.dialTimeoutSec != cfg.dialTimeoutSec ||
-                                                        updated.transport != cfg.transport ||
-                                                        updated.customPath != cfg.customPath ||
-                                                        updated.fingerprint != cfg.fingerprint ||
-                                                        updated.sniHost != cfg.sniHost ||
-                                                        updated.hostHeader != cfg.hostHeader
+                                                    val reconnect = updated.toCoreJson() != cfg.toCoreJson()
                                                     syncToRailway(updated, reconnectIfNeeded = reconnect)
                                                 },
                                                 onFloatingSave = { floatingSave = it }
@@ -1342,6 +1439,7 @@ private fun AetherApp(
 
                                             MenuRoute.PROTOCOL -> ProtocolSubScreen(
                                                 cfg = cfg,
+                                                pullGen = dnsPullGen,
                                                 onApplyAndSync = { updated ->
                                                     val reconnect = updated.transport != cfg.transport ||
                                                         updated.mediaProfile != cfg.mediaProfile ||
@@ -1357,6 +1455,7 @@ private fun AetherApp(
 
                                             MenuRoute.ENCRYPTION -> EncryptionSubScreen(
                                                 cfg = cfg,
+                                                pullGen = dnsPullGen,
                                                 onApplyAndSync = { updated ->
                                                     val reconnect = updated.cipher != cfg.cipher ||
                                                         updated.pqEnabled != cfg.pqEnabled ||
@@ -1390,47 +1489,7 @@ private fun AetherApp(
                                                     syncToRailway(updated, reconnectIfNeeded = false)
                                                 },
                                                 onPullFromRailway = { onDone ->
-                                                    scope.launch {
-                                                        try {
-                                                            val current = latestCfg
-                                                            if (current.psk.isBlank()) {
-                                                                Toast.makeText(context, "Set AETHER_PSK first", Toast.LENGTH_SHORT).show()
-                                                                return@launch
-                                                            }
-                                                            val candidates = syncCandidateUrls(current)
-                                                            if (candidates.isEmpty()) {
-                                                                Toast.makeText(context, "Add or import a server node first", Toast.LENGTH_SHORT).show()
-                                                                return@launch
-                                                            }
-                                                            val raw = withContext(Dispatchers.IO) {
-                                                                var inTunnel: String? = null
-                                                                val isRunNow = try { Aethermobile.isRunning() } catch (_: Throwable) { false }
-                                                                if (isRunNow) {
-                                                                    inTunnel = try {
-                                                                        Aethermobile.pullConfigSync(4000L).takeIf { it.isNotBlank() }
-                                                                    } catch (_: Throwable) {
-                                                                        null
-                                                                    }
-                                                                }
-                                                                inTunnel ?: fetchSyncOverHttps(current)
-                                                            }
-                                                            if (raw != null && raw.isNotBlank()) {
-                                                                val (merged, needsReconnect) = latestCfg.mergeFromServerSync(raw, force = true)
-                                                                cfg = merged
-                                                                onSave(merged)
-                                                                dnsPullGen++
-                                                                floatingSave = null
-                                                                Toast.makeText(context, "Pulled settings from Railway", Toast.LENGTH_SHORT).show()
-                                                                if (needsReconnect && telemetry.running) {
-                                                                    reconnectTunnel(merged)
-                                                                }
-                                                            } else {
-                                                                Toast.makeText(context, "Could not reach Railway (check URL & PSK)", Toast.LENGTH_SHORT).show()
-                                                            }
-                                                        } finally {
-                                                            onDone()
-                                                        }
-                                                    }
+                                                    pullFromServer(onDone)
                                                 },
                                                 onFloatingSave = { floatingSave = it }
                                             )
@@ -1629,8 +1688,10 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     .border(1.dp, BorderHairline, RoundedCornerShape(6.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
+                val versionCtx = LocalContext.current
+                val (verName, _) = remember { appVersionInfo(versionCtx) }
                 Text(
-                    text = "v6.0",
+                    text = "v$verName",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -2783,9 +2844,15 @@ private fun CarrierMatrixBar(
 @Composable
 private fun MenuHubTab(
     cfg: AetherConfig,
-    onOpen: (MenuRoute) -> Unit
+    pulling: Boolean,
+    onOpen: (MenuRoute) -> Unit,
+    onPull: () -> Unit,
+    onPush: () -> Unit
 ) {
+    val ctx = LocalContext.current
+    val (verName, _) = remember { appVersionInfo(ctx) }
     val bypassCount = cfg.bypassSet().size
+    val sysKillSwitch = AetherVpnService.systemLockdownEnabled
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -2812,31 +2879,68 @@ private fun MenuHubTab(
                 )
             }
             Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(if (cfg.autoSync) SignalEmerald.copy(alpha = 0.12f) else SurfaceCard)
-                    .border(
-                        1.dp,
-                        if (cfg.autoSync) SignalEmerald.copy(alpha = 0.35f) else BorderHairline,
-                        RoundedCornerShape(999.dp)
-                    )
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(if (cfg.autoSync) SignalEmeraldBright else TextDim)
-                )
-                Text(
-                    text = if (cfg.autoSync) "SYNC LIVE" else "LOCAL",
-                    fontSize = 9.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    color = if (cfg.autoSync) SignalEmeraldBright else TextDim
-                )
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(SurfaceCard)
+                        .border(1.dp, BorderHairline, RoundedCornerShape(999.dp))
+                        .clickable(enabled = !pulling, onClick = onPull)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = if (pulling) "..." else "PULL",
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = SignalEmeraldBright
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(SurfaceCard)
+                        .border(1.dp, BorderHairline, RoundedCornerShape(999.dp))
+                        .clickable(onClick = onPush)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "SYNC",
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = TextSecondary
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (cfg.autoSync) SignalEmerald.copy(alpha = 0.12f) else SurfaceCard)
+                        .border(
+                            1.dp,
+                            if (cfg.autoSync) SignalEmerald.copy(alpha = 0.35f) else BorderHairline,
+                            RoundedCornerShape(999.dp)
+                        )
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (cfg.autoSync) SignalEmeraldBright else TextDim)
+                    )
+                    Text(
+                        text = if (cfg.autoSync) "LIVE" else "LOCAL",
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = if (cfg.autoSync) SignalEmeraldBright else TextDim
+                    )
+                }
             }
         }
 
@@ -2866,7 +2970,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "DNS & Shield",
-            subtitle = "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.fakeIp) "FakeIP 0ms" else "Standard DNS"}${if (cfg.killSwitch) " · KillSwitch" else ""}",
+            subtitle = "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.fakeIp) "FakeIP 0ms" else "Standard DNS"}${if (sysKillSwitch) " · Lockdown" else ""}",
             icon = { DnsGlobeIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.DNS_SHIELD) }
         )
@@ -2878,7 +2982,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Access Key & Appearance",
-            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v6.0",
+            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v$verName",
             icon = { KeyIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ACCESS_KEY) }
         )
@@ -2952,6 +3056,7 @@ private fun MenuHubRow(
 @Composable
 private fun RoutesSubScreen(
     cfg: AetherConfig,
+    pullGen: Int = 0,
     onImport: () -> Unit,
     onCopy: () -> Unit,
     onSwap: (AetherConfig) -> Unit,
@@ -2960,18 +3065,18 @@ private fun RoutesSubScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var primaryUrl by remember(cfg.primaryUrl) { mutableStateOf(cfg.primaryUrl) }
-    var fallbackUrl by remember(cfg.fallbackUrl) { mutableStateOf(cfg.fallbackUrl) }
-    var cfCleanIp by remember(cfg.cfCleanIp) { mutableStateOf(cfg.cfCleanIp) }
-    var nodes by remember(cfg.savedNodes) { mutableStateOf(cfg.savedNodes) }
-    var dialTimeoutSec by remember(cfg.dialTimeoutSec) { mutableIntStateOf(if (cfg.dialTimeoutSec in listOf(5, 8, 15)) cfg.dialTimeoutSec else 8) }
-    var autoReturnPrimary by remember(cfg.autoReturnPrimary) { mutableStateOf(cfg.autoReturnPrimary) }
-    var autoFastestNode by remember(cfg.autoFastestNode) { mutableStateOf(cfg.autoFastestNode) }
-    var sessionTtlSec by remember(cfg.sessionTtlSec) { mutableIntStateOf(if (cfg.sessionTtlSec in listOf(60, 90, 180)) cfg.sessionTtlSec else 90) }
-    var decoyUrl by remember(cfg.decoyUrl) { mutableStateOf(cfg.decoyUrl) }
-    var scanCidrsDraft by remember(cfg.cfScanCidrs) { mutableStateOf(cfg.cfScanCidrs) }
-    var scanCount by remember(cfg.cfScanCount) { mutableIntStateOf(cfg.cfScanCount.coerceIn(10, 500)) }
-    var customCountDraft by remember(cfg.cfScanCount) { mutableStateOf(cfg.cfScanCount.coerceIn(10, 500).toString()) }
+    var primaryUrl by remember(cfg.primaryUrl, pullGen) { mutableStateOf(cfg.primaryUrl) }
+    var fallbackUrl by remember(cfg.fallbackUrl, pullGen) { mutableStateOf(cfg.fallbackUrl) }
+    var cfCleanIp by remember(cfg.cfCleanIp, pullGen) { mutableStateOf(cfg.cfCleanIp) }
+    var nodes by remember(cfg.savedNodes, pullGen) { mutableStateOf(cfg.savedNodes) }
+    var dialTimeoutSec by remember(cfg.dialTimeoutSec, pullGen) { mutableIntStateOf(if (cfg.dialTimeoutSec in listOf(5, 8, 15)) cfg.dialTimeoutSec else 8) }
+    var autoReturnPrimary by remember(cfg.autoReturnPrimary, pullGen) { mutableStateOf(cfg.autoReturnPrimary) }
+    var autoFastestNode by remember(cfg.autoFastestNode, pullGen) { mutableStateOf(cfg.autoFastestNode) }
+    var sessionTtlSec by remember(cfg.sessionTtlSec, pullGen) { mutableIntStateOf(if (cfg.sessionTtlSec in listOf(60, 90, 180)) cfg.sessionTtlSec else 90) }
+    var decoyUrl by remember(cfg.decoyUrl, pullGen) { mutableStateOf(cfg.decoyUrl) }
+    var scanCidrsDraft by remember(cfg.cfScanCidrs, pullGen) { mutableStateOf(cfg.cfScanCidrs) }
+    var scanCount by remember(cfg.cfScanCount, pullGen) { mutableIntStateOf(cfg.cfScanCount.coerceIn(10, 500)) }
+    var customCountDraft by remember(cfg.cfScanCount, pullGen) { mutableStateOf(cfg.cfScanCount.coerceIn(10, 500).toString()) }
 
     fun buildRoutesConfig(
         overridePrimary: String = primaryUrl.trim(),
@@ -2994,17 +3099,6 @@ private fun RoutesSubScreen(
             cfScanCidrs = scanCidrsDraft.trim(),
             cfScanCount = effCount
         )
-    }
-
-    fun applyNodeOverrides(baseCfg: AetherConfig, node: ServerNode): AetherConfig {
-        var next = baseCfg
-        if (node.cfCleanIp.isNotBlank()) next = next.copy(cfCleanIp = node.cfCleanIp.trim())
-        if (node.transport.isNotBlank()) next = next.copy(transport = node.transport.trim())
-        if (node.customPath.isNotBlank()) next = next.copy(customPath = normalizedPath(node.customPath))
-        if (node.sniHost.isNotBlank()) next = next.copy(sniHost = node.sniHost.trim())
-        if (node.hostHeader.isNotBlank()) next = next.copy(hostHeader = node.hostHeader.trim())
-        if (node.fingerprint.isNotBlank()) next = next.copy(fingerprint = node.fingerprint.trim())
-        return next
     }
 
     val effectiveCountNow = customCountDraft.trim().toIntOrNull()?.coerceIn(10, 500) ?: scanCount.coerceIn(10, 500)
@@ -3045,6 +3139,7 @@ private fun RoutesSubScreen(
     var newNodeUrl by remember { mutableStateOf("") }
     var newNodeCleanIp by remember { mutableStateOf("") }
     var newNodeTransport by remember { mutableStateOf("") }
+    var newNodeFingerprint by remember { mutableStateOf("") }
     var newNodePath by remember { mutableStateOf("") }
     var newNodeSni by remember { mutableStateOf("") }
     var newNodeHost by remember { mutableStateOf("") }
@@ -3386,18 +3481,11 @@ private fun RoutesSubScreen(
                                     fallbackUrl = second.first.url
                                     fallbackPingMs = second.second
                                 }
-                                if (best.first.cfCleanIp.isNotBlank()) {
-                                    cfCleanIp = best.first.cfCleanIp
-                                }
                                 onSaveAndSync(
-                                    applyNodeOverrides(
-                                        buildRoutesConfig(
-                                            overridePrimary = primaryUrl,
-                                            overrideFallback = fallbackUrl,
-                                            overrideCleanIp = cfCleanIp,
-                                            overrideNodes = nodes
-                                        ),
-                                        best.first
+                                    buildRoutesConfig(
+                                        overridePrimary = primaryUrl,
+                                        overrideFallback = fallbackUrl,
+                                        overrideNodes = nodes
                                     )
                                 )
                                 Toast.makeText(
@@ -3441,6 +3529,7 @@ private fun RoutesSubScreen(
                             newNodeUrl = ""
                             newNodeCleanIp = ""
                             newNodeTransport = ""
+                            newNodeFingerprint = ""
                             newNodePath = ""
                             newNodeSni = ""
                             newNodeHost = ""
@@ -3508,8 +3597,9 @@ private fun RoutesSubScreen(
                     )
                     listOf(
                         listOf("" to "Inherit", "ws" to "WS", "media" to "Media", "range" to "Range"),
-                        listOf("h3" to "H3", "quic" to "QUIC", "rpc" to "RPC", "wsh2" to "WS-H2"),
-                        listOf("grpc" to "gRPC", "xhttp" to "XHTTP", "asset" to "Asset", "hybrid" to "Hybrid")
+                        listOf("h3" to "H3", "quic" to "QUIC", "h2" to "H2", "xhttp" to "XHTTP"),
+                        listOf("grpc" to "gRPC", "rpc" to "RPC", "wsh2" to "WS-H2", "asset" to "Asset"),
+                        listOf("pulse" to "Pulse", "doh" to "DoH", "hybrid" to "Hybrid")
                     ).forEach { row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -3520,6 +3610,32 @@ private fun RoutesSubScreen(
                                     label = label,
                                     selected = newNodeTransport.equals(key, ignoreCase = true),
                                     onClick = { newNodeTransport = key },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "PER-NODE uTLS FINGERPRINT OVERRIDE",
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.8.sp,
+                        color = TextDim
+                    )
+                    listOf(
+                        listOf("" to "Inherit", "chrome" to "Chrome", "firefox" to "Firefox"),
+                        listOf("safari" to "Safari", "ios" to "iOS", "randomized" to "Random")
+                    ).forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            row.forEach { (key, label) ->
+                                SelectableChip(
+                                    label = label,
+                                    selected = newNodeFingerprint.equals(key, ignoreCase = true),
+                                    onClick = { newNodeFingerprint = key },
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -3562,7 +3678,8 @@ private fun RoutesSubScreen(
                                     sniHost = newNodeSni.trim(),
                                     hostHeader = newNodeHost.trim(),
                                     transport = newNodeTransport.trim(),
-                                    customPath = newNodePath.trim()
+                                    customPath = newNodePath.trim(),
+                                    fingerprint = newNodeFingerprint.trim()
                                 )
                                 if (oldNode != null) {
                                     if (primaryUrl.trim().equals(oldNode.url.trim(), ignoreCase = true)) {
@@ -3582,7 +3699,8 @@ private fun RoutesSubScreen(
                                     sniHost = newNodeSni.trim(),
                                     hostHeader = newNodeHost.trim(),
                                     transport = newNodeTransport.trim(),
-                                    customPath = newNodePath.trim()
+                                    customPath = newNodePath.trim(),
+                                    fingerprint = newNodeFingerprint.trim()
                                 )
                                 if (primaryUrl.isBlank()) {
                                     primaryUrl = u
@@ -3595,6 +3713,7 @@ private fun RoutesSubScreen(
                             newNodeUrl = ""
                             newNodeCleanIp = ""
                             newNodeTransport = ""
+                            newNodeFingerprint = ""
                             newNodePath = ""
                             newNodeSni = ""
                             newNodeHost = ""
@@ -3729,16 +3848,7 @@ private fun RoutesSubScreen(
                                 .border(1.dp, if (isPrimary) SignalEmerald else BorderHairline, RoundedCornerShape(8.dp))
                                 .clickable {
                                     primaryUrl = node.url
-                                    if (node.cfCleanIp.isNotBlank()) cfCleanIp = node.cfCleanIp
-                                    onSaveAndSync(
-                                        applyNodeOverrides(
-                                            buildRoutesConfig(
-                                                overridePrimary = node.url,
-                                                overrideCleanIp = if (node.cfCleanIp.isNotBlank()) node.cfCleanIp else cfCleanIp.trim()
-                                            ),
-                                            node
-                                        )
-                                    )
+                                    onSaveAndSync(buildRoutesConfig(overridePrimary = node.url))
                                 }
                                 .padding(vertical = 6.dp),
                             contentAlignment = Alignment.Center
@@ -3781,6 +3891,7 @@ private fun RoutesSubScreen(
                                     newNodeUrl = node.url
                                     newNodeCleanIp = node.cfCleanIp
                                     newNodeTransport = node.transport
+                                    newNodeFingerprint = node.fingerprint
                                     newNodePath = node.customPath
                                     newNodeSni = node.sniHost
                                     newNodeHost = node.hostHeader
@@ -3997,8 +4108,11 @@ private fun RoutesSubScreen(
                     OutlinedButton(
                         onClick = {
                             cfCleanIp = ""
+                            val targetHost = cfScanHost()
                             val updatedNodes = nodes.map {
-                                if (!it.url.contains("railway.app", ignoreCase = true)) it.copy(cfCleanIp = "") else it
+                                if (targetHost.isNotBlank() && extractHost(it.url).equals(targetHost, ignoreCase = true)) {
+                                    it.copy(cfCleanIp = "")
+                                } else it
                             }
                             nodes = updatedNodes
                             onSaveAndSync(buildRoutesConfig(overrideCleanIp = "", overrideNodes = updatedNodes))
@@ -4046,14 +4160,15 @@ private fun RoutesSubScreen(
                                 )
                                 .clickable {
                                     cfCleanIp = ip
+                                    val targetHost = cfScanHost()
                                     val updatedNodes = nodes.map { n ->
-                                        if (!n.url.contains("railway.app", ignoreCase = true) &&
-                                            !n.url.contains("onrender.com", ignoreCase = true)
-                                        ) n.copy(cfCleanIp = ip) else n
+                                        if (targetHost.isNotBlank() && extractHost(n.url).equals(targetHost, ignoreCase = true)) {
+                                            n.copy(cfCleanIp = ip)
+                                        } else n
                                     }
                                     nodes = updatedNodes
                                     onSaveAndSync(buildRoutesConfig(overrideCleanIp = ip, overrideNodes = updatedNodes))
-                                    Toast.makeText(context, "Applied CF Clean IP $ip ($rtt ms)", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Applied CF Clean IP $ip ($rtt ms) to $targetHost", Toast.LENGTH_SHORT).show()
                                 }
                                 .padding(horizontal = 11.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -4244,18 +4359,19 @@ private fun PingBadge(ms: Long?, pinging: Boolean) {
 @Composable
 private fun ProtocolSubScreen(
     cfg: AetherConfig,
+    pullGen: Int = 0,
     onApplyAndSync: (AetherConfig) -> Unit,
     onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
     val activeProfile = cfg.protocolProfile.ifBlank { "mux" }
-    var selectedTransport by remember(cfg.transport) { mutableStateOf(cfg.transport.ifBlank { "auto" }) }
-    var selectedMediaProfile by remember(cfg.mediaProfile) { mutableStateOf(cfg.mediaProfile.ifBlank { "cdn_video" }) }
-    var selectedCarriers by remember(cfg.carriers) { mutableIntStateOf(cfg.carriers.coerceIn(1, 8)) }
-    var selectedWindow by remember(cfg.windowProfile) { mutableStateOf(cfg.windowProfile.ifBlank { "max" }) }
-    var selectedStriped by remember(cfg.stripedMode) { mutableStateOf(cfg.stripedMode.ifBlank { "pinned" }) }
-    var selectedConnRotate by remember(cfg.connRotateSec) { mutableIntStateOf(cfg.connRotateSec) }
-    var selectedPingSec by remember(cfg.pingIntervalSec) { mutableIntStateOf(if (cfg.pingIntervalSec in listOf(10, 15, 30, 60)) cfg.pingIntervalSec else 15) }
-    var idlePower by remember(cfg.idlePower) { mutableStateOf(cfg.idlePower) }
+    var selectedTransport by remember(cfg.transport, pullGen) { mutableStateOf(cfg.transport.ifBlank { "auto" }) }
+    var selectedMediaProfile by remember(cfg.mediaProfile, pullGen) { mutableStateOf(cfg.mediaProfile.ifBlank { "cdn_video" }) }
+    var selectedCarriers by remember(cfg.carriers, pullGen) { mutableIntStateOf(cfg.carriers.coerceIn(1, 8)) }
+    var selectedWindow by remember(cfg.windowProfile, pullGen) { mutableStateOf(cfg.windowProfile.ifBlank { "max" }) }
+    var selectedStriped by remember(cfg.stripedMode, pullGen) { mutableStateOf(cfg.stripedMode.ifBlank { "pinned" }) }
+    var selectedConnRotate by remember(cfg.connRotateSec, pullGen) { mutableIntStateOf(cfg.connRotateSec) }
+    var selectedPingSec by remember(cfg.pingIntervalSec, pullGen) { mutableIntStateOf(if (cfg.pingIntervalSec in listOf(10, 15, 30, 60)) cfg.pingIntervalSec else 15) }
+    var idlePower by remember(cfg.idlePower, pullGen) { mutableStateOf(cfg.idlePower) }
 
     fun buildProtocolConfig(
         overrideStriped: String = selectedStriped,
@@ -4681,29 +4797,30 @@ private fun ProtocolSubScreen(
 @Composable
 private fun EncryptionSubScreen(
     cfg: AetherConfig,
+    pullGen: Int = 0,
     onApplyAndSync: (AetherConfig) -> Unit,
     onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var selectedCipher by remember(cfg.cipher) { mutableStateOf(cfg.cipher.ifBlank { "xchacha20-poly1305" }) }
-    var pqEnabled by remember(cfg.pqEnabled) { mutableStateOf(cfg.pqEnabled) }
-    var echEnabled by remember(cfg.echEnabled) { mutableStateOf(cfg.echEnabled) }
-    var echDomainDraft by remember(cfg.echDomain) { mutableStateOf(cfg.echDomain.ifBlank { "auto" }) }
+    var selectedCipher by remember(cfg.cipher, pullGen) { mutableStateOf(cfg.cipher.ifBlank { "xchacha20-poly1305" }) }
+    var pqEnabled by remember(cfg.pqEnabled, pullGen) { mutableStateOf(cfg.pqEnabled) }
+    var echEnabled by remember(cfg.echEnabled, pullGen) { mutableStateOf(cfg.echEnabled) }
+    var echDomainDraft by remember(cfg.echDomain, pullGen) { mutableStateOf(cfg.echDomain.ifBlank { "auto" }) }
     var probingEch by remember { mutableStateOf(false) }
     var echProbeHint by remember { mutableStateOf<String?>(null) }
-    var selectedFingerprint by remember(cfg.fingerprint) { mutableStateOf(cfg.fingerprint.ifBlank { "chrome" }) }
-    var selectedPadding by remember(cfg.paddingMode) { mutableStateOf(cfg.paddingMode.ifBlank { "balanced" }) }
-    var selectedFragment by remember(cfg.fragmentMode) { mutableStateOf(cfg.fragmentMode.ifBlank { "off" }) }
-    var selectedFragDelay by remember(cfg.fragDelayMs) { mutableIntStateOf(if (cfg.fragDelayMs in listOf(0, 5, 20)) cfg.fragDelayMs else 0) }
-    var selectedUa by remember(cfg.uaProfile) { mutableStateOf(cfg.uaProfile.ifBlank { "auto" }) }
-    var customRefererDraft by remember(cfg.customReferer) { mutableStateOf(cfg.customReferer) }
-    var selectedAlpn by remember(cfg.alpnMode) { mutableStateOf(cfg.alpnMode.ifBlank { "auto" }) }
-    var selectedRekeyMin by remember(cfg.rekeyIntervalMin) { mutableIntStateOf(cfg.rekeyIntervalMin) }
-    var selectedChaff by remember(cfg.chaffMode) { mutableStateOf(cfg.chaffMode.ifBlank { "off" }) }
-    var rotatePaths by remember(cfg.rotatePaths) { mutableStateOf(cfg.rotatePaths) }
-    var customPathDraft by remember(cfg.customPath) { mutableStateOf(normalizedPath(cfg.customPath)) }
-    var sniHostDraft by remember(cfg.sniHost) { mutableStateOf(cfg.sniHost) }
-    var hostHeaderDraft by remember(cfg.hostHeader) { mutableStateOf(cfg.hostHeader) }
+    var selectedFingerprint by remember(cfg.fingerprint, pullGen) { mutableStateOf(cfg.fingerprint.ifBlank { "chrome" }) }
+    var selectedPadding by remember(cfg.paddingMode, pullGen) { mutableStateOf(cfg.paddingMode.ifBlank { "balanced" }) }
+    var selectedFragment by remember(cfg.fragmentMode, pullGen) { mutableStateOf(cfg.fragmentMode.ifBlank { "off" }) }
+    var selectedFragDelay by remember(cfg.fragDelayMs, pullGen) { mutableIntStateOf(if (cfg.fragDelayMs in listOf(0, 5, 20)) cfg.fragDelayMs else 0) }
+    var selectedUa by remember(cfg.uaProfile, pullGen) { mutableStateOf(cfg.uaProfile.ifBlank { "auto" }) }
+    var customRefererDraft by remember(cfg.customReferer, pullGen) { mutableStateOf(cfg.customReferer) }
+    var selectedAlpn by remember(cfg.alpnMode, pullGen) { mutableStateOf(cfg.alpnMode.ifBlank { "auto" }) }
+    var selectedRekeyMin by remember(cfg.rekeyIntervalMin, pullGen) { mutableIntStateOf(cfg.rekeyIntervalMin) }
+    var selectedChaff by remember(cfg.chaffMode, pullGen) { mutableStateOf(cfg.chaffMode.ifBlank { "off" }) }
+    var rotatePaths by remember(cfg.rotatePaths, pullGen) { mutableStateOf(cfg.rotatePaths) }
+    var customPathDraft by remember(cfg.customPath, pullGen) { mutableStateOf(normalizedPath(cfg.customPath)) }
+    var sniHostDraft by remember(cfg.sniHost, pullGen) { mutableStateOf(cfg.sniHost) }
+    var hostHeaderDraft by remember(cfg.hostHeader, pullGen) { mutableStateOf(cfg.hostHeader) }
 
     fun buildEncryptionConfig(
         overrideChaff: String = selectedChaff,
@@ -6150,18 +6267,25 @@ private fun AccessKeySubScreen(
         }
 
         SectionCard(title = "ENGINE SPECIFICATION") {
+            val specCtx = LocalContext.current
+            val (verName, verCode) = remember { appVersionInfo(specCtx) }
+            val ksStatus = when {
+                AetherVpnService.systemLockdownEnabled -> "Lockdown ON"
+                AetherVpnService.systemAlwaysOnEnabled -> "Always-On"
+                else -> "System Settings"
+            }
             val specs = listOf(
-                "Protocol" to "Aether v6.0 · ${protocolProfileLabel(cfg.protocolProfile)}",
+                "Protocol" to "Aether v$verName · ${protocolProfileLabel(cfg.protocolProfile)}",
                 "Post-Quantum" to if (cfg.pqEnabled) "X25519 + ML-KEM-768 (FIPS 203)" else "Classical X25519",
                 "Active Cipher" to "${fullCipherName(cfg.cipher)} · Rekey ${rekeyLabel(cfg.rekeyIntervalMin)}",
                 "Transport" to "${transportLabel(cfg.transport)} · ${cfg.carriers}C · ${stripedLabel(cfg.stripedMode)}",
                 "Media Persona" to "${mediaProfileLabel(cfg.mediaProfile)} · 4×DL / 6×UL Binary",
                 "TLS 1.3 ECH" to if (cfg.echEnabled) "ON (${cfg.echDomain.ifBlank { "auto" }})" else "OFF (uTLS ${fingerprintLabel(cfg.fingerprint)})",
                 "DNS & FakeIP" to "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.fakeIp) "FakeIP 0ms" else "Standard"} · ${if (cfg.filterAaaa) "IPv4" else "Dual"}",
-                "Protection" to "KillSwitch ${if (cfg.killSwitch) "ON" else "OFF"} · Boot ${if (cfg.autoConnectBoot) "ON" else "OFF"}",
+                "Protection" to "KillSwitch $ksStatus · Boot ${if (cfg.autoConnectBoot) "ON" else "OFF"}",
                 "Rotation & Ping" to "Rotate ${connRotateLabel(cfg.connRotateSec)} · Ping ${cfg.pingIntervalSec}s · Dial ${cfg.dialTimeoutSec}s",
                 "Window & Power" to "${windowProfileShort(cfg.windowProfile)} (${windowProfileDetail(cfg.windowProfile)}) · ${if (cfg.idlePower) "Idle Save" else "Full Pool"}",
-                "Build" to "v6.2.0 (30)"
+                "Build" to "v$verName ($verCode)"
             )
             Column {
                 specs.forEachIndexed { idx, (key, value) ->

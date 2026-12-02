@@ -308,7 +308,7 @@ fun DiagnosticsSubScreen(
                 color = palette.textSecondary
             )
             Button(
-                enabled = !benchingProtos && cfg.psk.isNotBlank(),
+                enabled = !benchingProtos && cfg.psk.isNotBlank() && (cfg.primaryUrl.isNotBlank() || cfg.fallbackUrl.isNotBlank()),
                 onClick = {
                     benchingProtos = true
                     scope.launch {

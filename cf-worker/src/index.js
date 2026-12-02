@@ -96,6 +96,7 @@ export default {
             headers,
             body: request.method === "POST" ? (bufferedBody ?? request.body) : undefined,
             redirect: "manual",
+            cf: { cacheEverything: false, cacheTtl: -1 },
             signal: ac.signal,
           });
           clearTimeout(timer);

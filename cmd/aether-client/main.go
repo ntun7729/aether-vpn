@@ -27,16 +27,23 @@ import (
 )
 
 type Config struct {
-	Listen        string             `json:"listen"`         // e.g. 127.0.0.1:1080 (SOCKS5 + HTTP CONNECT auto-detect)
-	PSK           string             `json:"psk"`
-	Carriers      int                `json:"carriers"`       // Parallel carriers (default 4)
-	Cipher        string             `json:"cipher"`         // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
-	PaddingMode   string             `json:"padding_mode"`   // balanced | stealth | off
-	WindowProfile string             `json:"window_profile"` // max | balanced | gaming
-	ChaffMode     string             `json:"chaff_mode"`     // off | light | heavy
-	RotatePaths   bool               `json:"rotate_paths"`
-	IdlePower     bool               `json:"idle_power"`
-	Endpoints     []carrier.Endpoint `json:"endpoints"`
+	Listen            string             `json:"listen"`         // e.g. 127.0.0.1:1080 (SOCKS5 + HTTP CONNECT auto-detect)
+	PSK               string             `json:"psk"`
+	Carriers          int                `json:"carriers"`       // Parallel carriers (default 4)
+	Cipher            string             `json:"cipher"`         // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
+	PaddingMode       string             `json:"padding_mode"`   // balanced | stealth | off
+	WindowProfile     string             `json:"window_profile"` // max | balanced | gaming
+	StripedMode       string             `json:"striped_mode"`   // pinned | smart | striped
+	ChaffMode         string             `json:"chaff_mode"`     // off | light | heavy
+	RotatePaths       bool               `json:"rotate_paths"`
+	ConnRotateSec     int                `json:"conn_rotate_sec"`
+	PingIntervalSec   int                `json:"ping_interval_sec"`
+	RekeyIntervalMin  int                `json:"rekey_interval_min"`
+	DialTimeoutSec    int                `json:"dial_timeout_sec"`
+	AutoReturnPrimary *bool              `json:"auto_return_primary,omitempty"`
+	PQEnabled         *bool              `json:"pq_enabled,omitempty"`
+	IdlePower         bool               `json:"idle_power"`
+	Endpoints         []carrier.Endpoint `json:"endpoints"`
 }
 
 type udpAssociation struct {
@@ -348,9 +355,11 @@ func parseSocksAddrBytes(b []byte) (string, uint16, int, error) {
 
 func main() {
 	cfgPath := flag.String("config", "", "Path to JSON config file")
+	uriFlag := flag.String("uri", "", "Import full configuration from an aether:// share URI")
 	listen := flag.String("listen", "", "Local SOCKS5/HTTP proxy address (overrides config)")
 	serverURL := flag.String("server", "", "Primary server URL (e.g. wss://app.up.railway.app/ws/sync)")
 	fallbackURL := flag.String("fallback", "", "Optional fallback URL (e.g. Render or CF Worker)")
+	cleanIP := flag.String("clean-ip", "", "Optional Cloudflare Clean IP override for CDN/Worker endpoints")
 	transport := flag.String("transport", "auto", "Carrier transport: auto, ws, media, range, h3, quic, xhttp, grpc, h2, rpc, wsh2, asset, pulse, doh, or hybrid")
 	mediaProfile := flag.String("media-profile", "cdn_video", "Aether-Media persona: cdn_video, google_video, video_call, or live_stream")
 	echEnabled := flag.Bool("ech", false, "Enable genuine TLS 1.3 Encrypted Client Hello (ECH)")
@@ -384,7 +393,16 @@ func main() {
 	flag.Parse()
 
 	var cfg Config
-	if *cfgPath != "" {
+	if strings.TrimSpace(*uriFlag) != "" {
+		parsed, perr := parseAetherURI(*uriFlag)
+		if perr != nil {
+			log.Fatalf("invalid -uri: %v", perr)
+		}
+		cfg = parsed
+		if *listen != "" {
+			cfg.Listen = *listen
+		}
+	} else if *cfgPath != "" {
 		raw, err := os.ReadFile(*cfgPath)
 		if err != nil {
 			log.Fatalf("failed to read config: %v", err)
@@ -397,19 +415,37 @@ func main() {
 		}
 	} else {
 		cfg = Config{
-			Listen:      *listen,
-			PSK:         *psk,
-			Carriers:    *carriers,
-			Cipher:      *cipherName,
-			PaddingMode: *paddingMode,
-			ChaffMode:   *chaffMode,
-			RotatePaths: *rotatePaths,
+			Listen:            *listen,
+			PSK:               strings.TrimSpace(*psk),
+			Carriers:          *carriers,
+			Cipher:            *cipherName,
+			PaddingMode:       *paddingMode,
+			WindowProfile:     *windowProfile,
+			StripedMode:       *stripedMode,
+			ChaffMode:         *chaffMode,
+			RotatePaths:       *rotatePaths,
+			ConnRotateSec:     *connRotateSec,
+			PingIntervalSec:   *pingIntervalSec,
+			RekeyIntervalMin:  *rekeyIntervalMin,
+			DialTimeoutSec:    *dialTimeoutSec,
+			AutoReturnPrimary: autoReturnPrimary,
+			PQEnabled:         pqEnabled,
+			IdlePower:         *idlePower,
 		}
 		if *serverURL != "" {
 			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
 		}
 		if *fallbackURL != "" {
 			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
+		}
+	}
+	if cip := strings.TrimSpace(*cleanIP); cip != "" {
+		for i := range cfg.Endpoints {
+			low := strings.ToLower(cfg.Endpoints[i].URL)
+			isDirectPaas := strings.Contains(low, ".railway.app") || strings.Contains(low, ".onrender.com")
+			if len(cfg.Endpoints) == 1 || !isDirectPaas {
+				cfg.Endpoints[i].ResolveIP = cip
+			}
 		}
 	}
 	if *bindIface != "" {
@@ -421,19 +457,64 @@ func main() {
 		cfg.Listen = "127.0.0.1:1080"
 	}
 
+	if cfg.WindowProfile == "" {
+		cfg.WindowProfile = *windowProfile
+	}
+	if cfg.StripedMode == "" {
+		cfg.StripedMode = *stripedMode
+	}
+	if cfg.PingIntervalSec == 0 {
+		cfg.PingIntervalSec = *pingIntervalSec
+	}
+	if cfg.RekeyIntervalMin == 0 {
+		cfg.RekeyIntervalMin = *rekeyIntervalMin
+	}
+	if cfg.DialTimeoutSec == 0 {
+		cfg.DialTimeoutSec = *dialTimeoutSec
+	}
+	if cfg.ConnRotateSec == 0 && *connRotateSec > 0 {
+		cfg.ConnRotateSec = *connRotateSec
+	}
+	if cfg.AutoReturnPrimary == nil {
+		cfg.AutoReturnPrimary = autoReturnPrimary
+	}
+	if cfg.PQEnabled == nil {
+		cfg.PQEnabled = pqEnabled
+	}
+	if !cfg.IdlePower && *idlePower {
+		cfg.IdlePower = true
+	}
+
 	if *exportURI {
 		shareObj := map[string]any{
-			"psk":            cfg.PSK,
-			"carriers":       cfg.Carriers,
-			"cipher":         cfg.Cipher,
-			"padding_mode":   cfg.PaddingMode,
-			"window_profile": *windowProfile,
-			"chaff_mode":     cfg.ChaffMode,
-			"rotate_paths":   cfg.RotatePaths,
-			"idle_power":     *idlePower,
-			"transport":      *transport,
-			"fingerprint":    *fingerprint,
-			"fragment_mode":  *fragmentMode,
+			"psk":                 cfg.PSK,
+			"endpoints":           cfg.Endpoints,
+			"carriers":            cfg.Carriers,
+			"cipher":              cfg.Cipher,
+			"padding_mode":        cfg.PaddingMode,
+			"window_profile":      cfg.WindowProfile,
+			"striped_mode":        cfg.StripedMode,
+			"chaff_mode":          cfg.ChaffMode,
+			"rotate_paths":        cfg.RotatePaths,
+			"conn_rotate_sec":     cfg.ConnRotateSec,
+			"ping_interval_sec":   cfg.PingIntervalSec,
+			"rekey_interval_min":  cfg.RekeyIntervalMin,
+			"dial_timeout_sec":    cfg.DialTimeoutSec,
+			"auto_return_primary": *cfg.AutoReturnPrimary,
+			"pq_enabled":          *cfg.PQEnabled,
+			"idle_power":          cfg.IdlePower,
+			"transport":           *transport,
+			"media_profile":       *mediaProfile,
+			"ech_enabled":         *echEnabled,
+			"ech_domain":          *echDomain,
+			"fingerprint":         *fingerprint,
+			"fragment_mode":       *fragmentMode,
+			"frag_delay_ms":       *fragDelayMs,
+			"ua_profile":          *uaProfile,
+			"alpn_mode":           *alpnMode,
+		}
+		if *customReferer != "" {
+			shareObj["custom_referer"] = *customReferer
 		}
 		if *customPath != "" {
 			shareObj["custom_path"] = *customPath
@@ -445,27 +526,49 @@ func main() {
 			shareObj["host_header"] = *hostHeader
 		}
 		if len(cfg.Endpoints) > 0 {
-			shareObj["primary_url"] = cfg.Endpoints[0].URL
-			if cfg.Endpoints[0].ResolveIP != "" {
-				shareObj["cf_clean_ip"] = cfg.Endpoints[0].ResolveIP
+			ep0 := cfg.Endpoints[0]
+			shareObj["primary_url"] = ep0.URL
+			if ep0.ResolveIP != "" {
+				shareObj["cf_clean_ip"] = ep0.ResolveIP
 			}
-			if cfg.Endpoints[0].Transport != "" {
-				shareObj["transport"] = cfg.Endpoints[0].Transport
+			if ep0.Transport != "" {
+				shareObj["transport"] = ep0.Transport
 			}
-			if cfg.Endpoints[0].Fingerprint != "" {
-				shareObj["fingerprint"] = cfg.Endpoints[0].Fingerprint
+			if ep0.MediaProfile != "" {
+				shareObj["media_profile"] = ep0.MediaProfile
 			}
-			if cfg.Endpoints[0].FragmentMode != "" {
-				shareObj["fragment_mode"] = cfg.Endpoints[0].FragmentMode
+			if ep0.ECHEnabled {
+				shareObj["ech_enabled"] = true
 			}
-			if cfg.Endpoints[0].CustomPath != "" {
-				shareObj["custom_path"] = cfg.Endpoints[0].CustomPath
+			if ep0.ECHDomain != "" {
+				shareObj["ech_domain"] = ep0.ECHDomain
 			}
-			if cfg.Endpoints[0].SNIHost != "" {
-				shareObj["sni_host"] = cfg.Endpoints[0].SNIHost
+			if ep0.Fingerprint != "" {
+				shareObj["fingerprint"] = ep0.Fingerprint
 			}
-			if cfg.Endpoints[0].HostHeader != "" {
-				shareObj["host_header"] = cfg.Endpoints[0].HostHeader
+			if ep0.FragmentMode != "" {
+				shareObj["fragment_mode"] = ep0.FragmentMode
+			}
+			if ep0.FragDelayMs > 0 {
+				shareObj["frag_delay_ms"] = ep0.FragDelayMs
+			}
+			if ep0.UAProfile != "" {
+				shareObj["ua_profile"] = ep0.UAProfile
+			}
+			if ep0.ALPNMode != "" {
+				shareObj["alpn_mode"] = ep0.ALPNMode
+			}
+			if ep0.CustomReferer != "" {
+				shareObj["custom_referer"] = ep0.CustomReferer
+			}
+			if ep0.CustomPath != "" {
+				shareObj["custom_path"] = ep0.CustomPath
+			}
+			if ep0.SNIHost != "" {
+				shareObj["sni_host"] = ep0.SNIHost
+			}
+			if ep0.HostHeader != "" {
+				shareObj["host_header"] = ep0.HostHeader
 			}
 		}
 		if len(cfg.Endpoints) > 1 {
@@ -474,13 +577,6 @@ func main() {
 		raw, _ := json.Marshal(shareObj)
 		fmt.Println("aether://" + base64.RawURLEncoding.EncodeToString(raw))
 		return
-	}
-
-	if cfg.WindowProfile == "" {
-		cfg.WindowProfile = *windowProfile
-	}
-	if !cfg.IdlePower && *idlePower {
-		cfg.IdlePower = true
 	}
 
 	var proxy *ProxyServer
@@ -492,15 +588,15 @@ func main() {
 		Cipher:            cfg.Cipher,
 		PaddingMode:       cfg.PaddingMode,
 		WindowProfile:     cfg.WindowProfile,
-		StripedMode:       *stripedMode,
+		StripedMode:       cfg.StripedMode,
 		ChaffMode:         cfg.ChaffMode,
 		RotatePaths:       cfg.RotatePaths,
-		ConnRotateSec:     *connRotateSec,
-		PingIntervalSec:   *pingIntervalSec,
-		RekeyIntervalMin:  *rekeyIntervalMin,
-		DialTimeoutSec:    *dialTimeoutSec,
-		AutoReturnPrimary: autoReturnPrimary,
-		PQEnabled:         pqEnabled,
+		ConnRotateSec:     cfg.ConnRotateSec,
+		PingIntervalSec:   cfg.PingIntervalSec,
+		RekeyIntervalMin:  cfg.RekeyIntervalMin,
+		DialTimeoutSec:    cfg.DialTimeoutSec,
+		AutoReturnPrimary: cfg.AutoReturnPrimary,
+		PQEnabled:         cfg.PQEnabled,
 		IdlePower:         cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
 			var sc struct {
@@ -587,4 +683,151 @@ func main() {
 	<-sigCh
 	_ = ln.Close()
 	_ = mgr.Close()
+}
+
+func parseAetherURI(rawURI string) (Config, error) {
+	s := strings.TrimSpace(rawURI)
+	if !strings.HasPrefix(s, "aether://") {
+		return Config{}, fmt.Errorf("URI must start with aether://")
+	}
+	payload := strings.TrimPrefix(s, "aether://")
+	if idx := strings.IndexByte(payload, '#'); idx >= 0 {
+		payload = payload[:idx]
+	}
+	dec, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		dec, err = base64.URLEncoding.DecodeString(payload)
+		if err != nil {
+			dec, err = base64.StdEncoding.DecodeString(payload)
+			if err != nil {
+				return Config{}, fmt.Errorf("invalid base64 payload: %w", err)
+			}
+		}
+	}
+	var obj struct {
+		PSK               string             `json:"psk"`
+		PrimaryURL        string             `json:"primary_url"`
+		FallbackURL       string             `json:"fallback_url"`
+		CFCleanIP         string             `json:"cf_clean_ip"`
+		Endpoints         []carrier.Endpoint `json:"endpoints"`
+		Carriers          int                `json:"carriers"`
+		Cipher            string             `json:"cipher"`
+		Transport         string             `json:"transport"`
+		MediaProfile      string             `json:"media_profile"`
+		ECHEnabled        bool               `json:"ech_enabled"`
+		ECHDomain         string             `json:"ech_domain"`
+		Fingerprint       string             `json:"fingerprint"`
+		PaddingMode       string             `json:"padding_mode"`
+		FragmentMode      string             `json:"fragment_mode"`
+		FragDelayMs       int                `json:"frag_delay_ms"`
+		UAProfile         string             `json:"ua_profile"`
+		CustomReferer     string             `json:"custom_referer"`
+		ALPNMode          string             `json:"alpn_mode"`
+		WindowProfile     string             `json:"window_profile"`
+		StripedMode       string             `json:"striped_mode"`
+		CustomPath        string             `json:"custom_path"`
+		SNIHost           string             `json:"sni_host"`
+		HostHeader        string             `json:"host_header"`
+		ChaffMode         string             `json:"chaff_mode"`
+		RotatePaths       bool               `json:"rotate_paths"`
+		ConnRotateSec     int                `json:"conn_rotate_sec"`
+		PingIntervalSec   int                `json:"ping_interval_sec"`
+		RekeyIntervalMin  int                `json:"rekey_interval_min"`
+		DialTimeoutSec    int                `json:"dial_timeout_sec"`
+		AutoReturnPrimary *bool              `json:"auto_return_primary"`
+		PQEnabled         *bool              `json:"pq_enabled"`
+		IdlePower         bool               `json:"idle_power"`
+	}
+	if err := json.Unmarshal(dec, &obj); err != nil {
+		return Config{}, fmt.Errorf("invalid URI JSON: %w", err)
+	}
+	cfg := Config{
+		PSK:               strings.TrimSpace(obj.PSK),
+		Carriers:          obj.Carriers,
+		Cipher:            obj.Cipher,
+		PaddingMode:       obj.PaddingMode,
+		WindowProfile:     obj.WindowProfile,
+		StripedMode:       obj.StripedMode,
+		ChaffMode:         obj.ChaffMode,
+		RotatePaths:       obj.RotatePaths,
+		ConnRotateSec:     obj.ConnRotateSec,
+		PingIntervalSec:   obj.PingIntervalSec,
+		RekeyIntervalMin:  obj.RekeyIntervalMin,
+		DialTimeoutSec:    obj.DialTimeoutSec,
+		AutoReturnPrimary: obj.AutoReturnPrimary,
+		PQEnabled:         obj.PQEnabled,
+		IdlePower:         obj.IdlePower,
+	}
+	if cfg.Carriers <= 0 {
+		cfg.Carriers = 4
+	}
+	isDirectPaas := func(u string) bool {
+		low := strings.ToLower(u)
+		return strings.Contains(low, ".railway.app") || strings.Contains(low, ".onrender.com")
+	}
+	fillEp := func(ep carrier.Endpoint, idx int) carrier.Endpoint {
+		if ep.Transport == "" {
+			ep.Transport = obj.Transport
+		}
+		if ep.MediaProfile == "" {
+			ep.MediaProfile = obj.MediaProfile
+		}
+		if !ep.ECHEnabled && obj.ECHEnabled {
+			ep.ECHEnabled = true
+		}
+		if ep.ECHDomain == "" {
+			ep.ECHDomain = obj.ECHDomain
+		}
+		if ep.Fingerprint == "" {
+			ep.Fingerprint = obj.Fingerprint
+		}
+		if ep.FragmentMode == "" {
+			ep.FragmentMode = obj.FragmentMode
+		}
+		if ep.FragDelayMs == 0 {
+			ep.FragDelayMs = obj.FragDelayMs
+		}
+		if ep.UAProfile == "" {
+			ep.UAProfile = obj.UAProfile
+		}
+		if ep.CustomReferer == "" {
+			ep.CustomReferer = obj.CustomReferer
+		}
+		if ep.ALPNMode == "" {
+			ep.ALPNMode = obj.ALPNMode
+		}
+		if ep.CustomPath == "" {
+			ep.CustomPath = obj.CustomPath
+		}
+		if ep.SNIHost == "" {
+			ep.SNIHost = obj.SNIHost
+		}
+		if ep.HostHeader == "" {
+			ep.HostHeader = obj.HostHeader
+		}
+		if ep.ResolveIP == "" && strings.TrimSpace(obj.CFCleanIP) != "" && !isDirectPaas(ep.URL) {
+			ep.ResolveIP = strings.TrimSpace(obj.CFCleanIP)
+		}
+		ep.Priority = idx
+		return ep
+	}
+	if len(obj.Endpoints) > 0 {
+		for i, ep := range obj.Endpoints {
+			if strings.TrimSpace(ep.URL) == "" {
+				continue
+			}
+			cfg.Endpoints = append(cfg.Endpoints, fillEp(ep, i))
+		}
+	} else {
+		if u := strings.TrimSpace(obj.PrimaryURL); u != "" {
+			cfg.Endpoints = append(cfg.Endpoints, fillEp(carrier.Endpoint{Name: "primary", URL: u}, 0))
+		}
+		if u := strings.TrimSpace(obj.FallbackURL); u != "" {
+			cfg.Endpoints = append(cfg.Endpoints, fillEp(carrier.Endpoint{Name: "fallback", URL: u}, 1))
+		}
+	}
+	if len(cfg.Endpoints) == 0 {
+		return Config{}, fmt.Errorf("URI contains no endpoints")
+	}
+	return cfg, nil
 }

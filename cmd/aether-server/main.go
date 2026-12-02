@@ -168,8 +168,6 @@ type Server struct {
 	psk         []byte
 	adminKey    []byte
 	path        string
-	h2Path      string
-	xhttpPath   string
 	startedAt   time.Time
 	guard       *netguard.Guard
 	dnsCache    *adns.Cache
@@ -326,18 +324,26 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 	proxy, _ := buildDecoyProxy(decoyURL, guard)
 
 	preset := "adguard"
-	if len(upstreamDNS) > 0 && strings.HasPrefix(upstreamDNS[0], "1.1.1.1") {
-		preset = "cloudflare"
-	} else if len(upstreamDNS) > 0 && strings.HasPrefix(upstreamDNS[0], "8.8.8.8") {
-		preset = "google"
+	customDNS := ""
+	if len(upstreamDNS) > 0 {
+		first := upstreamDNS[0]
+		switch {
+		case strings.HasPrefix(first, "94.140.14.14"):
+			preset = "adguard"
+		case strings.HasPrefix(first, "1.1.1.1"):
+			preset = "cloudflare"
+		case strings.HasPrefix(first, "8.8.8.8"):
+			preset = "google"
+		default:
+			preset = "custom"
+			customDNS = strings.Join(upstreamDNS, ",")
+		}
 	}
 	fallback := strings.TrimSpace(os.Getenv("FALLBACK_URL"))
 	s := &Server{
-		psk:               []byte(psk),
+		psk:               []byte(strings.TrimSpace(psk)),
 		adminKey:          []byte(strings.TrimSpace(adminKey)),
 		path:              tunnelPath,
-		h2Path:            strings.TrimSuffix(tunnelPath, "/") + "/h2",
-		xhttpPath:         strings.TrimSuffix(tunnelPath, "/") + "/xhttp",
 		startedAt:         time.Now(),
 		guard:             guard,
 		dnsCache:          dnsCache,
@@ -347,6 +353,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		stopCh:            make(chan struct{}),
 		upstreamDNS:       upstreamDNS,
 		dnsPreset:         preset,
+		customDNS:         customDNS,
 		blockDoT:          blockDoT,
 		adblockSNI:        adblockSNI,
 		filterAAAA:        true,
@@ -563,6 +570,7 @@ func (s *Server) broadcastSyncConfig(excludeID [16]byte, hasExclude bool) {
 	for id, ss := range s.sessions {
 		ss.sess.SetMaxPad(padBytes)
 		ss.sess.SetWindowProfile(cfg.WindowProfile)
+		ss.sess.SetStripedMode(cfg.StripedMode)
 		if hasExclude && id == excludeID {
 			continue
 		}
@@ -638,6 +646,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.protocolProfile = "fast"
 			s.cipherName = "none"
 			s.transport = "ws"
+			s.fingerprint = "chrome"
 			s.paddingMode = "off"
 			s.fragmentMode = "off"
 			s.windowProfile = "max"
@@ -703,6 +712,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	if patch.AdblockSNI != nil {
 		s.adblockSNI = *patch.AdblockSNI
 		s.blocker = adblock.New(*patch.AdblockSNI)
+		s.udpDNSCache.Flush()
 	}
 	if patch.FilterAAAA != nil {
 		s.filterAAAA = *patch.FilterAAAA
@@ -1475,6 +1485,7 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 		sess.SetMaxPad(session.DefaultMaxPad)
 	}
 	sess.SetWindowProfile(curCfg.WindowProfile)
+	sess.SetStripedMode(curCfg.StripedMode)
 	sess.SetConfigSyncHandler(func(payload []byte) {
 		var patch SyncPatch
 		if err := json.Unmarshal(payload, &patch); err == nil {
@@ -1732,6 +1743,8 @@ func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.A
 func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Address, payload []byte) {
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
+	adblockSNI := s.adblockSNI
+	blocker := s.blocker
 	upstreams := s.upstreamDNS
 	quicMode := s.quicMode
 	s.cfgMu.RUnlock()
@@ -1747,6 +1760,11 @@ func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Ad
 	}
 
 	if quicMode == "dns_only" || (quicMode == "force_tcp" && addr.Port == 443) {
+		return
+	}
+
+	if adblockSNI && blocker != nil && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
+		ss.sess.RecordBlockedConn(addr.Host, addr.Port)
 		return
 	}
 
@@ -1924,7 +1942,7 @@ func main() {
 		log.SetOutput(io.Discard)
 	}
 
-	psk := os.Getenv("AETHER_PSK")
+	psk := strings.TrimSpace(os.Getenv("AETHER_PSK"))
 	if psk == "" {
 		if debugLogs {
 			log.Fatal("AETHER_PSK environment variable is required")

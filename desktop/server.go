@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -75,6 +76,8 @@ func startUIServerOnListener(ln net.Listener, engine *DesktopEngine, onQuit func
 	mux.HandleFunc("/api/connect", u.guardAPI(u.handleConnect))
 	mux.HandleFunc("/api/disconnect", u.guardAPI(u.handleDisconnect))
 	mux.HandleFunc("/api/config", u.guardAPI(u.handleConfig))
+	mux.HandleFunc("/api/sync-push", u.guardAPI(u.handleSyncPush))
+	mux.HandleFunc("/api/sync-pull", u.guardAPI(u.handleSyncPull))
 	mux.HandleFunc("/api/import-uri", u.guardAPI(u.handleImportURI))
 	mux.HandleFunc("/api/export-uri", u.guardAPI(u.handleExportURI))
 	mux.HandleFunc("/api/ping", u.guardAPI(u.handlePing))
@@ -225,6 +228,32 @@ func (u *UIServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": u.engine.Config()})
 }
 
+func (u *UIServer) handleSyncPush(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	cfg, err := u.engine.PushToServer()
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})
+}
+
+func (u *UIServer) handleSyncPull(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	cfg, err := u.engine.PullFromServer()
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})
+}
+
 func (u *UIServer) handleImportURI(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -267,10 +296,25 @@ func (u *UIServer) handlePing(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	res := make([]pingRes, len(cfg.Endpoints))
+	u.engine.mu.Lock()
+	activeIface := u.engine.activeIface
+	preRes := u.engine.preResolved
+	u.engine.mu.Unlock()
+	if activeIface == "" {
+		activeIface = cfg.BindInterface
+	}
 	done := make(chan struct{}, len(cfg.Endpoints))
 	for i, ep := range cfg.Endpoints {
 		go func(idx int, endpoint carrier.Endpoint) {
-			rtt := PingEndpoint(endpoint, cfg.BindInterface)
+			if endpoint.ResolveIP == "" && preRes != nil {
+				raw := strings.Replace(strings.Replace(endpoint.URL, "wss://", "https://", 1), "ws://", "http://", 1)
+				if u, perr := url.Parse(raw); perr == nil && u.Hostname() != "" {
+					if ip := preRes[strings.ToLower(u.Hostname())]; ip != "" {
+						endpoint.ResolveIP = ip
+					}
+				}
+			}
+			rtt := PingEndpoint(endpoint, activeIface)
 			res[idx] = pingRes{Index: idx, Name: endpoint.Name, URL: endpoint.URL, RTTMs: rtt}
 			done <- struct{}{}
 		}(i, ep)

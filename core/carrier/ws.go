@@ -601,6 +601,10 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 					}
 					epCopy := ep
 					epCopy.Transport = tr
+					// When Auto falls back past QUIC/H3, allow TCP transports to dial normally instead of re-forcing H3.
+					if tr != "quic" && tr != "h3" && (alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3" || alpnMode == "quic") {
+						epCopy.ALPNMode = "auto"
+					}
 					c, err := Dial(wctx, epCopy, perTry)
 					if err == nil && wctx.Err() != nil {
 						_ = c.Close()
@@ -640,8 +644,13 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 			return nil, lastErr
 		}
 
-		// Wave 1: Top 4 flagship transports (staggered 200ms)
-		if c, err := raceWave([]string{"ws", "media", "range", "h3"}, 200*time.Millisecond); err == nil {
+		// Wave 1: Top 4 flagship transports (staggered 200ms).
+		// When ALPN explicitly requests HTTP/3 or QUIC, prioritize QUIC/H3 first so TCP WS doesn't preempt them.
+		wave1 := []string{"ws", "media", "range", "h3"}
+		if alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3" || alpnMode == "quic" {
+			wave1 = []string{"quic", "h3", "ws", "media"}
+		}
+		if c, err := raceWave(wave1, 200*time.Millisecond); err == nil {
 			return c, nil
 		}
 		// Wave 2: Enterprise H2/RPC transports (staggered 200ms)

@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -62,6 +64,7 @@ type TunBridge struct {
 	linkEP        *channel.Endpoint
 	dnsCache      *adns.UDPCache
 	fakeIP        *adns.FakeIPPool
+	bypassHosts   map[string]struct{}
 	ctx           context.Context
 	cancel        context.CancelFunc
 	udpMu         sync.RWMutex
@@ -107,17 +110,31 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 		{Destination: header.IPv6EmptySubnet, NIC: tunNicID},
 	})
 
+	bypassHosts := make(map[string]struct{}, len(cfg.Endpoints)*2)
+	for _, ep := range cfg.Endpoints {
+		raw := strings.TrimSpace(ep.URL)
+		if raw != "" {
+			if u, perr := url.Parse(raw); perr == nil && u.Hostname() != "" {
+				bypassHosts[strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))] = struct{}{}
+			}
+		}
+		if sni := strings.TrimSpace(ep.SNIHost); sni != "" {
+			bypassHosts[strings.ToLower(strings.TrimSuffix(sni, "."))] = struct{}{}
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	tb := &TunBridge{
-		dev:      dev,
-		mgr:      mgr,
-		ipStack:  s,
-		linkEP:   linkEP,
-		dnsCache: adns.NewUDPCache(60 * time.Second),
-		fakeIP:   adns.NewFakeIPPool(),
-		ctx:      ctx,
-		cancel:   cancel,
-		udpFlows: make(map[uint32]*tunUDPFlow),
+		dev:         dev,
+		mgr:         mgr,
+		ipStack:     s,
+		linkEP:      linkEP,
+		dnsCache:    adns.NewUDPCache(60 * time.Second),
+		fakeIP:      adns.NewFakeIPPool(),
+		bypassHosts: bypassHosts,
+		ctx:         ctx,
+		cancel:      cancel,
+		udpFlows:    make(map[uint32]*tunUDPFlow),
 	}
 	qm := cfg.QUICMode
 	if qm == "" {
@@ -135,7 +152,14 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 			return
 		}
 		dstHost := id.LocalAddress.String()
-		if realDom, ok := tb.fakeIP.LookupDomain(dstHost); ok {
+		if dstHost == "198.18.0.1" {
+			if id.LocalPort == 53 {
+				dstHost = "1.1.1.1"
+			} else {
+				r.Complete(true)
+				return
+			}
+		} else if realDom, ok := tb.fakeIP.LookupDomain(dstHost); ok {
 			dstHost = realDom
 		} else if adns.IsFakeIP(dstHost) {
 			// Stale FakeIP from a prior session: immediate TCP RST forces instant re-resolve.
@@ -254,10 +278,13 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 					}
 					if tb.fakeIPEnabled.Load() {
 						if dom, ok := adns.ParseAQuery(pkt); ok {
-							if fakeAddr := tb.fakeIP.Allocate(dom); fakeAddr != nil {
-								if resp := adns.BuildAResponse(pkt, fakeAddr, 15); resp != nil {
-									_, _ = localUDP.Write(resp)
-									continue
+							normDom := strings.ToLower(strings.TrimSuffix(dom, "."))
+							if _, exempt := tb.bypassHosts[normDom]; !exempt {
+								if fakeAddr := tb.fakeIP.Allocate(dom); fakeAddr != nil {
+									if resp := adns.BuildAResponse(pkt, fakeAddr, 15); resp != nil {
+										_, _ = localUDP.Write(resp)
+										continue
+									}
 								}
 							}
 						}

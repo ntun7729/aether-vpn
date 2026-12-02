@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>AetherVPN v7.0.0</title>
+<title>AetherVPN v7.1.0</title>
 <style>
   :root {
     --bg: #070b14;
@@ -239,7 +239,7 @@
       <div class="brand-logo">A</div>
       <div>
         <h1>AetherVPN</h1>
-        <small id="verLine">v7.0.0 · Smooth-Stream Desktop</small>
+        <small id="verLine">v7.1.0 · Smooth-Stream Desktop</small>
       </div>
     </div>
     <div class="top-badges">
@@ -298,6 +298,7 @@
       <div class="card-title">
         <span>Server Nodes</span>
         <div class="btn-row">
+          <button class="btn sm primary" onclick="autoFastestNode()">Auto-Fastest</button>
           <button class="btn sm" onclick="pingAllNodes()">Ping All</button>
           <button class="btn sm" onclick="openServersTab()">Manage</button>
         </div>
@@ -309,7 +310,27 @@
   <!-- TAB 2: PROTOCOLS & STEALTH -->
   <div id="tab-proto" class="tab">
     <div class="card">
-      <div class="card-title"><span>Transport Protocol (Smooth-Stream v7.0)</span></div>
+      <div class="card-title">
+        <span>Live Server Sync &amp; Protocol Profile</span>
+        <div class="btn-row">
+          <button id="btnSyncPull" class="btn sm" onclick="syncPullFromServer()">Pull</button>
+          <button id="btnSyncPush" class="btn sm primary" onclick="syncPushToServer()">Sync to Server</button>
+        </div>
+      </div>
+      <div class="toggle-row" style="padding-top:0">
+        <div><strong>Auto-Sync with Server</strong><small>Apply live dashboard &amp; mobile settings pushed over tunnel</small></div>
+        <input id="cfgAutoSync" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="proto-grid" style="grid-template-columns:repeat(4,1fr);margin-top:8px;margin-bottom:0">
+        <div id="prof-mux" class="proto-chip" onclick="applyProtocolPreset('mux')">MUX<small>Balanced</small></div>
+        <div id="prof-fast" class="proto-chip" onclick="applyProtocolPreset('fast')">FAST<small>Max Speed</small></div>
+        <div id="prof-ghost" class="proto-chip" onclick="applyProtocolPreset('ghost')">GHOST<small>Anti-DPI</small></div>
+        <div id="prof-custom" class="proto-chip" onclick="applyProtocolPreset('custom')">CUSTOM<small>Manual</small></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Transport Protocol (Smooth-Stream v7.1)</span></div>
       <div id="protoGrid" class="proto-grid"></div>
       <div class="grid2">
         <div class="field">
@@ -326,10 +347,28 @@
           <input id="cfgCarriers" type="number" min="1" max="8" onchange="pushConfig()" />
         </div>
       </div>
+      <div class="grid2">
+        <div class="field">
+          <label>Stream Striping</label>
+          <select id="cfgStriped" onchange="pushConfig()">
+            <option value="pinned">Pinned (Lowest Jitter)</option>
+            <option value="smart">Smart (Auto-Stripe Bulk)</option>
+            <option value="striped">Striped (Max Multi-Path)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Window / Chunk Profile</label>
+          <select id="cfgWindow" onchange="pushConfig()">
+            <option value="max">Max Throughput (16 MB)</option>
+            <option value="balanced">Balanced</option>
+            <option value="gaming">Gaming (Low Jitter)</option>
+          </select>
+        </div>
+      </div>
     </div>
 
     <div class="card">
-      <div class="card-title"><span>TLS 1.3 ECH & Post-Quantum Stealth</span></div>
+      <div class="card-title"><span>TLS 1.3 ECH, Post-Quantum &amp; Anti-DPI Stealth</span></div>
       <div class="toggle-row">
         <div><strong>Post-Quantum Hybrid (ML-KEM-768)</strong><small>X25519 + NIST FIPS 203 quantum-safe handshake</small></div>
         <input id="cfgPQ" type="checkbox" onchange="pushConfig()" />
@@ -375,10 +414,20 @@
           <label>TLS Fragmentation</label>
           <select id="cfgFrag" onchange="pushConfig()">
             <option value="off">Off (Fastest)</option>
-            <option value="balanced">Balanced</option>
-            <option value="strict">Strict Anti-DPI</option>
+            <option value="balanced">Balanced (40–80B)</option>
+            <option value="strict">Strict Anti-DPI (10–30B)</option>
           </select>
         </div>
+        <div class="field">
+          <label>Frag Delay (ms)</label>
+          <select id="cfgFragDelay" onchange="pushConfig()">
+            <option value="0">0 ms</option>
+            <option value="5">5 ms</option>
+            <option value="20">20 ms</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid2">
         <div class="field">
           <label>Cipher</label>
           <select id="cfgCipher" onchange="pushConfig()">
@@ -389,19 +438,122 @@
             <option value="none">None (TLS-Only Fast)</option>
           </select>
         </div>
+        <div class="field">
+          <label>Anti-DPI Padding</label>
+          <select id="cfgPadding" onchange="pushConfig()">
+            <option value="balanced">Balanced (24B)</option>
+            <option value="stealth">Stealth (96B)</option>
+            <option value="off">Off (0B)</option>
+          </select>
+        </div>
       </div>
-      <div class="field">
-        <label>Window / Chunk Profile</label>
-        <select id="cfgWindow" onchange="pushConfig()">
-          <option value="max">Max Throughput (16 MB)</option>
-          <option value="balanced">Balanced</option>
-          <option value="gaming">Gaming (Low Jitter)</option>
-        </select>
+      <div class="grid2">
+        <div class="field">
+          <label>Traffic Chaff Mode</label>
+          <select id="cfgChaff" onchange="pushConfig()">
+            <option value="off">Off</option>
+            <option value="light">Light</option>
+            <option value="heavy">Heavy</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>HTTP User-Agent Persona</label>
+          <select id="cfgUA" onchange="pushConfig()">
+            <option value="auto">Auto</option>
+            <option value="chrome">Chrome</option>
+            <option value="firefox">Firefox</option>
+            <option value="safari">Safari</option>
+            <option value="ios">iOS</option>
+            <option value="api_sdk">API SDK</option>
+            <option value="random">Random</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label>Custom Camouflage Path</label>
+          <input id="cfgCustomPath" type="text" placeholder="/ws/sync" onchange="pushConfig()" />
+        </div>
+        <div class="field">
+          <label>Conn Auto-Rotate</label>
+          <select id="cfgConnRotate" onchange="pushConfig()">
+            <option value="0">Off</option>
+            <option value="75">75s</option>
+            <option value="180">3m</option>
+            <option value="300">5m</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label>Keepalive Ping (sec)</label>
+          <select id="cfgPingSec" onchange="pushConfig()">
+            <option value="10">10s</option>
+            <option value="15">15s</option>
+            <option value="30">30s</option>
+            <option value="60">60s</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>AEAD Rekey Interval</label>
+          <select id="cfgRekeyMin" onchange="pushConfig()">
+            <option value="-1">Off</option>
+            <option value="2">2m</option>
+            <option value="5">5m</option>
+            <option value="10">10m</option>
+            <option value="30">30m</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label>Dial Timeout</label>
+          <select id="cfgDialTimeout" onchange="pushConfig()">
+            <option value="5">5s (Fast Failover)</option>
+            <option value="8">8s (Default)</option>
+            <option value="15">15s (High Latency)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Custom Referer (optional)</label>
+          <input id="cfgReferer" type="text" placeholder="https://example.com/" onchange="pushConfig()" />
+        </div>
+      </div>
+      <div class="toggle-row">
+        <div><strong>Rotate Camouflage Paths</strong><small>Cycle 5 realistic HTTPS paths across parallel carriers</small></div>
+        <input id="cfgRotatePaths" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="toggle-row">
+        <div><strong>Auto-Return to Primary</strong><small>Automatically recover from fallback when primary is back</small></div>
+        <input id="cfgAutoReturn" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="toggle-row">
+        <div><strong>Idle Power Mode</strong><small>Scale carriers down to 1 when idle &gt; 60s</small></div>
+        <input id="cfgIdlePower" type="checkbox" onchange="pushConfig()" />
       </div>
     </div>
 
     <div class="card">
-      <div class="card-title"><span>TUN & Desktop Engine Options</span></div>
+      <div class="card-title"><span>DNS, Shield &amp; Desktop Engine Options</span></div>
+      <div class="grid2">
+        <div class="field">
+          <label>Server Upstream DNS Preset</label>
+          <select id="cfgDNSPreset" onchange="pushConfig()">
+            <option value="adguard">AdGuard (DNS AdBlock)</option>
+            <option value="cloudflare">Cloudflare (1.1.1.1)</option>
+            <option value="google">Google (8.8.8.8)</option>
+            <option value="custom">Custom Public DNS</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Custom DNS (IP:53)</label>
+          <input id="cfgCustomDNS" type="text" placeholder="e.g. 9.9.9.9:53" onchange="pushConfig()" />
+        </div>
+      </div>
+      <div class="toggle-row">
+        <div><strong>SNI &amp; QUIC AdBlock (Server)</strong><small>Block known ad/tracker domains on TCP, QUIC &amp; DNS</small></div>
+        <input id="cfgAdblockSNI" type="checkbox" onchange="pushConfig()" />
+      </div>
       <div class="toggle-row">
         <div><strong>FakeIP Zero-Latency DNS (TUN)</strong><small>&lt;0.5ms local DNS → 1-RTT connection open</small></div>
         <input id="cfgFakeIP" type="checkbox" onchange="pushConfig()" />
@@ -458,12 +610,16 @@
 
     <div class="card">
       <div class="card-title">
-        <span>Pre-Shared Key (PSK) & Nodes</span>
+        <span>Pre-Shared Key (PSK) &amp; Nodes</span>
         <button class="btn sm danger" onclick="clearAllNodes()">Clear All</button>
       </div>
       <div class="field">
         <label>AETHER_PSK</label>
-        <input id="cfgPSK" type="password" placeholder="Paste your server PSK" onchange="pushConfig()" />
+        <div style="display:flex;gap:6px">
+          <input id="cfgPSK" type="password" placeholder="Paste your server PSK" onchange="pushConfig()" style="flex:1" />
+          <button id="btnTogglePSK" class="btn sm" onclick="togglePSKVis()">Show</button>
+          <button class="btn sm" onclick="copyPSK()">Copy</button>
+        </div>
       </div>
       <div id="serverEditor"></div>
       <button class="btn" style="width:100%;margin-top:6px" onclick="addNode()">+ Add Server Node</button>
@@ -472,7 +628,10 @@
     <div class="card">
       <div class="card-title">
         <span>Cloudflare Clean IP Scanner</span>
-        <button class="btn sm primary" onclick="runCFScan()">Scan 24 IPs</button>
+        <div class="btn-row">
+          <button class="btn sm" onclick="clearCFIP()">Clear IP</button>
+          <button class="btn sm primary" onclick="runCFScan()">Scan 24 IPs</button>
+        </div>
       </div>
       <div id="cfScanOut" class="list-box">Click "Scan 24 IPs" to find the lowest-latency Cloudflare Clean IP for your active node.</div>
     </div>
@@ -532,7 +691,8 @@ const PROTOS = [
 let state = null;
 let lastConfigSig = '';
 let pingMap = {};
-let speedHistory = new Array(40).fill(0);
+let downHistory = new Array(40).fill(0);
+let upHistory = new Array(40).fill(0);
 
 function esc(s) {
   return String(s == null ? '' : s)
@@ -585,13 +745,34 @@ function fmtUptime(s) {
 
 function drawSpark() {
   const c = document.getElementById('spark');
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = c.clientWidth || 460;
+  const cssH = c.clientHeight || 64;
+  if (c.width !== Math.round(cssW * dpr) || c.height !== Math.round(cssH * dpr)) {
+    c.width = Math.round(cssW * dpr);
+    c.height = Math.round(cssH * dpr);
+  }
   const ctx = c.getContext('2d');
-  const w = c.width, h = c.height;
-  ctx.clearRect(0,0,w,h);
-  const maxV = Math.max(5, ...speedHistory) * 1.15;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const w = cssW, h = cssH;
+  ctx.clearRect(0, 0, w, h);
+  const maxV = Math.max(5, ...downHistory, ...upHistory) * 1.15;
+
+  // Upload series (cyan)
   ctx.beginPath();
-  speedHistory.forEach((v, i) => {
-    const x = (i / (speedHistory.length - 1)) * w;
+  upHistory.forEach((v, i) => {
+    const x = (i / (upHistory.length - 1)) * w;
+    const y = h - 6 - (v / maxV) * (h - 14);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = 'rgba(56,189,248,0.85)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Download series (emerald + fill)
+  ctx.beginPath();
+  downHistory.forEach((v, i) => {
+    const x = (i / (downHistory.length - 1)) * w;
     const y = h - 6 - (v / maxV) * (h - 14);
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
@@ -653,7 +834,29 @@ function renderNodes() {
       </div>
       <div class="field"><label>Server URL</label><input type="text" value="${esc(ep.url||'')}" placeholder="wss://your-server.example/ws/sync" onchange="editNode(${i},'url',this.value)" /></div>
       <div class="grid2">
+        <div class="field"><label>Per-Node Transport</label>
+          <select onchange="editNode(${i},'transport',this.value)">
+            <option value="" ${!ep.transport?'selected':''}>Inherit Global</option>
+            ${PROTOS.map(([k, lbl]) => `<option value="${esc(k)}" ${ep.transport===k?'selected':''}>${esc(k.toUpperCase())} (${esc(lbl)})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field"><label>Per-Node uTLS FP</label>
+          <select onchange="editNode(${i},'fingerprint',this.value)">
+            <option value="" ${!ep.fingerprint?'selected':''}>Inherit Global</option>
+            <option value="chrome" ${ep.fingerprint==='chrome'?'selected':''}>Chrome</option>
+            <option value="firefox" ${ep.fingerprint==='firefox'?'selected':''}>Firefox</option>
+            <option value="safari" ${ep.fingerprint==='safari'?'selected':''}>Safari</option>
+            <option value="ios" ${ep.fingerprint==='ios'?'selected':''}>iOS</option>
+            <option value="randomized" ${ep.fingerprint==='randomized'?'selected':''}>Randomized</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid2">
         <div class="field"><label>Custom SNI (optional)</label><input type="text" value="${esc(ep.sni_host||'')}" onchange="editNode(${i},'sni_host',this.value)" /></div>
+        <div class="field"><label>HTTP Host Header (optional)</label><input type="text" value="${esc(ep.host_header||'')}" onchange="editNode(${i},'host_header',this.value)" /></div>
+      </div>
+      <div class="grid2">
+        <div class="field"><label>Per-Node Custom Path</label><input type="text" value="${esc(ep.custom_path||'')}" placeholder="Inherit (e.g. /ws/sync)" onchange="editNode(${i},'custom_path',this.value)" /></div>
         <div class="field" style="display:flex;align-items:flex-end;justify-content:flex-end">
           <button class="btn sm danger" onclick="removeNode(${i})">Delete Node</button>
         </div>
@@ -664,8 +867,12 @@ function renderNodes() {
 function isEditingForm() {
   const el = document.activeElement;
   if (!el) return false;
-  const tag = el.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (el.tagName === 'TEXTAREA') return true;
+  if (el.tagName === 'INPUT') {
+    const t = (el.type || 'text').toLowerCase();
+    return t === 'text' || t === 'password' || t === 'number' || t === 'url' || t === 'search';
+  }
+  return false;
 }
 
 function hydrateFormIfChanged(force) {
@@ -675,19 +882,43 @@ function hydrateFormIfChanged(force) {
   lastConfigSig = sig;
   const c = state.config;
   renderProtoGrid(c.transport);
+  ['mux','fast','ghost','custom'].forEach(p => {
+    const el = document.getElementById('prof-' + p);
+    if (el) el.classList.toggle('active', (c.protocol_profile || 'mux') === p);
+  });
+  document.getElementById('cfgAutoSync').checked = c.auto_sync !== false;
   document.getElementById('cfgMediaProfile').value = c.media_profile || 'cdn_video';
   document.getElementById('cfgCarriers').value = c.carriers || 4;
+  document.getElementById('cfgStriped').value = c.striped_mode || 'pinned';
   document.getElementById('cfgPQ').checked = !!c.pq_enabled;
   document.getElementById('cfgECH').checked = !!c.ech_enabled;
   const echSel = document.getElementById('cfgECHDomain');
+  const curEch = c.ech_domain || 'auto';
   const doms = ['auto', ...(state.ech_domains || [])];
+  if (curEch && !doms.includes(curEch)) doms.push(curEch);
   echSel.innerHTML = doms.map(d => `<option value="${esc(d)}">${esc(d === 'auto' ? 'Auto (Curated Public ECH)' : d)}</option>`).join('');
-  echSel.value = c.ech_domain || 'auto';
+  echSel.value = curEch;
   document.getElementById('cfgALPN').value = c.alpn_mode || 'auto';
   document.getElementById('cfgFP').value = c.fingerprint || 'chrome';
   document.getElementById('cfgFrag').value = c.fragment_mode || 'off';
+  document.getElementById('cfgFragDelay').value = String(c.frag_delay_ms || 0);
   document.getElementById('cfgCipher').value = c.cipher || 'xchacha20-poly1305';
+  document.getElementById('cfgPadding').value = c.padding_mode || 'balanced';
+  document.getElementById('cfgChaff').value = c.chaff_mode || 'off';
+  document.getElementById('cfgUA').value = c.ua_profile || 'auto';
+  document.getElementById('cfgCustomPath').value = c.custom_path || '/ws/sync';
+  document.getElementById('cfgConnRotate').value = String(c.conn_rotate_sec <= 0 ? 0 : c.conn_rotate_sec);
+  document.getElementById('cfgPingSec').value = String(c.ping_interval_sec || 15);
+  document.getElementById('cfgRekeyMin').value = String(c.rekey_interval_min <= 0 ? -1 : c.rekey_interval_min);
+  document.getElementById('cfgDialTimeout').value = String(c.dial_timeout_sec || 8);
+  document.getElementById('cfgReferer').value = c.custom_referer || '';
+  document.getElementById('cfgRotatePaths').checked = !!c.rotate_paths;
+  document.getElementById('cfgAutoReturn').checked = c.auto_return_primary !== false;
+  document.getElementById('cfgIdlePower').checked = !!c.idle_power;
   document.getElementById('cfgWindow').value = c.window_profile || 'max';
+  document.getElementById('cfgDNSPreset').value = c.dns_preset || 'adguard';
+  document.getElementById('cfgCustomDNS').value = c.custom_dns || '';
+  document.getElementById('cfgAdblockSNI').checked = !!c.adblock_sni;
   document.getElementById('cfgFakeIP').checked = !!c.fake_ip;
   document.getElementById('cfgFilterAAAA').checked = !!c.filter_aaaa;
   document.getElementById('cfgBlockDoT').checked = !!c.block_dot;
@@ -751,8 +982,10 @@ function updateUI() {
   document.getElementById('mTotal').textContent = fmtBytes((st.rx_bytes || 0) + (st.tx_bytes || 0));
   document.getElementById('uptimeBadge').textContent = fmtUptime(state.uptime_sec || 0);
 
-  speedHistory.push(state.down_mbps || 0);
-  if (speedHistory.length > 40) speedHistory.shift();
+  downHistory.push(state.down_mbps || 0);
+  if (downHistory.length > 40) downHistory.shift();
+  upHistory.push(state.up_mbps || 0);
+  if (upHistory.length > 40) upHistory.shift();
   drawSpark();
 }
 
@@ -806,19 +1039,88 @@ async function selectNode(idx) {
   toast('Selected ' + (state.config.endpoints[idx]?.name || 'Node'));
 }
 
+async function applyProtocolPreset(prof) {
+  if (!state) return;
+  const c = state.config;
+  c.protocol_profile = prof;
+  if (prof === 'fast') {
+    c.cipher = 'none'; c.transport = 'ws'; c.fingerprint = 'chrome';
+    c.padding_mode = 'off'; c.fragment_mode = 'off'; c.window_profile = 'max'; c.carriers = 4;
+  } else if (prof === 'ghost') {
+    c.cipher = 'xchacha20-poly1305'; c.transport = 'xhttp'; c.fingerprint = 'randomized';
+    c.padding_mode = 'stealth'; c.fragment_mode = 'strict'; c.window_profile = 'balanced'; c.carriers = 4;
+  } else if (prof === 'mux') {
+    c.cipher = 'xchacha20-poly1305'; c.transport = 'auto'; c.fingerprint = 'chrome';
+    c.padding_mode = 'balanced'; c.fragment_mode = 'off'; c.window_profile = 'max'; c.carriers = 4;
+  }
+  await saveCfg(c);
+  hydrateFormIfChanged(true);
+  toast('Applied ' + prof.toUpperCase() + ' profile');
+}
+
+async function syncPushToServer() {
+  const btn = document.getElementById('btnSyncPush');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await apiFetch('/api/sync-push', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok || !d.ok) { toast('Sync failed: ' + (d.error || 'check server & PSK')); return; }
+    if (d.config && state) { state.config = d.config; hydrateFormIfChanged(true); }
+    toast('Synced settings to server!');
+  } catch (e) {
+    toast('Sync error: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function syncPullFromServer() {
+  const btn = document.getElementById('btnSyncPull');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await apiFetch('/api/sync-pull', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok || !d.ok) { toast('Pull failed: ' + (d.error || 'check server & PSK')); return; }
+    if (d.config && state) { state.config = d.config; hydrateFormIfChanged(true); }
+    toast('Pulled latest settings from server!');
+  } catch (e) {
+    toast('Pull error: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function pushConfig() {
   if (!state) return;
   const c = state.config;
+  c.auto_sync = document.getElementById('cfgAutoSync').checked;
   c.media_profile = document.getElementById('cfgMediaProfile').value;
   c.carriers = parseInt(document.getElementById('cfgCarriers').value, 10) || 4;
+  c.striped_mode = document.getElementById('cfgStriped').value;
   c.pq_enabled = document.getElementById('cfgPQ').checked;
   c.ech_enabled = document.getElementById('cfgECH').checked;
   c.ech_domain = document.getElementById('cfgECHDomain').value;
   c.alpn_mode = document.getElementById('cfgALPN').value;
   c.fingerprint = document.getElementById('cfgFP').value;
   c.fragment_mode = document.getElementById('cfgFrag').value;
+  c.frag_delay_ms = parseInt(document.getElementById('cfgFragDelay').value, 10) || 0;
   c.cipher = document.getElementById('cfgCipher').value;
+  c.padding_mode = document.getElementById('cfgPadding').value;
+  c.chaff_mode = document.getElementById('cfgChaff').value;
+  c.ua_profile = document.getElementById('cfgUA').value;
+  c.custom_path = document.getElementById('cfgCustomPath').value.trim() || '/ws/sync';
+  c.conn_rotate_sec = parseInt(document.getElementById('cfgConnRotate').value, 10) || 0;
+  c.ping_interval_sec = parseInt(document.getElementById('cfgPingSec').value, 10) || 15;
+  c.rekey_interval_min = parseInt(document.getElementById('cfgRekeyMin').value, 10);
+  c.dial_timeout_sec = parseInt(document.getElementById('cfgDialTimeout').value, 10) || 8;
+  c.custom_referer = document.getElementById('cfgReferer').value.trim();
+  c.rotate_paths = document.getElementById('cfgRotatePaths').checked;
+  c.auto_return_primary = document.getElementById('cfgAutoReturn').checked;
+  c.idle_power = document.getElementById('cfgIdlePower').checked;
   c.window_profile = document.getElementById('cfgWindow').value;
+  c.dns_preset = document.getElementById('cfgDNSPreset').value;
+  c.custom_dns = document.getElementById('cfgCustomDNS').value.trim();
+  c.adblock_sni = document.getElementById('cfgAdblockSNI').checked;
   c.fake_ip = document.getElementById('cfgFakeIP').checked;
   c.filter_aaaa = document.getElementById('cfgFilterAAAA').checked;
   c.block_dot = document.getElementById('cfgBlockDoT').checked;
@@ -832,13 +1134,38 @@ async function pushConfig() {
   toast('Settings saved');
 }
 
+function togglePSKVis() {
+  const inp = document.getElementById('cfgPSK');
+  const btn = document.getElementById('btnTogglePSK');
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  btn.textContent = show ? 'Hide' : 'Show';
+}
+
+async function copyPSK() {
+  const val = document.getElementById('cfgPSK').value.trim();
+  if (!val) { toast('PSK is empty'); return; }
+  try {
+    await navigator.clipboard.writeText(val);
+    toast('Copied AETHER_PSK');
+  } catch (_) {
+    toast('Clipboard copy failed');
+  }
+}
+
 async function saveCfg(c) {
-  const r = await apiFetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(c) });
-  const d = await r.json();
-  if (d.ok && state) {
-    state.config = d.config;
-    lastConfigSig = JSON.stringify(d.config);
-    updateUI();
+  try {
+    const r = await apiFetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(c) });
+    const d = await r.json();
+    if (d.ok && state) {
+      state.config = d.config;
+      lastConfigSig = JSON.stringify(d.config);
+      updateUI();
+    } else if (!d.ok) {
+      toast('Save failed: ' + (d.error || 'unknown'));
+    }
+  } catch (e) {
+    toast('Save error: ' + e.message);
   }
 }
 
@@ -897,10 +1224,31 @@ async function exportURI() {
 
 async function pingAllNodes() {
   toast('Pinging nodes...');
-  const r = await apiFetch('/api/ping');
-  const list = await r.json();
-  (list || []).forEach(item => { pingMap[item.index] = item.rtt_ms; });
+  try {
+    const r = await apiFetch('/api/ping');
+    const list = await r.json();
+    (list || []).forEach(item => { pingMap[item.index] = item.rtt_ms; });
+    renderNodes();
+    return list || [];
+  } catch (e) {
+    toast('Ping failed: ' + e.message);
+    return [];
+  }
+}
+
+async function autoFastestNode() {
+  if (!state || !(state.config.endpoints || []).length) {
+    toast('Add server nodes first');
+    return;
+  }
+  const list = await pingAllNodes();
+  const ok = list.filter(it => it.rtt_ms >= 0).sort((a, b) => a.rtt_ms - b.rtt_ms);
+  if (!ok.length) { toast('No reachable nodes found'); return; }
+  const best = ok[0];
+  state.config.active_node_idx = best.index;
+  await saveCfg(state.config);
   renderNodes();
+  toast(`Auto-Fastest: ${best.name} (${best.rtt_ms} ms)`);
 }
 
 async function probeECH() {
@@ -943,21 +1291,38 @@ function applyCFIP(ip) {
   toast(`Applied Clean IP ${ip}`);
 }
 
+function clearCFIP() {
+  if (!state) return;
+  const eps = state.config.endpoints || [];
+  if (!eps.length) return;
+  const idx = eps.findIndex(e => (e.name||'').toLowerCase().includes('cloudflare') || (e.name||'').toLowerCase().includes('edge'));
+  const target = idx >= 0 ? idx : (state.config.active_node_idx || 0);
+  if (!eps[target]) return;
+  eps[target].resolve_ip = '';
+  saveCfg(state.config);
+  renderNodes();
+  toast('Cleared Clean IP');
+}
+
 async function runSpeedtest() {
   const btn = document.getElementById('btnSpeed');
   const out = document.getElementById('speedOut');
   btn.disabled = true; btn.textContent = 'Testing...';
-  out.textContent = 'Running 10 MB download + 24-image burst through tunnel...';
+  out.textContent = 'Running 10 MB DL + 1.5 MB UL + jitter/IP + 24-image burst through tunnel...';
   try {
     const r = await apiFetch('/api/speedtest');
     const d = await r.json();
     if (!d.ok) out.innerHTML = `<span style="color:#fda4af">✗ ${esc(d.error || 'Speedtest failed')}</span>`;
     else out.innerHTML = `
-      <div class="metrics" style="grid-template-columns:repeat(3,1fr);margin-top:6px">
-        <div class="metric"><div class="v" style="color:#34d399">${esc((d.down_mbps||0).toFixed(2))}</div><div class="k">Mbps (10 MB)</div></div>
-        <div class="metric"><div class="v" style="color:#38bdf8">${esc(d.latency_ms)} ms</div><div class="k">Latency</div></div>
-        <div class="metric"><div class="v" style="color:#c4b5fd">${esc(d.burst24_ms)} ms</div><div class="k">24-Img (${esc(d.burst24_ok)}/24)</div></div>
-      </div>`;
+      <div class="metrics" style="grid-template-columns:repeat(4,1fr);margin-top:6px">
+        <div class="metric"><div class="v" style="color:#34d399">${esc((d.down_mbps||0).toFixed(2))}</div><div class="k">↓ Mbps</div></div>
+        <div class="metric"><div class="v" style="color:#38bdf8">${esc((d.up_mbps||0).toFixed(2))}</div><div class="k">↑ Mbps</div></div>
+        <div class="metric"><div class="v">${esc(d.latency_ms)} ms</div><div class="k">Ping (±${esc(d.jitter_ms||0)})</div></div>
+        <div class="metric"><div class="v" style="color:#c4b5fd">${esc(d.burst24_ms)} ms</div><div class="k">Burst ${esc(d.burst24_ok)}/24</div></div>
+      </div>
+      ${d.external_ip ? `<div style="font-size:11px;color:var(--muted);margin-top:4px">Exit IP: <strong>${esc(d.external_ip)}</strong>${d.country ? ' · ' + esc(d.country) : ''}${d.colo ? ' (' + esc(d.colo) + ')' : ''}</div>` : ''}`;
+  } catch (e) {
+    out.innerHTML = `<span style="color:#fda4af">✗ ${esc(e.message)}</span>`;
   } finally {
     btn.disabled = false; btn.textContent = 'Run Speedtest';
   }
@@ -967,15 +1332,17 @@ async function runBench() {
   const btn = document.getElementById('btnBench');
   const out = document.getElementById('benchOut');
   btn.disabled = true; btn.textContent = 'Probing...';
-  out.textContent = 'Dialing all 13 Aether transports in parallel...';
+  out.textContent = 'Dialing all 13 Aether transports (authenticated handshake)...';
   try {
     const r = await apiFetch('/api/bench');
     const list = await r.json();
     out.innerHTML = (list || []).map(it => `
       <div class="conn-item">
-        <strong>${esc((it.transport||'').toUpperCase())}</strong>
+        <span><strong>${esc((it.transport||'').toUpperCase())}</strong> ${it.pq ? '<span class="pill purple">PQ</span>' : ''} ${it.ech ? '<span class="pill ok">ECH</span>' : ''}</span>
         <span>${it.ok ? `<span class="pill ok">${esc(it.rtt_ms)} ms</span> <button class="btn sm" onclick="setProto('${esc(it.transport)}')">Use</button>` : `<span class="pill warn">${esc(it.error ? 'Fail' : 'Blocked/Fail')}</span>`}</span>
       </div>`).join('');
+  } catch (e) {
+    out.textContent = 'Benchmark error: ' + e.message;
   } finally {
     btn.disabled = false; btn.textContent = 'Test All Protocols';
   }

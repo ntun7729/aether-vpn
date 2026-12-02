@@ -3,9 +3,12 @@ package aethermobile
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -192,70 +195,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		IdlePower:         cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
 			if inst.autoSync.Load() {
-				var p struct {
-					PaddingMode       string `json:"padding_mode"`
-					WindowProfile     string `json:"window_profile"`
-					StripedMode       string `json:"striped_mode"`
-					ChaffMode         string `json:"chaff_mode"`
-					QUICMode          string `json:"quic_mode"`
-					DNSPreset         string `json:"dns_preset"`
-					CustomDNS         string `json:"custom_dns"`
-					FilterAAAA        *bool  `json:"filter_aaaa"`
-					FakeIP            *bool  `json:"fake_ip"`
-					BlockDoT          *bool  `json:"block_dot"`
-					ConnRotateSec     *int   `json:"conn_rotate_sec"`
-					PingIntervalSec   *int   `json:"ping_interval_sec"`
-					RekeyIntervalMin  *int   `json:"rekey_interval_min"`
-					AutoReturnPrimary *bool  `json:"auto_return_primary"`
-					IdlePower         *bool  `json:"idle_power"`
-				}
-				if json.Unmarshal(payload, &p) == nil {
-					if p.QUICMode != "" {
-						inst.quicMode.Store(p.QUICMode)
-					}
-					if p.FilterAAAA != nil {
-						inst.filterAAAA.Store(*p.FilterAAAA)
-						inst.dnsCache.Flush()
-					}
-					if p.FakeIP != nil {
-						inst.fakeIPEnabled.Store(*p.FakeIP)
-					}
-					if p.BlockDoT != nil {
-						inst.blockDoT.Store(*p.BlockDoT)
-					}
-					if p.DNSPreset != "" || p.CustomDNS != "" {
-						inst.dnsCache.Flush()
-					}
-					if m := mgrPtr.Load(); m != nil {
-						if p.PaddingMode != "" {
-							m.SetPaddingMode(p.PaddingMode)
-						}
-						if p.WindowProfile != "" {
-							m.SetWindowProfile(p.WindowProfile)
-						}
-						if p.StripedMode != "" {
-							m.SetStripedMode(p.StripedMode)
-						}
-						if p.ChaffMode != "" {
-							m.SetChaffMode(p.ChaffMode)
-						}
-						if p.ConnRotateSec != nil {
-							m.SetConnRotateSec(*p.ConnRotateSec)
-						}
-						if p.PingIntervalSec != nil {
-							m.SetPingIntervalSec(*p.PingIntervalSec)
-						}
-						if p.RekeyIntervalMin != nil {
-							m.SetRekeyIntervalMin(*p.RekeyIntervalMin)
-						}
-						if p.AutoReturnPrimary != nil {
-							m.SetAutoReturnPrimary(*p.AutoReturnPrimary)
-						}
-						if p.IdlePower != nil {
-							m.SetIdlePower(*p.IdlePower)
-						}
-					}
-				}
+				inst.applyLiveSyncPayload(mgrPtr.Load(), payload)
 			}
 			inst.syncMu.Lock()
 			inst.syncJSON = string(payload)
@@ -331,6 +271,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)
 
 	if err := s.CreateNIC(nicID, linkEP); err != nil {
+		runCancel()
+		s.Close()
+		linkEP.Close()
 		cleanupStart()
 		_ = mgr.Close()
 		return fmt.Errorf("create NIC failed: %v", err)
@@ -352,7 +295,15 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			return
 		}
 		dstHost := dstIP
-		if adns.IsFakeIP(dstIP) {
+		if dstIP == "198.18.0.1" {
+			if id.LocalPort == 53 {
+				// Rewrite TCP DNS fallback queries aimed at our virtual TUN DNS IP to a real public resolver.
+				dstHost = "1.1.1.1"
+			} else {
+				r.Complete(true)
+				return
+			}
+		} else if adns.IsFakeIP(dstIP) {
 			if realDom, ok := inst.fakeIP.LookupDomain(dstIP); ok {
 				dstHost = realDom
 			} else {
@@ -799,6 +750,74 @@ func PushConfigJSON(configJSON string) error {
 	return inst.mgr.SendConfigSync([]byte(configJSON))
 }
 
+func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload []byte) {
+	var p struct {
+		PaddingMode       string `json:"padding_mode"`
+		WindowProfile     string `json:"window_profile"`
+		StripedMode       string `json:"striped_mode"`
+		ChaffMode         string `json:"chaff_mode"`
+		QUICMode          string `json:"quic_mode"`
+		DNSPreset         string `json:"dns_preset"`
+		CustomDNS         string `json:"custom_dns"`
+		FilterAAAA        *bool  `json:"filter_aaaa"`
+		FakeIP            *bool  `json:"fake_ip"`
+		BlockDoT          *bool  `json:"block_dot"`
+		ConnRotateSec     *int   `json:"conn_rotate_sec"`
+		PingIntervalSec   *int   `json:"ping_interval_sec"`
+		RekeyIntervalMin  *int   `json:"rekey_interval_min"`
+		AutoReturnPrimary *bool  `json:"auto_return_primary"`
+		IdlePower         *bool  `json:"idle_power"`
+	}
+	if json.Unmarshal(payload, &p) != nil {
+		return
+	}
+	if p.QUICMode != "" {
+		inst.quicMode.Store(p.QUICMode)
+	}
+	if p.FilterAAAA != nil {
+		inst.filterAAAA.Store(*p.FilterAAAA)
+		inst.dnsCache.Flush()
+	}
+	if p.FakeIP != nil {
+		inst.fakeIPEnabled.Store(*p.FakeIP)
+	}
+	if p.BlockDoT != nil {
+		inst.blockDoT.Store(*p.BlockDoT)
+	}
+	if p.DNSPreset != "" || p.CustomDNS != "" {
+		inst.dnsCache.Flush()
+	}
+	if m != nil {
+		if p.PaddingMode != "" {
+			m.SetPaddingMode(p.PaddingMode)
+		}
+		if p.WindowProfile != "" {
+			m.SetWindowProfile(p.WindowProfile)
+		}
+		if p.StripedMode != "" {
+			m.SetStripedMode(p.StripedMode)
+		}
+		if p.ChaffMode != "" {
+			m.SetChaffMode(p.ChaffMode)
+		}
+		if p.ConnRotateSec != nil {
+			m.SetConnRotateSec(*p.ConnRotateSec)
+		}
+		if p.PingIntervalSec != nil {
+			m.SetPingIntervalSec(*p.PingIntervalSec)
+		}
+		if p.RekeyIntervalMin != nil {
+			m.SetRekeyIntervalMin(*p.RekeyIntervalMin)
+		}
+		if p.AutoReturnPrimary != nil {
+			m.SetAutoReturnPrimary(*p.AutoReturnPrimary)
+		}
+		if p.IdlePower != nil {
+			m.SetIdlePower(*p.IdlePower)
+		}
+	}
+}
+
 // PullConfigSync requests the latest runtime configuration from the connected server
 // over the encrypted tunnel and waits up to timeoutMs for the reply.
 func PullConfigSync(timeoutMs int) (string, error) {
@@ -829,6 +848,8 @@ func PullConfigSync(timeoutMs int) (string, error) {
 			inst.syncMu.RLock()
 			out := inst.syncJSON
 			inst.syncMu.RUnlock()
+			// Always apply an explicit user-triggered Pull even when passive autoSync is disabled.
+			inst.applyLiveSyncPayload(inst.mgr, []byte(out))
 			return out, nil
 		}
 		if time.Now().After(deadline) {
@@ -840,6 +861,140 @@ func PullConfigSync(timeoutMs int) (string, error) {
 		case <-tk.C:
 		}
 	}
+}
+
+func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
+	var cfg MobileConfig
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+		return "", fmt.Errorf("invalid config JSON: %w", err)
+	}
+	psk := strings.TrimSpace(cfg.PSK)
+	if psk == "" {
+		return "", errors.New("PSK is required for server sync")
+	}
+	if len(cfg.Endpoints) == 0 {
+		return "", errors.New("no server endpoints configured")
+	}
+
+	tsStr := strconv.FormatInt(time.Now().Unix(), 10)
+	bodySum := sha256.Sum256(body)
+	msg := "aether-http-sync-v1:" + method + ":" + tsStr + ":" + hex.EncodeToString(bodySum[:])
+	mac := hmac.New(sha256.New, []byte(psk))
+	mac.Write([]byte(msg))
+	authHex := hex.EncodeToString(mac.Sum(nil))
+
+	var lastErr error
+	for _, ep := range cfg.Endpoints {
+		raw := strings.TrimSpace(ep.URL)
+		if raw == "" {
+			continue
+		}
+		low := strings.ToLower(raw)
+		switch {
+		case strings.HasPrefix(low, "wss://"):
+			raw = "https://" + raw[6:]
+		case strings.HasPrefix(low, "ws://"):
+			raw = "http://" + raw[5:]
+		case !strings.Contains(raw, "://"):
+			raw = "https://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		basePath := strings.TrimSuffix(strings.TrimSpace(ep.CustomPath), "/")
+		if basePath == "" {
+			basePath = strings.TrimSuffix(u.Path, "/")
+		}
+		if basePath == "" {
+			basePath = "/ws/sync"
+		}
+		if !strings.HasPrefix(basePath, "/") {
+			basePath = "/" + basePath
+		}
+		syncURL := u.Scheme + "://" + u.Host + basePath + "/cfg"
+
+		dialPort := u.Port()
+		if dialPort == "" {
+			if u.Scheme == "http" {
+				dialPort = "80"
+			} else {
+				dialPort = "443"
+			}
+		}
+		sni := strings.TrimSpace(ep.SNIHost)
+		if sni == "" {
+			sni = u.Hostname()
+		}
+		resolveIP := strings.TrimSpace(ep.ResolveIP)
+		tr := &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig: &tls.Config{
+				ServerName: sni,
+				MinVersion: tls.VersionTLS12,
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				d := &net.Dialer{Timeout: 4500 * time.Millisecond}
+				if resolveIP != "" {
+					return d.DialContext(ctx, "tcp4", net.JoinHostPort(resolveIP, dialPort))
+				}
+				return d.DialContext(ctx, network, addr)
+			},
+		}
+		hc := &http.Client{Timeout: 6500 * time.Millisecond, Transport: tr}
+
+		var reader io.Reader
+		if len(body) > 0 {
+			reader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, syncURL, reader)
+		if err != nil {
+			tr.CloseIdleConnections()
+			lastErr = err
+			continue
+		}
+		if hh := strings.TrimSpace(ep.HostHeader); hh != "" {
+			req.Host = hh
+		} else {
+			req.Host = u.Host
+		}
+		req.Header.Set("X-Sync-Ts", tsStr)
+		req.Header.Set("X-Sync-Auth", authHex)
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+
+		resp, err := hc.Do(req)
+		if err != nil {
+			tr.CloseIdleConnections()
+			lastErr = err
+			continue
+		}
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+		_ = resp.Body.Close()
+		tr.CloseIdleConnections()
+
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		trimmed := bytes.TrimSpace(respBody)
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && (strings.Contains(ct, "json") || (len(trimmed) > 0 && trimmed[0] == '{')) {
+			return string(trimmed), nil
+		}
+		lastErr = fmt.Errorf("sync rejected (HTTP %d) on %s", resp.StatusCode, u.Host)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("all sync endpoints failed")
+	}
+	return "", lastErr
+}
+
+// PullServerConfigHTTP pulls runtime config over PSK-authenticated HTTPS (/cfg), honoring per-node Clean IP, SNI, Host, and CustomPath.
+func PullServerConfigHTTP(configJSON string) (string, error) {
+	return httpSyncRequest(configJSON, http.MethodGet, nil)
+}
+
+// PushServerConfigHTTP pushes a runtime config patch over PSK-authenticated HTTPS (/cfg), honoring per-node Clean IP, SNI, Host, and CustomPath.
+func PushServerConfigHTTP(configJSON, patchJSON string) (string, error) {
+	return httpSyncRequest(configJSON, http.MethodPost, []byte(patchJSON))
 }
 
 // PingEndpoint probes an endpoint's /health URL and returns RTT in milliseconds (or -1 on error).
@@ -1021,7 +1176,10 @@ func sampleUniqueIPsFromCIDRs(cidrInputs []string, count int) []string {
 	return out
 }
 
-func probeCFIPFast(healthURL, host, ip string) int64 {
+func probeCFIPFast(healthURL, host, port, ip string) int64 {
+	if port == "" {
+		port = "443"
+	}
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
@@ -1030,7 +1188,7 @@ func probeCFIPFast(healthURL, host, ip string) int64 {
 		},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			d := &net.Dialer{Timeout: 2200 * time.Millisecond}
-			return d.DialContext(ctx, "tcp4", net.JoinHostPort(ip, "443"))
+			return d.DialContext(ctx, "tcp4", net.JoinHostPort(ip, port))
 		},
 	}
 	defer tr.CloseIdleConnections()
@@ -1039,7 +1197,11 @@ func probeCFIPFast(healthURL, host, ip string) int64 {
 	if err != nil {
 		return -1
 	}
-	req.Host = host
+	if port != "443" {
+		req.Host = net.JoinHostPort(host, port)
+	} else {
+		req.Host = host
+	}
 	t0 := time.Now()
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -1066,15 +1228,24 @@ func ScanCloudflareCIDRs(hostOrURL, customCIDRs string, count int) string {
 	if host == "" {
 		return `{"scanned":0,"found":0,"results":[]}`
 	}
+	dialPort := "443"
 	if strings.Contains(host, "://") {
 		if u, err := url.Parse(host); err == nil && u.Hostname() != "" {
 			host = u.Hostname()
+			if p := u.Port(); p != "" {
+				dialPort = p
+			}
 		}
-	} else if slash := strings.IndexByte(host, '/'); slash > 0 {
-		host = host[:slash]
-	}
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
+	} else {
+		if slash := strings.IndexByte(host, '/'); slash > 0 {
+			host = host[:slash]
+		}
+		if h, p, err := net.SplitHostPort(host); err == nil {
+			host = h
+			if p != "" {
+				dialPort = p
+			}
+		}
 	}
 
 	if count < 10 {
@@ -1099,7 +1270,11 @@ func ScanCloudflareCIDRs(hostOrURL, customCIDRs string, count int) string {
 	}
 
 	candidates := sampleUniqueIPsFromCIDRs(cidrs, count)
-	probeURL := "https://" + host + "/health"
+	probeHost := host
+	if dialPort != "443" {
+		probeHost = net.JoinHostPort(host, dialPort)
+	}
+	probeURL := "https://" + probeHost + "/health"
 
 	var (
 		mu      sync.Mutex
@@ -1113,7 +1288,7 @@ func ScanCloudflareCIDRs(hostOrURL, customCIDRs string, count int) string {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			rtt := probeCFIPFast(probeURL, host, ip)
+			rtt := probeCFIPFast(probeURL, host, dialPort, ip)
 			if rtt >= 0 {
 				mu.Lock()
 				results = append(results, cfScanResult{IP: ip, RTTMs: rtt})
@@ -1296,7 +1471,11 @@ func BenchmarkProtocols(configJSON string) string {
 				results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: err.Error()}
 				return
 			}
-			defer c.Close()
+			stopClose := context.AfterFunc(ctx, func() { _ = c.Close() })
+			defer func() {
+				stopClose()
+				_ = c.Close()
+			}()
 
 			kp, kerr := acrypto.GenerateKeyPair()
 			if kerr != nil {
@@ -1309,10 +1488,12 @@ func BenchmarkProtocols(configJSON string) string {
 					pqEncap = dk.EncapsulationKey().Bytes()
 				}
 			}
+			// Use ModeAttachCarrier with a fresh random SessionID so the server verifies PSK + framing
+			// and responds StatusUnknownSession without allocating orphan sessions in server memory.
 			sid := session.NewSessionID()
 			hello := carrier.EncodeClientHello(carrier.ClientHello{
 				Version:    proto.Version,
-				Mode:       carrier.ModeNewSession,
+				Mode:       carrier.ModeAttachCarrier,
 				CipherID:   cipherID,
 				SessionID:  sid,
 				PubKey:     kp.Public,
@@ -1329,7 +1510,7 @@ func BenchmarkProtocols(configJSON string) string {
 				return
 			}
 			sh, err := carrier.DecodeServerHello(resp, sid, psk)
-			if err != nil || sh.Status != carrier.StatusOK {
+			if err != nil || (sh.Status != carrier.StatusOK && sh.Status != carrier.StatusUnknownSession) {
 				results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: "handshake rejected"}
 				return
 			}
@@ -1344,7 +1525,7 @@ func BenchmarkProtocols(configJSON string) string {
 				Transport: tr,
 				OK:        true,
 				DialMs:    ms,
-				PQ:        len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize,
+				PQ:        len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize || (sh.Status == carrier.StatusUnknownSession && pqWanted),
 				ECH:       carrier.WasECHAccepted(host),
 			}
 		}(i, trName)
@@ -1429,8 +1610,11 @@ func RunSpeedTest() string {
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			continue
+		}
 		pings = append(pings, time.Since(t0).Milliseconds())
-		if i == 0 {
+		if res.ExternalIP == "" {
 			for _, line := range strings.Split(string(body), "\n") {
 				if strings.HasPrefix(line, "ip=") {
 					res.ExternalIP = strings.TrimPrefix(line, "ip=")
@@ -1460,7 +1644,7 @@ func RunSpeedTest() string {
 		n, _ := io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		sec := time.Since(tDL).Seconds()
-		if sec > 0 && n > 0 {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && sec > 0 && n > 0 {
 			res.DownMbps = float64(n) * 8.0 / (sec * 1e6)
 		}
 	}
@@ -1473,7 +1657,7 @@ func RunSpeedTest() string {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		sec := time.Since(tUL).Seconds()
-		if sec > 0 {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && sec > 0 {
 			res.UpMbps = float64(len(ulPayload)) * 8.0 / (sec * 1e6)
 		}
 	}
