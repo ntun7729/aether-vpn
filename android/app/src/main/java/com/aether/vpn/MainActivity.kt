@@ -5348,14 +5348,15 @@ private fun DnsShieldSubScreen(
                 onCheckedChange = { fakeIp = it }
             )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            val killSwitchCtx = LocalContext.current
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable {
                         try {
-                            context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                            killSwitchCtx.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
                         } catch (_: Throwable) {
-                            Toast.makeText(context, "Open Settings → Network → VPN to enable Always-On & Block without VPN", Toast.LENGTH_LONG).show()
+                            Toast.makeText(killSwitchCtx, "Open Settings → Network → VPN to enable Always-On & Block without VPN", Toast.LENGTH_LONG).show()
                         }
                     }
                     .padding(vertical = 4.dp),
