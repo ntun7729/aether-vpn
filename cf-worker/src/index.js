@@ -11,6 +11,7 @@ const TURBO_SUFFIXES = [
   "/asset",
   "/media",
   "/range",
+  "/cfg",
 ];
 
 const POST_BURST_SUFFIXES = ["/pulse", "/doh"];

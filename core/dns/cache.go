@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,12 +26,16 @@ type lookupFlight struct {
 
 // Cache is a bounded concurrency-safe DNS cache with singleflight deduplication for the exit server.
 type Cache struct {
-	mu       sync.RWMutex
-	entries  map[string]cacheEntry
-	ttl      time.Duration
-	lastGC   time.Time
-	flightMu sync.Mutex
-	flights  map[string]*lookupFlight
+	mu        sync.RWMutex
+	entries   map[string]cacheEntry
+	ttl       time.Duration
+	lastGC    time.Time
+	gen       uint64
+	upstreams []string
+	resolver  *net.Resolver
+	rrIdx     atomic.Uint32
+	flightMu  sync.Mutex
+	flights   map[string]*lookupFlight
 }
 
 // NewCache creates a DNS cache with a default TTL.
@@ -44,6 +49,58 @@ func NewCache(ttl time.Duration) *Cache {
 		lastGC:  time.Now(),
 		flights: make(map[string]*lookupFlight),
 	}
+}
+
+// SetUpstreams configures custom DNS resolvers (host:port) for Cache.LookupIP and flushes stale entries.
+// Passing an empty slice reverts LookupIP to net.DefaultResolver.
+func (c *Cache) SetUpstreams(addrs []string) {
+	cleaned := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		s := strings.TrimSpace(a)
+		if s == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(s); err != nil {
+			s = net.JoinHostPort(strings.Trim(s, "[]"), "53")
+		}
+		cleaned = append(cleaned, s)
+	}
+
+	var res *net.Resolver
+	if len(cleaned) > 0 {
+		targets := append([]string(nil), cleaned...)
+		res = &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				d := &net.Dialer{Timeout: 2500 * time.Millisecond}
+				start := int(c.rrIdx.Add(1)-1) % len(targets)
+				var lastErr error
+				for i := 0; i < len(targets); i++ {
+					target := targets[(start+i)%len(targets)]
+					conn, err := d.DialContext(ctx, network, target)
+					if err == nil {
+						return conn, nil
+					}
+					lastErr = err
+				}
+				return nil, lastErr
+			},
+		}
+	}
+
+	c.mu.Lock()
+	c.upstreams = cleaned
+	c.resolver = res
+	c.gen++
+	c.entries = make(map[string]cacheEntry, 256)
+	c.mu.Unlock()
+}
+
+// Upstreams returns a copy of the configured upstream DNS servers.
+func (c *Cache) Upstreams() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return append([]string(nil), c.upstreams...)
 }
 
 // LookupIP resolves host using the bounded cache + singleflight deduplication.
@@ -62,7 +119,12 @@ func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 		c.mu.RUnlock()
 		return ent.ips, nil
 	}
+	res := c.resolver
+	lookupGen := c.gen
 	c.mu.RUnlock()
+	if res == nil {
+		res = net.DefaultResolver
+	}
 
 	// Singleflight: coalesce concurrent lookups for the same domain
 	c.flightMu.Lock()
@@ -80,7 +142,7 @@ func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 	c.flightMu.Unlock()
 
 	lookupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, clean)
+	addrs, err := res.LookupIPAddr(lookupCtx, clean)
 	cancel()
 
 	var ips []net.IP
@@ -91,25 +153,27 @@ func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 		}
 		now = time.Now()
 		c.mu.Lock()
-		if len(c.entries) >= 4096 && now.Sub(c.lastGC) >= 5*time.Second {
-			for k, v := range c.entries {
-				if now.After(v.expiresAt) {
+		if c.gen == lookupGen {
+			if len(c.entries) >= 4096 && now.Sub(c.lastGC) >= 5*time.Second {
+				for k, v := range c.entries {
+					if now.After(v.expiresAt) {
+						delete(c.entries, k)
+					}
+				}
+				c.lastGC = now
+			}
+			if len(c.entries) >= maxCacheEntries {
+				evict := maxCacheEntries / 8
+				for k := range c.entries {
 					delete(c.entries, k)
+					evict--
+					if evict <= 0 {
+						break
+					}
 				}
 			}
-			c.lastGC = now
+			c.entries[clean] = cacheEntry{ips: ips, expiresAt: now.Add(c.ttl)}
 		}
-		if len(c.entries) >= maxCacheEntries {
-			evict := maxCacheEntries / 8
-			for k := range c.entries {
-				delete(c.entries, k)
-				evict--
-				if evict <= 0 {
-					break
-				}
-			}
-		}
-		c.entries[clean] = cacheEntry{ips: ips, expiresAt: now.Add(c.ttl)}
 		c.mu.Unlock()
 	}
 
@@ -302,6 +366,7 @@ func (u *UDPCache) Put(query, resp []byte) {
 // Flush clears all cached IP entries.
 func (c *Cache) Flush() {
 	c.mu.Lock()
+	c.gen++
 	c.entries = make(map[string]cacheEntry, 256)
 	c.mu.Unlock()
 }

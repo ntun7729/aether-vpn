@@ -149,7 +149,10 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -581,6 +584,66 @@ private fun dnsLabel(preset: String): String = when (preset.lowercase(Locale.US)
     else -> "AdGuard"
 }
 
+private fun buildClientSyncUrl(endpointUrl: String, customPath: String): String? {
+    val raw = endpointUrl.trim()
+    if (raw.isEmpty()) return null
+    val httpUrl = when {
+        raw.startsWith("wss://", ignoreCase = true) -> "https://" + raw.substring(6)
+        raw.startsWith("ws://", ignoreCase = true) -> "http://" + raw.substring(5)
+        raw.startsWith("https://", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true) -> raw
+        else -> "https://$raw"
+    }
+    return try {
+        val uri = URI(httpUrl)
+        val scheme = uri.scheme ?: "https"
+        val authority = uri.rawAuthority ?: return null
+        val rawPath = (uri.rawPath ?: "").trim().trimEnd('/')
+        val basePath = if (rawPath.isNotEmpty() && !rawPath.equals("/health", ignoreCase = true)) {
+            rawPath
+        } else {
+            normalizedPath(customPath)
+        }
+        "$scheme://$authority$basePath/cfg"
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun sha256HexLower(data: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(data)
+    val sb = StringBuilder(digest.size * 2)
+    for (b in digest) sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xff))
+    return sb.toString()
+}
+
+private fun hmacSha256HexLower(key: String, msg: String): String {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+    val raw = mac.doFinal(msg.toByteArray(Charsets.UTF_8))
+    val sb = StringBuilder(raw.size * 2)
+    for (b in raw) sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xff))
+    return sb.toString()
+}
+
+private fun applySyncAuthHeaders(conn: HttpURLConnection, method: String, psk: String, body: ByteArray) {
+    val ts = (System.currentTimeMillis() / 1000L).toString()
+    val bodyHex = sha256HexLower(body)
+    val msg = "aether-http-sync-v1:$method:$ts:$bodyHex"
+    val sig = hmacSha256HexLower(psk.trim(), msg)
+    conn.setRequestProperty("X-Sync-Ts", ts)
+    conn.setRequestProperty("X-Sync-Auth", sig)
+}
+
+private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
+    val seen = LinkedHashSet<String>()
+    if (cfg.primaryUrl.isNotBlank()) seen.add(cfg.primaryUrl.trim())
+    if (cfg.fallbackUrl.isNotBlank()) seen.add(cfg.fallbackUrl.trim())
+    for (node in cfg.savedNodes) {
+        if (node.url.isNotBlank()) seen.add(node.url.trim())
+    }
+    return seen.toList()
+}
+
 private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String): String? {
     val cleanPsk = psk.trim()
     val raw = endpointUrl.trim()
@@ -603,8 +666,42 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
-    val candidates = listOf(cfg.primaryUrl, cfg.fallbackUrl).filter { it.isNotBlank() }
+    val candidates = syncCandidateUrls(cfg)
+    if (candidates.isEmpty() || cfg.psk.isBlank()) return null
     val payload = cfg.toSyncPatchJson(includeFallback = includeFallback).toByteArray(Charsets.UTF_8)
+
+    // 1. Stealth PSK-HMAC client sync route (/cfg) — works both direct and behind Cloudflare Edge
+    for (ep in candidates) {
+        val urlStr = buildClientSyncUrl(ep, cfg.customPath) ?: continue
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 5000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+                applySyncAuthHeaders(this, "POST", cfg.psk, payload)
+            }
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            val ct = (conn.contentType ?: "").lowercase(Locale.US)
+            if (code in 200..299 && ct.contains("application/json")) {
+                val respBody = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val root = JSONObject(respBody)
+                if (root.optBoolean("ok", false)) {
+                    val srvTs = root.optJSONObject("sync_config")?.optLong("updated_at", 0L) ?: 0L
+                    return if (srvTs > 0L) srvTs else System.currentTimeMillis()
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    // 2. Fallback to legacy admin API route (older servers where ADMIN_KEY == AETHER_PSK)
     for (ep in candidates) {
         val urlStr = buildAdminApiUrl(ep, cfg.psk, "/api/config") ?: continue
         var conn: HttpURLConnection? = null
@@ -630,17 +727,44 @@ private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = tr
             }
         } catch (_: Throwable) {
         } finally {
-            try {
-                conn?.disconnect()
-            } catch (_: Throwable) {
-            }
+            try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }
     return null
 }
 
 private fun fetchSyncOverHttps(cfg: AetherConfig): String? {
-    val candidates = listOf(cfg.primaryUrl, cfg.fallbackUrl).filter { it.isNotBlank() }
+    val candidates = syncCandidateUrls(cfg)
+    if (candidates.isEmpty() || cfg.psk.isBlank()) return null
+
+    // 1. Stealth PSK-HMAC client sync route (/cfg) — works both direct and behind Cloudflare Edge
+    for (ep in candidates) {
+        val urlStr = buildClientSyncUrl(ep, cfg.customPath) ?: continue
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 5000
+                setRequestProperty("Accept", "application/json")
+                applySyncAuthHeaders(this, "GET", cfg.psk, ByteArray(0))
+            }
+            val code = conn.responseCode
+            val ct = (conn.contentType ?: "").lowercase(Locale.US)
+            if (code in 200..299 && ct.contains("application/json")) {
+                val respBody = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val parsed = JSONObject(respBody)
+                if (parsed.has("updated_at") || parsed.has("cipher") || parsed.has("dns_preset")) {
+                    return respBody
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    // 2. Fallback to legacy admin API route (older servers where ADMIN_KEY == AETHER_PSK)
     for (ep in candidates) {
         val urlStr = buildAdminApiUrl(ep, cfg.psk, "/api/sync") ?: continue
         var conn: HttpURLConnection? = null
@@ -656,16 +780,13 @@ private fun fetchSyncOverHttps(cfg: AetherConfig): String? {
             if (code in 200..299 && ct.contains("application/json")) {
                 val respBody = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val parsed = JSONObject(respBody)
-                if (parsed.has("updated_at") || parsed.has("cipher")) {
+                if (parsed.has("updated_at") || parsed.has("cipher") || parsed.has("dns_preset")) {
                     return respBody
                 }
             }
         } catch (_: Throwable) {
         } finally {
-            try {
-                conn?.disconnect()
-            } catch (_: Throwable) {
-            }
+            try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }
     return null
@@ -696,6 +817,7 @@ private fun AetherApp(
     var peakMbps by remember { mutableDoubleStateOf(0.0) }
     var errorText by remember { mutableStateOf<String?>(null) }
     var syncJob by remember { mutableStateOf<Job?>(null) }
+    var dnsPullGen by remember { mutableIntStateOf(0) }
 
     fun reconnectTunnel(nextCfg: AetherConfig) {
         onSave(nextCfg)
@@ -1257,6 +1379,7 @@ private fun AetherApp(
 
                                             MenuRoute.DNS_SHIELD -> DnsShieldSubScreen(
                                                 cfg = cfg,
+                                                pullGen = dnsPullGen,
                                                 onSyncToRailway = { updated ->
                                                     val fakeChanged = updated.fakeIp != cfg.fakeIp
                                                     if (fakeChanged && telemetry.running) {
@@ -1274,13 +1397,29 @@ private fun AetherApp(
                                                                 Toast.makeText(context, "Set AETHER_PSK first", Toast.LENGTH_SHORT).show()
                                                                 return@launch
                                                             }
+                                                            val candidates = syncCandidateUrls(current)
+                                                            if (candidates.isEmpty()) {
+                                                                Toast.makeText(context, "Add or import a server node first", Toast.LENGTH_SHORT).show()
+                                                                return@launch
+                                                            }
                                                             val raw = withContext(Dispatchers.IO) {
-                                                                fetchSyncOverHttps(current)
+                                                                var inTunnel: String? = null
+                                                                val isRunNow = try { Aethermobile.isRunning() } catch (_: Throwable) { false }
+                                                                if (isRunNow) {
+                                                                    inTunnel = try {
+                                                                        Aethermobile.pullConfigSync(4000L).takeIf { it.isNotBlank() }
+                                                                    } catch (_: Throwable) {
+                                                                        null
+                                                                    }
+                                                                }
+                                                                inTunnel ?: fetchSyncOverHttps(current)
                                                             }
                                                             if (raw != null && raw.isNotBlank()) {
                                                                 val (merged, needsReconnect) = latestCfg.mergeFromServerSync(raw, force = true)
                                                                 cfg = merged
                                                                 onSave(merged)
+                                                                dnsPullGen++
+                                                                floatingSave = null
                                                                 Toast.makeText(context, "Pulled settings from Railway", Toast.LENGTH_SHORT).show()
                                                                 if (needsReconnect && telemetry.running) {
                                                                     reconnectTunnel(merged)
@@ -5214,20 +5353,21 @@ private fun EncryptionSubScreen(
 @Composable
 private fun DnsShieldSubScreen(
     cfg: AetherConfig,
+    pullGen: Int,
     onSyncToRailway: (AetherConfig) -> Unit,
     onPullFromRailway: (onDone: () -> Unit) -> Unit,
     onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
-    var selectedDns by remember(cfg.dnsPreset) { mutableStateOf(cfg.dnsPreset.ifBlank { "adguard" }) }
-    var customDns by remember(cfg.customDns) { mutableStateOf(cfg.customDns) }
-    var selectedQuic by remember(cfg.quicMode) { mutableStateOf(cfg.quicMode.ifBlank { "full" }) }
-    var blockDot by remember(cfg.blockDot) { mutableStateOf(cfg.blockDot) }
-    var adblockSni by remember(cfg.adblockSni) { mutableStateOf(cfg.adblockSni) }
-    var filterAaaa by remember(cfg.filterAaaa) { mutableStateOf(cfg.filterAaaa) }
-    var fakeIp by remember(cfg.fakeIp) { mutableStateOf(cfg.fakeIp) }
-    var killSwitch by remember(cfg.killSwitch) { mutableStateOf(cfg.killSwitch) }
-    var autoConnectBoot by remember(cfg.autoConnectBoot) { mutableStateOf(cfg.autoConnectBoot) }
-    var autoSync by remember(cfg.autoSync) { mutableStateOf(cfg.autoSync) }
+    var selectedDns by remember(cfg.dnsPreset, pullGen) { mutableStateOf(cfg.dnsPreset.ifBlank { "adguard" }) }
+    var customDns by remember(cfg.customDns, pullGen) { mutableStateOf(cfg.customDns) }
+    var selectedQuic by remember(cfg.quicMode, pullGen) { mutableStateOf(cfg.quicMode.ifBlank { "full" }) }
+    var blockDot by remember(cfg.blockDot, pullGen) { mutableStateOf(cfg.blockDot) }
+    var adblockSni by remember(cfg.adblockSni, pullGen) { mutableStateOf(cfg.adblockSni) }
+    var filterAaaa by remember(cfg.filterAaaa, pullGen) { mutableStateOf(cfg.filterAaaa) }
+    var fakeIp by remember(cfg.fakeIp, pullGen) { mutableStateOf(cfg.fakeIp) }
+    var killSwitch by remember(cfg.killSwitch, pullGen) { mutableStateOf(cfg.killSwitch) }
+    var autoConnectBoot by remember(cfg.autoConnectBoot, pullGen) { mutableStateOf(cfg.autoConnectBoot) }
+    var autoSync by remember(cfg.autoSync, pullGen) { mutableStateOf(cfg.autoSync) }
     var pulling by remember { mutableStateOf(false) }
 
     val isDirty = !selectedDns.equals(cfg.dnsPreset.ifBlank { "adguard" }, ignoreCase = true) ||
@@ -5330,6 +5470,9 @@ private fun DnsShieldSubScreen(
                                     blockDot = blockDot,
                                     adblockSni = adblockSni,
                                     filterAaaa = filterAaaa,
+                                    fakeIp = fakeIp,
+                                    killSwitch = killSwitch,
+                                    autoConnectBoot = autoConnectBoot,
                                     autoSync = autoSync
                                 )
                             )

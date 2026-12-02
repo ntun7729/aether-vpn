@@ -799,6 +799,49 @@ func PushConfigJSON(configJSON string) error {
 	return inst.mgr.SendConfigSync([]byte(configJSON))
 }
 
+// PullConfigSync requests the latest runtime configuration from the connected server
+// over the encrypted tunnel and waits up to timeoutMs for the reply.
+func PullConfigSync(timeoutMs int) (string, error) {
+	instMu.Lock()
+	inst := active
+	instMu.Unlock()
+	if inst == nil || inst.mgr == nil {
+		return "", errors.New("vpn is not running")
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 4000
+	}
+	if timeoutMs < 1000 {
+		timeoutMs = 1000
+	}
+	if timeoutMs > 8000 {
+		timeoutMs = 8000
+	}
+	before := inst.syncSeq.Load()
+	if err := inst.mgr.SendConfigSync([]byte(`{"pull":true}`)); err != nil {
+		return "", err
+	}
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	tk := time.NewTicker(25 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		if inst.syncSeq.Load() > before {
+			inst.syncMu.RLock()
+			out := inst.syncJSON
+			inst.syncMu.RUnlock()
+			return out, nil
+		}
+		if time.Now().After(deadline) {
+			return "", errors.New("timed out waiting for server config pull")
+		}
+		select {
+		case <-inst.ctx.Done():
+			return "", errors.New("vpn stopped")
+		case <-tk.C:
+		}
+	}
+}
+
 // PingEndpoint probes an endpoint's /health URL and returns RTT in milliseconds (or -1 on error).
 func PingEndpoint(rawURL string) int64 {
 	return PingEndpointWithIP(rawURL, "", "")

@@ -1,7 +1,9 @@
 package dns
 
 import (
+	"context"
 	"encoding/binary"
+	"net"
 	"testing"
 	"time"
 )
@@ -71,5 +73,75 @@ func TestIsFakeIPBoundaries(t *testing.T) {
 	}
 	if IsFakeIP("198.20.0.1") || IsFakeIP("198.17.255.255") || IsFakeIP("1.1.1.1") || IsFakeIP("example.com") {
 		t.Fatal("non-FakeIP falsely matched IsFakeIP")
+	}
+}
+
+func startMockUDPResolver(t *testing.T, answerIP net.IP) (string, func()) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 17 {
+				continue
+			}
+			q := buf[:n]
+			qEnd, ok := questionEnd(q)
+			if !ok {
+				continue
+			}
+			qtype := binary.BigEndian.Uint16(q[qEnd-4 : qEnd-2])
+			resp := make([]byte, qEnd)
+			copy(resp, q[:qEnd])
+			resp[2] = (q[2] & 0x01) | 0x80 // QR=1, RD copied
+			resp[3] = 0x80                // RA=1, NOERROR
+			binary.BigEndian.PutUint16(resp[4:6], 1)
+			binary.BigEndian.PutUint16(resp[8:10], 0)
+			binary.BigEndian.PutUint16(resp[10:12], 0)
+			if qtype == 1 {
+				binary.BigEndian.PutUint16(resp[6:8], 1)
+				// Pointer to QNAME at offset 12 (0xC00C), TYPE A(1), CLASS IN(1), TTL 30, RDLEN 4
+				resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 30, 0, 4)
+				resp = append(resp, answerIP.To4()...)
+			} else {
+				binary.BigEndian.PutUint16(resp[6:8], 0)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	return pc.LocalAddr().String(), func() { _ = pc.Close() }
+}
+
+func TestCacheSetUpstreamsHonorsCustomResolverAndFlushes(t *testing.T) {
+	srv1, stop1 := startMockUDPResolver(t, net.IPv4(203, 0, 113, 42))
+	defer stop1()
+	srv2, stop2 := startMockUDPResolver(t, net.IPv4(203, 0, 113, 99))
+	defer stop2()
+
+	c := NewCache(60 * time.Second)
+	c.SetUpstreams([]string{srv1})
+	if ups := c.Upstreams(); len(ups) != 1 || ups[0] != srv1 {
+		t.Fatalf("unexpected Upstreams(): %v", ups)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ips, err := c.LookupIP(ctx, "aether.unit.test")
+	if err != nil || len(ips) == 0 || !ips[0].Equal(net.IPv4(203, 0, 113, 42)) {
+		t.Fatalf("expected 203.0.113.42 from srv1, got ips=%v err=%v", ips, err)
+	}
+
+	// Switching upstreams must flush stale cache and resolve against srv2 immediately
+	c.SetUpstreams([]string{srv2})
+	ips2, err := c.LookupIP(ctx, "aether.unit.test")
+	if err != nil || len(ips2) == 0 || !ips2[0].Equal(net.IPv4(203, 0, 113, 99)) {
+		t.Fatalf("expected 203.0.113.99 after SetUpstreams(srv2), got ips=%v err=%v", ips2, err)
 	}
 }

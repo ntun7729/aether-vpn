@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -152,6 +155,7 @@ type SyncPatch struct {
 	IdlePower         *bool   `json:"idle_power"`
 	Carriers          *int    `json:"carriers"`
 	FallbackURL       *string `json:"fallback_url"`
+	Pull              bool    `json:"pull,omitempty"`
 }
 
 type rateSample struct {
@@ -317,6 +321,7 @@ func buildDecoyProxy(decoyURL string, guard *netguard.Guard) (*httputil.ReverseP
 
 func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, blockDoT bool, upstreamDNS []string, decoyURL string) *Server {
 	dnsCache := adns.NewCache(60 * time.Second)
+	dnsCache.SetUpstreams(upstreamDNS)
 	guard := &netguard.Guard{AllowPrivate: allowPrivate, LookupFn: dnsCache.LookupIP}
 	proxy, _ := buildDecoyProxy(decoyURL, guard)
 
@@ -586,6 +591,29 @@ func sanitizeTunnelPath(p string) string {
 	return p
 }
 
+func validatePublicUpstreams(addrs []string, allowPrivate bool) []string {
+	var out []string
+	for _, a := range addrs {
+		h, port, err := net.SplitHostPort(strings.TrimSpace(a))
+		if err != nil || port == "" {
+			continue
+		}
+		pNum, perr := strconv.Atoi(port)
+		if perr != nil || pNum <= 0 || pNum > 65535 {
+			continue
+		}
+		ip := net.ParseIP(strings.Trim(h, "[]"))
+		if ip == nil {
+			continue
+		}
+		if !allowPrivate && netguard.IsBlockedIP(ip) {
+			continue
+		}
+		out = append(out, net.JoinHostPort(ip.String(), port))
+	}
+	return out
+}
+
 func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude, isAdmin bool) (SyncConfig, error) {
 	// Pre-validate decoy_url before mutating state so admin API can return HTTP 400 cleanly.
 	var newDecoyProxy *httputil.ReverseProxy
@@ -636,28 +664,38 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.protocolProfile = "custom"
 		}
 	}
-	// Server-admin-only DNS upstream override (non-admin clients cannot redirect server DNS!)
-	if isAdmin && patch.DNSPreset != "" {
+	// Bidirectional DNS preset sync with SSRF validation on custom upstream IPs.
+	if patch.DNSPreset != "" {
+		dnsChanged := false
 		switch strings.ToLower(strings.TrimSpace(patch.DNSPreset)) {
 		case "adguard":
 			s.dnsPreset = "adguard"
 			s.upstreamDNS = []string{"94.140.14.14:53", "94.140.15.15:53"}
+			dnsChanged = true
 		case "cloudflare":
 			s.dnsPreset = "cloudflare"
 			s.upstreamDNS = []string{"1.1.1.1:53", "1.0.0.1:53"}
+			dnsChanged = true
 		case "google":
 			s.dnsPreset = "google"
 			s.upstreamDNS = []string{"8.8.8.8:53", "8.8.4.4:53"}
+			dnsChanged = true
 		case "custom":
 			if strings.TrimSpace(patch.CustomDNS) != "" {
-				if parsed := parseUpstreams(patch.CustomDNS); len(parsed) > 0 {
+				parsed := parseUpstreams(patch.CustomDNS)
+				allowPriv := s.guard != nil && s.guard.AllowPrivate
+				if valid := validatePublicUpstreams(parsed, allowPriv); len(valid) > 0 {
 					s.dnsPreset = "custom"
 					s.customDNS = strings.TrimSpace(patch.CustomDNS)
-					s.upstreamDNS = parsed
+					s.upstreamDNS = valid
+					dnsChanged = true
 				}
 			}
 		}
-		s.udpDNSCache.Flush()
+		if dnsChanged {
+			s.udpDNSCache.Flush()
+			s.dnsCache.SetUpstreams(s.upstreamDNS)
+		}
 	}
 	if patch.BlockDoT != nil {
 		s.blockDoT = *patch.BlockDoT
@@ -922,6 +960,8 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 			return "doh"
 		case b + "/pulse":
 			return "pulse"
+		case b + "/cfg":
+			return "cfg"
 		}
 	}
 	return ""
@@ -938,6 +978,75 @@ func (s *Server) serveDecoy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(decoyHTML))
+}
+
+func (s *Server) serveClientSyncRoute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		s.serveDecoy(w, r)
+		return
+	}
+	tsStr := strings.TrimSpace(r.Header.Get("X-Sync-Ts"))
+	authHex := strings.TrimSpace(r.Header.Get("X-Sync-Auth"))
+	if tsStr == "" || authHex == "" {
+		s.serveDecoy(w, r)
+		return
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		s.serveDecoy(w, r)
+		return
+	}
+	now := time.Now().Unix()
+	maxSkew := int64(carrier.MaxClockSkew / time.Second)
+	if ts < now-maxSkew || ts > now+maxSkew {
+		s.serveDecoy(w, r)
+		return
+	}
+	sigBytes, err := hex.DecodeString(authHex)
+	if err != nil || len(sigBytes) != sha256.Size {
+		s.serveDecoy(w, r)
+		return
+	}
+
+	var body []byte
+	if r.Method == http.MethodPost {
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(r.Body, 64*1024+1))
+		if readErr != nil || len(body) > 64*1024 {
+			s.serveDecoy(w, r)
+			return
+		}
+	}
+	bodySum := sha256.Sum256(body)
+	msg := "aether-http-sync-v1:" + r.Method + ":" + tsStr + ":" + hex.EncodeToString(bodySum[:])
+	mac := hmac.New(sha256.New, s.psk)
+	mac.Write([]byte(msg))
+	expected := mac.Sum(nil)
+	if !hmac.Equal(sigBytes, expected) {
+		s.serveDecoy(w, r)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, s.getSyncConfig())
+		return
+	}
+
+	var patch SyncPatch
+	if err := json.Unmarshal(body, &patch); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	updated, _ := s.applySyncPatch(patch, [16]byte{}, false, false)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"sync_config": updated,
+	})
 }
 
 func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof carrier.TurboProfile) {
@@ -1245,6 +1354,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
 		return
+
+	case route == "cfg":
+		s.serveClientSyncRoute(w, r)
+		return
 	}
 
 	// Private admin dashboard (constant-time auth; wrong key falls through silently to decoy HTML!)
@@ -1365,6 +1478,12 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 	sess.SetConfigSyncHandler(func(payload []byte) {
 		var patch SyncPatch
 		if err := json.Unmarshal(payload, &patch); err == nil {
+			if patch.Pull {
+				if raw, merr := json.Marshal(s.getSyncConfig()); merr == nil {
+					_ = sess.SendConfigSync(raw)
+				}
+				return
+			}
 			_, _ = s.applySyncPatch(patch, ch.SessionID, true, false)
 		}
 	})
