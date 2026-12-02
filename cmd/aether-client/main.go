@@ -41,15 +41,15 @@ type Config struct {
 
 type udpAssociation struct {
 	flowID     uint32
-	clientAddr *net.UDPAddr
+	clientAddr atomic.Pointer[net.UDPAddr]
 	udpConn    *net.UDPConn
 }
 
 type ProxyServer struct {
-	mgr       *session.ClientManager
-	udpMu     sync.RWMutex
-	udpMap    map[uint32]*udpAssociation
-	nextFlow  atomic.Uint32
+	mgr      *session.ClientManager
+	udpMu    sync.RWMutex
+	udpMap   map[uint32]*udpAssociation
+	nextFlow atomic.Uint32
 }
 
 func NewProxyServer(mgr *session.ClientManager) *ProxyServer {
@@ -63,7 +63,11 @@ func (p *ProxyServer) OnRemoteUDP(flowID uint32, addr proto.Address, payload []b
 	p.udpMu.RLock()
 	assoc, ok := p.udpMap[flowID]
 	p.udpMu.RUnlock()
-	if !ok || assoc.clientAddr == nil {
+	if !ok {
+		return
+	}
+	caddr := assoc.clientAddr.Load()
+	if caddr == nil {
 		return
 	}
 	// Build SOCKS5 UDP response header: RSV(2) + FRAG(1) + ATYP + ADDR + PORT + DATA
@@ -76,6 +80,9 @@ func (p *ProxyServer) OnRemoteUDP(flowID uint32, addr proto.Address, payload []b
 		pkt = append(pkt, 0x04)
 		pkt = append(pkt, ip6...)
 	} else {
+		if len(addr.Host) > 255 {
+			return
+		}
 		pkt = append(pkt, 0x03, byte(len(addr.Host)))
 		pkt = append(pkt, []byte(addr.Host)...)
 	}
@@ -83,7 +90,7 @@ func (p *ProxyServer) OnRemoteUDP(flowID uint32, addr proto.Address, payload []b
 	binary.BigEndian.PutUint16(portBuf[:], addr.Port)
 	pkt = append(pkt, portBuf[:]...)
 	pkt = append(pkt, payload...)
-	_, _ = assoc.udpConn.WriteToUDP(pkt, assoc.clientAddr)
+	_, _ = assoc.udpConn.WriteToUDP(pkt, caddr)
 }
 
 func (p *ProxyServer) HandleConn(conn net.Conn) {
@@ -91,6 +98,7 @@ func (p *ProxyServer) HandleConn(conn net.Conn) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	br := bufio.NewReaderSize(conn, 64*1024)
 	first, err := br.Peek(1)
 	if err != nil {
@@ -140,10 +148,15 @@ func (p *ProxyServer) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 		}
 		defer st.Close()
 		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		_ = conn.SetDeadline(time.Time{})
 		splice(conn, br, st)
 
 	case 0x03: // UDP ASSOCIATE
-		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		bindIP := net.IPv4(127, 0, 0, 1)
+		if ltcp, ok := conn.LocalAddr().(*net.TCPAddr); ok && ltcp.IP != nil && !ltcp.IP.IsUnspecified() {
+			bindIP = ltcp.IP
+		}
+		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: bindIP, Port: 0})
 		if err != nil {
 			_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
@@ -162,10 +175,18 @@ func (p *ProxyServer) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 		}()
 
 		laddr := udpConn.LocalAddr().(*net.UDPAddr)
-		reply := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, byte(laddr.Port >> 8), byte(laddr.Port)}
+		var reply []byte
+		if ip4 := laddr.IP.To4(); ip4 != nil {
+			reply = []byte{0x05, 0x00, 0x00, 0x01, ip4[0], ip4[1], ip4[2], ip4[3], byte(laddr.Port >> 8), byte(laddr.Port)}
+		} else {
+			ip6 := laddr.IP.To16()
+			reply = append([]byte{0x05, 0x00, 0x00, 0x04}, ip6...)
+			reply = append(reply, byte(laddr.Port>>8), byte(laddr.Port))
+		}
 		if _, err := conn.Write(reply); err != nil {
 			return
 		}
+		_ = conn.SetDeadline(time.Time{})
 
 		// Read UDP datagrams from client until TCP control socket closes
 		go func() {
@@ -178,7 +199,7 @@ func (p *ProxyServer) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 				if n < 10 || buf[2] != 0x00 {
 					continue
 				}
-				assoc.clientAddr = raddr
+				assoc.clientAddr.Store(raddr)
 				dHost, dPort, hdrLen, err := parseSocksAddrBytes(buf[3:n])
 				if err != nil {
 					continue
@@ -201,20 +222,22 @@ func (p *ProxyServer) handleHTTP(conn net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	host := req.Host
-	if !strings.Contains(host, ":") {
-		if req.Method == http.MethodConnect {
-			host += ":443"
-		} else {
-			host += ":80"
-		}
+	host := strings.TrimSpace(req.Host)
+	if host == "" && req.URL != nil {
+		host = strings.TrimSpace(req.URL.Host)
 	}
 	h, portStr, err := net.SplitHostPort(host)
 	if err != nil {
-		return
+		// No explicit port (handles bare IPv4, domain, or bracketed/unbracketed IPv6)
+		h = strings.Trim(host, "[]")
+		if req.Method == http.MethodConnect {
+			portStr = "443"
+		} else {
+			portStr = "80"
+		}
 	}
 	portNum, err := strconv.Atoi(portStr)
-	if err != nil {
+	if err != nil || h == "" || portNum <= 0 || portNum > 65535 {
 		return
 	}
 
@@ -226,6 +249,7 @@ func (p *ProxyServer) handleHTTP(conn net.Conn, br *bufio.Reader) {
 		return
 	}
 	defer st.Close()
+	_ = conn.SetDeadline(time.Time{})
 
 	if req.Method == http.MethodConnect {
 		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
@@ -233,8 +257,12 @@ func (p *ProxyServer) handleHTTP(conn net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	// Plain HTTP proxy request
+	// Plain HTTP proxy request: strip hop-by-hop proxy headers & force single-request close
 	req.RequestURI = ""
+	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
+	req.Header.Set("Connection", "close")
+	req.Close = true
 	if err := req.Write(st); err != nil {
 		return
 	}
@@ -448,6 +476,13 @@ func main() {
 		return
 	}
 
+	if cfg.WindowProfile == "" {
+		cfg.WindowProfile = *windowProfile
+	}
+	if !cfg.IdlePower && *idlePower {
+		cfg.IdlePower = true
+	}
+
 	var proxy *ProxyServer
 	var mgr *session.ClientManager
 	mgr, err := session.NewClientManager(session.ClientConfig{
@@ -456,7 +491,7 @@ func main() {
 		Carriers:          cfg.Carriers,
 		Cipher:            cfg.Cipher,
 		PaddingMode:       cfg.PaddingMode,
-		WindowProfile:     *windowProfile,
+		WindowProfile:     cfg.WindowProfile,
 		StripedMode:       *stripedMode,
 		ChaffMode:         cfg.ChaffMode,
 		RotatePaths:       cfg.RotatePaths,
@@ -466,15 +501,20 @@ func main() {
 		DialTimeoutSec:    *dialTimeoutSec,
 		AutoReturnPrimary: autoReturnPrimary,
 		PQEnabled:         pqEnabled,
-		IdlePower:         *idlePower,
+		IdlePower:         cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
 			var sc struct {
-				PaddingMode   string `json:"padding_mode"`
-				WindowProfile string `json:"window_profile"`
-				ChaffMode     string `json:"chaff_mode"`
-				DNSPreset     string `json:"dns_preset"`
-				Cipher        string `json:"cipher"`
-				IdlePower     *bool  `json:"idle_power"`
+				PaddingMode       string `json:"padding_mode"`
+				WindowProfile     string `json:"window_profile"`
+				StripedMode       string `json:"striped_mode"`
+				ChaffMode         string `json:"chaff_mode"`
+				DNSPreset         string `json:"dns_preset"`
+				Cipher            string `json:"cipher"`
+				ConnRotateSec     *int   `json:"conn_rotate_sec"`
+				PingIntervalSec   *int   `json:"ping_interval_sec"`
+				RekeyIntervalMin  *int   `json:"rekey_interval_min"`
+				AutoReturnPrimary *bool  `json:"auto_return_primary"`
+				IdlePower         *bool  `json:"idle_power"`
 			}
 			if json.Unmarshal(payload, &sc) == nil {
 				if mgr != nil {
@@ -484,8 +524,23 @@ func main() {
 					if sc.WindowProfile != "" {
 						mgr.SetWindowProfile(sc.WindowProfile)
 					}
+					if sc.StripedMode != "" {
+						mgr.SetStripedMode(sc.StripedMode)
+					}
 					if sc.ChaffMode != "" {
 						mgr.SetChaffMode(sc.ChaffMode)
+					}
+					if sc.ConnRotateSec != nil {
+						mgr.SetConnRotateSec(*sc.ConnRotateSec)
+					}
+					if sc.PingIntervalSec != nil {
+						mgr.SetPingIntervalSec(*sc.PingIntervalSec)
+					}
+					if sc.RekeyIntervalMin != nil {
+						mgr.SetRekeyIntervalMin(*sc.RekeyIntervalMin)
+					}
+					if sc.AutoReturnPrimary != nil {
+						mgr.SetAutoReturnPrimary(*sc.AutoReturnPrimary)
 					}
 					if sc.IdlePower != nil {
 						mgr.SetIdlePower(*sc.IdlePower)

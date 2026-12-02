@@ -124,18 +124,21 @@ type BurstCarrier struct {
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
+	runCtx     context.Context
+	runCancel  context.CancelFunc
 	rangeOff   atomic.Uint64
 	pollSeq    atomic.Uint64
 	activeDown atomic.Int64 // unix ms until extra burst workers stay awake
 
-	downMu      sync.Mutex
-	downCond    *sync.Cond
-	nextDownSeq uint64
-	pendingDown map[uint64][][]byte
-	downReady   [][]byte
-	downHead    int
-	downErr     error
-	wakeBurstCh chan struct{}
+	downMu       sync.Mutex
+	downCond     *sync.Cond
+	nextDownSeq  uint64
+	pendingDown  map[uint64][][]byte
+	pendingBytes int
+	downReady    [][]byte
+	downHead     int
+	downErr      error
+	wakeBurstCh  chan struct{}
 }
 
 func (c *BurstCarrier) CarrierID() uint64     { return c.id }
@@ -221,12 +224,12 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 	rawURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
 	rawURL = strings.Replace(rawURL, "ws://", "http://", 1)
-	if !strings.HasSuffix(rawURL, prof.PathSuffix) {
-		rawURL = strings.TrimSuffix(rawURL, "/") + prof.PathSuffix
-	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
+	}
+	if !strings.HasSuffix(u.Path, prof.PathSuffix) {
+		u.Path = strings.TrimSuffix(u.Path, "/") + prof.PathSuffix
 	}
 	host := u.Hostname()
 	port := u.Port()
@@ -348,6 +351,7 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 		return nil, fmt.Errorf("%s dial %s hit decoy HTML (%q)", prof.Name, rawURL, ct)
 	}
 
+	runCtx, runCancel := context.WithCancel(context.Background())
 	c := &BurstCarrier{
 		id:          nextCarrierID.Add(1),
 		endpoint:    ep,
@@ -359,6 +363,8 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 		bulkCh:      make(chan []byte, 16),
 		jobsCh:      make(chan burstSendJob),
 		closeCh:     make(chan struct{}),
+		runCtx:      runCtx,
+		runCancel:   runCancel,
 		nextDownSeq: 1,
 		pendingDown: make(map[uint64][][]byte, 32),
 		wakeBurstCh: make(chan struct{}, burstDownWorkers),
@@ -367,6 +373,7 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 
 	go func() {
 		<-c.closeCh
+		runCancel()
 		closeTR()
 	}()
 
@@ -538,6 +545,7 @@ func (c *BurstCarrier) deliverBatch(batchSeq uint64, pkts [][]byte) {
 				break
 			}
 			delete(c.pendingDown, c.nextDownSeq)
+			c.pendingBytes -= batchByteSize(nextPkts)
 			c.downReady = append(c.downReady, nextPkts...)
 			c.nextDownSeq++
 		}
@@ -545,13 +553,17 @@ func (c *BurstCarrier) deliverBatch(batchSeq uint64, pkts [][]byte) {
 		return
 	}
 
-	if len(c.pendingDown) > 512 {
+	sz := batchByteSize(pkts)
+	if len(c.pendingDown) > 512 || c.pendingBytes+sz > 8*1024*1024 {
 		c.downErr = errors.New("aether/burst: downlink reorder gap overflow")
 		c.downCond.Broadcast()
 		go func() { _ = c.Close() }()
 		return
 	}
-	c.pendingDown[batchSeq] = pkts
+	if _, dup := c.pendingDown[batchSeq]; !dup {
+		c.pendingDown[batchSeq] = pkts
+		c.pendingBytes += sz
+	}
 }
 
 func (c *BurstCarrier) failDownlink(err error) {
@@ -566,6 +578,15 @@ func (c *BurstCarrier) failDownlink(err error) {
 
 func (c *BurstCarrier) batcherLoop() {
 	var seq uint64
+	coalesceTimer := time.NewTimer(time.Hour)
+	if !coalesceTimer.Stop() {
+		select {
+		case <-coalesceTimer.C:
+		default:
+		}
+	}
+	defer coalesceTimer.Stop()
+
 	for {
 		buf := acquireBuf()
 		if c.profile.Mode == BurstDoH {
@@ -625,13 +646,12 @@ func (c *BurstCarrier) batcherLoop() {
 		}
 		drainReady(256 * 1024)
 
-		if (!hasHigh || c.inFlightUL.Load() > 0) && buf.Len() < 192*1024 && pktCount < 48 {
-			timer := time.NewTimer(2500 * time.Microsecond)
+		if (!hasHigh || c.inFlightUL.Load() >= burstUplinkWorkers) && buf.Len() < 192*1024 && pktCount < 48 {
+			coalesceTimer.Reset(2500 * time.Microsecond)
 		coalesceLoop:
 			for buf.Len() < 192*1024 && pktCount < 48 {
 				select {
 				case <-c.closeCh:
-					timer.Stop()
 					releaseBuf(buf)
 					return
 				case pkt := <-c.highCh:
@@ -639,7 +659,7 @@ func (c *BurstCarrier) batcherLoop() {
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)
-					if c.inFlightUL.Load() == 0 {
+					if c.inFlightUL.Load() < burstUplinkWorkers {
 						break coalesceLoop
 					}
 				case pkt := <-c.bulkCh:
@@ -647,13 +667,13 @@ func (c *BurstCarrier) batcherLoop() {
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)
-				case <-timer.C:
+				case <-coalesceTimer.C:
 					break coalesceLoop
 				}
 			}
-			if !timer.Stop() {
+			if !coalesceTimer.Stop() {
 				select {
-				case <-timer.C:
+				case <-coalesceTimer.C:
 				default:
 				}
 			}
@@ -683,7 +703,7 @@ func (c *BurstCarrier) uplinkWorker() {
 		case job := <-c.jobsCh:
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
-			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
 			urlStr := fmt.Sprintf("%s&m=u&s=%d", c.baseURL, job.seq)
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, urlStr, bytes.NewReader(job.body))
 			if err != nil {
@@ -795,30 +815,24 @@ type BurstServerCarrier struct {
 	highCh     chan []byte
 	bulkCh     chan []byte
 	downJobCh  chan burstDownBatch
-	inCh       chan []byte
+	inbound    *orderedInbound
 	onWritten  atomic.Value // func(int)
 	lastActive atomic.Int64
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
-
-	seqMu      sync.Mutex
-	nextSeq    uint64
-	pendingSeq map[uint64][][]byte
 }
 
 func NewBurstServerCarrier(ep Endpoint, prof BurstProfile) *BurstServerCarrier {
 	c := &BurstServerCarrier{
-		id:         nextCarrierID.Add(1),
-		endpoint:   ep,
-		profile:    prof,
-		highCh:     make(chan []byte, 256),
-		bulkCh:     make(chan []byte, 16),
-		downJobCh:  make(chan burstDownBatch, 2),
-		inCh:       make(chan []byte, 512),
-		closeCh:    make(chan struct{}),
-		nextSeq:    1,
-		pendingSeq: make(map[uint64][][]byte, 32),
+		id:        nextCarrierID.Add(1),
+		endpoint:  ep,
+		profile:   prof,
+		highCh:    make(chan []byte, 256),
+		bulkCh:    make(chan []byte, 16),
+		downJobCh: make(chan burstDownBatch, 2),
+		inbound:   newOrderedInbound(),
+		closeCh:   make(chan struct{}),
 	}
 	c.lastActive.Store(time.Now().UnixNano())
 	go c.idleWatchdog()
@@ -916,10 +930,13 @@ func (c *BurstServerCarrier) downlinkBatcherLoop() {
 }
 
 func (c *BurstServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
+	return c.FeedPostBodyContext(context.Background(), r, batchSeq)
+}
+
+func (c *BurstServerCarrier) FeedPostBodyContext(ctx context.Context, r io.Reader, batchSeq uint64) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
-	c.touch()
 	_, pkts, err := decodeBurstPkts(r, c.profile.Mode, false)
 	if err != nil {
 		return err
@@ -927,59 +944,21 @@ func (c *BurstServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
 	if len(pkts) == 0 {
 		return nil
 	}
-
-	if batchSeq == 0 {
-		return c.enqueueInbound(pkts)
-	}
-
-	c.seqMu.Lock()
-	if batchSeq < c.nextSeq {
-		c.seqMu.Unlock()
-		return nil
-	}
-	if batchSeq > c.nextSeq {
-		if len(c.pendingSeq) < 128 {
-			c.pendingSeq[batchSeq] = pkts
+	if err := c.inbound.Feed(ctx, batchSeq, pkts); err != nil {
+		if errors.Is(err, ErrInboundOverflow) {
+			_ = c.Close()
 		}
-		c.seqMu.Unlock()
-		return nil
+		return err
 	}
-	var ready [][][]byte
-	ready = append(ready, pkts)
-	c.nextSeq++
-	for {
-		nextBatch, ok := c.pendingSeq[c.nextSeq]
-		if !ok {
-			break
-		}
-		delete(c.pendingSeq, c.nextSeq)
-		ready = append(ready, nextBatch)
-		c.nextSeq++
-	}
-	c.seqMu.Unlock()
-
-	for _, b := range ready {
-		if err := c.enqueueInbound(b); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *BurstServerCarrier) enqueueInbound(pkts [][]byte) error {
-	for _, pkt := range pkts {
-		select {
-		case c.inCh <- pkt:
-		case <-c.closeCh:
-			return net.ErrClosed
-		}
-	}
+	c.touch()
 	return nil
 }
 
 // WriteDownlinkBurst serves one short-lived downlink burst (206 Partial Content for Range, 200 OK for DoH/Pulse, 204 No Content when idle).
 func (c *BurstServerCarrier) WriteDownlinkBurst(ctx context.Context, w http.ResponseWriter, r *http.Request) {
-	c.touch()
+	if c.inbound.GotFirst() {
+		c.touch()
+	}
 	timer := time.NewTimer(burstPollWait)
 	defer timer.Stop()
 
@@ -989,7 +968,7 @@ func (c *BurstServerCarrier) WriteDownlinkBurst(ctx context.Context, w http.Resp
 	case batch = <-c.downJobCh:
 		hasData = true
 	case <-c.closeCh:
-		http.Error(w, "stream closed", http.StatusGone)
+		w.WriteHeader(http.StatusGone)
 		return
 	case <-ctx.Done():
 		return
@@ -1075,18 +1054,21 @@ func (c *BurstServerCarrier) WritePacketPriority(data []byte, high bool) error {
 }
 
 func (c *BurstServerCarrier) ReadPacket() ([]byte, error) {
-	select {
-	case pkt := <-c.inCh:
-		return pkt, nil
-	case <-c.closeCh:
-		return nil, io.EOF
+	pkt, err := c.inbound.Read(15*time.Second, 90*time.Second)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			_ = c.Close()
+		}
+		return nil, err
 	}
+	return pkt, nil
 }
 
 func (c *BurstServerCarrier) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		close(c.closeCh)
+		c.inbound.Close()
 	})
 	return nil
 }

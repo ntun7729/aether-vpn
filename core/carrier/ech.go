@@ -45,10 +45,58 @@ type echCacheEntry struct {
 	expiresAt  time.Time
 }
 
+type echInflightCall struct {
+	done       chan struct{}
+	configList []byte
+	publicName string
+	err        error
+}
+
+const maxECHCacheEntries = 512
+
 var (
-	echCacheMu sync.RWMutex
-	echCache   = make(map[string]echCacheEntry)
+	echCacheMu    sync.RWMutex
+	echCache      = make(map[string]echCacheEntry)
+	echInflightMu sync.Mutex
+	echInflight   = make(map[string]*echInflightCall)
+
+	echNegMu    sync.RWMutex
+	echNegCache = make(map[string]time.Time) // host -> expiry where ECH is known unsupported
 )
+
+func isECHNegCached(host string) bool {
+	k := strings.ToLower(strings.TrimSpace(host))
+	if k == "" {
+		return false
+	}
+	echNegMu.RLock()
+	exp, ok := echNegCache[k]
+	echNegMu.RUnlock()
+	return ok && time.Now().Before(exp)
+}
+
+func markECHNegCached(host string) {
+	k := strings.ToLower(strings.TrimSpace(host))
+	if k == "" {
+		return
+	}
+	echNegMu.Lock()
+	if len(echNegCache) >= maxECHCacheEntries {
+		clear(echNegCache)
+	}
+	echNegCache[k] = time.Now().Add(10 * time.Minute)
+	echNegMu.Unlock()
+}
+
+func clearECHNegCached(host string) {
+	k := strings.ToLower(strings.TrimSpace(host))
+	if k == "" {
+		return
+	}
+	echNegMu.Lock()
+	delete(echNegCache, k)
+	echNegMu.Unlock()
+}
 
 // ECHProbeResult holds diagnostic output when probing a third-party ECH domain.
 type ECHProbeResult struct {
@@ -168,48 +216,71 @@ func fetchECHFromDomain(ctx context.Context, domain, bindIface string) ([]byte, 
 		return nil, errors.New("empty ECH domain")
 	}
 
-	nd := &net.Dialer{Timeout: 4 * time.Second}
-	setDialerInterface(nd, bindIface)
-	tr := &http.Transport{
-		DialContext:       nd.DialContext,
-		DisableKeepAlives: true,
-		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+	raceCtx, raceCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer raceCancel()
+
+	type dohRes struct {
+		raw []byte
+		err error
 	}
-	defer tr.CloseIdleConnections()
-	hc := &http.Client{Timeout: 5 * time.Second, Transport: tr}
+	resCh := make(chan dohRes, len(echDoHEndpoints))
+
+	for _, doh := range echDoHEndpoints {
+		go func(endpoint string) {
+			nd := &net.Dialer{Timeout: 2500 * time.Millisecond}
+			setDialerInterface(nd, bindIface)
+			tr := &http.Transport{
+				DialContext:       nd.DialContext,
+				DisableKeepAlives: true,
+				TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+			}
+			defer tr.CloseIdleConnections()
+			hc := &http.Client{Timeout: 2500 * time.Millisecond, Transport: tr}
+
+			qURL := endpoint + "?name=" + url.QueryEscape(dom) + "&type=HTTPS"
+			req, err := http.NewRequestWithContext(raceCtx, http.MethodGet, qURL, nil)
+			if err != nil {
+				resCh <- dohRes{err: err}
+				return
+			}
+			req.Header.Set("Accept", "application/dns-json")
+			resp, err := hc.Do(req)
+			if err != nil {
+				resCh <- dohRes{err: err}
+				return
+			}
+			var parsed struct {
+				Answer []struct {
+					Type int    `json:"type"`
+					Data string `json:"data"`
+				} `json:"Answer"`
+			}
+			decErr := json.NewDecoder(resp.Body).Decode(&parsed)
+			_ = resp.Body.Close()
+			if decErr != nil {
+				resCh <- dohRes{err: decErr}
+				return
+			}
+			for _, ans := range parsed.Answer {
+				if raw, ok := parseHTTPSRecordECH(ans.Data); ok {
+					resCh <- dohRes{raw: raw}
+					return
+				}
+			}
+			resCh <- dohRes{err: fmt.Errorf("no ECH HTTPS record found for %s", dom)}
+		}(doh)
+	}
 
 	var lastErr error
-	for _, doh := range echDoHEndpoints {
-		qURL := doh + "?name=" + url.QueryEscape(dom) + "&type=HTTPS"
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, qURL, nil)
-		if err != nil {
-			lastErr = err
-			continue
+	for i := 0; i < len(echDoHEndpoints); i++ {
+		r := <-resCh
+		if r.err == nil && len(r.raw) >= 16 {
+			raceCancel()
+			return r.raw, nil
 		}
-		req.Header.Set("Accept", "application/dns-json")
-		resp, err := hc.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
+		if r.err != nil {
+			lastErr = r.err
 		}
-		var parsed struct {
-			Answer []struct {
-				Type int    `json:"type"`
-				Data string `json:"data"`
-			} `json:"Answer"`
-		}
-		decErr := json.NewDecoder(resp.Body).Decode(&parsed)
-		_ = resp.Body.Close()
-		if decErr != nil {
-			lastErr = decErr
-			continue
-		}
-		for _, ans := range parsed.Answer {
-			if raw, ok := parseHTTPSRecordECH(ans.Data); ok {
-				return raw, nil
-			}
-		}
-		lastErr = fmt.Errorf("no ECH HTTPS record found for %s", dom)
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no ECH record for %s", dom)
@@ -218,7 +289,7 @@ func fetchECHFromDomain(ctx context.Context, domain, bindIface string) ([]byte, 
 }
 
 // GetECHConfigList resolves and caches a live ECHConfigList from a third-party public ECH domain.
-// When domain is "" or "auto", tries curated public third-party domains automatically (never our tunnel domain).
+// Deduplicates concurrent lookups (singleflight) and tries curated public third-party domains when domain is "" or "auto".
 func GetECHConfigList(ctx context.Context, domain, bindIface string) ([]byte, string, error) {
 	key := strings.ToLower(strings.TrimSpace(domain))
 	if key == "" {
@@ -235,13 +306,36 @@ func GetECHConfigList(ctx context.Context, domain, bindIface string) ([]byte, st
 	}
 	echCacheMu.RUnlock()
 
+	// Singleflight deduplication: prevents 4 parallel carriers from hammering DoH simultaneously.
+	echInflightMu.Lock()
+	if call, ok := echInflight[key]; ok {
+		echInflightMu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, "", call.err
+			}
+			return append([]byte(nil), call.configList...), call.publicName, nil
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	call := &echInflightCall{done: make(chan struct{})}
+	echInflight[key] = call
+	echInflightMu.Unlock()
+
+	defer func() {
+		close(call.done)
+		echInflightMu.Lock()
+		delete(echInflight, key)
+		echInflightMu.Unlock()
+	}()
+
 	var candidates []string
 	if key == "auto" {
 		candidates = DefaultECHDomains
 	} else {
 		candidates = []string{key}
-		// Keep a resilient fallback behind a custom domain only if explicitly "auto";
-		// for a chosen third-party domain, try it directly and fall back to cloudflare-ech.com on DNS blip.
 		if key != "cloudflare-ech.com" {
 			candidates = append(candidates, "cloudflare-ech.com")
 		}
@@ -256,6 +350,9 @@ func GetECHConfigList(ctx context.Context, domain, bindIface string) ([]byte, st
 		}
 		pub := ParseECHPublicName(raw)
 		echCacheMu.Lock()
+		if len(echCache) >= maxECHCacheEntries {
+			clear(echCache)
+		}
 		echCache[key] = echCacheEntry{
 			configList: append([]byte(nil), raw...),
 			publicName: pub,
@@ -263,8 +360,11 @@ func GetECHConfigList(ctx context.Context, domain, bindIface string) ([]byte, st
 			expiresAt:  time.Now().Add(15 * time.Minute),
 		}
 		echCacheMu.Unlock()
+		call.configList = append([]byte(nil), raw...)
+		call.publicName = pub
 		return raw, pub, nil
 	}
+	call.err = lastErr
 	return nil, "", lastErr
 }
 
@@ -278,6 +378,9 @@ func UpdateECHCache(domain string, retryConfigs []byte) {
 		key = "auto"
 	}
 	echCacheMu.Lock()
+	if len(echCache) >= maxECHCacheEntries {
+		clear(echCache)
+	}
 	echCache[key] = echCacheEntry{
 		configList: append([]byte(nil), retryConfigs...),
 		publicName: ParseECHPublicName(retryConfigs),
@@ -331,8 +434,14 @@ func RecordECHAccepted(realSNI string, accepted bool) {
 		return
 	}
 	echStatusMu.Lock()
+	if len(echStatusMap) >= maxECHCacheEntries {
+		clear(echStatusMap)
+	}
 	echStatusMap[k] = echStatusEntry{accepted: accepted, updatedAt: time.Now()}
 	echStatusMu.Unlock()
+	if accepted {
+		clearECHNegCached(k)
+	}
 }
 
 // WasECHAccepted reports whether the most recent TLS handshake to host had genuine TLS 1.3 ECH accepted.
@@ -388,7 +497,7 @@ func dialTCPWithTLS(ctx context.Context, nd *net.Dialer, network, target, realSN
 		return rawConn, nil
 	}
 
-	if ep.ECHEnabled {
+	if ep.ECHEnabled && !isECHNegCached(realSNI) {
 		for attempt := 0; attempt < 2; attempt++ {
 			rawConn, err := dialRaw()
 			if err != nil {
@@ -402,6 +511,10 @@ func dialTCPWithTLS(ctx context.Context, nd *net.Dialer, network, target, realSN
 			var rej *tls.ECHRejectionError
 			if attempt == 0 && errors.As(err, &rej) && len(rej.RetryConfigList) >= 16 {
 				continue // Retry once with the fresh edge retry_configs
+			}
+			// Only negative-cache genuine ECH rejection / TLS handshake rejection (not transient context cancellation)
+			if ctx.Err() == nil {
+				markECHNegCached(realSNI)
 			}
 			log.Printf("[aether/ech] %s ECH unavailable (%v) — falling back to uTLS", realSNI, err)
 			break

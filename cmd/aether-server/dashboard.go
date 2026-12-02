@@ -6,13 +6,31 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"runtime/metrics"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "6.2.0"
+const serverVersion = "7.0.0"
+
+// readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
+func readMemUsageMB() (allocMB, sysMB float64) {
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples)
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		allocMB = float64(samples[0].Value.Uint64()) / (1024 * 1024)
+	}
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		sysMB = float64(samples[1].Value.Uint64()) / (1024 * 1024)
+	}
+	return allocMB, sysMB
+}
 
 // handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.
@@ -38,6 +56,10 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) bool {
 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 
 	switch {
 	case subPath == "/" || subPath == "":
@@ -74,8 +96,7 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	allocMB, sysMB := readMemUsageMB()
 
 	type sessInfo struct {
 		ID        string `json:"id"`
@@ -89,6 +110,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		RxBytes   uint64 `json:"rx_bytes"`
 		RTTMs     int64  `json:"rtt_ms"`
 		AgeSec    int64  `json:"age_sec"`
+		createdAt time.Time
 	}
 
 	now := time.Now()
@@ -126,9 +148,17 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			RxBytes:   st.RxBytes,
 			RTTMs:     st.RTTMs,
 			AgeSec:    int64(now.Sub(ss.createdAt).Seconds()),
+			createdAt: ss.createdAt,
 		})
 	}
 	s.mu.Unlock()
+
+	sort.Slice(sessions, func(i, j int) bool {
+		if !sessions[i].createdAt.Equal(sessions[j].createdAt) {
+			return sessions[i].createdAt.After(sessions[j].createdAt)
+		}
+		return sessions[i].ID < sessions[j].ID
+	})
 
 	totalTx := s.archivedTx.Load() + liveTx
 	totalRx := s.archivedRx.Load() + liveRx
@@ -149,7 +179,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scheme := "wss"
-	if r.TLS == nil && strings.HasPrefix(r.Host, "127.0.0.1") {
+	if r.TLS == nil && (strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost") || strings.HasPrefix(r.Host, "[::1]")) {
 		scheme = "ws"
 	}
 	wsURL := fmt.Sprintf("%s://%s%s", scheme, r.Host, s.path)
@@ -159,8 +189,8 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		"server_time_ms":    now.UnixMilli(),
 		"uptime_sec":        int64(now.Sub(s.startedAt).Seconds()),
 		"goroutines":        runtime.NumGoroutine(),
-		"mem_alloc_mb":      float64(ms.Alloc) / (1024 * 1024),
-		"mem_sys_mb":        float64(ms.Sys) / (1024 * 1024),
+		"mem_alloc_mb":      allocMB,
+		"mem_sys_mb":        sysMB,
 		"active_sessions":   len(sessions),
 		"active_carriers":   totalCarriers,
 		"active_streams":    totalStreams,
@@ -230,7 +260,11 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := s.applySyncPatch(body, [16]byte{}, false)
+	updated, err := s.applySyncPatch(body, [16]byte{}, false, true)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
@@ -266,16 +300,7 @@ func (s *Server) handleAPIKick(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st := kicked.sess.Stats()
-	s.archivedTx.Add(st.TxBytes)
-	s.archivedRx.Add(st.RxBytes)
-	kicked.udpMu.Lock()
-	for _, u := range kicked.udpFlows {
-		u.cancel()
-		_ = u.conn.Close()
-	}
-	kicked.udpMu.Unlock()
-	_ = kicked.sess.Close()
+	s.closeServerSession(kicked)
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kicked": body.SessionID})
 }
@@ -2072,7 +2097,6 @@ const dashboardHTML = `<!doctype html>
             <legend class="field-label">Conn Auto-Rotate (All)</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Connection rotation interval">
               <label class="seg-pill"><input type="radio" name="conn_rotate_sec" value="0" data-label="Off" checked>Off</label>
-              <label class="seg-pill"><input type="radio" name="conn_rotate_sec" value="-1" data-label="Off">Off</label>
               <label class="seg-pill mono"><input type="radio" name="conn_rotate_sec" value="75" data-label="75s">75s</label>
               <label class="seg-pill mono"><input type="radio" name="conn_rotate_sec" value="180" data-label="3m">3m</label>
               <label class="seg-pill mono"><input type="radio" name="conn_rotate_sec" value="300" data-label="5m">5m</label>
@@ -2111,20 +2135,18 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill"><input type="radio" name="alpn_mode" value="auto" data-label="ALPN Auto" checked>ALPN Auto</label>
               <label class="seg-pill mono"><input type="radio" name="alpn_mode" value="h2" data-label="h2">h2</label>
               <label class="seg-pill mono"><input type="radio" name="alpn_mode" value="http/1.1" data-label="http/1.1">http/1.1</label>
+              <label class="seg-pill mono"><input type="radio" name="alpn_mode" value="h3" data-label="h3">h3</label>
             </div>
-            <div class="toggle-row" style="margin-top:8px">
-              <span class="toggle-copy">
-                <span class="toggle-title">TLS 1.3 ECH (Encrypted Client Hello)</span>
-                <span class="toggle-desc">Encrypts SNI via third-party public ECH domains (CF Edge)</span>
+            <label class="switch-row" for="chkEchEnabled" style="margin-top:8px">
+              <span class="switch-copy">
+                <span class="switch-title">TLS 1.3 ECH (Encrypted Client Hello)</span>
+                <span class="switch-desc">Encrypts SNI via third-party public ECH domains (CF Edge)</span>
               </span>
-              <label class="switch" aria-label="Enable TLS 1.3 ECH">
-                <input type="checkbox" id="chkEchEnabled">
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <form id="echDomainForm" style="display:flex;gap:6px;margin-top:6px">
-              <input id="echDomainInput" class="input mono" type="text" placeholder="auto (cloudflare-ech.com, steamdb.info...)" value="auto" style="flex:1">
-              <button type="submit" class="btn btn-sm">Set ECH</button>
+              <input type="checkbox" role="switch" id="chkEchEnabled" class="toggle-switch">
+            </label>
+            <form id="echDomainForm" class="inline-form" style="margin-top:6px" novalidate>
+              <input id="echDomainInput" class="text-input mono" type="text" placeholder="auto (cloudflare-ech.com, steamdb.info...)" value="auto">
+              <button type="submit" class="btn">Set ECH</button>
             </form>
           </fieldset>
 
@@ -2368,8 +2390,8 @@ const dashboardHTML = `<!doctype html>
             type="url"
             id="fallbackInput"
             class="text-input"
-            value="wss://sync.novv.tech/ws/sync"
-            placeholder="wss://sync.novv.tech/ws/sync"
+            value=""
+            placeholder="wss://your-edge.example/ws/sync"
             autocomplete="off"
             spellcheck="false"
           >
@@ -3356,7 +3378,7 @@ const dashboardHTML = `<!doctype html>
   }
 
   function renderCarrierDots(count) {
-    var slots = count > 4 ? 6 : 4;
+    var slots = count > 4 ? 8 : 4;
     var active = Math.min(slots, Math.max(0, count));
     var html = '<span class="carrier-dots"><span class="c-dots" aria-hidden="true">';
     for (var i = 0; i < slots; i++) {
@@ -3809,7 +3831,12 @@ const dashboardHTML = `<!doctype html>
   // ── Init ────────────────────────────────────────────────────────────────
   resizeChart();
   poll(false);
-  setInterval(function () { poll(false); }, POLL_MS);
+  setInterval(function () {
+    if (!document.hidden) poll(false);
+  }, POLL_MS);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) poll(false);
+  });
 })();
 </script>
 </body>

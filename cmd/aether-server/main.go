@@ -41,8 +41,10 @@ const (
 <body><h1>Edge Sync API</h1><p>Status: <code>operational</code></p><p>Realtime telemetry ingestion node.</p></body>
 </html>`
 
-	serverUDPIdleTTL = 65 * time.Second
-	maxServerUDP     = 256
+	serverUDPIdleTTL  = 65 * time.Second
+	maxServerUDP      = 256
+	maxActiveCarriers = 512
+	maxConcurrentDNS  = 128
 )
 
 type serverSession struct {
@@ -50,7 +52,13 @@ type serverSession struct {
 	createdAt  time.Time
 	lastActive time.Time
 	udpMu      sync.Mutex
+	closed     bool
 	udpFlows   map[uint32]*udpRelay
+}
+
+type dnsInflight struct {
+	done chan struct{}
+	resp []byte
 }
 
 type udpRelay struct {
@@ -223,6 +231,11 @@ type Server struct {
 	burstMap    map[string]*carrier.BurstServerCarrier
 	replayGuard *carrier.ReplayGuard
 
+	// Bounded DNS forwarder concurrency + singleflight deduplication
+	dnsSem        chan struct{}
+	dnsInflightMu sync.Mutex
+	dnsInflight   map[string]*dnsInflight
+
 	// Telemetry counters
 	archivedTx      atomic.Uint64
 	archivedRx      atomic.Uint64
@@ -230,55 +243,103 @@ type Server struct {
 	dnsCacheHits    atomic.Uint64
 	dnsAAAAFiltered atomic.Uint64
 
+	stopCh   chan struct{}
+	stopOnce sync.Once
+
 	mu       sync.Mutex
 	sessions map[[16]byte]*serverSession
 }
 
-func buildDecoyProxy(decoyURL string) *httputil.ReverseProxy {
+func buildDecoyProxy(decoyURL string, guard *netguard.Guard) (*httputil.ReverseProxy, error) {
 	raw := strings.TrimSpace(decoyURL)
 	if raw == "" {
-		return nil
+		return nil, nil
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil
+		return nil, errors.New("decoy_url must be a valid http(s) URL")
 	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, errors.New("decoy_url missing host")
+	}
+	if ip := net.ParseIP(host); ip != nil && guard != nil && !guard.AllowPrivate && netguard.IsBlockedIP(ip) {
+		return nil, errors.New("decoy_url points to a blocked/private address")
+	}
+
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			h, pStr, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				return nil, splitErr
+			}
+			pNum, convErr := strconv.Atoi(pStr)
+			if convErr != nil || pNum <= 0 || pNum > 65535 {
+				return nil, errors.New("invalid decoy port")
+			}
+			if guard != nil {
+				return guard.DialTCP(ctx, h, uint16(pNum), 8*time.Second)
+			}
+			d := &net.Dialer{Timeout: 8 * time.Second}
+			return d.DialContext(ctx, network, addr)
+		},
+		ResponseHeaderTimeout: 8 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConnsPerHost:   8,
+	}
+
 	proxy := httputil.NewSingleHostReverseProxy(u)
+	proxy.Transport = tr
 	orig := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		orig(req)
 		req.Host = u.Host
 	}
-	return proxy
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		resp.Header.Del("Server")
+		resp.Header.Del("X-Powered-By")
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if lu, lerr := url.Parse(loc); lerr == nil && lu.Host == u.Host {
+				lu.Scheme = ""
+				lu.Host = ""
+				resp.Header.Set("Location", lu.String())
+			}
+		}
+		return nil
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, _ error) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(decoyHTML))
+	}
+	return proxy, nil
 }
 
 func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, blockDoT bool, upstreamDNS []string, decoyURL string) *Server {
-	if adminKey == "" {
-		adminKey = psk
-	}
-	proxy := buildDecoyProxy(decoyURL)
-
 	dnsCache := adns.NewCache(60 * time.Second)
+	guard := &netguard.Guard{AllowPrivate: allowPrivate, LookupFn: dnsCache.LookupIP}
+	proxy, _ := buildDecoyProxy(decoyURL, guard)
+
 	preset := "adguard"
 	if len(upstreamDNS) > 0 && strings.HasPrefix(upstreamDNS[0], "1.1.1.1") {
 		preset = "cloudflare"
 	} else if len(upstreamDNS) > 0 && strings.HasPrefix(upstreamDNS[0], "8.8.8.8") {
 		preset = "google"
 	}
-	fallback := os.Getenv("FALLBACK_URL")
-	if fallback == "" {
-		fallback = "wss://sync.novv.tech/ws/sync"
-	}
+	fallback := strings.TrimSpace(os.Getenv("FALLBACK_URL"))
 	s := &Server{
 		psk:               []byte(psk),
-		adminKey:          []byte(adminKey),
+		adminKey:          []byte(strings.TrimSpace(adminKey)),
 		path:              tunnelPath,
 		h2Path:            strings.TrimSuffix(tunnelPath, "/") + "/h2",
 		xhttpPath:         strings.TrimSuffix(tunnelPath, "/") + "/xhttp",
 		startedAt:         time.Now(),
-		guard:             &netguard.Guard{AllowPrivate: allowPrivate, LookupFn: dnsCache.LookupIP},
+		guard:             guard,
 		dnsCache:          dnsCache,
 		udpDNSCache:       adns.NewUDPCache(60 * time.Second),
+		dnsSem:            make(chan struct{}, maxConcurrentDNS),
+		dnsInflight:       make(map[string]*dnsInflight),
+		stopCh:            make(chan struct{}),
 		upstreamDNS:       upstreamDNS,
 		dnsPreset:         preset,
 		blockDoT:          blockDoT,
@@ -317,8 +378,8 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		cfgUpdated:        time.Now().UnixMilli(),
 		decoyProxy:        proxy,
 		upgrader: websocket.Upgrader{
-			ReadBufferSize:    256 * 1024,
-			WriteBufferSize:   256 * 1024,
+			ReadBufferSize:    128 * 1024,
+			WriteBufferSize:   128 * 1024,
 			WriteBufferPool:   &sync.Pool{},
 			EnableCompression: false,
 			CheckOrigin:       func(r *http.Request) bool { return true },
@@ -332,6 +393,64 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 	go s.gcLoop()
 	go s.rateLoop()
 	return s
+}
+
+func (s *Server) closeServerSession(ss *serverSession) {
+	if ss == nil {
+		return
+	}
+	ss.udpMu.Lock()
+	if ss.closed {
+		ss.udpMu.Unlock()
+		return
+	}
+	ss.closed = true
+	flows := ss.udpFlows
+	ss.udpFlows = nil
+	ss.udpMu.Unlock()
+
+	for _, u := range flows {
+		u.cancel()
+		_ = u.conn.Close()
+	}
+	if ss.sess != nil {
+		st := ss.sess.Stats()
+		s.archivedTx.Add(st.TxBytes)
+		s.archivedRx.Add(st.RxBytes)
+		_ = ss.sess.Close()
+	}
+}
+
+// CloseAll cleanly terminates all sessions, carriers, and background loops before HTTP shutdown.
+func (s *Server) CloseAll() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+	s.xhttpMu.Lock()
+	for k, c := range s.turboMap {
+		_ = c.Close()
+		delete(s.turboMap, k)
+	}
+	for k, c := range s.mediaMap {
+		_ = c.Close()
+		delete(s.mediaMap, k)
+	}
+	for k, c := range s.burstMap {
+		_ = c.Close()
+		delete(s.burstMap, k)
+	}
+	s.xhttpMu.Unlock()
+
+	s.mu.Lock()
+	all := make([]*serverSession, 0, len(s.sessions))
+	for id, ss := range s.sessions {
+		all = append(all, ss)
+		delete(s.sessions, id)
+	}
+	s.mu.Unlock()
+	for _, ss := range all {
+		s.closeServerSession(ss)
+	}
 }
 
 func (s *Server) currentTotals() (uint64, uint64) {
@@ -350,23 +469,27 @@ func (s *Server) currentTotals() (uint64, uint64) {
 func (s *Server) rateLoop() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		now := time.Now()
-		tx, rx := s.currentTotals()
-		s.rateMu.Lock()
-		s.rateHistory = append(s.rateHistory, rateSample{at: now, tx: tx, rx: rx})
-		if len(s.rateHistory) > 4 {
-			s.rateHistory = s.rateHistory[len(s.rateHistory)-4:]
-		}
-		if len(s.rateHistory) >= 2 {
-			first := s.rateHistory[0]
-			dt := now.Sub(first.at).Seconds()
-			if dt >= 0.5 && tx >= first.tx && rx >= first.rx {
-				s.liveDownBps = float64(tx-first.tx) / dt
-				s.liveUpBps = float64(rx-first.rx) / dt
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case now := <-ticker.C:
+			tx, rx := s.currentTotals()
+			s.rateMu.Lock()
+			s.rateHistory = append(s.rateHistory, rateSample{at: now, tx: tx, rx: rx})
+			if len(s.rateHistory) > 4 {
+				s.rateHistory = s.rateHistory[len(s.rateHistory)-4:]
 			}
+			if len(s.rateHistory) >= 2 {
+				first := s.rateHistory[0]
+				dt := now.Sub(first.at).Seconds()
+				if dt >= 0.5 && tx >= first.tx && rx >= first.rx {
+					s.liveDownBps = float64(tx-first.tx) / dt
+					s.liveUpBps = float64(rx-first.rx) / dt
+				}
+			}
+			s.rateMu.Unlock()
 		}
-		s.rateMu.Unlock()
 	}
 }
 
@@ -463,7 +586,22 @@ func sanitizeTunnelPath(p string) string {
 	return p
 }
 
-func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude bool) SyncConfig {
+func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude, isAdmin bool) (SyncConfig, error) {
+	// Pre-validate decoy_url before mutating state so admin API can return HTTP 400 cleanly.
+	var newDecoyProxy *httputil.ReverseProxy
+	var newDecoyURL string
+	updateDecoy := false
+	if isAdmin && patch.DecoyURL != nil {
+		raw := strings.TrimSpace(*patch.DecoyURL)
+		dp, err := buildDecoyProxy(raw, s.guard)
+		if err != nil {
+			return s.getSyncConfig(), err
+		}
+		newDecoyProxy = dp
+		newDecoyURL = raw
+		updateDecoy = true
+	}
+
 	s.cfgMu.Lock()
 	// Apply 1-tap Aether Protocol Profile presets first (individual fields below can still override)
 	if patch.ProtocolProfile != "" {
@@ -498,7 +636,8 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 			s.protocolProfile = "custom"
 		}
 	}
-	if patch.DNSPreset != "" {
+	// Server-admin-only DNS upstream override (non-admin clients cannot redirect server DNS!)
+	if isAdmin && patch.DNSPreset != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.DNSPreset)) {
 		case "adguard":
 			s.dnsPreset = "adguard"
@@ -602,7 +741,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	}
 	if patch.ALPNMode != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.ALPNMode)) {
-		case "auto", "h2", "http/1.1":
+		case "auto", "h2", "http/1.1", "h3":
 			s.alpnMode = strings.ToLower(strings.TrimSpace(patch.ALPNMode))
 		}
 	}
@@ -624,7 +763,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 			s.stripedMode = strings.ToLower(strings.TrimSpace(patch.StripedMode))
 		}
 	}
-	if patch.CustomPath != nil {
+	if isAdmin && patch.CustomPath != nil {
 		if clean := sanitizeTunnelPath(*patch.CustomPath); clean != "" {
 			s.customPath = clean
 		}
@@ -687,7 +826,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	if patch.AutoReturnPrimary != nil {
 		s.autoReturnPrimary = *patch.AutoReturnPrimary
 	}
-	if patch.SessionTTLSec != nil {
+	if isAdmin && patch.SessionTTLSec != nil {
 		v := *patch.SessionTTLSec
 		if v < 30 {
 			v = 30
@@ -697,10 +836,9 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 		}
 		s.sessionTTLSec = v
 	}
-	if patch.DecoyURL != nil {
-		raw := strings.TrimSpace(*patch.DecoyURL)
-		s.decoyURL = raw
-		s.decoyProxy = buildDecoyProxy(raw)
+	if updateDecoy {
+		s.decoyURL = newDecoyURL
+		s.decoyProxy = newDecoyProxy
 	}
 	if patch.IdlePower != nil {
 		s.idlePower = *patch.IdlePower
@@ -715,7 +853,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 		}
 		s.carriers = n
 	}
-	if patch.FallbackURL != nil {
+	if isAdmin && patch.FallbackURL != nil {
 		s.fallbackURL = strings.TrimSpace(*patch.FallbackURL)
 	}
 	// Recompute effective protocol_profile when individual knobs change without an explicit preset
@@ -736,7 +874,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude 
 	s.cfgMu.Unlock()
 
 	s.broadcastSyncConfig(excludeID, hasExclude)
-	return s.getSyncConfig()
+	return s.getSyncConfig(), nil
 }
 
 func (s *Server) matchTunnelRoute(reqPath string) string {
@@ -789,8 +927,25 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 	return ""
 }
 
+func (s *Server) serveDecoy(w http.ResponseWriter, r *http.Request) {
+	s.cfgMu.RLock()
+	dp := s.decoyProxy
+	s.cfgMu.RUnlock()
+	if dp != nil {
+		dp.ServeHTTP(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(decoyHTML))
+}
+
 func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof carrier.TurboProfile) {
 	id := r.URL.Query().Get("id")
+	if len(id) < 8 || len(id) > 64 {
+		s.serveDecoy(w, r)
+		return
+	}
 	key := prof.Name + ":" + id
 
 	if r.Method == http.MethodPost {
@@ -798,12 +953,12 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 		tc, ok := s.turboMap[key]
 		s.xhttpMu.Unlock()
 		if !ok {
-			http.Error(w, "unknown stream id", http.StatusGone)
+			w.WriteHeader(http.StatusGone)
 			return
 		}
 		batchSeq, _ := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
-		if err := tc.FeedPostBody(r.Body, batchSeq); err != nil {
-			http.Error(w, "stream closed", http.StatusGone)
+		if err := tc.FeedPostBodyContext(r.Context(), r.Body, batchSeq); err != nil {
+			w.WriteHeader(http.StatusGone)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -812,16 +967,12 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 	}
 
 	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if len(id) < 8 || len(id) > 64 {
-		http.Error(w, "bad stream id", http.StatusBadRequest)
+		s.serveDecoy(w, r)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
@@ -830,7 +981,7 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 		tc, exists := s.turboMap[key]
 		s.xhttpMu.Unlock()
 		if !exists {
-			http.Error(w, "unknown stream id", http.StatusGone)
+			w.WriteHeader(http.StatusGone)
 			return
 		}
 		w.Header().Set("Content-Type", prof.ContentType)
@@ -848,6 +999,12 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 	turboSeq := r.URL.Query().Get("v") == "2"
 	tc := carrier.NewTurboServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr, Transport: prof.Name}, prof, turboSeq)
 	s.xhttpMu.Lock()
+	if _, dup := s.turboMap[key]; !dup && len(s.turboMap) >= maxActiveCarriers {
+		s.xhttpMu.Unlock()
+		_ = tc.Close()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	prev := s.turboMap[key]
 	s.turboMap[key] = tc
 	s.xhttpMu.Unlock()
@@ -867,7 +1024,6 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 	if turboSeq {
-		// Smooth-Stream v6.1: advertise 1 single un-interleaved downlink lane to legacy v=2 clients too!
 		w.Header().Set("X-Turbo-Streams", "1")
 	}
 	w.WriteHeader(http.StatusOK)
@@ -875,13 +1031,14 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 		_, _ = w.Write(prof.Preamble)
 	}
 	flusher.Flush()
+	tc.StartDownlink()
 	s.serveCarrier(tc)
 }
 
 func (s *Server) serveBurstRoute(w http.ResponseWriter, r *http.Request, prof carrier.BurstProfile) {
 	id := r.URL.Query().Get("id")
 	if len(id) < 8 || len(id) > 64 {
-		http.Error(w, "bad stream id", http.StatusBadRequest)
+		s.serveDecoy(w, r)
 		return
 	}
 	key := prof.Name + ":" + id
@@ -891,6 +1048,12 @@ func (s *Server) serveBurstRoute(w http.ResponseWriter, r *http.Request, prof ca
 		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
 		bc := carrier.NewBurstServerCarrier(carrier.Endpoint{Name: r.RemoteAddr, Transport: prof.Name}, prof)
 		s.xhttpMu.Lock()
+		if _, dup := s.burstMap[key]; !dup && len(s.burstMap) >= maxActiveCarriers {
+			s.xhttpMu.Unlock()
+			_ = bc.Close()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		prev := s.burstMap[key]
 		s.burstMap[key] = bc
 		s.xhttpMu.Unlock()
@@ -918,14 +1081,14 @@ func (s *Server) serveBurstRoute(w http.ResponseWriter, r *http.Request, prof ca
 	bc, ok := s.burstMap[key]
 	s.xhttpMu.Unlock()
 	if !ok || bc.IsClosed() {
-		http.Error(w, "unknown burst stream id", http.StatusGone)
+		w.WriteHeader(http.StatusGone)
 		return
 	}
 
 	if mode == "u" && r.Method == http.MethodPost {
 		batchSeq, _ := strconv.ParseUint(r.URL.Query().Get("s"), 10, 64)
-		if err := bc.FeedPostBody(r.Body, batchSeq); err != nil {
-			http.Error(w, "burst stream closed", http.StatusGone)
+		if err := bc.FeedPostBodyContext(r.Context(), r.Body, batchSeq); err != nil {
+			w.WriteHeader(http.StatusGone)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -946,11 +1109,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/health":
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":  "ok",
-			"version": serverVersion,
-			"ts":      time.Now().Unix(),
-		})
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
 		return
 
 	case route == "ws" && websocket.IsWebSocketUpgrade(r):
@@ -1001,12 +1160,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case route == "media" && r.Method == http.MethodGet:
 		id := r.URL.Query().Get("id")
 		if len(id) < 8 || len(id) > 64 {
-			http.Error(w, "bad media stream id", http.StatusBadRequest)
+			s.serveDecoy(w, r)
 			return
 		}
 		flusher, ok := w.(http.Flusher)
 		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 		if r.URL.Query().Get("lane") != "" {
@@ -1014,7 +1173,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			mc, exists := s.mediaMap[id]
 			s.xhttpMu.Unlock()
 			if !exists {
-				http.Error(w, "unknown media stream id", http.StatusGone)
+				w.WriteHeader(http.StatusGone)
 				return
 			}
 			spec := mc.Spec()
@@ -1033,6 +1192,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		spec := carrier.GetMediaProfileSpec(profile)
 		mc := carrier.NewMediaServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr, Transport: "media"}, profile)
 		s.xhttpMu.Lock()
+		if _, dup := s.mediaMap[id]; !dup && len(s.mediaMap) >= maxActiveCarriers {
+			s.xhttpMu.Unlock()
+			_ = mc.Close()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		prev := s.mediaMap[id]
 		s.mediaMap[id] = mc
 		s.xhttpMu.Unlock()
@@ -1052,25 +1217,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.Header().Set("X-Accel-Buffering", "no")
-		w.Header().Set("X-Media-Streams", "1")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(spec.Preamble[:])
 		flusher.Flush()
+		mc.StartDownlink()
 		s.serveCarrier(mc)
 		return
 
 	case route == "media" && r.Method == http.MethodPost:
 		id := r.URL.Query().Get("id")
+		if len(id) < 8 || len(id) > 64 {
+			s.serveDecoy(w, r)
+			return
+		}
 		s.xhttpMu.Lock()
 		mc, ok := s.mediaMap[id]
 		s.xhttpMu.Unlock()
 		if !ok {
-			http.Error(w, "unknown media stream id", http.StatusGone)
+			w.WriteHeader(http.StatusGone)
 			return
 		}
 		batchSeq, _ := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
-		if err := mc.FeedPostBody(r.Body, batchSeq); err != nil {
-			http.Error(w, "media stream closed", http.StatusGone)
+		if err := mc.FeedPostBodyContext(r.Context(), r.Body, batchSeq); err != nil {
+			w.WriteHeader(http.StatusGone)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -1083,16 +1252,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cfgMu.RLock()
-	dp := s.decoyProxy
-	s.cfgMu.RUnlock()
-	if dp != nil {
-		dp.ServeHTTP(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(decoyHTML))
+	s.serveDecoy(w, r)
 }
 
 func (s *Server) serveCarrier(c carrier.Conn) {
@@ -1103,10 +1263,7 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 	}
 	ch, err := carrier.DecodeClientHello(helloBytes, s.psk)
 	if err != nil || !s.replayGuard.CheckAndRecord(ch.AuthTag) {
-		_ = c.WritePacket(carrier.EncodeServerHello(carrier.ServerHello{
-			Version: proto.Version,
-			Status:  carrier.StatusAuthFailed,
-		}, [16]byte{}, s.psk))
+		// Stealth: silently close without sending a StatusAuthFailed oracle!
 		_ = c.Close()
 		return
 	}
@@ -1208,14 +1365,18 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 	sess.SetConfigSyncHandler(func(payload []byte) {
 		var patch SyncPatch
 		if err := json.Unmarshal(payload, &patch); err == nil {
-			s.applySyncPatch(patch, ch.SessionID, true)
+			_, _ = s.applySyncPatch(patch, ch.SessionID, true, false)
 		}
 	})
 	ss.sess = sess
 
 	s.mu.Lock()
+	prevSS := s.sessions[ch.SessionID]
 	s.sessions[ch.SessionID] = ss
 	s.mu.Unlock()
+	if prevSS != nil && prevSS != ss {
+		go s.closeServerSession(prevSS)
+	}
 
 	done := make(chan struct{})
 	sess.AttachCarrier(c, func(_ carrier.Conn, _ error) {
@@ -1244,7 +1405,11 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 	blockDoT := s.blockDoT
 	adblockSNI := s.adblockSNI
 	blocker := s.blocker
+	dialTimeoutSec := s.dialTimeoutSec
 	s.cfgMu.RUnlock()
+	if dialTimeoutSec < 3 {
+		dialTimeoutSec = 10
+	}
 
 	if blockDoT && addr.Port == 853 {
 		return errors.New("dot blocked")
@@ -1258,7 +1423,9 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 		}
 		if addr.Port == 443 && net.ParseIP(addr.Host) != nil {
 			peekBuf := make([]byte, 2048)
+			_ = st.SetReadDeadline(time.Now().Add(5 * time.Second))
 			n, err := st.Read(peekBuf)
+			_ = st.SetReadDeadline(time.Time{})
 			if err != nil {
 				return err
 			}
@@ -1270,13 +1437,16 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 		}
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	dialDur := time.Duration(dialTimeoutSec) * time.Second
+	dialCtx, cancel := context.WithTimeout(ctx, dialDur)
 	defer cancel()
 
-	remote, err := s.guard.DialTCP(dialCtx, addr.Host, addr.Port, 10*time.Second)
+	remote, err := s.guard.DialTCP(dialCtx, addr.Host, addr.Port, dialDur)
 	if err != nil {
 		return err
 	}
+	stopRemoteWatch := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	defer stopRemoteWatch()
 	ss.sess.ConfirmStreamOpen(st)
 
 	if len(firstChunk) > 0 {
@@ -1313,13 +1483,27 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 	return nil
 }
 
-// resolveUDP53 serves cached DNS responses in <0.1ms and races upstream AdGuard DNS servers in parallel.
+// resolveUDP53 serves cached DNS responses in <0.1ms, blocks ad domains via NXDOMAIN when enabled,
+// deduplicates concurrent identical queries, and races upstream DNS servers with a 75ms stagger.
 func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.Address, query []byte, upstreams []string) {
 	s.dnsQueries.Add(1)
 
 	s.cfgMu.RLock()
 	filterAAAA := s.filterAAAA
+	adblockSNI := s.adblockSNI
+	blocker := s.blocker
 	s.cfgMu.RUnlock()
+
+	if adblockSNI && blocker != nil {
+		if qname, ok := adblock.ExtractDNSQueryName(query); ok && blocker.IsBlocked(qname) {
+			ss.sess.RecordBlockedConn(qname, 53)
+			if nx := adblock.BuildNXDomain(query); nx != nil {
+				_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, nx)
+			}
+			return
+		}
+	}
+
 	if filterAAAA && adns.IsAAAAQuery(query) {
 		s.dnsAAAAFiltered.Add(1)
 		if empty := adns.BuildEmptyNoError(query); empty != nil {
@@ -1334,32 +1518,95 @@ func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.A
 		return
 	}
 
+	// Singleflight deduplication keyed by normalized question bytes (everything after 2-byte TxID)
+	var sfKey string
+	if len(query) > 12 {
+		sfKey = string(query[2:])
+		s.dnsInflightMu.Lock()
+		if call, ok := s.dnsInflight[sfKey]; ok {
+			s.dnsInflightMu.Unlock()
+			<-call.done
+			if len(call.resp) >= 12 {
+				out := make([]byte, len(call.resp))
+				copy(out, call.resp)
+				out[0] = query[0]
+				out[1] = query[1]
+				_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, out)
+			}
+			return
+		}
+		call := &dnsInflight{done: make(chan struct{})}
+		s.dnsInflight[sfKey] = call
+		s.dnsInflightMu.Unlock()
+		defer func() {
+			close(call.done)
+			s.dnsInflightMu.Lock()
+			delete(s.dnsInflight, sfKey)
+			s.dnsInflightMu.Unlock()
+		}()
+	}
+
+	select {
+	case s.dnsSem <- struct{}{}:
+		defer func() { <-s.dnsSem }()
+	default:
+		return // drop gracefully under DNS flood
+	}
+
+	qctx, qcancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+	defer qcancel()
 	resCh := make(chan []byte, len(upstreams))
-	for _, upstream := range upstreams {
-		go func(addr string) {
-			conn, err := net.DialTimeout("udp", addr, 1500*time.Millisecond)
+	for i, upstream := range upstreams {
+		go func(idx int, addr string) {
+			if idx > 0 {
+				t := time.NewTimer(time.Duration(idx) * 75 * time.Millisecond)
+				select {
+				case <-t.C:
+				case <-qctx.Done():
+					t.Stop()
+					return
+				}
+			}
+			var nd net.Dialer
+			nd.Timeout = 1500 * time.Millisecond
+			conn, err := nd.DialContext(qctx, "udp", addr)
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			stopClose := context.AfterFunc(qctx, func() { _ = conn.Close() })
+			defer func() {
+				stopClose()
+				_ = conn.Close()
+			}()
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 			if _, err := conn.Write(query); err != nil {
 				return
 			}
 			resp := make([]byte, 4096)
 			n, err := conn.Read(resp)
-			if err != nil || n < 12 {
+			if err != nil || n < 12 || (resp[2]&0x80) == 0 {
 				return
 			}
-			resCh <- resp[:n]
-		}(upstream)
+			select {
+			case resCh <- resp[:n]:
+			default:
+			}
+		}(i, upstream)
 	}
 
 	select {
 	case resp := <-resCh:
+		qcancel()
 		s.udpDNSCache.Put(query, resp)
+		if sfKey != "" {
+			s.dnsInflightMu.Lock()
+			if call, ok := s.dnsInflight[sfKey]; ok {
+				call.resp = resp
+			}
+			s.dnsInflightMu.Unlock()
+		}
 		_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, resp)
-	case <-time.After(2200 * time.Millisecond):
+	case <-qctx.Done():
 	}
 }
 
@@ -1422,6 +1669,10 @@ func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Ad
 func (s *Server) sendValidatedUDP(ss *serverSession, flowID uint32, host string, port uint16, ip net.IP, payload []byte) {
 	dst := &net.UDPAddr{IP: ip, Port: int(port)}
 	ss.udpMu.Lock()
+	if ss.closed {
+		ss.udpMu.Unlock()
+		return
+	}
 	relay, ok := ss.udpFlows[flowID]
 	if !ok {
 		if len(ss.udpFlows) >= maxServerUDP {
@@ -1458,13 +1709,16 @@ func (s *Server) sendValidatedUDP(ss *serverSession, flowID uint32, host string,
 
 func (s *Server) udpReadLoop(ctx context.Context, ss *serverSession, flowID uint32, relay *udpRelay) {
 	defer func() {
+		relay.cancel()
 		_ = relay.conn.Close()
 		ss.udpMu.Lock()
-		delete(ss.udpFlows, flowID)
+		if ss.udpFlows[flowID] == relay {
+			delete(ss.udpFlows, flowID)
+		}
 		ss.udpMu.Unlock()
 	}()
 
-	buf := make([]byte, 64*1024)
+	buf := make([]byte, 16*1024)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1495,34 +1749,31 @@ func (s *Server) touchSession(id [16]byte) {
 func (s *Server) gcLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		now := time.Now()
-		s.cfgMu.RLock()
-		ttlSec := s.sessionTTLSec
-		s.cfgMu.RUnlock()
-		if ttlSec < 30 {
-			ttlSec = 90
-		}
-		ttl := time.Duration(ttlSec) * time.Second
-		s.mu.Lock()
-		for id, ss := range s.sessions {
-			if ss.sess.ActiveCarriers() == 0 && now.Sub(ss.lastActive) > ttl {
-				delete(s.sessions, id)
-				st := ss.sess.Stats()
-				s.archivedTx.Add(st.TxBytes)
-				s.archivedRx.Add(st.RxBytes)
-				go func(target *serverSession) {
-					target.udpMu.Lock()
-					for _, u := range target.udpFlows {
-						u.cancel()
-						_ = u.conn.Close()
-					}
-					target.udpMu.Unlock()
-					_ = target.sess.Close()
-				}(ss)
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case now := <-ticker.C:
+			s.cfgMu.RLock()
+			ttlSec := s.sessionTTLSec
+			s.cfgMu.RUnlock()
+			if ttlSec < 30 {
+				ttlSec = 90
+			}
+			ttl := time.Duration(ttlSec) * time.Second
+			var expired []*serverSession
+			s.mu.Lock()
+			for id, ss := range s.sessions {
+				if ss.sess.ActiveCarriers() == 0 && now.Sub(ss.lastActive) > ttl {
+					delete(s.sessions, id)
+					expired = append(expired, ss)
+				}
+			}
+			s.mu.Unlock()
+			for _, target := range expired {
+				go s.closeServerSession(target)
 			}
 		}
-		s.mu.Unlock()
 	}
 }
 
@@ -1587,11 +1838,16 @@ func main() {
 		MaxReadFrameSize:             256 * 1024,
 		MaxUploadBufferPerConnection: 8 << 20,
 		MaxUploadBufferPerStream:     4 << 20,
+		ReadIdleTimeout:              30 * time.Second,
+		PingTimeout:                  10 * time.Second,
+		IdleTimeout:                  120 * time.Second,
 	}
 	httpSrv := &http.Server{
 		Addr:              "0.0.0.0:" + port,
 		Handler:           h2c.NewHandler(srv, h2s),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          log.New(io.Discard, "", 0),
 	}
 	if debugLogs {
@@ -1613,6 +1869,7 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
+	srv.CloseAll()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)

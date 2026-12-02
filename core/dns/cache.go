@@ -10,16 +10,27 @@ import (
 	"time"
 )
 
+const maxCacheEntries = 8192
+
 type cacheEntry struct {
 	ips       []net.IP
 	expiresAt time.Time
 }
 
-// Cache is a lightweight concurrency-safe DNS cache for the exit server.
+type lookupFlight struct {
+	done chan struct{}
+	ips  []net.IP
+	err  error
+}
+
+// Cache is a bounded concurrency-safe DNS cache with singleflight deduplication for the exit server.
 type Cache struct {
-	mu      sync.RWMutex
-	entries map[string]cacheEntry
-	ttl     time.Duration
+	mu       sync.RWMutex
+	entries  map[string]cacheEntry
+	ttl      time.Duration
+	lastGC   time.Time
+	flightMu sync.Mutex
+	flights  map[string]*lookupFlight
 }
 
 // NewCache creates a DNS cache with a default TTL.
@@ -28,45 +39,91 @@ func NewCache(ttl time.Duration) *Cache {
 		ttl = 60 * time.Second
 	}
 	return &Cache{
-		entries: make(map[string]cacheEntry),
+		entries: make(map[string]cacheEntry, 256),
 		ttl:     ttl,
+		lastGC:  time.Now(),
+		flights: make(map[string]*lookupFlight),
 	}
 }
 
-// LookupIP resolves host using the cache, falling back to net.DefaultResolver.
+// LookupIP resolves host using the bounded cache + singleflight deduplication.
 func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
-	if ip := net.ParseIP(host); ip != nil {
+	clean := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if strings.HasPrefix(clean, "[") && strings.HasSuffix(clean, "]") {
+		clean = clean[1 : len(clean)-1]
+	}
+	if ip := net.ParseIP(clean); ip != nil {
 		return []net.IP{ip}, nil
 	}
 
 	now := time.Now()
 	c.mu.RLock()
-	if ent, ok := c.entries[host]; ok && now.Before(ent.expiresAt) {
+	if ent, ok := c.entries[clean]; ok && now.Before(ent.expiresAt) {
 		c.mu.RUnlock()
 		return ent.ips, nil
 	}
 	c.mu.RUnlock()
 
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	// Singleflight: coalesce concurrent lookups for the same domain
+	c.flightMu.Lock()
+	if fl, ok := c.flights[clean]; ok {
+		c.flightMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.ips, fl.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	fl := &lookupFlight{done: make(chan struct{})}
+	c.flights[clean] = fl
+	c.flightMu.Unlock()
+
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, clean)
+	cancel()
+
+	var ips []net.IP
+	if err == nil {
+		ips = make([]net.IP, 0, len(addrs))
+		for _, a := range addrs {
+			ips = append(ips, a.IP)
+		}
+		now = time.Now()
+		c.mu.Lock()
+		if len(c.entries) >= 4096 && now.Sub(c.lastGC) >= 5*time.Second {
+			for k, v := range c.entries {
+				if now.After(v.expiresAt) {
+					delete(c.entries, k)
+				}
+			}
+			c.lastGC = now
+		}
+		if len(c.entries) >= maxCacheEntries {
+			evict := maxCacheEntries / 8
+			for k := range c.entries {
+				delete(c.entries, k)
+				evict--
+				if evict <= 0 {
+					break
+				}
+			}
+		}
+		c.entries[clean] = cacheEntry{ips: ips, expiresAt: now.Add(c.ttl)}
+		c.mu.Unlock()
+	}
+
+	fl.ips = ips
+	fl.err = err
+	close(fl.done)
+
+	c.flightMu.Lock()
+	delete(c.flights, clean)
+	c.flightMu.Unlock()
+
 	if err != nil {
 		return nil, err
 	}
-	ips := make([]net.IP, 0, len(addrs))
-	for _, a := range addrs {
-		ips = append(ips, a.IP)
-	}
-
-	c.mu.Lock()
-	if len(c.entries) > 4096 {
-		for k, v := range c.entries {
-			if now.After(v.expiresAt) {
-				delete(c.entries, k)
-			}
-		}
-	}
-	c.entries[host] = cacheEntry{ips: ips, expiresAt: now.Add(c.ttl)}
-	c.mu.Unlock()
-
 	return ips, nil
 }
 
@@ -81,6 +138,7 @@ type UDPCache struct {
 	mu      sync.RWMutex
 	entries map[string]udpDNSEntry
 	ttl     time.Duration
+	lastGC  time.Time
 }
 
 func NewUDPCache(ttl time.Duration) *UDPCache {
@@ -88,9 +146,35 @@ func NewUDPCache(ttl time.Duration) *UDPCache {
 		ttl = 60 * time.Second
 	}
 	return &UDPCache{
-		entries: make(map[string]udpDNSEntry),
+		entries: make(map[string]udpDNSEntry, 256),
 		ttl:     ttl,
+		lastGC:  time.Now(),
 	}
+}
+
+// questionEnd locates the byte offset right after the single Question section (QNAME + QTYPE + QCLASS).
+func questionEnd(pkt []byte) (int, bool) {
+	if len(pkt) < 17 {
+		return 0, false
+	}
+	pos := 12
+	foundRoot := false
+	for pos < len(pkt) {
+		l := int(pkt[pos])
+		pos++
+		if l == 0 {
+			foundRoot = true
+			break
+		}
+		if l&0xc0 != 0 || l > 63 || pos+l > len(pkt) {
+			return 0, false
+		}
+		pos += l
+	}
+	if !foundRoot || pos+4 > len(pkt) {
+		return 0, false
+	}
+	return pos + 4, true
 }
 
 // QueryKey extracts "qname|qtype" from a standard UDP DNS query packet.
@@ -104,19 +188,21 @@ func QueryKey(pkt []byte) (string, bool) {
 	}
 	pos := 12
 	var parts []string
+	foundRoot := false
 	for pos < len(pkt) {
 		l := int(pkt[pos])
 		if l == 0 {
 			pos++
+			foundRoot = true
 			break
 		}
-		if l&0xc0 != 0 || pos+1+l >= len(pkt) {
+		if l&0xc0 != 0 || l > 63 || pos+1+l > len(pkt) {
 			return "", false
 		}
 		parts = append(parts, strings.ToLower(string(pkt[pos+1:pos+1+l])))
 		pos += 1 + l
 	}
-	if len(parts) == 0 || pos+4 > len(pkt) {
+	if !foundRoot || len(parts) == 0 || pos+4 > len(pkt) {
 		return "", false
 	}
 	qtype := binary.BigEndian.Uint16(pkt[pos : pos+2])
@@ -129,16 +215,21 @@ func IsAAAAQuery(pkt []byte) bool {
 	return ok && strings.HasSuffix(key, "|28")
 }
 
-// BuildEmptyNoError builds a minimal valid DNS NOERROR response with 0 answers.
+// BuildEmptyNoError builds a minimal valid DNS NOERROR response with 0 answers (cleanly stripping EDNS0 OPT).
 // Used on IPv4-only container hosts (Railway/Render) so apps use IPv4 instead of blackholed IPv6 QUIC.
 func BuildEmptyNoError(query []byte) []byte {
 	if len(query) < 12 {
 		return nil
 	}
-	resp := make([]byte, len(query))
-	copy(resp, query)
-	resp[2] = (query[2] & 0x01) | 0x81 // QR=1, RD preserved
+	end := len(query)
+	if qEnd, ok := questionEnd(query); ok {
+		end = qEnd
+	}
+	resp := make([]byte, end)
+	copy(resp, query[:end])
+	resp[2] = (query[2] & 0x01) | 0x80 // QR=1, preserve RD bit accurately
 	resp[3] = 0x80                     // RA=1, RCODE=0 (NOERROR)
+	binary.BigEndian.PutUint16(resp[4:6], 1)
 	binary.BigEndian.PutUint16(resp[6:8], 0)
 	binary.BigEndian.PutUint16(resp[8:10], 0)
 	binary.BigEndian.PutUint16(resp[10:12], 0)
@@ -166,7 +257,7 @@ func (u *UDPCache) Get(query []byte) ([]byte, bool) {
 }
 
 // Put stores a raw DNS wire response under the query's key.
-// Verifies Transaction ID match, NOERROR (RCODE=0), and non-truncated (TC=0) to prevent cache poisoning.
+// Verifies Transaction ID match, QR=1 (response), NOERROR (RCODE=0), and non-truncated (TC=0).
 func (u *UDPCache) Put(query, resp []byte) {
 	if len(query) < 12 || len(resp) < 12 {
 		return
@@ -174,8 +265,8 @@ func (u *UDPCache) Put(query, resp []byte) {
 	if query[0] != resp[0] || query[1] != resp[1] {
 		return
 	}
-	// Reject error responses (SERVFAIL/NXDOMAIN/REFUSED) or truncated (TC=1) packets
-	if resp[3]&0x0F != 0 || resp[2]&0x02 != 0 {
+	// Must be a real DNS response (QR=1), NOERROR (RCODE=0), and non-truncated (TC=0)
+	if resp[2]&0x80 == 0 || resp[3]&0x0F != 0 || resp[2]&0x02 != 0 {
 		return
 	}
 	key, ok := QueryKey(query)
@@ -186,10 +277,21 @@ func (u *UDPCache) Put(query, resp []byte) {
 	copy(buf, resp)
 	now := time.Now()
 	u.mu.Lock()
-	if len(u.entries) > 4096 {
+	if len(u.entries) >= 4096 && now.Sub(u.lastGC) >= 5*time.Second {
 		for k, v := range u.entries {
 			if now.After(v.expiresAt) {
 				delete(u.entries, k)
+			}
+		}
+		u.lastGC = now
+	}
+	if len(u.entries) >= maxCacheEntries {
+		evict := maxCacheEntries / 8
+		for k := range u.entries {
+			delete(u.entries, k)
+			evict--
+			if evict <= 0 {
+				break
 			}
 		}
 	}
@@ -200,14 +302,14 @@ func (u *UDPCache) Put(query, resp []byte) {
 // Flush clears all cached IP entries.
 func (c *Cache) Flush() {
 	c.mu.Lock()
-	c.entries = make(map[string]cacheEntry)
+	c.entries = make(map[string]cacheEntry, 256)
 	c.mu.Unlock()
 }
 
 // Flush clears all cached UDP DNS responses.
 func (u *UDPCache) Flush() {
 	u.mu.Lock()
-	u.entries = make(map[string]udpDNSEntry)
+	u.entries = make(map[string]udpDNSEntry, 256)
 	u.mu.Unlock()
 }
 

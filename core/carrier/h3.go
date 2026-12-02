@@ -49,14 +49,17 @@ type H3Carrier struct {
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
+	runCtx     context.Context
+	runCancel  context.CancelFunc
 
-	downMu      sync.Mutex
-	downCond    *sync.Cond
-	nextDownSeq uint64
-	pendingDown map[uint64][]byte
-	downReady   [][]byte
-	downHead    int
-	downErr     error
+	downMu       sync.Mutex
+	downCond     *sync.Cond
+	nextDownSeq  uint64
+	pendingDown  map[uint64][]byte
+	pendingBytes int
+	downReady    [][]byte
+	downHead     int
+	downErr      error
 
 	bodiesMu sync.Mutex
 	bodies   []io.ReadCloser
@@ -111,13 +114,13 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	rawURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
 	rawURL = strings.Replace(rawURL, "ws://", "http://", 1)
-	if !strings.HasSuffix(rawURL, suffix) {
-		rawURL = strings.TrimSuffix(rawURL, "/") + suffix
-	}
 
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
+	}
+	if !strings.HasSuffix(u.Path, suffix) {
+		u.Path = strings.TrimSuffix(u.Path, "/") + suffix
 	}
 	host := u.Hostname()
 	port := u.Port()
@@ -179,7 +182,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	}
 
 	var echList []byte
-	if ep.ECHEnabled {
+	if ep.ECHEnabled && !isECHNegCached(sni) {
 		if cfgList, _, eerr := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(cfgList) >= 16 {
 			echList = cfgList
 		} else if eerr != nil {
@@ -214,17 +217,28 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 				if ep.ResolveIP != "" {
 					dialTarget = net.JoinHostPort(ep.ResolveIP, port)
 				}
-				udpAddr, rerr := net.ResolveUDPAddr("udp4", dialTarget)
+				udpAddr, rerr := net.ResolveUDPAddr("udp", dialTarget)
 				if rerr != nil {
-					return nil, rerr
+					udpAddr, rerr = net.ResolveUDPAddr("udp4", dialTarget)
+					if rerr != nil {
+						return nil, rerr
+					}
 				}
 				qconn, qerr := qtr.Dial(dctx, udpAddr, tcfg, qcfg)
 				if qerr != nil && len(tcfg.EncryptedClientHelloConfigList) > 0 {
 					var echRej *tls.ECHRejectionError
-					if errors.As(qerr, &echRej) && len(echRej.RetryConfigList) > 0 {
+					if errors.As(qerr, &echRej) && len(echRej.RetryConfigList) >= 16 {
+						UpdateECHCache(ep.ECHDomain, echRej.RetryConfigList)
 						retryCfg := tcfg.Clone()
 						retryCfg.EncryptedClientHelloConfigList = echRej.RetryConfigList
 						qconn, qerr = qtr.Dial(dctx, udpAddr, retryCfg, qcfg)
+					}
+					if qerr != nil && dctx.Err() == nil {
+						// Non-ECH QUIC fallback before dropping all the way to TCP!
+						markECHNegCached(sni)
+						plainCfg := tcfg.Clone()
+						plainCfg.EncryptedClientHelloConfigList = nil
+						qconn, qerr = qtr.Dial(dctx, udpAddr, plainCfg, qcfg)
 					}
 				}
 				if qerr == nil && qconn != nil {
@@ -275,11 +289,21 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		resp = out.resp
 	case <-time.After(hsTimeout + 1500*time.Millisecond):
 		reqCancel()
-		cleanupTransport()
+		go func() {
+			if out := <-ch; out.resp != nil && out.resp.Body != nil {
+				_ = out.resp.Body.Close()
+			}
+			cleanupTransport()
+		}()
 		return fallbackTCP("UDP/443 handshake timeout")
 	case <-ctx.Done():
 		reqCancel()
-		cleanupTransport()
+		go func() {
+			if out := <-ch; out.resp != nil && out.resp.Body != nil {
+				_ = out.resp.Body.Close()
+			}
+			cleanupTransport()
+		}()
 		return nil, ctx.Err()
 	}
 
@@ -314,6 +338,8 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		bulkCh:      make(chan []byte, 16),
 		jobsCh:      make(chan turboSendJob),
 		closeCh:     make(chan struct{}),
+		runCtx:      reqCtx,
+		runCancel:   reqCancel,
 		nextDownSeq: 1,
 		pendingDown: make(map[uint64][]byte, 32),
 	}
@@ -420,19 +446,23 @@ func (c *H3Carrier) deliverDownlinkPacket(seq uint64, pkt []byte) {
 				break
 			}
 			delete(c.pendingDown, c.nextDownSeq)
+			c.pendingBytes -= len(nextPkt)
 			c.downReady = append(c.downReady, nextPkt)
 			c.nextDownSeq++
 		}
 		c.downCond.Broadcast()
 		return
 	}
-	if len(c.pendingDown) > 4096 {
+	if len(c.pendingDown) > 4096 || c.pendingBytes+len(pkt) > 8*1024*1024 {
 		c.downErr = errors.New("aether/h3: downlink reorder gap overflow")
 		c.downCond.Broadcast()
 		go func() { _ = c.Close() }()
 		return
 	}
-	c.pendingDown[seq] = pkt
+	if _, dup := c.pendingDown[seq]; !dup {
+		c.pendingDown[seq] = pkt
+		c.pendingBytes += len(pkt)
+	}
 }
 
 func (c *H3Carrier) failDownlink(err error) {
@@ -447,6 +477,15 @@ func (c *H3Carrier) failDownlink(err error) {
 
 func (c *H3Carrier) batcherLoop() {
 	var seq uint64
+	coalesceTimer := time.NewTimer(time.Hour)
+	if !coalesceTimer.Stop() {
+		select {
+		case <-coalesceTimer.C:
+		default:
+		}
+	}
+	defer coalesceTimer.Stop()
+
 	for {
 		buf := acquireBuf()
 		payloadBytes := 0
@@ -502,13 +541,12 @@ func (c *H3Carrier) batcherLoop() {
 		}
 		drainReady(256 * 1024)
 
-		if (!hasHigh || c.inFlightUL.Load() > 0) && buf.Len() < 192*1024 && pktCount < 48 {
-			timer := time.NewTimer(2500 * time.Microsecond)
+		if (!hasHigh || c.inFlightUL.Load() >= turboUplinkWorkers) && buf.Len() < 192*1024 && pktCount < 48 {
+			coalesceTimer.Reset(2500 * time.Microsecond)
 		coalesceLoop:
 			for buf.Len() < 192*1024 && pktCount < 48 {
 				select {
 				case <-c.closeCh:
-					timer.Stop()
 					releaseBuf(buf)
 					return
 				case pkt := <-c.highCh:
@@ -516,7 +554,7 @@ func (c *H3Carrier) batcherLoop() {
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)
-					if c.inFlightUL.Load() == 0 {
+					if c.inFlightUL.Load() < turboUplinkWorkers {
 						break coalesceLoop
 					}
 				case pkt := <-c.bulkCh:
@@ -524,13 +562,13 @@ func (c *H3Carrier) batcherLoop() {
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)
-				case <-timer.C:
+				case <-coalesceTimer.C:
 					break coalesceLoop
 				}
 			}
-			if !timer.Stop() {
+			if !coalesceTimer.Stop() {
 				select {
-				case <-timer.C:
+				case <-coalesceTimer.C:
 				default:
 				}
 			}
@@ -558,7 +596,7 @@ func (c *H3Carrier) uplinkWorker() {
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
 			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
-			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
 			if err != nil {
 				cancel()
@@ -572,14 +610,16 @@ func (c *H3Carrier) uplinkWorker() {
 			req.ContentLength = int64(len(job.body))
 
 			resp, err := c.tr.RoundTrip(req)
-			cancel()
 			c.inFlightUL.Add(-1)
 			if err != nil {
+				cancel()
 				_ = c.Close()
 				return
 			}
+			// CRITICAL: Drain & close resp.Body BEFORE calling cancel() so QUIC never emits STOP_SENDING/RESET_STREAM!
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
+			cancel()
 			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 				_ = c.Close()
 				return

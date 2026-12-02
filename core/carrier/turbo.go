@@ -318,8 +318,13 @@ func readTurboFrame(r *bufio.Reader, mode TurboFrameMode, withSeq bool) (uint64,
 				bodyLen = l7
 			}
 			if op == 0x09 || op == 0x0A || bodyLen == 0 {
-				if bodyLen > 0 && bodyLen <= 1024 {
-					_, _ = io.CopyN(io.Discard, r, int64(bodyLen))
+				if bodyLen > 1024 {
+					return 0, nil, fmt.Errorf("aether/wsh2: oversized control frame %d", bodyLen)
+				}
+				if bodyLen > 0 {
+					if _, err := io.CopyN(io.Discard, r, int64(bodyLen)); err != nil {
+						return 0, nil, err
+					}
 				}
 				continue // ping/pong keepalive
 			}
@@ -331,8 +336,13 @@ func readTurboFrame(r *bufio.Reader, mode TurboFrameMode, withSeq bool) (uint64,
 			}
 			bodyLen = uint64(binary.LittleEndian.Uint32(hdr[4:8]))
 			if string(hdr[0:4]) == "JUNK" {
-				if bodyLen > 0 && bodyLen <= 4096 {
-					_, _ = io.CopyN(io.Discard, r, int64(bodyLen))
+				if bodyLen > 4096 {
+					return 0, nil, fmt.Errorf("aether/asset: oversized JUNK chunk %d", bodyLen)
+				}
+				if bodyLen > 0 {
+					if _, err := io.CopyN(io.Discard, r, int64(bodyLen)); err != nil {
+						return 0, nil, err
+					}
 				}
 				continue // keepalive
 			}
@@ -409,14 +419,17 @@ type TurboCarrier struct {
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
+	runCtx     context.Context
+	runCancel  context.CancelFunc
 
-	downMu      sync.Mutex
-	downCond    *sync.Cond
-	nextDownSeq uint64
-	pendingDown map[uint64][]byte
-	downReady   [][]byte
-	downHead    int
-	downErr     error
+	downMu       sync.Mutex
+	downCond     *sync.Cond
+	nextDownSeq  uint64
+	pendingDown  map[uint64][]byte
+	pendingBytes int
+	downReady    [][]byte
+	downHead     int
+	downErr      error
 
 	bodiesMu sync.Mutex
 	bodies   []io.ReadCloser
@@ -481,12 +494,12 @@ func resolveTurboURL(ep Endpoint, prof TurboProfile) (string, *url.URL, error) {
 	rawURL = resolveEndpointURL(rawURL, ep.CustomPath)
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
 	rawURL = strings.Replace(rawURL, "ws://", "http://", 1)
-	if !strings.HasSuffix(rawURL, prof.PathSuffix) {
-		rawURL = strings.TrimSuffix(rawURL, "/") + prof.PathSuffix
-	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return "", nil, err
+	}
+	if !strings.HasSuffix(u.Path, prof.PathSuffix) {
+		u.Path = strings.TrimSuffix(u.Path, "/") + prof.PathSuffix
 	}
 	u.RawQuery = ""
 	return u.String(), u, nil
@@ -649,8 +662,8 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		if out.err != nil {
 			reqCancel()
 			closeRT()
-			// For XHTTP dual-stack, automatically retry with HTTP/1.1 if H2 handshake failed!
-			if prof.AllowH1Fallback && u.Scheme == "https" && !strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "http/1.1") {
+			// Only fall back to HTTP/1.1 when we actually attempted HTTP/2 (avoids double-dial when PreferH1==true!).
+			if !useH1 && prof.AllowH1Fallback && u.Scheme == "https" && !strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "http/1.1") {
 				epH1 := ep
 				epH1.ALPNMode = "http/1.1"
 				return DialTurbo(ctx, epH1, timeout, prof)
@@ -660,7 +673,12 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		resp = out.resp
 	case <-ctx.Done():
 		reqCancel()
-		closeRT()
+		go func() {
+			if out := <-ch; out.resp != nil && out.resp.Body != nil {
+				_ = out.resp.Body.Close()
+			}
+			closeRT()
+		}()
 		return nil, ctx.Err()
 	}
 
@@ -703,6 +721,8 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		bulkCh:      make(chan []byte, 16),
 		jobsCh:      make(chan turboSendJob),
 		closeCh:     make(chan struct{}),
+		runCtx:      reqCtx,
+		runCancel:   reqCancel,
 		nextDownSeq: 1,
 		pendingDown: make(map[uint64][]byte, 32),
 	}
@@ -823,6 +843,7 @@ func (c *TurboCarrier) deliverDownlinkPacket(seq uint64, pkt []byte) {
 				break
 			}
 			delete(c.pendingDown, c.nextDownSeq)
+			c.pendingBytes -= len(nextPkt)
 			c.downReady = append(c.downReady, nextPkt)
 			c.nextDownSeq++
 		}
@@ -830,14 +851,17 @@ func (c *TurboCarrier) deliverDownlinkPacket(seq uint64, pkt []byte) {
 		return
 	}
 
-	// Guard against runaway reorder buffer if a lane drops mid-flight
-	if len(c.pendingDown) > 4096 {
+	// Guard against runaway reorder buffer if a lane drops mid-flight (4096 pkts OR 8 MB cap)
+	if len(c.pendingDown) > 4096 || c.pendingBytes+len(pkt) > 8*1024*1024 {
 		c.downErr = errors.New("aether/turbo: downlink reorder gap overflow")
 		c.downCond.Broadcast()
 		go func() { _ = c.Close() }()
 		return
 	}
-	c.pendingDown[seq] = pkt
+	if _, dup := c.pendingDown[seq]; !dup {
+		c.pendingDown[seq] = pkt
+		c.pendingBytes += len(pkt)
+	}
 }
 
 func (c *TurboCarrier) failDownlink(err error) {
@@ -852,6 +876,15 @@ func (c *TurboCarrier) failDownlink(err error) {
 
 func (c *TurboCarrier) batcherLoop() {
 	var seq uint64
+	coalesceTimer := time.NewTimer(time.Hour)
+	if !coalesceTimer.Stop() {
+		select {
+		case <-coalesceTimer.C:
+		default:
+		}
+	}
+	defer coalesceTimer.Stop()
+
 	for {
 		buf := acquireBuf()
 		payloadBytes := 0
@@ -909,16 +942,14 @@ func (c *TurboCarrier) batcherLoop() {
 		drainReady(256 * 1024)
 
 		// Smart adaptive micro-coalescing:
-		// - Idle high-priority packet (ping/DNS/first StreamOpen): 0 ms wait (fires immediately!)
-		// - Active transfer (POST already in flight) or bulk upload: 2.5 ms micro-coalesce
-		//   collapses rapid TCP ACK / WindowUpdate / bulk bursts into 1 compact HTTP/2 POST!
-		if (!hasHigh || c.inFlightUL.Load() > 0) && buf.Len() < 192*1024 && pktCount < 48 {
-			timer := time.NewTimer(2500 * time.Microsecond)
+		// - High-priority packet (DNS/Ping/StreamOpen/WindowUpdate): 0 ms wait whenever an uplink worker is free!
+		// - Saturated workers or pure bulk upload: 2.5 ms micro-coalesce packs multiple chunks into 1 POST.
+		if (!hasHigh || c.inFlightUL.Load() >= turboUplinkWorkers) && buf.Len() < 192*1024 && pktCount < 48 {
+			coalesceTimer.Reset(2500 * time.Microsecond)
 		coalesceLoop:
 			for buf.Len() < 192*1024 && pktCount < 48 {
 				select {
 				case <-c.closeCh:
-					timer.Stop()
 					releaseBuf(buf)
 					return
 				case pkt := <-c.highCh:
@@ -926,7 +957,7 @@ func (c *TurboCarrier) batcherLoop() {
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)
-					if c.inFlightUL.Load() == 0 {
+					if c.inFlightUL.Load() < turboUplinkWorkers {
 						break coalesceLoop
 					}
 				case pkt := <-c.bulkCh:
@@ -934,13 +965,13 @@ func (c *TurboCarrier) batcherLoop() {
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)
-				case <-timer.C:
+				case <-coalesceTimer.C:
 					break coalesceLoop
 				}
 			}
-			if !timer.Stop() {
+			if !coalesceTimer.Stop() {
 				select {
-				case <-timer.C:
+				case <-coalesceTimer.C:
 				default:
 				}
 			}
@@ -969,7 +1000,7 @@ func (c *TurboCarrier) uplinkWorker() {
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
 			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
-			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
 			if err != nil {
 				cancel()
@@ -982,14 +1013,17 @@ func (c *TurboCarrier) uplinkWorker() {
 			req.ContentLength = int64(len(job.body))
 
 			resp, err := c.postRT.RoundTrip(req)
-			cancel()
 			c.inFlightUL.Add(-1)
 			if err != nil {
+				cancel()
 				_ = c.Close()
 				return
 			}
+			// CRITICAL: Drain & close resp.Body BEFORE calling cancel() so HTTP/1.1 keep-alive
+			// reuses the TCP socket and HTTP/2 never emits RST_STREAM(CANCEL) on every POST!
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
+			cancel()
 			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 				_ = c.Close()
 				return
@@ -1077,41 +1111,43 @@ func (c *TurboCarrier) Close() error {
 }
 
 // TurboServerCarrier is the matching multi-lane server carrier for H2, gRPC, XHTTP, H3/QUIC, RPC, WS-H2, and Asset.
-// Supports BOTH Turbo v2 (4x sequenced GET lanes + 6x seq-ordered POSTs) and legacy v1 single-stream clients!
+// Supports BOTH Turbo v3/v2 sequenced POSTs and legacy v1 single-stream clients!
 type TurboServerCarrier struct {
 	id         uint64
 	endpoint   Endpoint
 	profile    TurboProfile
 	turboSeq   bool
+	ctx        context.Context
+	w          http.ResponseWriter
+	flusher    http.Flusher
 	highCh     chan []byte
 	bulkCh     chan []byte
-	inCh       chan []byte
+	inbound    *orderedInbound
 	onWritten  atomic.Value // func(int)
-	gotFirst   atomic.Bool
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
+	startOnce  sync.Once
+	started    atomic.Bool
 	writerDone chan struct{}
-
-	seqMu      sync.Mutex
-	nextSeq    uint64
-	pendingSeq map[uint64][][]byte
 }
 
 // NewTurboServerCarrier creates a server-side Smooth-Stream Turbo-Duplex carrier for any TurboProfile.
+// Callers MUST write HTTP response headers/preamble + flusher.Flush(), then invoke StartDownlink().
 func NewTurboServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint, prof TurboProfile, turboSeq bool) *TurboServerCarrier {
 	c := &TurboServerCarrier{
 		id:         nextCarrierID.Add(1),
 		endpoint:   ep,
 		profile:    prof,
 		turboSeq:   turboSeq,
+		ctx:        ctx,
+		w:          w,
+		flusher:    flusher,
 		highCh:     make(chan []byte, 256),
 		bulkCh:     make(chan []byte, 16), // Matches WS bufferbloat-free pacing!
-		inCh:       make(chan []byte, 512),
+		inbound:    newOrderedInbound(),
 		closeCh:    make(chan struct{}),
 		writerDone: make(chan struct{}),
-		nextSeq:    1,
-		pendingSeq: make(map[uint64][][]byte, 32),
 	}
 	if ctx != nil {
 		go func() {
@@ -1122,11 +1158,19 @@ func NewTurboServerCarrier(ctx context.Context, w http.ResponseWriter, flusher h
 			}
 		}()
 	}
-	go func() {
-		defer close(c.writerDone)
-		c.serveSmoothDownlink(ctx, w, flusher)
-	}()
 	return c
+}
+
+// StartDownlink launches the downlink writer goroutine AFTER the caller has written HTTP headers,
+// status, optional preamble, and called flusher.Flush() (prevents concurrent ResponseWriter data races).
+func (c *TurboServerCarrier) StartDownlink() {
+	c.startOnce.Do(func() {
+		c.started.Store(true)
+		go func() {
+			defer close(c.writerDone)
+			c.serveSmoothDownlink(c.ctx, c.w, c.flusher)
+		}()
+	})
 }
 
 func (c *TurboServerCarrier) Profile() TurboProfile { return c.profile }
@@ -1142,12 +1186,17 @@ func (c *TurboServerCarrier) ServeExtraDownlink(ctx context.Context, _ http.Resp
 	}
 }
 
+// WaitWriter unblocks any in-flight ResponseWriter write via ResponseController deadline and
+// waits for the downlink goroutine to exit cleanly before the HTTP handler returns.
 func (c *TurboServerCarrier) WaitWriter() {
 	_ = c.Close()
-	select {
-	case <-c.writerDone:
-	case <-time.After(2 * time.Second):
+	if !c.started.Load() {
+		return
 	}
+	if c.w != nil {
+		_ = http.NewResponseController(c.w).SetWriteDeadline(time.Now())
+	}
+	<-c.writerDone
 }
 
 // serveSmoothDownlink writes framed packets directly from a single pooled buffer with smooth 64 KB pacing
@@ -1275,6 +1324,10 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 }
 
 func (c *TurboServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
+	return c.FeedPostBodyContext(context.Background(), r, batchSeq)
+}
+
+func (c *TurboServerCarrier) FeedPostBodyContext(ctx context.Context, r io.Reader, batchSeq uint64) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
@@ -1293,53 +1346,11 @@ func (c *TurboServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
 	if len(pkts) == 0 {
 		return nil
 	}
-
-	if batchSeq == 0 {
-		return c.enqueueInbound(pkts)
-	}
-
-	c.seqMu.Lock()
-	if batchSeq < c.nextSeq {
-		c.seqMu.Unlock()
-		return nil
-	}
-	if batchSeq > c.nextSeq {
-		if len(c.pendingSeq) < 128 {
-			c.pendingSeq[batchSeq] = pkts
+	if err := c.inbound.Feed(ctx, batchSeq, pkts); err != nil {
+		if errors.Is(err, ErrInboundOverflow) {
+			_ = c.Close()
 		}
-		c.seqMu.Unlock()
-		return nil
-	}
-	var ready [][][]byte
-	ready = append(ready, pkts)
-	c.nextSeq++
-	for {
-		nextBatch, ok := c.pendingSeq[c.nextSeq]
-		if !ok {
-			break
-		}
-		delete(c.pendingSeq, c.nextSeq)
-		ready = append(ready, nextBatch)
-		c.nextSeq++
-	}
-	c.seqMu.Unlock()
-
-	for _, b := range ready {
-		if err := c.enqueueInbound(b); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *TurboServerCarrier) enqueueInbound(pkts [][]byte) error {
-	for _, pkt := range pkts {
-		c.gotFirst.Store(true)
-		select {
-		case c.inCh <- pkt:
-		case <-c.closeCh:
-			return net.ErrClosed
-		}
+		return err
 	}
 	return nil
 }
@@ -1381,31 +1392,21 @@ func (c *TurboServerCarrier) WritePacketPriority(data []byte, high bool) error {
 }
 
 func (c *TurboServerCarrier) ReadPacket() ([]byte, error) {
-	if !c.gotFirst.Load() {
-		timer := time.NewTimer(15 * time.Second)
-		defer timer.Stop()
-		select {
-		case pkt := <-c.inCh:
-			return pkt, nil
-		case <-c.closeCh:
-			return nil, io.EOF
-		case <-timer.C:
+	pkt, err := c.inbound.Read(15*time.Second, 90*time.Second)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
 			_ = c.Close()
-			return nil, errors.New("aether/turbo: handshake timeout")
 		}
+		return nil, err
 	}
-	select {
-	case pkt := <-c.inCh:
-		return pkt, nil
-	case <-c.closeCh:
-		return nil, io.EOF
-	}
+	return pkt, nil
 }
 
 func (c *TurboServerCarrier) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		close(c.closeCh)
+		c.inbound.Close()
 	})
 	return nil
 }

@@ -25,6 +25,9 @@ func setDialerInterface(d *net.Dialer, iface string) {
 
 func listenUDPInterface(iface string) (*net.UDPConn, error) {
 	if iface == "" {
+		if uc, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0}); err == nil {
+			return uc, nil
+		}
 		return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	}
 	lc := net.ListenConfig{
@@ -38,14 +41,15 @@ func listenUDPInterface(iface string) (*net.UDPConn, error) {
 			return sockErr
 		},
 	}
-	pc, err := lc.ListenPacket(context.Background(), "udp4", "0.0.0.0:0")
-	if err != nil {
-		return nil, err
-	}
-	uc, ok := pc.(*net.UDPConn)
-	if !ok {
+	for _, pair := range [][2]string{{"udp", ":0"}, {"udp4", "0.0.0.0:0"}} {
+		pc, err := lc.ListenPacket(context.Background(), pair[0], pair[1])
+		if err != nil {
+			continue
+		}
+		if uc, ok := pc.(*net.UDPConn); ok {
+			return uc, nil
+		}
 		_ = pc.Close()
-		return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	}
-	return uc, nil
+	return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 }

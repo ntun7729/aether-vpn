@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,35 +14,37 @@ import (
 	"net/url"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/aether-vpn/aether/core/carrier"
+	acrypto "github.com/aether-vpn/aether/core/crypto"
 	"github.com/aether-vpn/aether/core/proto"
 	"github.com/aether-vpn/aether/core/session"
 )
 
 type EngineStateSnapshot struct {
-	Version         string         `json:"version"`
-	OS              string         `json:"os"`
-	IsAdmin         bool           `json:"is_admin"`
-	TUNSupported    bool           `json:"tun_supported"`
-	Status          string         `json:"status"` // disconnected | connecting | connected
-	Error           string         `json:"error,omitempty"`
-	ActiveMode      string         `json:"active_mode"` // proxy | tun
-	ProxyAddr       string         `json:"proxy_addr"`
-	SysProxyActive  bool           `json:"sys_proxy_active"`
-	TUNActive       bool           `json:"tun_active"`
-	UptimeSec       int64          `json:"uptime_sec"`
-	DownMbps        float64        `json:"down_mbps"`
-	UpMbps          float64        `json:"up_mbps"`
-	FakeIPActive    bool           `json:"fake_ip_active"`
-	FakeIPEntries   int            `json:"fake_ip_entries"`
-	Stats           session.Stats  `json:"stats"`
-	Config          DesktopConfig  `json:"config"`
-	ECHDomains      []string       `json:"ech_domains"`
+	Version        string        `json:"version"`
+	OS             string        `json:"os"`
+	IsAdmin        bool          `json:"is_admin"`
+	TUNSupported   bool          `json:"tun_supported"`
+	Status         string        `json:"status"` // disconnected | connecting | connected
+	Error          string        `json:"error,omitempty"`
+	ActiveMode     string        `json:"active_mode"` // proxy | tun
+	ProxyAddr      string        `json:"proxy_addr"`
+	SysProxyActive bool          `json:"sys_proxy_active"`
+	TUNActive      bool          `json:"tun_active"`
+	UptimeSec      int64         `json:"uptime_sec"`
+	DownMbps       float64       `json:"down_mbps"`
+	UpMbps         float64       `json:"up_mbps"`
+	FakeIPActive   bool          `json:"fake_ip_active"`
+	FakeIPEntries  int           `json:"fake_ip_entries"`
+	Stats          session.Stats `json:"stats"`
+	Config         DesktopConfig `json:"config"`
+	ECHDomains     []string      `json:"ech_domains"`
 }
 
 type DesktopEngine struct {
@@ -59,18 +62,19 @@ type DesktopEngine struct {
 	connectedAt  time.Time
 	onStateHooks []func(connected, connecting bool, mode, tip string)
 
-	speedMu   sync.Mutex
-	lastRx    uint64
-	lastTx    uint64
-	lastTick  time.Time
-	downMbps  float64
-	upMbps    float64
+	speedMu  sync.Mutex
+	lastRx   uint64
+	lastTx   uint64
+	lastTick time.Time
+	downMbps float64
+	upMbps   float64
 
 	logMu sync.Mutex
 	logs  []string
 }
 
 func NewDesktopEngine(cfg DesktopConfig) *DesktopEngine {
+	normalizeConfig(&cfg)
 	e := &DesktopEngine{
 		cfg:        cfg,
 		status:     "disconnected",
@@ -139,6 +143,7 @@ func (e *DesktopEngine) Logs() []string {
 func (e *DesktopEngine) speedSampleLoop() {
 	tk := time.NewTicker(1 * time.Second)
 	defer tk.Stop()
+	ticks := 0
 	for range tk.C {
 		e.mu.Lock()
 		mgr := e.mgr
@@ -153,6 +158,7 @@ func (e *DesktopEngine) speedSampleLoop() {
 			e.lastTx = 0
 			e.lastTick = now
 			e.speedMu.Unlock()
+			ticks = 0
 			continue
 		}
 		stats := mgr.Stats()
@@ -170,13 +176,21 @@ func (e *DesktopEngine) speedSampleLoop() {
 		e.lastTx = stats.TxBytes
 		e.lastTick = now
 		e.speedMu.Unlock()
+
+		// Periodically refresh Windows tray tooltip with live RTT & active transport.
+		ticks++
+		if ticks%5 == 0 {
+			e.emitState()
+		}
 	}
 }
 
 func (e *DesktopEngine) Config() DesktopConfig {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.cfg
+	c := e.cfg
+	c.Endpoints = append([]carrier.Endpoint{}, e.cfg.Endpoints...)
+	return c
 }
 
 func (e *DesktopEngine) SaveConfig(cfg DesktopConfig) error {
@@ -184,15 +198,18 @@ func (e *DesktopEngine) SaveConfig(cfg DesktopConfig) error {
 	if err := saveDesktopConfig(cfg); err != nil {
 		return err
 	}
+	if err := SetStartWithWindows(cfg.StartWithWindows); err != nil {
+		e.logf("Start-with-Windows registry warning: %v", err)
+	}
 	e.mu.Lock()
 	e.cfg = cfg
 	mgr := e.mgr
+	tb := e.tun
 	if e.status == "disconnected" {
 		e.activeMode = cfg.RoutingMode
 	}
 	e.mu.Unlock()
 
-	// Apply live hot-tunable knobs immediately if connected
 	if mgr != nil {
 		mgr.SetPaddingMode(cfg.PaddingMode)
 		mgr.SetWindowProfile(cfg.WindowProfile)
@@ -204,13 +221,28 @@ func (e *DesktopEngine) SaveConfig(cfg DesktopConfig) error {
 		mgr.SetAutoReturnPrimary(cfg.AutoReturnPrimary)
 		mgr.SetIdlePower(cfg.IdlePower)
 	}
+	if tb != nil {
+		tb.SetLiveOptions(cfg.FakeIP, cfg.FilterAAAA, cfg.BlockDoT, cfg.QUICMode)
+	}
 	e.emitState()
 	return nil
+}
+
+func (e *DesktopEngine) TriggerRoaming() {
+	e.mu.Lock()
+	mgr := e.mgr
+	st := e.status
+	e.mu.Unlock()
+	if st == "connected" && mgr != nil {
+		e.logf("System wake/network change detected — refreshing tunnel carriers")
+		mgr.TriggerRoaming()
+	}
 }
 
 func (e *DesktopEngine) Snapshot() EngineStateSnapshot {
 	e.mu.Lock()
 	cfg := e.cfg
+	cfg.Endpoints = append([]carrier.Endpoint{}, e.cfg.Endpoints...)
 	st := e.status
 	errStr := e.lastErr
 	mode := e.activeMode
@@ -272,8 +304,10 @@ func (e *DesktopEngine) Connections() []session.ConnRecord {
 	return conns
 }
 
+// resolveEndpointIPs resolves ONLY actual VPN server hostnames/ResolveIPs for /32 physical bypass routes.
+// Public DNS IPs (1.1.1.1, 8.8.8.8, etc.) are intentionally NOT bypassed so TUN mode cannot leak DNS!
 func resolveEndpointIPs(endpoints []carrier.Endpoint) []string {
-	ips := []string{"1.1.1.1", "8.8.8.8", "223.5.5.5"}
+	var ips []string
 	for _, ep := range endpoints {
 		if ep.ResolveIP != "" {
 			ips = append(ips, ep.ResolveIP)
@@ -296,6 +330,55 @@ func resolveEndpointIPs(endpoints []carrier.Endpoint) []string {
 	return ips
 }
 
+func (e *DesktopEngine) handleServerConfigSync(raw []byte) {
+	var patch map[string]any
+	if err := json.Unmarshal(raw, &patch); err != nil {
+		return
+	}
+	cfg := e.Config()
+	changed := false
+	if v, ok := patch["padding_mode"].(string); ok && v != "" {
+		cfg.PaddingMode = v
+		changed = true
+	}
+	if v, ok := patch["window_profile"].(string); ok && v != "" {
+		cfg.WindowProfile = v
+		changed = true
+	}
+	if v, ok := patch["striped_mode"].(string); ok && v != "" {
+		cfg.StripedMode = v
+		changed = true
+	}
+	if v, ok := patch["chaff_mode"].(string); ok && v != "" {
+		cfg.ChaffMode = v
+		changed = true
+	}
+	if v, ok := patch["conn_rotate_sec"].(float64); ok && v >= 0 {
+		cfg.ConnRotateSec = int(v)
+		changed = true
+	}
+	if v, ok := patch["ping_interval_sec"].(float64); ok && v > 0 {
+		cfg.PingIntervalSec = int(v)
+		changed = true
+	}
+	if v, ok := patch["rekey_interval_min"].(float64); ok && v >= 0 {
+		cfg.RekeyIntervalMin = int(v)
+		changed = true
+	}
+	if v, ok := patch["idle_power"].(bool); ok {
+		cfg.IdlePower = v
+		changed = true
+	}
+	if v, ok := patch["auto_return_primary"].(bool); ok {
+		cfg.AutoReturnPrimary = v
+		changed = true
+	}
+	if changed {
+		e.logf("Applied live server config sync")
+		_ = e.SaveConfig(cfg)
+	}
+}
+
 func (e *DesktopEngine) Connect() error {
 	e.mu.Lock()
 	if e.status == "connected" || e.status == "connecting" {
@@ -303,6 +386,23 @@ func (e *DesktopEngine) Connect() error {
 		return nil
 	}
 	cfg := e.cfg
+	cfg.Endpoints = append([]carrier.Endpoint{}, e.cfg.Endpoints...)
+	if strings.TrimSpace(cfg.PSK) == "" {
+		e.lastErr = "Pre-Shared Key (AETHER_PSK) is empty — paste your key or import an aether:// URI in the Servers tab"
+		e.mu.Unlock()
+		e.logf("Connect blocked: %s", e.lastErr)
+		e.emitState()
+		return errors.New(e.lastErr)
+	}
+	validEndpoints := buildOrderedEndpoints(cfg, "")
+	if len(validEndpoints) == 0 {
+		e.lastErr = "No server endpoints configured — add a server node or import an aether:// URI in the Servers tab"
+		e.mu.Unlock()
+		e.logf("Connect blocked: %s", e.lastErr)
+		e.emitState()
+		return errors.New(e.lastErr)
+	}
+
 	e.status = "connecting"
 	e.lastErr = ""
 	e.activeMode = cfg.RoutingMode
@@ -340,11 +440,14 @@ func (e *DesktopEngine) Connect() error {
 		if err != nil {
 			return fail(err)
 		}
-		bypassIPs = resolveEndpointIPs(cfg.Endpoints)
-		e.logf("TUN pre-check ok: physical if=%s gw=%s (%d bypass IPs)", bindIface, physRoute.Gateway, len(bypassIPs))
+		bypassIPs = resolveEndpointIPs(validEndpoints)
+		e.logf("TUN pre-check ok: physical if=%s gw=%s (%d server bypass IPs)", bindIface, physRoute.Gateway, len(bypassIPs))
 	}
 
 	endpoints := buildOrderedEndpoints(cfg, bindIface)
+	if len(endpoints) == 0 {
+		return fail(errors.New("no valid server endpoints configured"))
+	}
 	e.logf("Dialing %s via %s (%d carriers, PQ=%v, ECH=%v, mode=%s)...",
 		endpoints[0].Name, strings.ToUpper(cfg.Transport), cfg.Carriers, cfg.PQEnabled, cfg.ECHEnabled, cfg.RoutingMode)
 
@@ -370,6 +473,7 @@ func (e *DesktopEngine) Connect() error {
 		AutoReturnPrimary: &autoRet,
 		PQEnabled:         &pqBool,
 		IdlePower:         cfg.IdlePower,
+		OnConfigSync:      e.handleServerConfigSync,
 	}, func(flowID uint32, addr proto.Address, payload []byte) {
 		if flowID&0x80000000 != 0 {
 			if p := proxyPtr.Load(); p != nil {
@@ -391,7 +495,6 @@ func (e *DesktopEngine) Connect() error {
 	}
 	dialCancel()
 
-	// Check if user cancelled while dialing
 	e.mu.Lock()
 	if e.connectGen != myGen || e.status != "connecting" {
 		e.mu.Unlock()
@@ -400,7 +503,6 @@ func (e *DesktopEngine) Connect() error {
 	}
 	e.mu.Unlock()
 
-	// Always start local hybrid SOCKS5+HTTP proxy
 	listenAddr := fmt.Sprintf("127.0.0.1:%d", cfg.ProxyPort)
 	lp, err := StartLocalProxy(listenAddr, mgr)
 	if err != nil {
@@ -489,7 +591,7 @@ func (e *DesktopEngine) Disconnect() {
 	}
 	if tb != nil {
 		tb.Close()
-		e.logf("Wintun TUN interface & routes removed")
+		e.logf("Wintun TUN interface, routes & NRPT removed")
 	}
 	if lp != nil {
 		_ = lp.Close()
@@ -574,12 +676,20 @@ type ProtocolBenchResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
-// BenchmarkProtocols probes all 12 Aether transports against the active node in parallel.
+// BenchmarkProtocols probes all 13 Aether transports against the active node in parallel,
+// performing a real bidirectional authenticated handshake probe (creating zero server sessions).
 func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 	cfg := e.Config()
-	epBase := buildOrderedEndpoints(cfg, "")[0]
-	protos := []string{"ws", "media", "range", "h2", "grpc", "rpc", "xhttp", "wsh2", "asset", "h3", "pulse", "doh"}
+	eps := buildOrderedEndpoints(cfg, "")
+	if len(eps) == 0 {
+		return []ProtocolBenchResult{{Transport: "none", OK: false, RTTMs: -1, Error: "No server endpoints configured"}}
+	}
+	epBase := eps[0]
+	protos := []string{"ws", "quic", "h3", "media", "range", "h2", "grpc", "rpc", "xhttp", "wsh2", "asset", "pulse", "doh"}
 	results := make([]ProtocolBenchResult, len(protos))
+	psk := []byte(cfg.PSK)
+	hasPSK := strings.TrimSpace(cfg.PSK) != ""
+
 	var wg sync.WaitGroup
 	for i, tr := range protos {
 		wg.Add(1)
@@ -595,8 +705,43 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 				results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
 				return
 			}
+			defer c.Close()
+			if hasPSK {
+				// Send a lightweight ModeAttachCarrier probe with a random sessionID so the server
+				// replies with an authenticated StatusUnknownSession without allocating any session state.
+				var sid [16]byte
+				var nonce [acrypto.KeySize]byte
+				_, _ = rand.Read(sid[:])
+				_, _ = rand.Read(nonce[:])
+				ch := carrier.EncodeClientHello(carrier.ClientHello{
+					Version:   proto.Version,
+					Mode:      carrier.ModeAttachCarrier,
+					SessionID: sid,
+					PubKey:    nonce,
+					Timestamp: time.Now().Unix(),
+				}, psk)
+				stopWatch := context.AfterFunc(ctx, func() { _ = c.Close() })
+				err = c.WritePacket(ch)
+				var raw []byte
+				if err == nil {
+					raw, err = c.ReadPacket()
+				}
+				stopWatch()
+				if err != nil {
+					results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
+					return
+				}
+				sh, err := carrier.DecodeServerHello(raw, sid, psk)
+				if err != nil || (sh.Status != carrier.StatusOK && sh.Status != carrier.StatusUnknownSession) {
+					errMsg := "handshake verification failed"
+					if err != nil {
+						errMsg = err.Error()
+					}
+					results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: errMsg}
+					return
+				}
+			}
 			rtt := time.Since(t0).Milliseconds()
-			_ = c.Close()
 			results[idx] = ProtocolBenchResult{Transport: name, OK: true, RTTMs: rtt}
 		}(i, tr)
 	}
@@ -605,17 +750,17 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 }
 
 type SpeedtestResult struct {
-	OK           bool    `json:"ok"`
-	DownMbps     float64 `json:"down_mbps"`
-	LatencyMs    int64   `json:"latency_ms"`
-	Burst24Ms    int64   `json:"burst24_ms"`
-	Burst24OK    int     `json:"burst24_ok"`
-	BytesRead    int64   `json:"bytes_read"`
-	DurationSec  float64 `json:"duration_sec"`
-	Error        string  `json:"error,omitempty"`
+	OK          bool    `json:"ok"`
+	DownMbps    float64 `json:"down_mbps"`
+	LatencyMs   int64   `json:"latency_ms"`
+	Burst24Ms   int64   `json:"burst24_ms"`
+	Burst24OK   int     `json:"burst24_ok"`
+	BytesRead   int64   `json:"bytes_read"`
+	DurationSec float64 `json:"duration_sec"`
+	Error       string  `json:"error,omitempty"`
 }
 
-// RunSpeedtest runs a real tunneled download speedtest + 24-image concurrent burst through the active tunnel!
+// RunSpeedtest runs a real tunneled download speedtest + 24-image concurrent burst through the active tunnel.
 func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 	e.mu.Lock()
 	mgr := e.mgr
@@ -626,17 +771,19 @@ func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 	}
 
 	tunTransport := &http.Transport{
-		DisableKeepAlives: false,
-		MaxIdleConns:      32,
+		DisableKeepAlives:   false,
+		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 32,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			h, pStr, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
 			}
-			var p uint16
-			fmt.Sscanf(pStr, "%d", &p)
-			return mgr.OpenStream(ctx, h, p)
+			p, err := strconv.Atoi(pStr)
+			if err != nil || p <= 0 || p > 65535 {
+				return nil, fmt.Errorf("invalid port %q", pStr)
+			}
+			return mgr.OpenStream(ctx, h, uint16(p))
 		},
 	}
 	defer tunTransport.CloseIdleConnections()
@@ -644,10 +791,12 @@ func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 
 	// 1. Latency check
 	tPing := time.Now()
-	if resp, err := hc.Get("https://speed.cloudflare.com/__down?bytes=1024"); err == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
+	pingResp, err := hc.Get("https://speed.cloudflare.com/__down?bytes=1024")
+	if err != nil {
+		return SpeedtestResult{OK: false, Error: "latency probe failed: " + err.Error()}
 	}
+	_, _ = io.Copy(io.Discard, pingResp.Body)
+	_ = pingResp.Body.Close()
 	latMs := time.Since(tPing).Milliseconds()
 
 	// 2. Sustained 10 MB download
@@ -664,7 +813,7 @@ func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 	}
 	mbps := float64(nBytes) * 8.0 / max(dur, 0.01) / 1e6
 
-	// 3. 24-image concurrent burst test (Manhua / social media grid simulation)
+	// 3. 24-image concurrent burst test
 	tBurst := time.Now()
 	var okCount atomic.Int32
 	var wg sync.WaitGroup
@@ -721,7 +870,6 @@ func ScanCloudflareCleanIPs(rawURL string, count int) []CFScanEntry {
 	host := u.Hostname()
 	healthURL := "https://" + host + "/health"
 
-	// Sample random IPs from official Cloudflare Anycast CIDRs
 	candidates := make([]string, 0, count)
 	seen := make(map[string]struct{})
 	var rnd [8]byte

@@ -164,3 +164,24 @@ func DisableSystemProxy() error {
 	_ = os.Remove(proxyBackupPath())
 	return err
 }
+
+// SetStartWithWindows registers or removes AetherVPN from HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
+func SetStartWithWindows(enable bool) error {
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if !enable {
+		err = k.DeleteValue("AetherVPN")
+		if err == registry.ErrNotExist {
+			return nil
+		}
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return k.SetStringValue("AetherVPN", fmt.Sprintf(`"%s" --minimized`, exe))
+}

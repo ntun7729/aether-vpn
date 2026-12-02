@@ -17,11 +17,12 @@ func main() {
 	forceTUN := flag.Bool("tun", false, "Start with Full TUN (Wintun) routing mode selected")
 	autoConn := flag.Bool("autoconnect", false, "Automatically connect VPN on launch")
 	minimized := flag.Bool("minimized", false, "Start minimized to the system tray")
+	waitElevate := flag.Bool("wait-elevate", false, "Wait up to 5s for previous un-elevated instance to exit")
 	bindIface := flag.String("iface", "", "Optional interface override (e.g. eth0 on Linux)")
 	flag.Parse()
 
-	// Single-instance check: if AetherVPN is already running in the tray, just open its window and exit!
-	mutexHandle, alreadyRunning := acquireSingleInstanceMutex()
+	// Single-instance check: if AetherVPN is already running in the tray, focus/open its window and exit.
+	mutexHandle, alreadyRunning := acquireSingleInstanceMutex(*waitElevate)
 	if alreadyRunning {
 		if raw, err := os.ReadFile(uiURLFilePath()); err == nil {
 			if u := strings.TrimSpace(string(raw)); u != "" {
@@ -32,8 +33,9 @@ func main() {
 	}
 	defer releaseSingleInstanceMutex(mutexHandle)
 
-	// Crash recovery: restore Windows System Proxy if a prior run ended abruptly.
+	// Crash recovery: restore Windows System Proxy and stale Wintun routes / NRPT if a prior run ended abruptly.
 	RecoverSysProxyIfDirty()
+	RecoverTUNIfDirty()
 
 	cfg := loadDesktopConfig()
 	if *forceTUN {
@@ -80,7 +82,7 @@ func main() {
 				c.RoutingMode = "tun"
 				_ = engine.SaveConfig(c)
 				engine.Disconnect()
-				if RelaunchElevated("--tun --autoconnect") == nil {
+				if RelaunchElevated("--tun --autoconnect --wait-elevate") == nil {
 					time.Sleep(300 * time.Millisecond)
 					doQuit()
 				}
@@ -94,6 +96,7 @@ func main() {
 				_ = engine.Connect()
 			}
 		},
+		func() { engine.TriggerRoaming() },
 		doQuit,
 	)
 

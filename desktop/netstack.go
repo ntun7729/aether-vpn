@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"sync"
@@ -26,10 +27,11 @@ import (
 )
 
 const (
-	tunNicID    tcpip.NICID = 1
-	maxUDPFlows             = 1024
-	dnsIdleTTL              = 4 * time.Second
-	udpIdleTTL              = 65 * time.Second
+	tunNicID        tcpip.NICID = 1
+	maxUDPFlows                 = 1024
+	maxPendingTxIDs             = 64
+	dnsIdleTTL                  = 4 * time.Second
+	udpIdleTTL                  = 65 * time.Second
 )
 
 type tunDevice interface {
@@ -39,9 +41,9 @@ type tunDevice interface {
 }
 
 type tunUDPFlow struct {
-	conn      *gonet.UDPConn
-	isDNS     bool
-	lastQuery []byte
+	conn           *gonet.UDPConn
+	isDNS          bool
+	pendingQueries map[uint16][]byte // keyed by DNS 16-bit TxID to prevent pipelined cache poisoning
 }
 
 var tunUDPBufPool = sync.Pool{
@@ -60,6 +62,7 @@ type TunBridge struct {
 	linkEP        *channel.Endpoint
 	dnsCache      *adns.UDPCache
 	fakeIP        *adns.FakeIPPool
+	ctx           context.Context
 	cancel        context.CancelFunc
 	udpMu         sync.RWMutex
 	udpFlows      map[uint32]*tunUDPFlow
@@ -67,6 +70,7 @@ type TunBridge struct {
 	quicMode      atomic.Value
 	filterAAAA    atomic.Bool
 	fakeIPEnabled atomic.Bool
+	blockDoT      atomic.Bool
 	closeOnce     sync.Once
 }
 
@@ -111,6 +115,7 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 		linkEP:   linkEP,
 		dnsCache: adns.NewUDPCache(60 * time.Second),
 		fakeIP:   adns.NewFakeIPPool(),
+		ctx:      ctx,
 		cancel:   cancel,
 		udpFlows: make(map[uint32]*tunUDPFlow),
 	}
@@ -121,13 +126,23 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 	tb.quicMode.Store(qm)
 	tb.filterAAAA.Store(cfg.FilterAAAA)
 	tb.fakeIPEnabled.Store(cfg.FakeIP)
+	tb.blockDoT.Store(cfg.BlockDoT)
 
 	tcpFwd := tcp.NewForwarder(s, 4<<20, 1024, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
-		if id.LocalPort == 853 && id.LocalAddress.String() == "198.18.0.1" {
+		if id.LocalPort == 853 && tb.blockDoT.Load() {
 			r.Complete(true)
 			return
 		}
+		dstHost := id.LocalAddress.String()
+		if realDom, ok := tb.fakeIP.LookupDomain(dstHost); ok {
+			dstHost = realDom
+		} else if adns.IsFakeIP(dstHost) {
+			// Stale FakeIP from a prior session: immediate TCP RST forces instant re-resolve.
+			r.Complete(true)
+			return
+		}
+
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
@@ -139,11 +154,9 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 		localConn := gonet.NewTCPConn(&wq, ep)
 		go func() {
 			defer localConn.Close()
-			dstHost := id.LocalAddress.String()
-			if realDom, ok := tb.fakeIP.LookupDomain(dstHost); ok {
-				dstHost = realDom
-			}
-			st, err := mgr.OpenStream(context.Background(), dstHost, id.LocalPort)
+			openCtx, openCancel := context.WithTimeout(tb.ctx, 15*time.Second)
+			st, err := mgr.OpenStream(openCtx, dstHost, id.LocalPort)
+			openCancel()
 			if err != nil {
 				return
 			}
@@ -172,7 +185,14 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 	udpFwd := udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
 		id := r.ID()
 		isDNS := id.LocalPort == 53
+		dstHost := id.LocalAddress.String()
 		if !isDNS {
+			if realDom, ok := tb.fakeIP.LookupDomain(dstHost); ok {
+				dstHost = realDom
+			} else if adns.IsFakeIP(dstHost) {
+				// Stale FakeIP UDP packet: drop immediately.
+				return false
+			}
 			qm, _ := tb.quicMode.Load().(string)
 			if qm == "dns_only" || (qm == "force_tcp" && id.LocalPort == 443) {
 				return false
@@ -195,6 +215,9 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 			flowID = 1
 		}
 		entry := &tunUDPFlow{conn: localUDP, isDNS: isDNS}
+		if isDNS {
+			entry.pendingQueries = make(map[uint16][]byte, 4)
+		}
 		tb.udpMu.Lock()
 		tb.udpFlows[flowID] = entry
 		tb.udpMu.Unlock()
@@ -214,12 +237,6 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 				tb.udpMu.Unlock()
 				_ = localUDP.Close()
 			}()
-			dstHost := id.LocalAddress.String()
-			if !isDNS {
-				if realDom, ok := tb.fakeIP.LookupDomain(dstHost); ok {
-					dstHost = realDom
-				}
-			}
 			dstPort := id.LocalPort
 			for {
 				_ = localUDP.SetReadDeadline(time.Now().Add(idleTTL))
@@ -249,10 +266,16 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 						_, _ = localUDP.Write(cached)
 						continue
 					}
-					qCopy := append([]byte(nil), pkt...)
-					tb.udpMu.Lock()
-					entry.lastQuery = qCopy
-					tb.udpMu.Unlock()
+					if len(pkt) >= 12 {
+						txID := binary.BigEndian.Uint16(pkt[0:2])
+						qCopy := append([]byte(nil), pkt...)
+						tb.udpMu.Lock()
+						if len(entry.pendingQueries) >= maxPendingTxIDs {
+							clear(entry.pendingQueries)
+						}
+						entry.pendingQueries[txID] = qCopy
+						tb.udpMu.Unlock()
+					}
 				}
 				_ = mgr.SendUDP(flowID, dstHost, dstPort, pkt)
 			}
@@ -307,22 +330,41 @@ func StartTunBridge(dev tunDevice, mtu int, mgr *session.ClientManager, cfg Desk
 	return tb, nil
 }
 
+func (tb *TunBridge) SetLiveOptions(fakeIP, filterAAAA, blockDoT bool, quicMode string) {
+	if tb == nil {
+		return
+	}
+	tb.fakeIPEnabled.Store(fakeIP)
+	tb.filterAAAA.Store(filterAAAA)
+	tb.blockDoT.Store(blockDoT)
+	if quicMode != "" {
+		tb.quicMode.Store(quicMode)
+	}
+}
+
 func (tb *TunBridge) OnRemoteUDP(flowID uint32, _ proto.Address, payload []byte) {
 	if tb == nil {
 		return
 	}
-	tb.udpMu.RLock()
-	entry, ok := tb.udpFlows[flowID]
+	var conn *gonet.UDPConn
 	var q []byte
-	if ok && entry.isDNS && len(entry.lastQuery) >= 12 {
-		q = entry.lastQuery
+	tb.udpMu.Lock()
+	if entry, ok := tb.udpFlows[flowID]; ok {
+		conn = entry.conn
+		if entry.isDNS && len(payload) >= 12 && entry.pendingQueries != nil {
+			txID := binary.BigEndian.Uint16(payload[0:2])
+			if orig, found := entry.pendingQueries[txID]; found {
+				q = orig
+				delete(entry.pendingQueries, txID)
+			}
+		}
 	}
-	tb.udpMu.RUnlock()
-	if ok && entry.conn != nil {
+	tb.udpMu.Unlock()
+	if conn != nil {
 		if len(q) > 0 {
 			tb.dnsCache.Put(q, payload)
 		}
-		_, _ = entry.conn.Write(payload)
+		_, _ = conn.Write(payload)
 	}
 }
 

@@ -5,6 +5,8 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import java.util.concurrent.Executors
@@ -12,6 +14,7 @@ import java.util.concurrent.Executors
 class AetherTileService : TileService() {
 
     private val tileExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onStartListening() {
         super.onStartListening()
@@ -31,31 +34,42 @@ class AetherTileService : TileService() {
                 val intent = Intent(this, AetherVpnService::class.java).apply {
                     action = AetherVpnService.ACTION_STOP
                 }
-                startService(intent)
+                try {
+                    startService(intent)
+                } catch (_: Throwable) {
+                }
                 updateTileUi(active = false, subtitle = "Disconnected")
             } else {
                 if (VpnService.prepare(this) != null) {
                     val ui = Intent(this, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        val pi = PendingIntent.getActivity(
-                            this,
-                            0,
-                            ui,
-                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                        )
-                        startActivityAndCollapse(pi)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        startActivityAndCollapse(ui)
+                    mainHandler.post {
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                val pi = PendingIntent.getActivity(
+                                    this,
+                                    0,
+                                    ui,
+                                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                                )
+                                startActivityAndCollapse(pi)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                startActivityAndCollapse(ui)
+                            }
+                        } catch (_: Throwable) {
+                        }
                     }
                     return@execute
                 }
                 val intent = Intent(this, AetherVpnService::class.java).apply {
                     action = AetherVpnService.ACTION_START
                 }
-                startForegroundService(intent)
+                try {
+                    startForegroundService(intent)
+                } catch (_: Throwable) {
+                }
                 updateTileUi(active = true, subtitle = "Connecting...")
             }
         }

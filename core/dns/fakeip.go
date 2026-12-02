@@ -18,8 +18,6 @@ type FakeIPPool struct {
 	mu       sync.RWMutex
 	domToIP  map[string]uint32
 	ipToDom  map[uint32]string
-	ring     []string
-	ringPos  int
 	allocSeq uint32
 }
 
@@ -28,8 +26,20 @@ func NewFakeIPPool() *FakeIPPool {
 	return &FakeIPPool{
 		domToIP: make(map[string]uint32, 1024),
 		ipToDom: make(map[uint32]string, 1024),
-		ring:    make([]string, fakeIPSize),
 	}
+}
+
+// IsFakeIP returns true if ipStr sits inside the RFC 2544 198.18.0.0/15 FakeIP block (excluding 198.18.0.1 virtual DNS).
+func IsFakeIP(ipStr string) bool {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil || ip4[0] != 198 || (ip4[1] != 18 && ip4[1] != 19) {
+		return false
+	}
+	return !(ip4[1] == 18 && ip4[2] == 0 && ip4[3] <= 2)
 }
 
 // Allocate returns a stable 198.18.x.y IPv4 for domain (allocating a fresh slot if unseen).
@@ -66,8 +76,6 @@ func (p *FakeIPPool) Allocate(domain string) net.IP {
 		}
 		p.domToIP[dom] = ipNum
 		p.ipToDom[ipNum] = dom
-		p.ring[p.ringPos] = dom
-		p.ringPos = (p.ringPos + 1) % int(fakeIPSize)
 		return uint32ToIPv4(ipNum)
 	}
 }
@@ -168,7 +176,7 @@ func BuildAResponse(query []byte, ip net.IP, ttl uint32) []byte {
 	out := make([]byte, qEnd+16)
 	// Header (12 bytes)
 	out[0], out[1] = query[0], query[1]       // TxID
-	out[2] = 0x81 | (query[2] & 0x01)         // QR=1, preserve RD
+	out[2] = 0x80 | (query[2] & 0x01)         // QR=1, preserve RD bit accurately
 	out[3] = 0x80                             // RA=1, RCODE=0 (NOERROR)
 	binary.BigEndian.PutUint16(out[4:6], 1)   // QDCOUNT=1
 	binary.BigEndian.PutUint16(out[6:8], 1)   // ANCOUNT=1

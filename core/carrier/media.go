@@ -159,16 +159,19 @@ type MediaCarrier struct {
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
+	runCtx     context.Context
+	runCancel  context.CancelFunc
 
-	downMu      sync.Mutex
-	downCond    *sync.Cond
-	downReady   [][]byte
-	downHead    int
-	nextDownSeq uint64
-	pendingDown map[uint64][]byte
-	downErr     error
-	bodiesMu    sync.Mutex
-	bodies      []io.ReadCloser
+	downMu       sync.Mutex
+	downCond     *sync.Cond
+	downReady    [][]byte
+	downHead     int
+	nextDownSeq  uint64
+	pendingDown  map[uint64][]byte
+	pendingBytes int
+	downErr      error
+	bodiesMu     sync.Mutex
+	bodies       []io.ReadCloser
 }
 
 func (c *MediaCarrier) CarrierID() uint64     { return c.id }
@@ -208,14 +211,15 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 	rawURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)
 	rawURL = strings.Replace(rawURL, "ws://", "http://", 1)
-	if !strings.HasSuffix(rawURL, "/media") {
-		rawURL = strings.TrimSuffix(rawURL, "/") + "/media"
-	}
 
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
+	if !strings.HasSuffix(u.Path, "/media") {
+		u.Path = strings.TrimSuffix(u.Path, "/") + "/media"
+	}
+	u.RawQuery = ""
 	host := u.Hostname()
 	port := u.Port()
 	if port == "" {
@@ -348,7 +352,12 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 		resp = out.resp
 	case <-ctx.Done():
 		reqCancel()
-		closeTR()
+		go func() {
+			if out := <-ch; out.resp != nil && out.resp.Body != nil {
+				_ = out.resp.Body.Close()
+			}
+			closeTR()
+		}()
 		return nil, ctx.Err()
 	}
 
@@ -388,6 +397,8 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 		bulkCh:      make(chan []byte, 16),
 		jobsCh:      make(chan mediaSendJob),
 		closeCh:     make(chan struct{}),
+		runCtx:      reqCtx,
+		runCancel:   reqCancel,
 		nextDownSeq: 1,
 		pendingDown: make(map[uint64][]byte, 32),
 	}
@@ -549,19 +560,23 @@ func (c *MediaCarrier) deliverDownlink(seq uint64, pkt []byte) bool {
 				break
 			}
 			delete(c.pendingDown, c.nextDownSeq)
+			c.pendingBytes -= len(next)
 			c.downReady = append(c.downReady, next)
 			c.nextDownSeq++
 		}
 		c.downCond.Broadcast()
 	} else {
-		if len(c.pendingDown) > 4096 {
+		if len(c.pendingDown) > 4096 || c.pendingBytes+len(pkt) > 8*1024*1024 {
 			c.downErr = errors.New("aether/media: downlink reorder gap overflow")
 			c.downCond.Broadcast()
 			c.downMu.Unlock()
 			go func() { _ = c.Close() }()
 			return false
 		}
-		c.pendingDown[seq] = pkt
+		if _, dup := c.pendingDown[seq]; !dup {
+			c.pendingDown[seq] = pkt
+			c.pendingBytes += len(pkt)
+		}
 	}
 	c.downMu.Unlock()
 	return true
@@ -575,7 +590,7 @@ func (c *MediaCarrier) uplinkWorker() {
 		case job := <-c.jobsCh:
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
-			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
 			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
 			if err != nil {
@@ -590,15 +605,18 @@ func (c *MediaCarrier) uplinkWorker() {
 			req.Header.Set("Sec-Fetch-Dest", c.spec.SecFetch)
 			req.Header.Set("Sec-Fetch-Mode", "no-cors")
 			applyStealthHeaders(req.Header, c.endpoint)
+			req.ContentLength = int64(len(job.body))
 			resp, err := c.postTR.RoundTrip(req)
-			cancel()
 			c.inFlightUL.Add(-1)
 			if err != nil {
+				cancel()
 				_ = c.Close()
 				return
 			}
+			// CRITICAL: Drain & close resp.Body BEFORE calling cancel() to preserve HTTP/1.1 keep-alive & avoid H2 RST_STREAM!
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
+			cancel()
 			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 				_ = c.Close()
 				return
@@ -612,6 +630,14 @@ func (c *MediaCarrier) uplinkWorker() {
 func (c *MediaCarrier) batcherLoop() {
 	var pkts [][]byte
 	var seq uint64
+	coalesceTimer := time.NewTimer(time.Hour)
+	if !coalesceTimer.Stop() {
+		select {
+		case <-coalesceTimer.C:
+		default:
+		}
+	}
+	defer coalesceTimer.Stop()
 
 	for {
 		pkts = pkts[:0]
@@ -661,33 +687,32 @@ func (c *MediaCarrier) batcherLoop() {
 		}
 		drainReady()
 
-		if (!hasHigh || c.inFlightUL.Load() > 0) && payloadBytes < 192*1024 && len(pkts) < 48 {
-			timer := time.NewTimer(2500 * time.Microsecond)
+		if (!hasHigh || c.inFlightUL.Load() >= mediaUplinkWorkers) && payloadBytes < 192*1024 && len(pkts) < 48 {
+			coalesceTimer.Reset(2500 * time.Microsecond)
 		coalesceWait:
 			for payloadBytes < 192*1024 && len(pkts) < 48 {
 				select {
 				case <-c.closeCh:
-					timer.Stop()
 					return
 				case pkt := <-c.highCh:
 					pkts = append(pkts, pkt)
 					payloadBytes += len(pkt)
 					hasHigh = true
 					drainReady()
-					if c.inFlightUL.Load() == 0 {
+					if c.inFlightUL.Load() < mediaUplinkWorkers {
 						break coalesceWait
 					}
 				case pkt := <-c.bulkCh:
 					pkts = append(pkts, pkt)
 					payloadBytes += len(pkt)
 					drainReady()
-				case <-timer.C:
+				case <-coalesceTimer.C:
 					break coalesceWait
 				}
 			}
-			if !timer.Stop() {
+			if !coalesceTimer.Stop() {
 				select {
-				case <-timer.C:
+				case <-coalesceTimer.C:
 				default:
 				}
 			}
@@ -795,35 +820,37 @@ type MediaServerCarrier struct {
 	id         uint64
 	endpoint   Endpoint
 	spec       MediaProfileSpec
+	ctx        context.Context
+	w          http.ResponseWriter
+	flusher    http.Flusher
 	highCh     chan []byte
 	bulkCh     chan []byte
-	inCh       chan []byte
+	inbound    *orderedInbound
 	onWritten  atomic.Value // func(int)
-	gotFirst   atomic.Bool
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
+	startOnce  sync.Once
+	started    atomic.Bool
 	writerDone chan struct{}
-
-	seqMu      sync.Mutex
-	nextSeq    uint64
-	pendingSeq map[uint64][][]byte
 }
 
 // NewMediaServerCarrier creates a server-side Aether-Media carrier with smooth 64 KB single-lane binary downlink.
+// Callers MUST write HTTP response headers/preamble + flusher.Flush(), then invoke StartDownlink().
 func NewMediaServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint, profile string) *MediaServerCarrier {
 	spec := GetMediaProfileSpec(profile)
 	c := &MediaServerCarrier{
 		id:         nextCarrierID.Add(1),
 		endpoint:   ep,
 		spec:       spec,
+		ctx:        ctx,
+		w:          w,
+		flusher:    flusher,
 		highCh:     make(chan []byte, 256),
 		bulkCh:     make(chan []byte, 16), // Matches WS bufferbloat-free pacing!
-		inCh:       make(chan []byte, 512),
+		inbound:    newOrderedInbound(),
 		closeCh:    make(chan struct{}),
 		writerDone: make(chan struct{}),
-		nextSeq:    1,
-		pendingSeq: make(map[uint64][][]byte, 32),
 	}
 	if ctx != nil {
 		go func() {
@@ -834,11 +861,19 @@ func NewMediaServerCarrier(ctx context.Context, w http.ResponseWriter, flusher h
 			}
 		}()
 	}
-	go func() {
-		defer close(c.writerDone)
-		c.serveSmoothDownlink(ctx, w, flusher)
-	}()
 	return c
+}
+
+// StartDownlink launches the downlink writer goroutine AFTER the caller has written HTTP headers,
+// status, container preamble, and called flusher.Flush().
+func (c *MediaServerCarrier) StartDownlink() {
+	c.startOnce.Do(func() {
+		c.started.Store(true)
+		go func() {
+			defer close(c.writerDone)
+			c.serveSmoothDownlink(c.ctx, c.w, c.flusher)
+		}()
+	})
 }
 
 // Spec returns the active MediaProfileSpec for extra lane HTTP headers & preamble.
@@ -854,13 +889,17 @@ func (c *MediaServerCarrier) ServeExtraDownlink(ctx context.Context, _ http.Resp
 	}
 }
 
-// WaitWriter waits for the primary downlink lane goroutine to finish before the HTTP handler returns.
+// WaitWriter unblocks any in-flight ResponseWriter write via ResponseController deadline and
+// waits for the downlink goroutine to exit cleanly before the HTTP handler returns.
 func (c *MediaServerCarrier) WaitWriter() {
 	_ = c.Close()
-	select {
-	case <-c.writerDone:
-	case <-time.After(2 * time.Second):
+	if !c.started.Load() {
+		return
 	}
+	if c.w != nil {
+		_ = http.NewResponseController(c.w).SetWriteDeadline(time.Now())
+	}
+	<-c.writerDone
 }
 
 // serveSmoothDownlink writes binary media container boxes directly from a pooled buffer with 64 KB smooth pacing.
@@ -1016,6 +1055,13 @@ func (c *MediaServerCarrier) WritePacketPriority(data []byte, high bool) error {
 // FeedPostBody parses a binary media ingest segment ([24B preamble] + N * [4B boxLen][4B tag][payload])
 // and delivers packets strictly ordered by batchSeq.
 func (c *MediaServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
+	return c.FeedPostBodyContext(context.Background(), r, batchSeq)
+}
+
+func (c *MediaServerCarrier) FeedPostBodyContext(ctx context.Context, r io.Reader, batchSeq uint64) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
 	lr := io.LimitReader(r, MaxMediaPostBytes)
 	br := bufio.NewReaderSize(lr, 64*1024)
 	var preamble [mediaPreambleLen]byte
@@ -1046,70 +1092,34 @@ func (c *MediaServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
 		}
 		pkts = append(pkts, pkt)
 	}
-
-	if batchSeq == 0 {
-		for _, pkt := range pkts {
-			select {
-			case c.inCh <- pkt:
-			case <-c.closeCh:
-				return net.ErrClosed
-			}
-		}
+	if len(pkts) == 0 {
 		return nil
 	}
-
-	c.seqMu.Lock()
-	var toDeliver [][]byte
-	if batchSeq == c.nextSeq {
-		toDeliver = append(toDeliver, pkts...)
-		c.nextSeq++
-		for {
-			nextPkts, ok := c.pendingSeq[c.nextSeq]
-			if !ok {
-				break
-			}
-			delete(c.pendingSeq, c.nextSeq)
-			toDeliver = append(toDeliver, nextPkts...)
-			c.nextSeq++
+	if err := c.inbound.Feed(ctx, batchSeq, pkts); err != nil {
+		if errors.Is(err, ErrInboundOverflow) {
+			_ = c.Close()
 		}
-	} else if batchSeq > c.nextSeq && len(c.pendingSeq) < 128 {
-		c.pendingSeq[batchSeq] = pkts
-	}
-	c.seqMu.Unlock()
-
-	for _, pkt := range toDeliver {
-		select {
-		case c.inCh <- pkt:
-		case <-c.closeCh:
-			return net.ErrClosed
-		}
+		return err
 	}
 	return nil
 }
 
 func (c *MediaServerCarrier) ReadPacket() ([]byte, error) {
-	timeout := 90 * time.Second
-	if !c.gotFirst.Load() {
-		timeout = 12 * time.Second
+	pkt, err := c.inbound.Read(12*time.Second, 90*time.Second)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			_ = c.Close()
+		}
+		return nil, err
 	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case pkt := <-c.inCh:
-		c.gotFirst.Store(true)
-		return pkt, nil
-	case <-c.closeCh:
-		return nil, io.EOF
-	case <-timer.C:
-		_ = c.Close()
-		return nil, context.DeadlineExceeded
-	}
+	return pkt, nil
 }
 
 func (c *MediaServerCarrier) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		close(c.closeCh)
+		c.inbound.Close()
 	})
 	return nil
 }

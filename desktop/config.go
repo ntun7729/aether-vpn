@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,7 +13,7 @@ import (
 	"github.com/aether-vpn/aether/core/carrier"
 )
 
-const desktopVersion = "6.2.0"
+const desktopVersion = "7.0.0"
 
 // defaultPSK can be optionally injected at local build time via -ldflags "-X main.defaultPSK=..." (never committed to git).
 var defaultPSK = ""
@@ -23,6 +24,7 @@ type DesktopConfig struct {
 	ProxyPort         int                `json:"proxy_port"`   // Default 10809 (SOCKS5 + HTTP CONNECT)
 	AutoSystemProxy   bool               `json:"auto_system_proxy"`
 	AutoConnect       bool               `json:"auto_connect"`
+	StartWithWindows  bool               `json:"start_with_windows"`
 	PSK               string             `json:"psk"`
 	ActiveNodeIdx     int                `json:"active_node_idx"`
 	Transport         string             `json:"transport"`
@@ -34,6 +36,7 @@ type DesktopConfig struct {
 	PQEnabled         bool               `json:"pq_enabled"`
 	FakeIP            bool               `json:"fake_ip"`
 	FilterAAAA        bool               `json:"filter_aaaa"`
+	BlockDoT          bool               `json:"block_dot"`
 	QUICMode          string             `json:"quic_mode"`
 	Fingerprint       string             `json:"fingerprint"`
 	FragmentMode      string             `json:"fragment_mode"`
@@ -87,6 +90,7 @@ func defaultDesktopConfig() DesktopConfig {
 		ProxyPort:         10809,
 		AutoSystemProxy:   true,
 		AutoConnect:       false,
+		StartWithWindows:  false,
 		PSK:               defaultPSK,
 		ActiveNodeIdx:     0,
 		Transport:         "auto",
@@ -98,6 +102,7 @@ func defaultDesktopConfig() DesktopConfig {
 		PQEnabled:         true,
 		FakeIP:            true,
 		FilterAAAA:        true,
+		BlockDoT:          true,
 		QUICMode:          "full",
 		Fingerprint:       "chrome",
 		FragmentMode:      "off",
@@ -115,20 +120,25 @@ func defaultDesktopConfig() DesktopConfig {
 		DialTimeoutSec:    8,
 		AutoReturnPrimary: true,
 		IdlePower:         false,
-		Endpoints: []carrier.Endpoint{
-			{
-				Name:     "Railway Primary",
-				URL:      "wss://aether-server-production.up.railway.app/ws/sync",
-				Priority: 0,
-			},
-			{
-				Name:       "Cloudflare Edge",
-				URL:        "wss://sync.novv.tech/ws/sync",
-				ECHEnabled: true,
-				ECHDomain:  "auto",
-				Priority:   1,
-			},
-		},
+		// Zero hardcoded server endpoints: users add or import their own servers freely.
+		Endpoints: []carrier.Endpoint{},
+	}
+}
+
+func isValidEndpointURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "wss", "ws", "https", "http":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -148,7 +158,9 @@ func normalizeConfig(cfg *DesktopConfig) {
 	if cfg.MediaProfile == "" {
 		cfg.MediaProfile = "cdn_video"
 	}
-	if cfg.Cipher == "" {
+	switch cfg.Cipher {
+	case "xchacha20-poly1305", "aes-256-gcm", "aes-128-gcm", "chacha20-poly1305", "none":
+	default:
 		cfg.Cipher = "xchacha20-poly1305"
 	}
 	if cfg.ECHDomain == "" {
@@ -187,10 +199,19 @@ func normalizeConfig(cfg *DesktopConfig) {
 	if cfg.DialTimeoutSec <= 0 {
 		cfg.DialTimeoutSec = 8
 	}
-	if len(cfg.Endpoints) == 0 {
-		cfg.Endpoints = defaultDesktopConfig().Endpoints
+	// Preserve empty endpoint list faithfully — NEVER resurrect hardcoded servers.
+	if cfg.Endpoints == nil {
+		cfg.Endpoints = []carrier.Endpoint{}
 	}
-	if cfg.ActiveNodeIdx < 0 || cfg.ActiveNodeIdx >= len(cfg.Endpoints) {
+	for i := range cfg.Endpoints {
+		cfg.Endpoints[i].Name = strings.TrimSpace(cfg.Endpoints[i].Name)
+		cfg.Endpoints[i].URL = strings.TrimSpace(cfg.Endpoints[i].URL)
+		cfg.Endpoints[i].ResolveIP = strings.TrimSpace(cfg.Endpoints[i].ResolveIP)
+		cfg.Endpoints[i].SNIHost = strings.TrimSpace(cfg.Endpoints[i].SNIHost)
+		cfg.Endpoints[i].HostHeader = strings.TrimSpace(cfg.Endpoints[i].HostHeader)
+		cfg.Endpoints[i].Priority = i
+	}
+	if len(cfg.Endpoints) == 0 || cfg.ActiveNodeIdx < 0 || cfg.ActiveNodeIdx >= len(cfg.Endpoints) {
 		cfg.ActiveNodeIdx = 0
 	}
 }
@@ -220,9 +241,13 @@ func buildOrderedEndpoints(cfg DesktopConfig, bindIface string) []carrier.Endpoi
 	out := make([]carrier.Endpoint, 0, len(cfg.Endpoints))
 	addEP := func(idx, prio int) {
 		ep := cfg.Endpoints[idx]
+		if !isValidEndpointURL(ep.URL) {
+			return
+		}
 		ep.Transport = cfg.Transport
 		ep.MediaProfile = cfg.MediaProfile
-		ep.ECHEnabled = cfg.ECHEnabled || ep.ECHEnabled
+		// Respect global ECH toggle cleanly so disabling ECH in UI truly disables it.
+		ep.ECHEnabled = cfg.ECHEnabled
 		if cfg.ECHDomain != "" {
 			ep.ECHDomain = cfg.ECHDomain
 		}
@@ -253,25 +278,64 @@ func buildOrderedEndpoints(cfg DesktopConfig, bindIface string) []carrier.Endpoi
 	return out
 }
 
-// exportAetherURI generates a 1-tap shareable aether:// URI compatible with Android & Railway dashboard.
+// exportAetherURI generates a 1-tap shareable aether:// URI compatible with Android v7.0.0 & Railway dashboard.
 func exportAetherURI(cfg DesktopConfig) string {
 	type sharePayload struct {
-		PSK       string             `json:"psk"`
-		Carriers  int                `json:"carriers"`
-		Cipher    string             `json:"cipher"`
-		Endpoints []carrier.Endpoint `json:"endpoints"`
+		PSK           string             `json:"psk"`
+		Carriers      int                `json:"carriers"`
+		Cipher        string             `json:"cipher"`
+		Transport     string             `json:"transport"`
+		MediaProfile  string             `json:"media_profile"`
+		ECHEnabled    bool               `json:"ech_enabled"`
+		ECHDomain     string             `json:"ech_domain"`
+		PQEnabled     bool               `json:"pq_enabled"`
+		FakeIP        bool               `json:"fake_ip"`
+		FilterAAAA    bool               `json:"filter_aaaa"`
+		BlockDoT      bool               `json:"block_dot"`
+		ALPNMode      string             `json:"alpn_mode"`
+		Fingerprint   string             `json:"fingerprint"`
+		FragmentMode  string             `json:"fragment_mode"`
+		PaddingMode   string             `json:"padding_mode"`
+		WindowProfile string             `json:"window_profile"`
+		StripedMode   string             `json:"striped_mode"`
+		QUICMode      string             `json:"quic_mode"`
+		PrimaryURL    string             `json:"primary_url,omitempty"`
+		FallbackURL   string             `json:"fallback_url,omitempty"`
+		Endpoints     []carrier.Endpoint `json:"endpoints"`
 	}
 	eps := buildOrderedEndpoints(cfg, "")
-	b, _ := json.Marshal(sharePayload{
-		PSK:       cfg.PSK,
-		Carriers:  cfg.Carriers,
-		Cipher:    cfg.Cipher,
-		Endpoints: eps,
-	})
+	p := sharePayload{
+		PSK:           cfg.PSK,
+		Carriers:      cfg.Carriers,
+		Cipher:        cfg.Cipher,
+		Transport:     cfg.Transport,
+		MediaProfile:  cfg.MediaProfile,
+		ECHEnabled:    cfg.ECHEnabled,
+		ECHDomain:     cfg.ECHDomain,
+		PQEnabled:     cfg.PQEnabled,
+		FakeIP:        cfg.FakeIP,
+		FilterAAAA:    cfg.FilterAAAA,
+		BlockDoT:      cfg.BlockDoT,
+		ALPNMode:      cfg.ALPNMode,
+		Fingerprint:   cfg.Fingerprint,
+		FragmentMode:  cfg.FragmentMode,
+		PaddingMode:   cfg.PaddingMode,
+		WindowProfile: cfg.WindowProfile,
+		StripedMode:   cfg.StripedMode,
+		QUICMode:      cfg.QUICMode,
+		Endpoints:     eps,
+	}
+	if len(eps) > 0 {
+		p.PrimaryURL = eps[0].URL
+	}
+	if len(eps) > 1 {
+		p.FallbackURL = eps[1].URL
+	}
+	b, _ := json.Marshal(p)
 	return "aether://" + base64.RawURLEncoding.EncodeToString(b)
 }
 
-// importAetherURI parses an aether:// URI into DesktopConfig.
+// importAetherURI parses an aether:// URI (from Android, Desktop, or Railway Dashboard) into DesktopConfig.
 func importAetherURI(uri string, base DesktopConfig) (DesktopConfig, error) {
 	s := strings.TrimSpace(uri)
 	if !strings.HasPrefix(s, "aether://") {
@@ -289,21 +353,33 @@ func importAetherURI(uri string, base DesktopConfig) (DesktopConfig, error) {
 		}
 	}
 	var payload struct {
-		PSK          string             `json:"psk"`
-		Carriers     int                `json:"carriers"`
-		Cipher       string             `json:"cipher"`
-		Transport    string             `json:"transport"`
-		MediaProfile string             `json:"media_profile"`
-		ECHEnabled   *bool              `json:"ech_enabled"`
-		ECHDomain    string             `json:"ech_domain"`
-		PQEnabled    *bool              `json:"pq_enabled"`
-		Endpoints    []carrier.Endpoint `json:"endpoints"`
+		PSK           string             `json:"psk"`
+		Carriers      int                `json:"carriers"`
+		Cipher        string             `json:"cipher"`
+		Transport     string             `json:"transport"`
+		MediaProfile  string             `json:"media_profile"`
+		ECHEnabled    *bool              `json:"ech_enabled"`
+		ECHDomain     string             `json:"ech_domain"`
+		PQEnabled     *bool              `json:"pq_enabled"`
+		FakeIP        *bool              `json:"fake_ip"`
+		FilterAAAA    *bool              `json:"filter_aaaa"`
+		BlockDoT      *bool              `json:"block_dot"`
+		ALPNMode      string             `json:"alpn_mode"`
+		Fingerprint   string             `json:"fingerprint"`
+		FragmentMode  string             `json:"fragment_mode"`
+		PaddingMode   string             `json:"padding_mode"`
+		WindowProfile string             `json:"window_profile"`
+		StripedMode   string             `json:"striped_mode"`
+		QUICMode      string             `json:"quic_mode"`
+		PrimaryURL    string             `json:"primary_url"`
+		FallbackURL   string             `json:"fallback_url"`
+		Endpoints     []carrier.Endpoint `json:"endpoints"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return base, err
 	}
 	if payload.PSK != "" {
-		base.PSK = payload.PSK
+		base.PSK = strings.TrimSpace(payload.PSK)
 	}
 	if payload.Carriers >= 1 && payload.Carriers <= 8 {
 		base.Carriers = payload.Carriers
@@ -326,16 +402,79 @@ func importAetherURI(uri string, base DesktopConfig) (DesktopConfig, error) {
 	if payload.PQEnabled != nil {
 		base.PQEnabled = *payload.PQEnabled
 	}
-	if len(payload.Endpoints) > 0 {
-		base.Endpoints = payload.Endpoints
+	if payload.FakeIP != nil {
+		base.FakeIP = *payload.FakeIP
+	}
+	if payload.FilterAAAA != nil {
+		base.FilterAAAA = *payload.FilterAAAA
+	}
+	if payload.BlockDoT != nil {
+		base.BlockDoT = *payload.BlockDoT
+	}
+	if payload.ALPNMode != "" {
+		base.ALPNMode = payload.ALPNMode
+	}
+	if payload.Fingerprint != "" {
+		base.Fingerprint = payload.Fingerprint
+	}
+	if payload.FragmentMode != "" {
+		base.FragmentMode = payload.FragmentMode
+	}
+	if payload.PaddingMode != "" {
+		base.PaddingMode = payload.PaddingMode
+	}
+	if payload.WindowProfile != "" {
+		base.WindowProfile = payload.WindowProfile
+	}
+	if payload.StripedMode != "" {
+		base.StripedMode = payload.StripedMode
+	}
+	if payload.QUICMode != "" {
+		base.QUICMode = payload.QUICMode
+	}
+
+	var imported []carrier.Endpoint
+	for _, ep := range payload.Endpoints {
+		ep.URL = strings.TrimSpace(ep.URL)
+		if !isValidEndpointURL(ep.URL) {
+			continue
+		}
+		if strings.TrimSpace(ep.Name) == "" {
+			if u, err := url.Parse(ep.URL); err == nil && u.Hostname() != "" {
+				ep.Name = u.Hostname()
+			} else {
+				ep.Name = "Imported Node"
+			}
+		}
+		imported = append(imported, ep)
+	}
+	// Compatibility with Android/legacy URIs that specify primary_url / fallback_url
+	if len(imported) == 0 {
+		if isValidEndpointURL(payload.PrimaryURL) {
+			name := "Primary Node"
+			if u, err := url.Parse(strings.TrimSpace(payload.PrimaryURL)); err == nil && u.Hostname() != "" {
+				name = u.Hostname()
+			}
+			imported = append(imported, carrier.Endpoint{Name: name, URL: strings.TrimSpace(payload.PrimaryURL), Priority: 0})
+		}
+		if isValidEndpointURL(payload.FallbackURL) && strings.TrimSpace(payload.FallbackURL) != strings.TrimSpace(payload.PrimaryURL) {
+			name := "Fallback Node"
+			if u, err := url.Parse(strings.TrimSpace(payload.FallbackURL)); err == nil && u.Hostname() != "" {
+				name = u.Hostname()
+			}
+			imported = append(imported, carrier.Endpoint{Name: name, URL: strings.TrimSpace(payload.FallbackURL), Priority: 1})
+		}
+	}
+	if len(imported) > 0 {
+		base.Endpoints = imported
 		base.ActiveNodeIdx = 0
-		if base.Endpoints[0].Transport != "" {
-			base.Transport = base.Endpoints[0].Transport
+		if payload.Transport == "" && imported[0].Transport != "" {
+			base.Transport = imported[0].Transport
 		}
-		if base.Endpoints[0].MediaProfile != "" {
-			base.MediaProfile = base.Endpoints[0].MediaProfile
+		if payload.MediaProfile == "" && imported[0].MediaProfile != "" {
+			base.MediaProfile = imported[0].MediaProfile
 		}
-		if base.Endpoints[0].ECHEnabled {
+		if payload.ECHEnabled == nil && imported[0].ECHEnabled {
 			base.ECHEnabled = true
 		}
 	}

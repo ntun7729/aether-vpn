@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,9 @@ const (
 	InitialStreamWindow   = 16 << 20  // 16 MB per-stream flow control window (saturates high-BDP Wi-Fi/5G links)
 	WindowUpdateThreshold = 512 << 10 // Send WINDOW_UPDATE every 512 KB drained
 	MaxStreamBuffer       = 24 << 20  // 24 MB hard cap per stream ring buffer
+	MaxConcurrentStreams  = 512       // Hard cap on active streams per session (prevents resource exhaustion)
 	ReorderStallTimeout   = 15 * time.Second
+	CarrierDeadTimeout    = 25 * time.Second // Max time without any RX after Ping before declaring carrier zombie
 )
 
 // CopyBufPool provides reusable 64 KB buffers for io.CopyBuffer across server, desktop, & mobile.
@@ -179,10 +182,16 @@ type Session struct {
 	stripedMode  atomic.Value // "pinned" (default) | "smart" | "striped"
 
 	// Carrier pool
-	carrierMu   sync.RWMutex
-	carriers    []carrier.Conn
-	pickIdx     atomic.Uint64
-	carrierWait chan struct{}
+	carrierMu       sync.RWMutex
+	carriers        []carrier.Conn
+	retiredCarriers map[uint64]struct{}
+	carrierLastRx   map[uint64]int64 // UnixNano of last received packet per carrier
+	carrierPingSent map[uint64]int64 // UnixNano of unacknowledged Ping per carrier
+	pickIdx         atomic.Uint64
+	carrierWait     chan struct{} // closed & replaced on attach to broadcast to all waiters
+
+	// Key rotation serialization
+	rekeyMu sync.Mutex
 
 	// Streams
 	streamMu     sync.RWMutex
@@ -221,17 +230,20 @@ func NewSessionID() [16]byte {
 func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen StreamOpenHandler, onUDP UDPHandler) *Session {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
-		ID:           id,
-		IsServer:     isServer,
-		Cipher:       cipher,
-		MaxPad:       DefaultMaxPad,
-		onStreamOpen: onOpen,
-		onUDP:        onUDP,
-		carrierWait:  make(chan struct{}, 1),
-		streams:      make(map[uint32]*Stream),
-		connByID:     make(map[uint32]*ConnRecord, 80),
-		ctx:          ctx,
-		cancel:       cancel,
+		ID:              id,
+		IsServer:        isServer,
+		Cipher:          cipher,
+		MaxPad:          DefaultMaxPad,
+		onStreamOpen:    onOpen,
+		onUDP:           onUDP,
+		retiredCarriers: make(map[uint64]struct{}),
+		carrierLastRx:   make(map[uint64]int64),
+		carrierPingSent: make(map[uint64]int64),
+		carrierWait:     make(chan struct{}),
+		streams:         make(map[uint32]*Stream),
+		connByID:        make(map[uint32]*ConnRecord, 80),
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 	s.endpoint.Store("")
 	s.activeTransport.Store("")
@@ -301,8 +313,12 @@ func (s *Session) RecordBlockedConn(host string, port uint16) {
 	}
 	s.connLogMu.Lock()
 	if len(s.connLog) >= 80 {
+		evicted := s.connLog[0]
 		copy(s.connLog, s.connLog[1:])
 		s.connLog[len(s.connLog)-1] = rec
+		if evicted != nil && evicted.ID != 0 && s.connByID[evicted.ID] == evicted {
+			delete(s.connByID, evicted.ID)
+		}
 	} else {
 		s.connLog = append(s.connLog, rec)
 	}
@@ -391,7 +407,40 @@ func (s *Session) getInitialWindow() int64 {
 	return v
 }
 
-// ScaleDownCarriers gracefully closes excess carriers down to keepN (used by Idle Power Mode).
+// IsCarrierRetired reports whether the given carrier ID was intentionally retired
+// (e.g. via ScaleDownCarriers, DrainOldCarriers, or ReplaceOldCarriers).
+func (s *Session) IsCarrierRetired(id uint64) bool {
+	s.carrierMu.RLock()
+	_, ok := s.retiredCarriers[id]
+	s.carrierMu.RUnlock()
+	return ok
+}
+
+// repinStreams moves streams pinned to any carrier in stale onto a healthy kept carrier.
+func (s *Session) repinStreams(stale, kept []carrier.Conn) {
+	if len(stale) == 0 || len(kept) == 0 {
+		return
+	}
+	staleSet := make(map[uint64]struct{}, len(stale))
+	for _, c := range stale {
+		staleSet[c.CarrierID()] = struct{}{}
+	}
+	s.streamMu.RLock()
+	idx := 0
+	for _, st := range s.streams {
+		st.pinMu.Lock()
+		if st.pinned != nil {
+			if _, isStale := staleSet[st.pinned.CarrierID()]; isStale {
+				st.pinned = kept[idx%len(kept)]
+				idx++
+			}
+		}
+		st.pinMu.Unlock()
+	}
+	s.streamMu.RUnlock()
+}
+
+// ScaleDownCarriers gracefully drains and closes excess carriers down to keepN (used by Idle Power Mode).
 func (s *Session) ScaleDownCarriers(keepN int) {
 	if keepN < 1 {
 		keepN = 1
@@ -401,12 +450,25 @@ func (s *Session) ScaleDownCarriers(keepN int) {
 		s.carrierMu.Unlock()
 		return
 	}
+	kept := append([]carrier.Conn(nil), s.carriers[:keepN]...)
 	excess := append([]carrier.Conn(nil), s.carriers[keepN:]...)
 	s.carriers = s.carriers[:keepN]
-	s.carrierMu.Unlock()
 	for _, c := range excess {
-		_ = c.Close()
+		s.retiredCarriers[c.CarrierID()] = struct{}{}
 	}
+	s.carrierMu.Unlock()
+	s.repinStreams(excess, kept)
+	go func(toClose []carrier.Conn) {
+		timer := time.NewTimer(1500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-s.ctx.Done():
+		}
+		for _, c := range toClose {
+			_ = c.Close()
+		}
+	}(excess)
 }
 
 // SetConfigSyncHandler registers a callback invoked on incoming FrameConfigSync frames.
@@ -445,10 +507,6 @@ func (s *Session) SendConfigSync(payload []byte) error {
 
 // AttachCarrier binds a WebSocket or HTTP/2 carrier to this session and starts its read loop.
 func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, error)) {
-	if s.closed.Load() {
-		_ = c.Close()
-		return
-	}
 	ep := c.GetEndpoint()
 	if tr := strings.TrimSpace(ep.Transport); tr != "" {
 		s.activeTransport.Store(tr)
@@ -479,24 +537,32 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 		}
 	})
 	s.carrierMu.Lock()
+	if s.closed.Load() {
+		s.carrierMu.Unlock()
+		_ = c.Close()
+		if onDetach != nil {
+			onDetach(c, ErrSessionClosed)
+		}
+		return
+	}
 	s.carriers = append(s.carriers, c)
+	s.carrierLastRx[c.CarrierID()] = time.Now().UnixNano()
 	if ep.Name != "" {
 		s.endpoint.Store(ep.Name)
 	} else if ep.URL != "" {
 		s.endpoint.Store(ep.URL)
 	}
+	waitCh := s.carrierWait
+	s.carrierWait = make(chan struct{})
 	s.carrierMu.Unlock()
-
-	select {
-	case s.carrierWait <- struct{}{}:
-	default:
-	}
+	close(waitCh)
 
 	go s.readLoop(c, onDetach)
 }
 
 // DrainOldCarriers immediately stops scheduling new writes on carriers with ID < minKeepID,
-// then closes them after drainWait so in-flight HTTP/2 / SSE frames finish cleanly without dropping active downloads.
+// repins streams onto kept carriers, then closes stale carriers after drainWait so in-flight
+// HTTP/2 / SSE frames finish cleanly without dropping active downloads.
 func (s *Session) DrainOldCarriers(minKeepID uint64, drainWait time.Duration) {
 	s.carrierMu.Lock()
 	var kept []carrier.Conn
@@ -508,13 +574,17 @@ func (s *Session) DrainOldCarriers(minKeepID uint64, drainWait time.Duration) {
 			stale = append(stale, c)
 		}
 	}
-	if len(kept) > 0 {
+	if len(kept) > 0 && len(stale) > 0 {
 		s.carriers = kept
+		for _, c := range stale {
+			s.retiredCarriers[c.CarrierID()] = struct{}{}
+		}
 	}
 	s.carrierMu.Unlock()
 	if len(kept) == 0 || len(stale) == 0 {
 		return
 	}
+	s.repinStreams(stale, kept)
 	if drainWait <= 0 {
 		for _, c := range stale {
 			_ = c.Close()
@@ -546,11 +616,15 @@ func (s *Session) ReplaceOldCarriers(minKeepID uint64) {
 			stale = append(stale, c)
 		}
 	}
-	if len(kept) > 0 {
+	if len(kept) > 0 && len(stale) > 0 {
 		s.carriers = kept
+		for _, c := range stale {
+			s.retiredCarriers[c.CarrierID()] = struct{}{}
+		}
 	}
 	s.carrierMu.Unlock()
-	if len(kept) > 0 {
+	if len(kept) > 0 && len(stale) > 0 {
+		s.repinStreams(stale, kept)
 		for _, c := range stale {
 			_ = c.Close()
 		}
@@ -565,26 +639,46 @@ func (s *Session) ActiveCarriers() int {
 }
 
 func (s *Session) removeCarrier(c carrier.Conn) {
+	cid := c.CarrierID()
 	s.carrierMu.Lock()
 	for i, existing := range s.carriers {
-		if existing.CarrierID() == c.CarrierID() {
+		if existing.CarrierID() == cid {
 			s.carriers = append(s.carriers[:i], s.carriers[i+1:]...)
 			break
 		}
 	}
+	_, retired := s.retiredCarriers[cid]
+	delete(s.carrierLastRx, cid)
+	delete(s.carrierPingSent, cid)
+	var fallback carrier.Conn
+	if len(s.carriers) > 0 {
+		fallback = s.carriers[0]
+	}
 	s.carrierMu.Unlock()
 	_ = c.Close()
 
-	// Reset streams pinned to this dead carrier so they fail fast instead of hanging.
+	// If carrier was intentionally retired (scale-down / rotation / roaming), active streams
+	// were already repinned to surviving carriers — do not reset them!
+	if retired {
+		return
+	}
+
+	// If surviving carriers remain attached, repin all streams that were on the closed carrier
+	// onto a healthy fallback carrier so peer-initiated rotation/scale-down preserves long-lived streams.
+	// Only reset pinned streams when NO fallback carrier remains.
 	s.streamMu.RLock()
 	var dead []*Stream
 	for _, st := range s.streams {
-		st.pinMu.RLock()
-		isPinned := st.pinned != nil && st.pinned.CarrierID() == c.CarrierID()
-		st.pinMu.RUnlock()
+		st.pinMu.Lock()
+		isPinned := st.pinned != nil && st.pinned.CarrierID() == cid
 		if isPinned {
-			dead = append(dead, st)
+			if fallback != nil {
+				st.pinned = fallback
+			} else if !st.striped {
+				dead = append(dead, st)
+			}
 		}
+		st.pinMu.Unlock()
 	}
 	s.streamMu.RUnlock()
 	for _, st := range dead {
@@ -665,11 +759,15 @@ func (s *Session) sendOnCarrier(c carrier.Conn, f *proto.Frame, pad int, highPri
 
 func (s *Session) readLoop(c carrier.Conn, onDetach func(carrier.Conn, error)) {
 	var exitErr error
+	cid := c.CarrierID()
 	defer func() {
 		s.removeCarrier(c)
 		if onDetach != nil {
 			onDetach(c, exitErr)
 		}
+		s.carrierMu.Lock()
+		delete(s.retiredCarriers, cid)
+		s.carrierMu.Unlock()
 	}()
 
 	for {
@@ -683,6 +781,9 @@ func (s *Session) readLoop(c carrier.Conn, onDetach func(carrier.Conn, error)) {
 		// Zero-allocation in-place decryption + zero-copy frame decode!
 		plain, err := s.Cipher.OpenInPlace(wire)
 		if err != nil {
+			if errors.Is(err, acrypto.ErrReplayDetected) {
+				s.replays.Add(1)
+			}
 			exitErr = err
 			return
 		}
@@ -691,7 +792,25 @@ func (s *Session) readLoop(c carrier.Conn, onDetach func(carrier.Conn, error)) {
 			exitErr = err
 			return
 		}
+		// Record liveness for zombie-carrier detection (fast lockless check avoided via occasional stamp).
+		s.markCarrierRx(cid)
 		s.handleFrame(c, &frame)
+	}
+}
+
+func (s *Session) markCarrierRx(cid uint64) {
+	now := time.Now().UnixNano()
+	s.carrierMu.RLock()
+	prev := s.carrierLastRx[cid]
+	hasPing := s.carrierPingSent[cid] != 0
+	s.carrierMu.RUnlock()
+	if hasPing || now-prev > int64(time.Second) {
+		s.carrierMu.Lock()
+		if _, exists := s.carrierLastRx[cid]; exists {
+			s.carrierLastRx[cid] = now
+			delete(s.carrierPingSent, cid)
+		}
+		s.carrierMu.Unlock()
 	}
 }
 
@@ -735,7 +854,11 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 			_ = s.sendOnCarrier(src, &proto.Frame{Type: proto.FrameStreamRst, StreamID: f.StreamID}, 0, true)
 			return
 		}
-		st := s.registerStream(f.StreamID, src, f.Seq > 0)
+		st, ok := s.registerStreamChecked(f.StreamID, src, f.Seq > 0)
+		if !ok {
+			_ = s.sendOnCarrier(src, &proto.Frame{Type: proto.FrameStreamRst, StreamID: f.StreamID}, 0, true)
+			return
+		}
 		if f.Seq == 2 {
 			st.smartStriped = true
 		}
@@ -815,24 +938,43 @@ func (s *Session) SendChaff(minBytes, maxBytes int) error {
 }
 
 // RotateKeys performs a zero-drop forward-secret AEAD key rotation on the send direction.
-// Sends FrameRekey(salt) encrypted with the current key, then immediately switches sendAEAD.
+// Sends FrameRekey(salt) on EVERY active carrier (the peer deduplicates identical salts) so
+// every carrier delivers the rekey marker before any subsequent new-key packet, then switches sendAEAD.
 func (s *Session) RotateKeys() error {
 	if s.closed.Load() || s.Cipher == nil || s.Cipher.CipherID == acrypto.CipherNone {
 		return nil
 	}
+	s.rekeyMu.Lock()
+	defer s.rekeyMu.Unlock()
+
 	var salt [32]byte
 	if _, err := rand.Read(salt[:]); err != nil {
 		return err
 	}
-	c := s.pickHealthyCarrier()
-	if c == nil {
+	s.carrierMu.RLock()
+	carriers := append([]carrier.Conn(nil), s.carriers...)
+	s.carrierMu.RUnlock()
+	if len(carriers) == 0 {
 		return ErrNoCarriers
 	}
-	if err := s.sendOnCarrier(c, &proto.Frame{
+	frame := &proto.Frame{
 		Type:    proto.FrameRekey,
 		Payload: salt[:],
-	}, 0, true); err != nil {
-		return err
+	}
+	sent := 0
+	var lastErr error
+	for _, c := range carriers {
+		if err := s.sendOnCarrier(c, frame, 0, true); err == nil {
+			sent++
+		} else {
+			lastErr = err
+		}
+	}
+	if sent == 0 {
+		if lastErr != nil {
+			return lastErr
+		}
+		return ErrNoCarriers
 	}
 	return s.Cipher.RotateSendKey(salt[:])
 }
@@ -847,20 +989,42 @@ func (s *Session) sendWindowUpdate(st *Stream, delta uint32) {
 	}, 0, true)
 }
 
-// Ping sends an encrypted in-band RTT keepalive probe on EVERY active carrier.
+// Ping sends an encrypted in-band RTT keepalive probe on EVERY active carrier and
+// proactively closes zombie carriers that failed to reply to a previous Ping within CarrierDeadTimeout.
 // In stealth padding mode (maxPad >= 64), adds random chaff padding so idle heartbeats vary in size.
 func (s *Session) Ping() error {
+	now := time.Now()
+	nowNs := now.UnixNano()
 	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], uint64(time.Now().UnixNano()))
+	binary.BigEndian.PutUint64(buf[:], uint64(nowNs))
 	f := &proto.Frame{Type: proto.FramePing, Payload: buf[:]}
 	pad := 0
 	if s.getMaxPad() >= 64 {
 		pad = s.getMaxPad()
 	}
-	s.carrierMu.RLock()
-	carriers := append([]carrier.Conn(nil), s.carriers...)
-	s.carrierMu.RUnlock()
-	for _, c := range carriers {
+
+	var zombies []carrier.Conn
+	var alive []carrier.Conn
+	s.carrierMu.Lock()
+	for _, c := range s.carriers {
+		cid := c.CarrierID()
+		sentAt := s.carrierPingSent[cid]
+		lastRx := s.carrierLastRx[cid]
+		if sentAt > 0 && lastRx < sentAt && nowNs-sentAt >= int64(CarrierDeadTimeout) {
+			zombies = append(zombies, c)
+			continue
+		}
+		if sentAt == 0 {
+			s.carrierPingSent[cid] = nowNs
+		}
+		alive = append(alive, c)
+	}
+	s.carrierMu.Unlock()
+
+	for _, z := range zombies {
+		_ = z.Close()
+	}
+	for _, c := range alive {
 		_ = s.sendOnCarrier(c, f, pad, true)
 	}
 	return nil
@@ -887,17 +1051,24 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 
 	var c carrier.Conn
 	for attempt := 0; attempt < 3; attempt++ {
+		s.carrierMu.RLock()
+		waitCh := s.carrierWait
+		s.carrierMu.RUnlock()
 		c = s.pickHealthyCarrier()
 		if c != nil {
 			break
 		}
+		timer := time.NewTimer(1500 * time.Millisecond)
 		select {
-		case <-s.carrierWait:
-		case <-time.After(1500 * time.Millisecond):
+		case <-waitCh:
+			timer.Stop()
+		case <-timer.C:
 			return nil, ErrNoCarriers
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
 		case <-s.ctx.Done():
+			timer.Stop()
 			return nil, ErrSessionClosed
 		}
 	}
@@ -906,6 +1077,9 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 	}
 
 	id := s.nextStreamID.Add(1)
+	if id == 0 {
+		id = s.nextStreamID.Add(1)
+	}
 	mode := s.getStripedMode()
 	var openSeq uint64
 	striped := false
@@ -945,6 +1119,26 @@ func (s *Session) registerStream(id uint32, pinned carrier.Conn, striped bool) *
 	s.streams[id] = st
 	s.streamMu.Unlock()
 	return st
+}
+
+// registerStreamChecked enforces MaxConcurrentStreams and rejects duplicate StreamIDs on the server.
+func (s *Session) registerStreamChecked(id uint32, pinned carrier.Conn, striped bool) (*Stream, bool) {
+	if id == 0 {
+		return nil, false
+	}
+	s.streamMu.Lock()
+	if len(s.streams) >= MaxConcurrentStreams {
+		s.streamMu.Unlock()
+		return nil, false
+	}
+	if _, exists := s.streams[id]; exists {
+		s.streamMu.Unlock()
+		return nil, false
+	}
+	st := newStream(s, id, pinned, striped)
+	s.streams[id] = st
+	s.streamMu.Unlock()
+	return st, true
 }
 
 func (s *Session) getStream(id uint32) *Stream {
@@ -1041,6 +1235,7 @@ type Stream struct {
 	// TX serialization & monotonic per-stream sequence numbers for ordered striping
 	writeMu     sync.Mutex
 	nextSendSeq uint64
+	sentBulk    bool
 
 	// RX ordered reassembly + ringBuffer
 	readMu         sync.Mutex
@@ -1055,10 +1250,14 @@ type Stream struct {
 	readDrained    int
 	readEOF        bool
 	readReset      atomic.Bool
+	readDeadline   time.Time
+	readTimer      *time.Timer
 
-	winMu      sync.Mutex
-	winCond    *sync.Cond
-	sendWindow int64
+	winMu         sync.Mutex
+	winCond       *sync.Cond
+	sendWindow    int64
+	writeDeadline time.Time
+	writeTimer    *time.Timer
 
 	txBytes     atomic.Uint64
 	rxBytes     atomic.Uint64
@@ -1151,6 +1350,7 @@ func (st *Stream) checkReorderStall(expectedSeq uint64) {
 }
 
 func (st *Stream) deliverData(seq uint64, data []byte) {
+	overflow := false
 	st.readMu.Lock()
 	if st.readEOF || st.readReset.Load() {
 		st.readMu.Unlock()
@@ -1159,11 +1359,16 @@ func (st *Stream) deliverData(seq uint64, data []byte) {
 
 	// Legacy unsequenced peer (seq == 0): direct FIFO write
 	if seq == 0 {
-		if st.rb.len()+len(data) <= MaxStreamBuffer {
+		if st.rb.len()+len(data) > MaxStreamBuffer {
+			overflow = true
+		} else {
 			st.rb.write(data)
 			st.readCond.Signal()
 		}
 		st.readMu.Unlock()
+		if overflow {
+			st.failClosedOverflow()
+		}
 		return
 	}
 
@@ -1173,37 +1378,48 @@ func (st *Stream) deliverData(seq uint64, data []byte) {
 	}
 
 	if seq == st.nextRecvSeq {
-		if st.rb.len()+len(data) <= MaxStreamBuffer {
-			st.rb.write(data)
-		}
-		st.nextRecvSeq++
-		for len(st.reorderBuf) > 0 {
-			next, ok := st.reorderBuf[st.nextRecvSeq]
-			if !ok {
-				break
-			}
-			delete(st.reorderBuf, st.nextRecvSeq)
-			st.reorderBytes -= len(next)
-			if st.rb.len()+len(next) <= MaxStreamBuffer {
-				st.rb.write(next)
-			}
-			st.nextRecvSeq++
-		}
-		if len(st.reorderBuf) == 0 && (st.finSeq == 0 || st.nextRecvSeq >= st.finSeq) {
-			st.stopReorderTimerLocked()
-		}
-		if st.finSeq > 0 && st.nextRecvSeq >= st.finSeq {
-			st.readEOF = true
-			st.readCond.Broadcast()
+		if st.rb.len()+len(data) > MaxStreamBuffer {
+			overflow = true
 		} else {
-			st.readCond.Signal()
+			st.rb.write(data)
+			st.nextRecvSeq++
+			for len(st.reorderBuf) > 0 {
+				next, ok := st.reorderBuf[st.nextRecvSeq]
+				if !ok {
+					break
+				}
+				delete(st.reorderBuf, st.nextRecvSeq)
+				st.reorderBytes -= len(next)
+				if st.rb.len()+len(next) > MaxStreamBuffer {
+					overflow = true
+					break
+				}
+				st.rb.write(next)
+				st.nextRecvSeq++
+			}
+			if !overflow {
+				if len(st.reorderBuf) == 0 && (st.finSeq == 0 || st.nextRecvSeq >= st.finSeq) {
+					st.stopReorderTimerLocked()
+				}
+				if st.finSeq > 0 && st.nextRecvSeq >= st.finSeq {
+					st.readEOF = true
+					st.readCond.Broadcast()
+				} else {
+					st.readCond.Signal()
+				}
+			}
 		}
 		st.readMu.Unlock()
+		if overflow {
+			st.failClosedOverflow()
+		}
 		return
 	}
 
 	// Out-of-order striped frame (seq > nextRecvSeq): copy & buffer until missing seq arrives.
-	if st.rb.len()+st.reorderBytes+len(data) <= MaxStreamBuffer {
+	if st.rb.len()+st.reorderBytes+len(data) > MaxStreamBuffer {
+		overflow = true
+	} else {
 		if st.reorderBuf == nil {
 			st.reorderBuf = make(map[uint64][]byte, 8)
 		}
@@ -1216,6 +1432,18 @@ func (st *Stream) deliverData(seq uint64, data []byte) {
 		st.armReorderTimerLocked()
 	}
 	st.readMu.Unlock()
+	if overflow {
+		st.failClosedOverflow()
+	}
+}
+
+func (st *Stream) failClosedOverflow() {
+	st.deliverReset()
+	st.sess.removeStream(st.ID)
+	_ = st.sess.sendOnCarrier(st.getPinnedOrHealthy(), &proto.Frame{
+		Type:     proto.FrameStreamRst,
+		StreamID: st.ID,
+	}, 0, true)
 }
 
 func (st *Stream) deliverEOF(seq uint64) {
@@ -1235,12 +1463,20 @@ func (st *Stream) deliverReset() {
 	st.readMu.Lock()
 	st.readReset.Store(true)
 	st.stopReorderTimerLocked()
+	if st.readTimer != nil {
+		st.readTimer.Stop()
+		st.readTimer = nil
+	}
 	st.rb.reset()
 	st.reorderBuf = nil
 	st.reorderBytes = 0
 	st.readCond.Broadcast()
 	st.readMu.Unlock()
 	st.winMu.Lock()
+	if st.writeTimer != nil {
+		st.writeTimer.Stop()
+		st.writeTimer = nil
+	}
 	st.winCond.Broadcast()
 	st.winMu.Unlock()
 }
@@ -1248,6 +1484,10 @@ func (st *Stream) deliverReset() {
 func (st *Stream) Read(p []byte) (int, error) {
 	st.readMu.Lock()
 	for st.rb.len() == 0 && !st.readEOF && !st.readReset.Load() {
+		if !st.readDeadline.IsZero() && !time.Now().Before(st.readDeadline) {
+			st.readMu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
 		st.readCond.Wait()
 	}
 	if st.rb.len() > 0 {
@@ -1290,11 +1530,19 @@ func (st *Stream) Write(p []byte) (int, error) {
 
 		st.winMu.Lock()
 		for st.sendWindow <= 0 && !st.closed.Load() && !st.writeClosed.Load() && !st.readReset.Load() {
+			if !st.writeDeadline.IsZero() && !time.Now().Before(st.writeDeadline) {
+				st.winMu.Unlock()
+				return total, os.ErrDeadlineExceeded
+			}
 			st.winCond.Wait()
 		}
 		if st.closed.Load() || st.writeClosed.Load() || st.readReset.Load() {
 			st.winMu.Unlock()
 			return total, net.ErrClosed
+		}
+		if !st.writeDeadline.IsZero() && !time.Now().Before(st.writeDeadline) {
+			st.winMu.Unlock()
+			return total, os.ErrDeadlineExceeded
 		}
 		st.sendWindow -= int64(len(chunk))
 		st.winMu.Unlock()
@@ -1316,8 +1564,11 @@ func (st *Stream) Write(p []byte) (int, error) {
 			pad = 0
 		}
 		// Express Lane: send initial TLS handshakes, HTTP/2 settings & small GET/image headers (seq <= 4 && <= 8 KB)
-		// on highCh so concurrent image bursts (e.g. 60+ manhua panels) NEVER stall behind bulk downloads!
-		highPrio := seq <= 4 && len(chunk) <= 8192
+		// on highCh so concurrent image bursts never stall behind bulk downloads, while keeping FIFO once bulk starts.
+		highPrio := !st.sentBulk && seq <= 4 && len(chunk) <= 8192
+		if !highPrio {
+			st.sentBulk = true
+		}
 		err := st.sess.sendOnCarrier(c, &proto.Frame{
 			Type:     proto.FrameStreamData,
 			StreamID: st.ID,
@@ -1359,6 +1610,16 @@ func (st *Stream) Close() error {
 		return nil
 	}
 	st.sess.removeStream(st.ID)
+	// CRITICAL: Wake any Write() blocked on sendWindow <= 0 BEFORE acquiring writeMu.Lock()!
+	// Otherwise Write() holds writeMu while waiting on winCond, deadlocking Close() forever.
+	st.winMu.Lock()
+	if st.writeTimer != nil {
+		st.writeTimer.Stop()
+		st.writeTimer = nil
+	}
+	st.winCond.Broadcast()
+	st.winMu.Unlock()
+
 	if !st.writeClosed.Swap(true) {
 		st.writeMu.Lock()
 		st.nextSendSeq++
@@ -1373,22 +1634,71 @@ func (st *Stream) Close() error {
 	st.readMu.Lock()
 	st.readEOF = true
 	st.stopReorderTimerLocked()
+	if st.readTimer != nil {
+		st.readTimer.Stop()
+		st.readTimer = nil
+	}
 	st.rb.reset()
 	st.reorderBuf = nil
 	st.reorderBytes = 0
 	st.readCond.Broadcast()
 	st.readMu.Unlock()
-	st.winMu.Lock()
-	st.winCond.Broadcast()
-	st.winMu.Unlock()
 	return nil
 }
 
-func (st *Stream) LocalAddr() net.Addr                { return dummyAddr("aether-local") }
-func (st *Stream) RemoteAddr() net.Addr               { return dummyAddr("aether-remote") }
-func (st *Stream) SetDeadline(t time.Time) error      { return nil }
-func (st *Stream) SetReadDeadline(t time.Time) error  { return nil }
-func (st *Stream) SetWriteDeadline(t time.Time) error { return nil }
+func (st *Stream) LocalAddr() net.Addr  { return dummyAddr("aether-local") }
+func (st *Stream) RemoteAddr() net.Addr { return dummyAddr("aether-remote") }
+
+func (st *Stream) SetDeadline(t time.Time) error {
+	_ = st.SetReadDeadline(t)
+	return st.SetWriteDeadline(t)
+}
+
+func (st *Stream) SetReadDeadline(t time.Time) error {
+	st.readMu.Lock()
+	st.readDeadline = t
+	if st.readTimer != nil {
+		st.readTimer.Stop()
+		st.readTimer = nil
+	}
+	if !t.IsZero() && !st.readEOF && !st.readReset.Load() {
+		d := time.Until(t)
+		if d <= 0 {
+			st.readCond.Broadcast()
+		} else {
+			st.readTimer = time.AfterFunc(d, func() {
+				st.readMu.Lock()
+				st.readCond.Broadcast()
+				st.readMu.Unlock()
+			})
+		}
+	}
+	st.readMu.Unlock()
+	return nil
+}
+
+func (st *Stream) SetWriteDeadline(t time.Time) error {
+	st.winMu.Lock()
+	st.writeDeadline = t
+	if st.writeTimer != nil {
+		st.writeTimer.Stop()
+		st.writeTimer = nil
+	}
+	if !t.IsZero() && !st.closed.Load() && !st.writeClosed.Load() {
+		d := time.Until(t)
+		if d <= 0 {
+			st.winCond.Broadcast()
+		} else {
+			st.writeTimer = time.AfterFunc(d, func() {
+				st.winMu.Lock()
+				st.winCond.Broadcast()
+				st.winMu.Unlock()
+			})
+		}
+	}
+	st.winMu.Unlock()
+	return nil
+}
 
 type dummyAddr string
 

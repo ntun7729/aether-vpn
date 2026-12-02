@@ -12,7 +12,7 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
         val cfg = ConfigStore.load(context)
-        if (!cfg.autoConnectBoot || cfg.psk.isBlank()) {
+        if (!cfg.autoConnectBoot || cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())) {
             return
         }
         if (VpnService.prepare(context) != null) {

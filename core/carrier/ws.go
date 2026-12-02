@@ -267,11 +267,8 @@ func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 	}
 	ts := int64(binary.BigEndian.Uint64(data[50:58]))
 	now := time.Now().Unix()
-	diff := now - ts
-	if diff < 0 {
-		diff = -diff
-	}
-	if time.Duration(diff)*time.Second > MaxClockSkew {
+	maxSkewSec := int64(MaxClockSkew / time.Second)
+	if ts < now-maxSkewSec || ts > now+maxSkewSec {
 		return ClientHello{}, fmt.Errorf("%w: timestamp skew too large", ErrHandshakeFail)
 	}
 	var h ClientHello
@@ -357,6 +354,9 @@ func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello
 			return ServerHello{}, acrypto.ErrAuthFailed
 		}
 	}
+	if data[0] != proto.Version {
+		return ServerHello{}, fmt.Errorf("%w: unsupported server version %d", ErrHandshakeFail, data[0])
+	}
 	var h ServerHello
 	h.Version = data[0]
 	h.Status = data[1] & 0x7F
@@ -375,6 +375,7 @@ type Carrier struct {
 	bulkCh    chan []byte
 	pongCh    chan struct{}
 	onWritten atomic.Value // func(int)
+	gotFirst  atomic.Bool
 	degraded  atomic.Bool
 	closed    atomic.Bool
 	closeOne  sync.Once
@@ -750,13 +751,18 @@ func (c *Carrier) WritePacketPriority(data []byte, high bool) error {
 
 // ReadPacket reads the next binary WebSocket message.
 func (c *Carrier) ReadPacket() ([]byte, error) {
-	_ = c.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	timeout := 90 * time.Second
+	if !c.gotFirst.Load() {
+		timeout = 12 * time.Second
+	}
+	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
 	for {
 		mt, data, err := c.conn.ReadMessage()
 		if err != nil {
 			return nil, err
 		}
 		if mt == websocket.BinaryMessage {
+			c.gotFirst.Store(true)
 			return data, nil
 		}
 	}

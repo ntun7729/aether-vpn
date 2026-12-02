@@ -9,21 +9,27 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 const (
-	wmDestroy     = 0x0002
-	wmCommand     = 0x0111
-	wmUser        = 0x0400
-	wmTrayIcon    = wmUser + 42
-	wmUpdateTray  = wmUser + 43
-	wmLButtonUp   = 0x0202
-	wmLButtonDbl  = 0x0203
-	wmRButtonUp   = 0x0205
-	wmContextMenu = 0x007B
+	wmNull           = 0x0000
+	wmDestroy        = 0x0002
+	wmEndSession     = 0x0016
+	wmPowerBroadcast = 0x0218
+	wmUser           = 0x0400
+	wmTrayIcon       = wmUser + 42
+	wmUpdateTray     = wmUser + 43
+	wmQuitApp        = wmUser + 44
+	wmLButtonUp      = 0x0202
+	wmRButtonUp      = 0x0205
+	wmContextMenu    = 0x007B
+
+	pbtAPMResumeSuspend   = 0x0007
+	pbtAPMResumeAutomatic = 0x0012
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -38,22 +44,22 @@ const (
 	mfGrayed    = 0x00000001
 	mfChecked   = 0x00000008
 
-	tpmRightButton  = 0x0002
-	tpmBottomAlign  = 0x0020
-	tpmReturnCmd    = 0x0100
-	swShowNormal    = 1
+	tpmRightButton = 0x0002
+	tpmBottomAlign = 0x0020
+	tpmReturnCmd   = 0x0100
+	swShowNormal   = 1
 
-	cmdOpenUI       = 1001
-	cmdToggleConn   = 1002
-	cmdModeProxy    = 1003
-	cmdModeTUN      = 1004
-	cmdQuit         = 1005
+	cmdOpenUI     = 1001
+	cmdToggleConn = 1002
+	cmdModeProxy  = 1003
+	cmdModeTUN    = 1004
+	cmdQuit       = 1005
 )
 
 var (
-	modUser32               = windows.NewLazySystemDLL("user32.dll")
-	modShell32              = windows.NewLazySystemDLL("shell32.dll")
-	modKernel32             = windows.NewLazySystemDLL("kernel32.dll")
+	modUser32   = windows.NewLazySystemDLL("user32.dll")
+	modShell32  = windows.NewLazySystemDLL("shell32.dll")
+	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
 	procRegisterClassExW    = modUser32.NewProc("RegisterClassExW")
 	procCreateWindowExW     = modUser32.NewProc("CreateWindowExW")
@@ -74,9 +80,9 @@ var (
 	procDestroyIcon         = modUser32.NewProc("DestroyIcon")
 	procRegisterWindowMsgW  = modUser32.NewProc("RegisterWindowMessageW")
 
-	procShellNotifyIconW    = modShell32.NewProc("Shell_NotifyIconW")
-	procShellExecuteW       = modShell32.NewProc("ShellExecuteW")
-	procGetModuleHandleW    = modKernel32.NewProc("GetModuleHandleW")
+	procShellNotifyIconW = modShell32.NewProc("Shell_NotifyIconW")
+	procShellExecuteW    = modShell32.NewProc("ShellExecuteW")
+	procGetModuleHandleW = modKernel32.NewProc("GetModuleHandleW")
 )
 
 type wndClassExW struct {
@@ -154,16 +160,27 @@ func RelaunchElevated(args string) error {
 }
 
 // acquireSingleInstanceMutex returns (handle, alreadyRunning).
-func acquireSingleInstanceMutex() (uintptr, bool) {
+// If waitForPrevious is true (during UAC elevation handoff), it polls up to 5 seconds for the previous instance to exit.
+func acquireSingleInstanceMutex(waitForPrevious bool) (uintptr, bool) {
 	name, _ := windows.UTF16PtrFromString("Local\\AetherVPNDesktopSingleInstance")
-	h, err := windows.CreateMutex(nil, false, name)
-	if err == windows.ERROR_ALREADY_EXISTS {
-		if h != 0 {
-			_ = windows.CloseHandle(h)
-		}
-		return 0, true
+	deadline := time.Now()
+	if waitForPrevious {
+		deadline = deadline.Add(5 * time.Second)
 	}
-	return uintptr(h), false
+	for {
+		h, err := windows.CreateMutex(nil, false, name)
+		if err == windows.ERROR_ALREADY_EXISTS {
+			if h != 0 {
+				_ = windows.CloseHandle(h)
+			}
+			if waitForPrevious && time.Now().Before(deadline) {
+				time.Sleep(150 * time.Millisecond)
+				continue
+			}
+			return 0, true
+		}
+		return uintptr(h), false
+	}
 }
 
 func releaseSingleInstanceMutex(h uintptr) {
@@ -172,25 +189,22 @@ func releaseSingleInstanceMutex(h uintptr) {
 	}
 }
 
-// makeShieldIcon builds a crisp 32x32 32-bit ARGB shield icon in memory (zero external .ico file!).
+// makeShieldIcon builds a crisp 32x32 32-bit ARGB shield icon in memory (zero external .ico file).
 func makeShieldIcon(r, g, b byte) uintptr {
 	const sz = 32
-	// BITMAPINFOHEADER (40 bytes) + XOR pixels (32*32*4) + AND mask (32*4)
 	dib := make([]byte, 40+sz*sz*4+sz*4)
 	binary.LittleEndian.PutUint32(dib[0:4], 40)
 	binary.LittleEndian.PutUint32(dib[4:8], sz)
-	binary.LittleEndian.PutUint32(dib[8:12], sz*2) // height*2 for XOR+AND
-	binary.LittleEndian.PutUint16(dib[12:14], 1)   // planes
-	binary.LittleEndian.PutUint16(dib[14:16], 32)  // bpp
+	binary.LittleEndian.PutUint32(dib[8:12], sz*2)
+	binary.LittleEndian.PutUint16(dib[12:14], 1)
+	binary.LittleEndian.PutUint16(dib[14:16], 32)
 
 	for y := 0; y < sz; y++ {
-		// DIB rows are bottom-up
-		fy := float64(sz-1-y)/float64(sz-1)*2.0 - 1.0 // -1 (top) to +1 (bottom)
+		fy := float64(sz-1-y)/float64(sz-1)*2.0 - 1.0
 		for x := 0; x < sz; x++ {
 			fx := float64(x)/float64(sz-1)*2.0 - 1.0
 			ax := math.Abs(fx)
 
-			// Clean shield contour: flat-ish top, straight upper sides, tapered bottom point
 			inShield := false
 			if fy >= -0.86 && fy <= 0.88 {
 				var halfW float64
@@ -207,7 +221,6 @@ func makeShieldIcon(r, g, b byte) uintptr {
 
 			off := 40 + (y*sz+x)*4
 			if inShield {
-				// Subtle dark inner border & bright 'A' chevron glyph inside
 				distCenter := math.Hypot(fx, fy*0.9)
 				shade := 1.0 - distCenter*0.22
 				if shade < 0.65 {
@@ -217,7 +230,6 @@ func makeShieldIcon(r, g, b byte) uintptr {
 				pg := byte(math.Min(255, float64(g)*shade))
 				pb := byte(math.Min(255, float64(b)*shade))
 
-				// Crisp white 'A' bolt glyph in center of shield
 				isGlyph := false
 				if fy >= -0.42 && fy <= 0.36 {
 					slopeX := (fy + 0.42) * 0.48
@@ -244,8 +256,8 @@ func makeShieldIcon(r, g, b byte) uintptr {
 	h, _, _ := procCreateIconFromResEx.Call(
 		uintptr(unsafe.Pointer(&dib[0])),
 		uintptr(len(dib)),
-		1,          // fIcon = TRUE
-		0x00030000, // version
+		1,
+		0x00030000,
 		sz, sz, 0,
 	)
 	return h
@@ -262,21 +274,24 @@ type TrayController struct {
 	connecting      bool
 	routingMode     string
 	tooltip         string
+	lastOpenClick   time.Time
 	onOpen          func()
 	onToggleConnect func()
 	onSwitchMode    func(string)
+	onResume        func()
 	onQuit          func()
 }
 
 var globalTray *TrayController
 
-func newTrayController(onOpen, onToggle func(), onSwitchMode func(string), onQuit func()) *TrayController {
+func newTrayController(onOpen, onToggle func(), onSwitchMode func(string), onResume, onQuit func()) *TrayController {
 	return &TrayController{
-		tooltip:         "AetherVPN v6.1.0 — Disconnected",
+		tooltip:         "AetherVPN v" + desktopVersion + " — Disconnected",
 		routingMode:     "proxy",
 		onOpen:          onOpen,
 		onToggleConnect: onToggle,
 		onSwitchMode:    onSwitchMode,
+		onResume:        onResume,
 		onQuit:          onQuit,
 	}
 }
@@ -299,7 +314,8 @@ func (t *TrayController) Stop() {
 	hwnd := t.hwnd
 	t.mu.Unlock()
 	if hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(hwnd, wmDestroy, 0, 0)
+		// Post custom message so DestroyWindow executes safely on the owning message-loop thread.
+		_, _, _ = procPostMessageW.Call(hwnd, wmQuitApp, 0, 0)
 	}
 }
 
@@ -391,6 +407,8 @@ func (t *TrayController) showContextMenu(hwnd uintptr) {
 		hwnd,
 		0,
 	)
+	// Per MSDN PRB Q135788: post WM_NULL after TrackPopupMenu so menu dismisses cleanly on outside click.
+	_, _, _ = procPostMessageW.Call(hwnd, wmNull, 0, 0)
 	switch cmd {
 	case cmdOpenUI:
 		go t.onOpen()
@@ -416,11 +434,34 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case wmUpdateTray:
 			t.applyIcon(nimModify)
 			return 0
+		case wmQuitApp:
+			_, _, _ = procDestroyWindow.Call(hwnd)
+			return 0
+		case wmEndSession:
+			// Windows shutdown or logoff: synchronously clean up proxy, TUN routes, and NRPT.
+			if wParam != 0 && t.onQuit != nil {
+				t.onQuit()
+			}
+			return 0
+		case wmPowerBroadcast:
+			if (wParam == pbtAPMResumeAutomatic || wParam == pbtAPMResumeSuspend) && t.onResume != nil {
+				go t.onResume()
+			}
+			return 1
 		case wmTrayIcon:
 			ev := uint32(lParam & 0xFFFF)
 			switch ev {
-			case wmLButtonUp, wmLButtonDbl:
-				go t.onOpen()
+			case wmLButtonUp:
+				t.mu.Lock()
+				now := time.Now()
+				shouldOpen := now.Sub(t.lastOpenClick) > 500*time.Millisecond
+				if shouldOpen {
+					t.lastOpenClick = now
+				}
+				t.mu.Unlock()
+				if shouldOpen {
+					go t.onOpen()
+				}
 			case wmRButtonUp, wmContextMenu:
 				t.showContextMenu(hwnd)
 			}
@@ -445,9 +486,9 @@ func (t *TrayController) Run() {
 	defer runtime.UnlockOSThread()
 
 	globalTray = t
-	t.iconOff = makeShieldIcon(100, 116, 139)  // Slate
-	t.iconBusy = makeShieldIcon(245, 158, 11)  // Amber
-	t.iconOn = makeShieldIcon(16, 185, 129)    // Emerald
+	t.iconOff = makeShieldIcon(100, 116, 139) // Slate
+	t.iconBusy = makeShieldIcon(245, 158, 11) // Amber
+	t.iconOn = makeShieldIcon(16, 185, 129)   // Emerald
 	defer func() {
 		_, _, _ = procDestroyIcon.Call(t.iconOff)
 		_, _, _ = procDestroyIcon.Call(t.iconBusy)
@@ -493,5 +534,4 @@ func (t *TrayController) Run() {
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
-	_, _, _ = procDestroyWindow.Call(hwnd)
 }

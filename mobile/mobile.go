@@ -73,15 +73,16 @@ type MobileConfig struct {
 	PQEnabled         *bool              `json:"pq_enabled,omitempty"`
 	FakeIP            *bool              `json:"fake_ip,omitempty"`
 	FilterAAAA        *bool              `json:"filter_aaaa,omitempty"`
+	BlockDoT          *bool              `json:"block_dot,omitempty"`
 	IdlePower         bool               `json:"idle_power"`
 	AutoSync          *bool              `json:"auto_sync,omitempty"`
 	Endpoints         []carrier.Endpoint `json:"endpoints"`
 }
 
 type udpFlowEntry struct {
-	conn      *gonet.UDPConn
-	isDNS     bool
-	lastQuery []byte
+	conn           *gonet.UDPConn
+	isDNS          bool
+	pendingQueries map[uint16][]byte // keyed by 16-bit DNS TxID (prevents pipelined DNS cache poisoning!)
 }
 
 type vpnInstance struct {
@@ -91,6 +92,7 @@ type vpnInstance struct {
 	linkEP        *channel.Endpoint
 	dnsCache      *adns.UDPCache
 	fakeIP        *adns.FakeIPPool
+	ctx           context.Context
 	cancel        context.CancelFunc
 	udpMu         sync.RWMutex
 	udpFlows      map[uint32]*udpFlowEntry
@@ -98,6 +100,7 @@ type vpnInstance struct {
 	quicMode      atomic.Value // string: full | force_tcp | dns_only
 	filterAAAA    atomic.Bool
 	fakeIPEnabled atomic.Bool
+	blockDoT      atomic.Bool
 	autoSync      atomic.Bool
 	syncMu        sync.RWMutex
 	syncJSON      string
@@ -152,10 +155,13 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		instMu.Unlock()
 	}
 
+	runCtx, runCancel := context.WithCancel(context.Background())
 	inst := &vpnInstance{
 		udpFlows: make(map[uint32]*udpFlowEntry),
 		dnsCache: adns.NewUDPCache(60 * time.Second),
 		fakeIP:   adns.NewFakeIPPool(),
+		ctx:      runCtx,
+		cancel:   runCancel,
 	}
 	if cfg.QUICMode == "" {
 		cfg.QUICMode = "full"
@@ -163,6 +169,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	inst.quicMode.Store(cfg.QUICMode)
 	inst.filterAAAA.Store(cfg.FilterAAAA == nil || *cfg.FilterAAAA)
 	inst.fakeIPEnabled.Store(cfg.FakeIP == nil || *cfg.FakeIP)
+	inst.blockDoT.Store(cfg.BlockDoT == nil || *cfg.BlockDoT)
 	inst.autoSync.Store(cfg.AutoSync == nil || *cfg.AutoSync)
 
 	var mgrPtr atomic.Pointer[session.ClientManager]
@@ -194,6 +201,8 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					DNSPreset         string `json:"dns_preset"`
 					CustomDNS         string `json:"custom_dns"`
 					FilterAAAA        *bool  `json:"filter_aaaa"`
+					FakeIP            *bool  `json:"fake_ip"`
+					BlockDoT          *bool  `json:"block_dot"`
 					ConnRotateSec     *int   `json:"conn_rotate_sec"`
 					PingIntervalSec   *int   `json:"ping_interval_sec"`
 					RekeyIntervalMin  *int   `json:"rekey_interval_min"`
@@ -207,6 +216,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					if p.FilterAAAA != nil {
 						inst.filterAAAA.Store(*p.FilterAAAA)
 						inst.dnsCache.Flush()
+					}
+					if p.FakeIP != nil {
+						inst.fakeIPEnabled.Store(*p.FakeIP)
+					}
+					if p.BlockDoT != nil {
+						inst.blockDoT.Store(*p.BlockDoT)
 					}
 					if p.DNSPreset != "" || p.CustomDNS != "" {
 						inst.dnsCache.Flush()
@@ -248,22 +263,31 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			inst.syncSeq.Add(1)
 		},
 	}, func(flowID uint32, addr proto.Address, payload []byte) {
-		inst.udpMu.RLock()
+		var conn *gonet.UDPConn
+		var matchedQuery []byte
+		inst.udpMu.Lock()
 		entry, ok := inst.udpFlows[flowID]
-		var q []byte
-		if ok && entry.isDNS && len(entry.lastQuery) >= 12 {
-			q = entry.lastQuery
-		}
-		inst.udpMu.RUnlock()
-
 		if ok && entry.conn != nil {
-			if len(q) > 0 {
-				inst.dnsCache.Put(q, payload)
+			conn = entry.conn
+			if entry.isDNS && len(payload) >= 12 && entry.pendingQueries != nil {
+				txID := binary.BigEndian.Uint16(payload[0:2])
+				if q, found := entry.pendingQueries[txID]; found {
+					matchedQuery = q
+					delete(entry.pendingQueries, txID)
+				}
 			}
-			_, _ = entry.conn.Write(payload)
+		}
+		inst.udpMu.Unlock()
+
+		if conn != nil {
+			if len(matchedQuery) > 0 {
+				inst.dnsCache.Put(matchedQuery, payload)
+			}
+			_, _ = conn.Write(payload)
 		}
 	})
 	if err != nil {
+		runCancel()
 		cleanupStart()
 		return err
 	}
@@ -272,6 +296,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 
 	// Network dial runs WITHOUT holding instMu so StopVPN() can cancel instantly and UI polling never blocks!
 	if err := mgr.Start(dialCtx); err != nil {
+		runCancel()
 		cleanupStart()
 		return fmt.Errorf("connect failed: %w", err)
 	}
@@ -281,6 +306,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	instMu.Lock()
 	if !starting || startGen != myGen {
 		instMu.Unlock()
+		runCancel()
 		_ = mgr.Close()
 		return errors.New("connection cancelled")
 	}
@@ -319,11 +345,21 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	// Forward all TCP connections with TCP_NODELAY + 0-RTT OpenStream + 64 KB pooled buffers
 	tcpFwd := tcp.NewForwarder(s, 4<<20, 1024, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
-		// Instant local TCP RST for Android Private DNS ("Automatic") port-853 probe on virtual DNS IP
-		// so Android falls back to fast tunnel UDP:53 in 0.01ms instead of waiting for a DoT timeout!
-		if id.LocalPort == 853 && id.LocalAddress.String() == "198.18.0.1" {
+		dstIP := id.LocalAddress.String()
+		// Instant local TCP RST for DoT (port 853) when BlockDoT is enabled or probing virtual DNS IP
+		if id.LocalPort == 853 && (inst.blockDoT.Load() || dstIP == "198.18.0.1") {
 			r.Complete(true)
 			return
+		}
+		dstHost := dstIP
+		if adns.IsFakeIP(dstIP) {
+			if realDom, ok := inst.fakeIP.LookupDomain(dstIP); ok {
+				dstHost = realDom
+			} else {
+				// Stale FakeIP from a previous session: RST immediately so app re-resolves DNS instead of blackholing!
+				r.Complete(true)
+				return
+			}
 		}
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
@@ -336,11 +372,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		localConn := gonet.NewTCPConn(&wq, ep)
 		go func() {
 			defer localConn.Close()
-			dstHost := id.LocalAddress.String()
-			if realDom, ok := inst.fakeIP.LookupDomain(dstHost); ok {
-				dstHost = realDom
-			}
-			st, err := mgr.OpenStream(context.Background(), dstHost, id.LocalPort)
+			openCtx, openCancel := context.WithTimeout(inst.ctx, 15*time.Second)
+			st, err := mgr.OpenStream(openCtx, dstHost, id.LocalPort)
+			openCancel()
 			if err != nil {
 				return
 			}
@@ -370,8 +404,17 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	udpFwd := udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
 		id := r.ID()
 		isDNS := id.LocalPort == 53
+		dstIP := id.LocalAddress.String()
+		dstHost := dstIP
 
 		if !isDNS {
+			if adns.IsFakeIP(dstIP) {
+				if realDom, ok := inst.fakeIP.LookupDomain(dstIP); ok {
+					dstHost = realDom
+				} else {
+					return false // drop stale FakeIP UDP cleanly
+				}
+			}
 			qm, _ := inst.quicMode.Load().(string)
 			if qm == "dns_only" || (qm == "force_tcp" && id.LocalPort == 443) {
 				return false
@@ -392,6 +435,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		localUDP := gonet.NewUDPConn(&wq, ep)
 		flowID := inst.nextFlow.Add(1)
 		entry := &udpFlowEntry{conn: localUDP, isDNS: isDNS}
+		if isDNS {
+			entry.pendingQueries = make(map[uint16][]byte, 4)
+		}
 		inst.udpMu.Lock()
 		inst.udpFlows[flowID] = entry
 		inst.udpMu.Unlock()
@@ -411,12 +457,6 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				inst.udpMu.Unlock()
 				_ = localUDP.Close()
 			}()
-			dstHost := id.LocalAddress.String()
-			if !isDNS {
-				if realDom, ok := inst.fakeIP.LookupDomain(dstHost); ok {
-					dstHost = realDom
-				}
-			}
 			dstPort := id.LocalPort
 			for {
 				_ = localUDP.SetReadDeadline(time.Now().Add(idleTTL))
@@ -449,10 +489,16 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 						_, _ = localUDP.Write(cached)
 						continue
 					}
-					qCopy := append([]byte(nil), pkt...)
-					inst.udpMu.Lock()
-					entry.lastQuery = qCopy
-					inst.udpMu.Unlock()
+					if len(pkt) >= 12 {
+						txID := binary.BigEndian.Uint16(pkt[0:2])
+						qCopy := append([]byte(nil), pkt...)
+						inst.udpMu.Lock()
+						if len(entry.pendingQueries) >= 16 {
+							clear(entry.pendingQueries)
+						}
+						entry.pendingQueries[txID] = qCopy
+						inst.udpMu.Unlock()
+					}
 				}
 				if !isDNS {
 					qm, _ := inst.quicMode.Load().(string)
@@ -470,6 +516,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	instMu.Lock()
 	if !starting || startGen != myGen {
 		instMu.Unlock()
+		runCancel()
 		linkEP.Close()
 		s.Close()
 		_ = mgr.Close()
@@ -480,18 +527,18 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		starting = false
 		startCancel = nil
 		instMu.Unlock()
+		runCancel()
 		linkEP.Close()
 		s.Close()
 		_ = mgr.Close()
 		return errors.New("failed to adopt TUN fd")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx := runCtx
 
 	inst.mgr = mgr
 	inst.tunFile = tunFile
 	inst.ipStack = s
 	inst.linkEP = linkEP
-	inst.cancel = cancel
 
 	active = inst
 	starting = false
@@ -692,6 +739,8 @@ func PushConfigJSON(configJSON string) error {
 		DNSPreset         string `json:"dns_preset"`
 		CustomDNS         string `json:"custom_dns"`
 		FilterAAAA        *bool  `json:"filter_aaaa"`
+		FakeIP            *bool  `json:"fake_ip"`
+		BlockDoT          *bool  `json:"block_dot"`
 		ConnRotateSec     *int   `json:"conn_rotate_sec"`
 		PingIntervalSec   *int   `json:"ping_interval_sec"`
 		RekeyIntervalMin  *int   `json:"rekey_interval_min"`
@@ -718,6 +767,12 @@ func PushConfigJSON(configJSON string) error {
 		if p.FilterAAAA != nil {
 			inst.filterAAAA.Store(*p.FilterAAAA)
 			inst.dnsCache.Flush()
+		}
+		if p.FakeIP != nil {
+			inst.fakeIPEnabled.Store(*p.FakeIP)
+		}
+		if p.BlockDoT != nil {
+			inst.blockDoT.Store(*p.BlockDoT)
 		}
 		if p.DNSPreset != "" || p.CustomDNS != "" {
 			inst.dnsCache.Flush()
@@ -966,7 +1021,7 @@ func ScanCloudflareIPs(hostOrURL string) string {
 func ScanCloudflareCIDRs(hostOrURL, customCIDRs string, count int) string {
 	host := strings.TrimSpace(hostOrURL)
 	if host == "" {
-		host = "sync.novv.tech"
+		return `{"scanned":0,"found":0,"results":[]}`
 	}
 	if strings.Contains(host, "://") {
 		if u, err := url.Parse(host); err == nil && u.Hostname() != "" {
@@ -1060,9 +1115,11 @@ func ProbeECHDomain(domain string) string {
 // Output JSON: [{"name":"...","url":"...","rtt_ms":42,"ok":true}, ...] sorted fastest-first.
 func PingNodes(nodesJSON string) string {
 	type nodeIn struct {
-		Name    string `json:"name"`
-		URL     string `json:"url"`
-		CleanIP string `json:"clean_ip"`
+		Name       string `json:"name"`
+		URL        string `json:"url"`
+		CleanIP    string `json:"clean_ip"`
+		SNIHost    string `json:"sni_host"`
+		HostHeader string `json:"host_header"`
 	}
 	type nodeOut struct {
 		Name  string `json:"name"`
@@ -1098,6 +1155,14 @@ func PingNodes(nodesJSON string) string {
 					port = "80"
 				}
 			}
+			sni := strings.TrimSpace(node.SNIHost)
+			if sni == "" {
+				sni = host
+			}
+			httpHost := strings.TrimSpace(node.HostHeader)
+			if httpHost == "" {
+				httpHost = u.Host
+			}
 			healthURL := u.Scheme + "://" + u.Host + "/health"
 			dialTarget := net.JoinHostPort(host, port)
 			if ip := strings.TrimSpace(node.CleanIP); ip != "" {
@@ -1105,20 +1170,22 @@ func PingNodes(nodesJSON string) string {
 			}
 			tr := &http.Transport{
 				DisableKeepAlives: true,
-				TLSClientConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+				TLSClientConfig:   &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS12},
 				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 					d := &net.Dialer{Timeout: 3500 * time.Millisecond}
 					return d.DialContext(ctx, network, dialTarget)
 				},
 			}
 			defer tr.CloseIdleConnections()
+			ctx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+			defer cancel()
 			hc := &http.Client{Timeout: 4500 * time.Millisecond, Transport: tr}
-			req, err := http.NewRequest(http.MethodGet, healthURL, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
 			if err != nil {
 				results[idx] = nodeOut{Name: node.Name, URL: node.URL, RTTMs: -1, OK: false}
 				return
 			}
-			req.Host = host
+			req.Host = httpHost
 			t0 := time.Now()
 			resp, err := hc.Do(req)
 			if err != nil {

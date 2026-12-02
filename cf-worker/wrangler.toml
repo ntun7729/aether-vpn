@@ -9,4 +9,4 @@ routes = [
 
 [vars]
 SYNC_ROUTE = "/ws/sync"
-ORIGIN_POOL = "https://aether-server-production.up.railway.app"
+ORIGIN_POOL = "https://aether-server-production-7b436291.up.railway.app"

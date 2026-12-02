@@ -39,12 +39,18 @@ const (
 	// Legacy constants kept for tests/callers.
 	NonceSize = chacha20poly1305.NonceSizeX // 24 bytes
 	TagSize   = chacha20poly1305.Overhead   // 16 bytes
+
+	// RFC 6479 sliding anti-replay window: 64 * 64 = 4096 packets (accommodates multi-carrier reordering).
+	replayWords      = 64
+	replayWindowSize = replayWords * 64
 )
 
 var (
-	ErrAuthFailed    = errors.New("aether: psk authentication failed")
-	ErrDecryptFailed = errors.New("aether: decryption failed")
-	ErrShortMessage  = errors.New("aether: message too short")
+	ErrAuthFailed     = errors.New("aether: psk authentication failed")
+	ErrDecryptFailed  = errors.New("aether: decryption failed")
+	ErrShortMessage   = errors.New("aether: message too short")
+	ErrReplayDetected = errors.New("aether: replayed packet sequence")
+	ErrInvalidSalt    = errors.New("aether: rekey salt too short")
 )
 
 // ParseCipher converts a user-facing cipher name into its wire CipherID.
@@ -130,9 +136,71 @@ func VerifyAuthTag(expected, actual []byte) bool {
 	return hmac.Equal(expected, actual)
 }
 
+// replayFilter implements an RFC 6479 4096-packet sliding anti-replay window.
+type replayFilter struct {
+	mu     sync.Mutex
+	maxSeq uint64
+	bitmap [replayWords]uint64
+}
+
+func (rf *replayFilter) checkAndMark(seq uint64) bool {
+	if seq == 0 {
+		return false
+	}
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if seq > rf.maxSeq {
+		shift := seq - rf.maxSeq
+		if shift >= replayWindowSize {
+			rf.bitmap = [replayWords]uint64{}
+		} else {
+			wordShift := shift / 64
+			bitShift := shift % 64
+			if wordShift > 0 {
+				for i := replayWords - 1; i >= int(wordShift); i-- {
+					rf.bitmap[i] = rf.bitmap[i-int(wordShift)]
+				}
+				for i := 0; i < int(wordShift); i++ {
+					rf.bitmap[i] = 0
+				}
+			}
+			if bitShift > 0 {
+				for i := replayWords - 1; i > 0; i-- {
+					rf.bitmap[i] = (rf.bitmap[i] << bitShift) | (rf.bitmap[i-1] >> (64 - bitShift))
+				}
+				rf.bitmap[0] <<= bitShift
+			}
+		}
+		rf.maxSeq = seq
+		rf.bitmap[0] |= 1
+		return true
+	}
+
+	diff := rf.maxSeq - seq
+	if diff >= replayWindowSize {
+		return false
+	}
+	wordIdx := diff / 64
+	bitMask := uint64(1) << (diff % 64)
+	if rf.bitmap[wordIdx]&bitMask != 0 {
+		return false
+	}
+	rf.bitmap[wordIdx] |= bitMask
+	return true
+}
+
+type prevRecvKey struct {
+	aead  cipher.AEAD
+	salt  [16]byte
+	until time.Time
+}
+
+const maxPrevRecvKeys = 4
+
 // SessionCipher provides bidirectional AEAD (XChaCha20-Poly1305, AES-256-GCM, AES-128-GCM,
 // ChaCha20-Poly1305, or VLESS-style TLS-only passthrough) with monotonic counters mixed with
-// per-direction salts and zero-drop forward-secret key rotation across parallel carriers.
+// per-direction salts, RFC 6479 packet anti-replay, and zero-drop forward-secret key rotation.
 type SessionCipher struct {
 	CipherID  byte
 	PQActive  bool // True when keys were derived with Post-Quantum Hybrid X25519 + ML-KEM-768
@@ -149,10 +217,10 @@ type SessionCipher struct {
 	recvKey       [KeySize]byte
 	recvAEAD      cipher.AEAD
 	recvSalt      [16]byte
-	recvPrevAEAD  cipher.AEAD
-	recvPrevSalt  [16]byte
-	recvPrevUntil time.Time
+	recvPrev      []prevRecvKey // Up to 4 recent epochs retained for 12s during multi-carrier rekey overlap
+	seenRekeySalt map[[32]byte]struct{}
 	rekeyCount    atomic.Uint64
+	replay        replayFilter
 }
 
 // DeriveSessionCipher derives XChaCha20-Poly1305 session keys (default / backward compatible).
@@ -172,6 +240,7 @@ func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 	if err != nil {
 		return nil, err
 	}
+	defer clear(shared)
 
 	ikm := make([]byte, 0, len(shared)+len(pqShared)+len(psk))
 	ikm = append(ikm, shared...)
@@ -179,6 +248,7 @@ func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 		ikm = append(ikm, pqShared...)
 	}
 	ikm = append(ikm, psk...)
+	defer clear(ikm)
 
 	var info []byte
 	if len(pqShared) > 0 {
@@ -196,6 +266,7 @@ func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 
 	reader := hkdf.New(sha256.New, ikm, sessionID[:], info)
 	material := make([]byte, KeySize*2+16*2)
+	defer clear(material)
 	if _, err := io.ReadFull(reader, material); err != nil {
 		return nil, err
 	}
@@ -215,8 +286,9 @@ func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 	}
 
 	sc := &SessionCipher{
-		CipherID: cipherID,
-		PQActive: len(pqShared) > 0,
+		CipherID:      cipherID,
+		PQActive:      len(pqShared) > 0,
+		seenRekeySalt: make(map[[32]byte]struct{}, 8),
 	}
 	copy(sc.sendKey[:], sendKey)
 	copy(sc.recvKey[:], recvKey)
@@ -270,6 +342,7 @@ func buildAEADForID(cipherID byte, key []byte) (cipher.AEAD, error) {
 func deriveNextKeyMaterial(curKey [KeySize]byte, salt []byte) (newKey [KeySize]byte, newSalt [16]byte, err error) {
 	reader := hkdf.New(sha256.New, curKey[:], salt, []byte("aether-rekey-v2"))
 	var mat [KeySize + 16]byte
+	defer clear(mat[:])
 	if _, err = io.ReadFull(reader, mat[:]); err != nil {
 		return
 	}
@@ -283,11 +356,14 @@ func (sc *SessionCipher) RekeyCount() uint64 {
 	return sc.rekeyCount.Load()
 }
 
-// RotateSendKey derives a fresh forward-secret send AEAD key from the given 32-byte salt.
+// RotateSendKey derives a fresh forward-secret send AEAD key from the given >=16-byte salt.
 // Caller must send FrameRekey(salt) BEFORE calling RotateSendKey so the peer rotates recv cleanly.
 func (sc *SessionCipher) RotateSendKey(salt []byte) error {
-	if sc.CipherID == CipherNone || len(salt) < 16 {
+	if sc.CipherID == CipherNone {
 		return nil
+	}
+	if len(salt) < 16 {
+		return ErrInvalidSalt
 	}
 	sc.sendMu.Lock()
 	defer sc.sendMu.Unlock()
@@ -307,13 +383,26 @@ func (sc *SessionCipher) RotateSendKey(salt []byte) error {
 }
 
 // RotateRecvKey derives a fresh recv AEAD key from salt while retaining the previous key for 12s
-// so in-flight packets on parallel carriers decrypt with zero packet loss.
+// so in-flight packets on parallel carriers decrypt with zero packet loss. Idempotent per salt.
 func (sc *SessionCipher) RotateRecvKey(salt []byte) error {
-	if sc.CipherID == CipherNone || len(salt) < 16 {
+	if sc.CipherID == CipherNone {
 		return nil
 	}
+	if len(salt) < 16 {
+		return ErrInvalidSalt
+	}
+	digest := sha256.Sum256(salt)
 	sc.recvMu.Lock()
 	defer sc.recvMu.Unlock()
+	if sc.seenRekeySalt != nil {
+		if _, dup := sc.seenRekeySalt[digest]; dup {
+			return nil
+		}
+		if len(sc.seenRekeySalt) >= 64 {
+			clear(sc.seenRekeySalt)
+		}
+		sc.seenRekeySalt[digest] = struct{}{}
+	}
 	nk, ns, err := deriveNextKeyMaterial(sc.recvKey, salt)
 	if err != nil {
 		return err
@@ -322,9 +411,28 @@ func (sc *SessionCipher) RotateRecvKey(salt []byte) error {
 	if err != nil {
 		return err
 	}
-	sc.recvPrevAEAD = sc.recvAEAD
-	sc.recvPrevSalt = sc.recvSalt
-	sc.recvPrevUntil = time.Now().Add(12 * time.Second)
+	now := time.Now()
+	// Prune any already-expired previous keys, then prepend the current key before switching.
+	kept := sc.recvPrev[:0]
+	for _, pk := range sc.recvPrev {
+		if now.Before(pk.until) {
+			kept = append(kept, pk)
+		}
+	}
+	entry := prevRecvKey{
+		aead:  sc.recvAEAD,
+		salt:  sc.recvSalt,
+		until: now.Add(12 * time.Second),
+	}
+	nextPrev := make([]prevRecvKey, 0, min(len(kept)+1, maxPrevRecvKeys))
+	nextPrev = append(nextPrev, entry)
+	for _, pk := range kept {
+		if len(nextPrev) >= maxPrevRecvKeys {
+			break
+		}
+		nextPrev = append(nextPrev, pk)
+	}
+	sc.recvPrev = nextPrev
 	sc.recvKey = nk
 	sc.recvSalt = ns
 	sc.recvAEAD = aead
@@ -381,78 +489,143 @@ func (sc *SessionCipher) SealInPlace(buf []byte, plainLen int) []byte {
 	return aead.Seal(buf[:8], nonce, buf[8:8+plainLen], nil)
 }
 
-// Open decrypts a sealed packet produced by Seal.
+// pruneExpiredPrevRecvLocked drops expired previous recv keys for prompt forward secrecy.
+func (sc *SessionCipher) pruneExpiredPrevRecv(now time.Time) {
+	sc.recvMu.Lock()
+	kept := sc.recvPrev[:0]
+	for _, pk := range sc.recvPrev {
+		if now.Before(pk.until) {
+			kept = append(kept, pk)
+		}
+	}
+	if len(kept) == 0 {
+		sc.recvPrev = nil
+	} else {
+		sc.recvPrev = kept
+	}
+	sc.recvMu.Unlock()
+}
+
+// Open decrypts a sealed packet produced by Seal and enforces the RFC 6479 anti-replay window.
 func (sc *SessionCipher) Open(packet []byte) ([]byte, error) {
 	if len(packet) < 8+sc.tagSize {
 		return nil, ErrShortMessage
 	}
+	seq := binary.BigEndian.Uint64(packet[:8])
 	if sc.CipherID == CipherNone {
+		if !sc.replay.checkAndMark(seq) {
+			return nil, ErrReplayDetected
+		}
 		out := make([]byte, len(packet)-8)
 		copy(out, packet[8:])
 		return out, nil
 	}
-	seq := binary.BigEndian.Uint64(packet[:8])
 	sc.recvMu.RLock()
 	currAEAD, currSalt := sc.recvAEAD, sc.recvSalt
-	prevAEAD, prevSalt, prevUntil := sc.recvPrevAEAD, sc.recvPrevSalt, sc.recvPrevUntil
+	var prevBuf [maxPrevRecvKeys]prevRecvKey
+	nPrev := copy(prevBuf[:], sc.recvPrev)
 	sc.recvMu.RUnlock()
 
 	var nonceBuf [24]byte
 	nonce := nonceBuf[:sc.nonceSize]
 	fillNonce(nonce, currSalt, seq)
 	if plain, err := currAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
+		if !sc.replay.checkAndMark(seq) {
+			return nil, ErrReplayDetected
+		}
 		return plain, nil
 	}
-	if prevAEAD != nil && time.Now().Before(prevUntil) {
-		fillNonce(nonce, prevSalt, seq)
-		if plain, err := prevAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
-			return plain, nil
+	if nPrev > 0 {
+		now := time.Now()
+		anyExpired := false
+		for i := 0; i < nPrev; i++ {
+			pk := prevBuf[i]
+			if now.After(pk.until) {
+				anyExpired = true
+				continue
+			}
+			fillNonce(nonce, pk.salt, seq)
+			if plain, err := pk.aead.Open(nil, nonce, packet[8:], nil); err == nil {
+				if !sc.replay.checkAndMark(seq) {
+					return nil, ErrReplayDetected
+				}
+				return plain, nil
+			}
+		}
+		if anyExpired {
+			sc.pruneExpiredPrevRecv(now)
 		}
 	}
 	return nil, ErrDecryptFailed
 }
 
-// OpenInPlace decrypts a sealed packet in-place into packet[8:], returning the plaintext slice.
-// Zero heap allocations on the steady-state path; safely preserves ciphertext during rekey overlap!
+// OpenInPlace decrypts a sealed packet in-place into packet[8:] and enforces the RFC 6479 anti-replay window.
+// Zero heap allocations on the steady-state path; safely preserves ciphertext during multi-epoch rekey overlap!
 func (sc *SessionCipher) OpenInPlace(packet []byte) ([]byte, error) {
 	if len(packet) < 8+sc.tagSize {
 		return nil, ErrShortMessage
 	}
+	seq := binary.BigEndian.Uint64(packet[:8])
 	if sc.CipherID == CipherNone {
+		if !sc.replay.checkAndMark(seq) {
+			return nil, ErrReplayDetected
+		}
 		return packet[8:], nil
 	}
-	seq := binary.BigEndian.Uint64(packet[:8])
 	sc.recvMu.RLock()
 	currAEAD, currSalt := sc.recvAEAD, sc.recvSalt
-	prevAEAD, prevSalt, prevUntil := sc.recvPrevAEAD, sc.recvPrevSalt, sc.recvPrevUntil
+	var prevBuf [maxPrevRecvKeys]prevRecvKey
+	nPrev := copy(prevBuf[:], sc.recvPrev)
 	sc.recvMu.RUnlock()
 
 	var nonceBuf [24]byte
 	nonce := nonceBuf[:sc.nonceSize]
 	fillNonce(nonce, currSalt, seq)
 
-	if prevAEAD != nil {
-		if time.Now().Before(prevUntil) {
+	if nPrev > 0 {
+		now := time.Now()
+		hasActivePrev := false
+		anyExpired := false
+		for i := 0; i < nPrev; i++ {
+			if now.Before(prevBuf[i].until) {
+				hasActivePrev = true
+			} else {
+				anyExpired = true
+			}
+		}
+		if anyExpired {
+			sc.pruneExpiredPrevRecv(now)
+		}
+		if hasActivePrev {
 			if plain, err := currAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
+				if !sc.replay.checkAndMark(seq) {
+					return nil, ErrReplayDetected
+				}
 				return plain, nil
 			}
-			fillNonce(nonce, prevSalt, seq)
-			if plain, err := prevAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
-				return plain, nil
+			for i := 0; i < nPrev; i++ {
+				pk := prevBuf[i]
+				if !now.Before(pk.until) {
+					continue
+				}
+				fillNonce(nonce, pk.salt, seq)
+				if plain, err := pk.aead.Open(nil, nonce, packet[8:], nil); err == nil {
+					if !sc.replay.checkAndMark(seq) {
+						return nil, ErrReplayDetected
+					}
+					return plain, nil
+				}
 			}
 			return nil, ErrDecryptFailed
 		}
-		// Grace window expired — clear previous key for immediate forward secrecy & zero-alloc fast path
-		sc.recvMu.Lock()
-		if time.Now().After(sc.recvPrevUntil) {
-			sc.recvPrevAEAD = nil
-		}
-		sc.recvMu.Unlock()
 	}
 
 	plain, err := currAEAD.Open(packet[8:8], nonce, packet[8:], nil)
 	if err != nil {
 		return nil, ErrDecryptFailed
+	}
+	if !sc.replay.checkAndMark(seq) {
+		return nil, ErrReplayDetected
 	}
 	return plain, nil
 }

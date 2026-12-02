@@ -20,7 +20,7 @@ import (
 
 type udpAssociation struct {
 	flowID     uint32
-	clientAddr *net.UDPAddr
+	clientAddr atomic.Pointer[net.UDPAddr]
 	udpConn    *net.UDPConn
 }
 
@@ -60,6 +60,14 @@ func (p *LocalProxy) Close() error {
 		return nil
 	}
 	p.closed.Store(true)
+	p.udpMu.Lock()
+	for id, assoc := range p.udpMap {
+		if assoc.udpConn != nil {
+			_ = assoc.udpConn.Close()
+		}
+		delete(p.udpMap, id)
+	}
+	p.udpMu.Unlock()
 	if p.ln != nil {
 		return p.ln.Close()
 	}
@@ -83,7 +91,11 @@ func (p *LocalProxy) OnRemoteUDP(flowID uint32, addr proto.Address, payload []by
 	p.udpMu.RLock()
 	assoc, ok := p.udpMap[flowID]
 	p.udpMu.RUnlock()
-	if !ok || assoc.clientAddr == nil {
+	if !ok {
+		return
+	}
+	clientAddr := assoc.clientAddr.Load()
+	if clientAddr == nil {
 		return
 	}
 	pkt := make([]byte, 0, 10+len(addr.Host)+len(payload))
@@ -95,6 +107,9 @@ func (p *LocalProxy) OnRemoteUDP(flowID uint32, addr proto.Address, payload []by
 		pkt = append(pkt, 0x04)
 		pkt = append(pkt, ip6...)
 	} else {
+		if len(addr.Host) > 255 {
+			return
+		}
 		pkt = append(pkt, 0x03, byte(len(addr.Host)))
 		pkt = append(pkt, []byte(addr.Host)...)
 	}
@@ -102,7 +117,7 @@ func (p *LocalProxy) OnRemoteUDP(flowID uint32, addr proto.Address, payload []by
 	binary.BigEndian.PutUint16(portBuf[:], addr.Port)
 	pkt = append(pkt, portBuf[:]...)
 	pkt = append(pkt, payload...)
-	_, _ = assoc.udpConn.WriteToUDP(pkt, assoc.clientAddr)
+	_, _ = assoc.udpConn.WriteToUDP(pkt, clientAddr)
 }
 
 func (p *LocalProxy) handleConn(conn net.Conn) {
@@ -110,6 +125,7 @@ func (p *LocalProxy) handleConn(conn net.Conn) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	br := bufio.NewReaderSize(conn, 64*1024)
 	first, err := br.Peek(1)
 	if err != nil {
@@ -156,6 +172,7 @@ func (p *LocalProxy) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 		}
 		defer st.Close()
 		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		_ = conn.SetDeadline(time.Time{})
 		spliceStream(conn, br, st)
 
 	case 0x03: // UDP ASSOCIATE
@@ -166,7 +183,7 @@ func (p *LocalProxy) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 		}
 		defer udpConn.Close()
 
-		// Offset proxy UDP flowIDs into high range (0x80000000+) so they never collide with TUN UDP flowIDs!
+		// Offset proxy UDP flowIDs into high range (0x80000000+) so they never collide with TUN UDP flowIDs.
 		flowID := 0x80000000 | p.nextFlow.Add(1)
 		assoc := &udpAssociation{flowID: flowID, udpConn: udpConn}
 		p.udpMu.Lock()
@@ -183,6 +200,7 @@ func (p *LocalProxy) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 		if _, err := conn.Write(reply); err != nil {
 			return
 		}
+		_ = conn.SetDeadline(time.Time{})
 
 		go func() {
 			buf := make([]byte, 64*1024)
@@ -194,7 +212,8 @@ func (p *LocalProxy) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 				if n < 10 || buf[2] != 0x00 {
 					continue
 				}
-				assoc.clientAddr = raddr
+				addrCopy := *raddr
+				assoc.clientAddr.Store(&addrCopy)
 				dHost, dPort, hdrLen, err := parseSocksAddrBytes(buf[3:n])
 				if err != nil {
 					continue
@@ -214,20 +233,24 @@ func (p *LocalProxy) handleHTTP(conn net.Conn, br *bufio.Reader) {
 	if err != nil {
 		return
 	}
-	host := req.Host
-	if !strings.Contains(host, ":") {
-		if req.Method == http.MethodConnect {
-			host += ":443"
-		} else {
-			host += ":80"
-		}
+	host := strings.TrimSpace(req.Host)
+	if host == "" && req.URL != nil {
+		host = strings.TrimSpace(req.URL.Host)
 	}
 	h, portStr, err := net.SplitHostPort(host)
 	if err != nil {
-		return
+		defaultPort := "80"
+		if req.Method == http.MethodConnect {
+			defaultPort = "443"
+		}
+		cleanHost := strings.Trim(host, "[]")
+		h, portStr, err = net.SplitHostPort(net.JoinHostPort(cleanHost, defaultPort))
+		if err != nil {
+			return
+		}
 	}
 	portNum, err := strconv.Atoi(portStr)
-	if err != nil {
+	if err != nil || portNum <= 0 || portNum > 65535 {
 		return
 	}
 
@@ -235,21 +258,29 @@ func (p *LocalProxy) handleHTTP(conn net.Conn, br *bufio.Reader) {
 	st, err := p.mgr.OpenStream(ctx, h, uint16(portNum))
 	cancel()
 	if err != nil {
-		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 		return
 	}
 	defer st.Close()
 
 	if req.Method == http.MethodConnect {
 		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		_ = conn.SetDeadline(time.Time{})
 		spliceStream(conn, br, st)
 		return
 	}
 
+	// Plain HTTP proxy request: strip hop-by-hop Proxy-* headers and close after response
+	// so keep-alive browsers do not reuse the single-target TCP stream for another host.
 	req.RequestURI = ""
+	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
+	req.Header.Set("Connection", "close")
+	req.Close = true
 	if err := req.Write(st); err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 	spliceStream(conn, br, st)
 }
 

@@ -14,9 +14,12 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.LruCache
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -318,7 +321,10 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(this, AetherVpnService::class.java).apply {
             action = AetherVpnService.ACTION_STOP
         }
-        startService(intent)
+        try {
+            startService(intent)
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -772,8 +778,9 @@ private fun AetherApp(
         }
     }
 
-    // 1-second telemetry & live bidirectional Railway sync loop
-    LaunchedEffect(Unit) {
+    // 1-second telemetry & live bidirectional server sync loop (paused automatically in background)
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
         var prevTx = 0L
         var prevRx = 0L
         var prevElapsedMs = 0L
@@ -782,7 +789,8 @@ private fun AetherApp(
         var smoothUp = 0.0
         var lastSyncSeq = 0L
 
-        while (true) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
             val isConnectingNow = AetherVpnService.isConnecting
             val isRun = withContext(Dispatchers.IO) {
                 try {
@@ -908,6 +916,7 @@ private fun AetherApp(
             }
 
             delay(if (isConnectingNow && !isRun) 250L else 1000L)
+            }
         }
     }
 
@@ -1084,8 +1093,20 @@ private fun AetherApp(
                                             upHistory = upHistory,
                                             peakMbps = peakMbps,
                                             errorText = errorText,
+                                            onDismissError = {
+                                                AetherVpnService.lastError = null
+                                                errorText = null
+                                            },
                                             onToggle = {
-                                                if (telemetry.running || telemetry.connecting) onDisconnect() else onConnect(cfg)
+                                                if (telemetry.running || telemetry.connecting) {
+                                                    onDisconnect()
+                                                } else if (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank()) {
+                                                    Toast.makeText(context, "Add a server node or import aether:// first", Toast.LENGTH_SHORT).show()
+                                                    tab = 1
+                                                    menuSubPage = MenuRoute.ROUTES
+                                                } else {
+                                                    onConnect(cfg)
+                                                }
                                             }
                                         )
                                         Spacer(Modifier.height(104.dp))
@@ -1238,11 +1259,12 @@ private fun AetherApp(
                                                 cfg = cfg,
                                                 onSyncToRailway = { updated ->
                                                     val fakeChanged = updated.fakeIp != cfg.fakeIp
-                                                    val ksChanged = updated.killSwitch != cfg.killSwitch
                                                     if (fakeChanged && telemetry.running) {
-                                                        try { Aethermobile.setFakeIP(updated.fakeIp) } catch (_: Throwable) {}
+                                                        scope.launch(Dispatchers.IO) {
+                                                            try { Aethermobile.setFakeIP(updated.fakeIp) } catch (_: Throwable) {}
+                                                        }
                                                     }
-                                                    syncToRailway(updated, reconnectIfNeeded = ksChanged)
+                                                    syncToRailway(updated, reconnectIfNeeded = false)
                                                 },
                                                 onPullFromRailway = { onDone ->
                                                     scope.launch {
@@ -1704,6 +1726,7 @@ private fun TunnelTab(
     upHistory: List<Float>,
     peakMbps: Double,
     errorText: String?,
+    onDismissError: () -> Unit,
     onToggle: () -> Unit
 ) {
     val titleColor by animateColorAsState(
@@ -1829,7 +1852,7 @@ private fun TunnelTab(
                     .clip(RoundedCornerShape(13.dp))
                     .background(SignalRose.copy(alpha = 0.10f))
                     .border(1.dp, SignalRose.copy(alpha = 0.42f), RoundedCornerShape(13.dp))
-                    .tactileClickable(pressedScale = 0.985f) { AetherVpnService.lastError = null }
+                    .tactileClickable(pressedScale = 0.985f) { onDismissError() }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1926,37 +1949,44 @@ private fun MachinedPowerDial(
         ),
         label = "dialPressScale"
     )
-    val infinite = rememberInfiniteTransition(label = "dialAnim")
-
-    val sweepAngle by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sweepAngle"
-    )
-
-    val counterSweep by infinite.animateFloat(
-        initialValue = 360f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "counterSweep"
-    )
-
-    val radarProgress by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "radarProgress"
-    )
+    val animateDial = running || connecting
+    val sweepAngle: Float
+    val counterSweep: Float
+    val radarProgress: Float
+    if (animateDial) {
+        val infinite = rememberInfiniteTransition(label = "dialAnim")
+        sweepAngle = infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2800, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "sweepAngle"
+        ).value
+        counterSweep = infinite.animateFloat(
+            initialValue = 360f,
+            targetValue = 0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 4800, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "counterSweep"
+        ).value
+        radarProgress = infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "radarProgress"
+        ).value
+    } else {
+        sweepAngle = 0f
+        counterSweep = 0f
+        radarProgress = 0f
+    }
 
     val glyphColor by animateColorAsState(
         targetValue = when {
@@ -2871,6 +2901,7 @@ private fun RoutesSubScreen(
     var racing by remember { mutableStateOf(false) }
     var nodePings by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var showAddNode by remember { mutableStateOf(false) }
+    var editingNodeId by remember { mutableStateOf<String?>(null) }
     var newNodeName by remember { mutableStateOf("") }
     var newNodeUrl by remember { mutableStateOf("") }
     var newNodeCleanIp by remember { mutableStateOf("") }
@@ -2886,8 +2917,8 @@ private fun RoutesSubScreen(
     fun cfScanHost(): String {
         val candidate = listOf(fallbackUrl, primaryUrl).firstOrNull {
             it.isNotBlank() && !it.contains("railway.app", ignoreCase = true) && !it.contains("onrender.com", ignoreCase = true)
-        } ?: "sync.novv.tech"
-        return extractHost(candidate).ifBlank { "sync.novv.tech" }
+        } ?: listOf(fallbackUrl, primaryUrl).firstOrNull { it.isNotBlank() } ?: ""
+        return if (candidate.isBlank()) "" else extractHost(candidate)
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -3132,12 +3163,45 @@ private fun RoutesSubScreen(
         SectionCard(
             title = "SAVED SERVER NODES",
             trailing = {
-                Text(
-                    text = "${nodes.size} saved",
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = SignalEmeraldBright
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "${nodes.size} saved",
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = SignalEmeraldBright
+                    )
+                    if (nodes.isNotEmpty()) {
+                        Text(
+                            text = "Clear All",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFFDA4AF),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(SignalRose.copy(alpha = 0.12f))
+                                .border(1.dp, SignalRose.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                                .clickable {
+                                    nodes = emptyList()
+                                    primaryUrl = ""
+                                    fallbackUrl = ""
+                                    editingNodeId = null
+                                    showAddNode = false
+                                    onSaveAndSync(
+                                        buildRoutesConfig(
+                                            overridePrimary = "",
+                                            overrideFallback = "",
+                                            overrideNodes = emptyList()
+                                        )
+                                    )
+                                    Toast.makeText(context, "Cleared all server nodes", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
             }
         ) {
             Row(
@@ -3230,7 +3294,22 @@ private fun RoutesSubScreen(
                 }
 
                 OutlinedButton(
-                    onClick = { showAddNode = !showAddNode },
+                    onClick = {
+                        if (showAddNode) {
+                            showAddNode = false
+                            editingNodeId = null
+                            newNodeName = ""
+                            newNodeUrl = ""
+                            newNodeCleanIp = ""
+                            newNodeTransport = ""
+                            newNodePath = ""
+                            newNodeSni = ""
+                            newNodeHost = ""
+                        } else {
+                            editingNodeId = null
+                            showAddNode = true
+                        }
+                    },
                     modifier = Modifier
                         .weight(0.7f)
                         .height(40.dp),
@@ -3333,18 +3412,46 @@ private fun RoutesSubScreen(
                                 return@Button
                             }
                             val label = newNodeName.trim().ifBlank { extractHost(u) }
-                            val added = ServerNode(
-                                id = "node_${System.currentTimeMillis()}",
-                                name = label,
-                                url = u,
-                                cfCleanIp = newNodeCleanIp.trim(),
-                                sniHost = newNodeSni.trim(),
-                                hostHeader = newNodeHost.trim(),
-                                transport = newNodeTransport.trim(),
-                                customPath = newNodePath.trim()
-                            )
-                            val updatedNodes = nodes + added
+                            val editId = editingNodeId
+                            val updatedNodes = if (editId != null) {
+                                val oldNode = nodes.firstOrNull { it.id == editId }
+                                val edited = ServerNode(
+                                    id = editId,
+                                    name = label,
+                                    url = u,
+                                    cfCleanIp = newNodeCleanIp.trim(),
+                                    sniHost = newNodeSni.trim(),
+                                    hostHeader = newNodeHost.trim(),
+                                    transport = newNodeTransport.trim(),
+                                    customPath = newNodePath.trim()
+                                )
+                                if (oldNode != null) {
+                                    if (primaryUrl.trim().equals(oldNode.url.trim(), ignoreCase = true)) {
+                                        primaryUrl = u
+                                    }
+                                    if (fallbackUrl.trim().equals(oldNode.url.trim(), ignoreCase = true)) {
+                                        fallbackUrl = u
+                                    }
+                                }
+                                nodes.map { if (it.id == editId) edited else it }
+                            } else {
+                                val added = ServerNode(
+                                    id = "node_${System.currentTimeMillis()}",
+                                    name = label,
+                                    url = u,
+                                    cfCleanIp = newNodeCleanIp.trim(),
+                                    sniHost = newNodeSni.trim(),
+                                    hostHeader = newNodeHost.trim(),
+                                    transport = newNodeTransport.trim(),
+                                    customPath = newNodePath.trim()
+                                )
+                                if (primaryUrl.isBlank()) {
+                                    primaryUrl = u
+                                }
+                                nodes + added
+                            }
                             nodes = updatedNodes
+                            editingNodeId = null
                             newNodeName = ""
                             newNodeUrl = ""
                             newNodeCleanIp = ""
@@ -3353,7 +3460,7 @@ private fun RoutesSubScreen(
                             newNodeSni = ""
                             newNodeHost = ""
                             showAddNode = false
-                            onSaveAndSync(buildRoutesConfig(overrideNodes = updatedNodes))
+                            onSaveAndSync(buildRoutesConfig(overridePrimary = primaryUrl.trim(), overrideFallback = fallbackUrl.trim(), overrideNodes = updatedNodes))
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3365,12 +3472,37 @@ private fun RoutesSubScreen(
                         )
                     ) {
                         Text(
-                            text = "Save Node",
+                            text = if (editingNodeId != null) "Update Node" else "Save Node",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = BgCarbon
                         )
                     }
+                }
+            }
+
+            if (nodes.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceRecessed)
+                        .border(1.dp, BorderHairline, RoundedCornerShape(12.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "No server endpoints configured",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "Tap Import aether:// above or + Add Node to add your own server. You can edit or delete any node freely.",
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = TextSecondary
+                    )
                 }
             }
 
@@ -3499,27 +3631,71 @@ private fun RoutesSubScreen(
                                 color = if (isFallback) SignalEmeraldBright else TextSecondary
                             )
                         }
-                        if (nodes.size > 1) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(SignalRose.copy(alpha = 0.10f))
-                                    .border(1.dp, SignalRose.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        val nextNodes = nodes.filterNot { it.id == node.id }
-                                        nodes = nextNodes
-                                        onSaveAndSync(buildRoutesConfig(overrideNodes = nextNodes))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(SurfaceElevated)
+                                .border(1.dp, BorderHairline, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    editingNodeId = node.id
+                                    newNodeName = node.name
+                                    newNodeUrl = node.url
+                                    newNodeCleanIp = node.cfCleanIp
+                                    newNodeTransport = node.transport
+                                    newNodePath = node.customPath
+                                    newNodeSni = node.sniHost
+                                    newNodeHost = node.hostHeader
+                                    showAddNode = true
+                                }
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Edit",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextSecondary
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(SignalRose.copy(alpha = 0.10f))
+                                .border(1.dp, SignalRose.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                .clickable {
+                                    val nextNodes = nodes.filterNot { it.id == node.id }
+                                    nodes = nextNodes
+                                    if (editingNodeId == node.id) {
+                                        editingNodeId = null
+                                        showAddNode = false
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "Del",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFFFDA4AF)
-                                )
-                            }
+                                    var nextP = primaryUrl.trim()
+                                    var nextF = fallbackUrl.trim()
+                                    if (nextP.equals(node.url.trim(), ignoreCase = true)) {
+                                        nextP = nextNodes.firstOrNull()?.url?.trim() ?: ""
+                                    }
+                                    if (nextF.equals(node.url.trim(), ignoreCase = true)) {
+                                        nextF = nextNodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
+                                    }
+                                    primaryUrl = nextP
+                                    fallbackUrl = nextF
+                                    onSaveAndSync(
+                                        buildRoutesConfig(
+                                            overridePrimary = nextP,
+                                            overrideFallback = nextF,
+                                            overrideNodes = nextNodes
+                                        )
+                                    )
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Del",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFFDA4AF)
+                            )
                         }
                     }
                 }
@@ -3597,15 +3773,19 @@ private fun RoutesSubScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(
-                    enabled = !scanningCf,
+                    enabled = !scanningCf && cfScanHost().isNotBlank(),
                     onClick = {
+                        val targetHost = cfScanHost()
+                        if (targetHost.isBlank()) {
+                            Toast.makeText(context, "Add a server endpoint first to scan Cloudflare IPs", Toast.LENGTH_SHORT).show()
+                            return@OutlinedButton
+                        }
                         val targetCount = customCountDraft.trim().toIntOrNull()?.coerceIn(10, 500) ?: scanCount.coerceIn(10, 500)
                         scanCount = targetCount
                         customCountDraft = targetCount.toString()
                         scanningCf = true
                         cfScanHint = "Scanning $targetCount random CIDR IPs across Cloudflare edge..."
                         scope.launch {
-                            val targetHost = cfScanHost()
                             val raw = withContext(Dispatchers.IO) {
                                 try {
                                     Aethermobile.scanCloudflareCIDRs(targetHost, scanCidrsDraft.trim(), targetCount.toLong())
@@ -3772,13 +3952,13 @@ private fun RoutesSubScreen(
                 value = primaryUrl,
                 onValueChange = { primaryUrl = it },
                 label = "Primary Endpoint URL",
-                placeholder = "wss://aether-server-production.up.railway.app/ws/sync"
+                placeholder = "wss://your-server.example.com/ws/sync"
             )
             AetherTextField(
                 value = fallbackUrl,
                 onValueChange = { fallbackUrl = it },
-                label = "Fallback Endpoint URL",
-                placeholder = "wss://sync.novv.tech/ws/sync"
+                label = "Fallback Endpoint URL (Optional)",
+                placeholder = "wss://your-edge.example.com/ws/sync"
             )
             AetherTextField(
                 value = cfCleanIp,
@@ -5168,12 +5348,43 @@ private fun DnsShieldSubScreen(
                 onCheckedChange = { fakeIp = it }
             )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
-            SwitchSettingRow(
-                title = "Strict Kill Switch",
-                subtitle = "Block non-VPN leaks via VpnService.setBlocking(true) while tunnel is active",
-                checked = killSwitch,
-                onCheckedChange = { killSwitch = it }
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                        } catch (_: Throwable) {
+                            Toast.makeText(context, "Open Settings → Network → VPN to enable Always-On & Block without VPN", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Android System Kill Switch",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "Open Android VPN settings → enable Always-On VPN & Block connections without VPN",
+                        fontSize = 11.sp,
+                        lineHeight = 14.5.sp,
+                        color = TextSecondary
+                    )
+                }
+                Text(
+                    text = "OPEN",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = SignalEmeraldBright,
+                    modifier = Modifier.padding(start = 10.dp)
+                )
+            }
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "Auto-Connect on Boot",
@@ -5276,9 +5487,12 @@ private fun BypassAppsSubScreen(
     var showSystemApps by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
-    var dirtyWhileConnected by remember(cfg.bypassApps, running) {
+    var dirtyWhileConnected by remember(cfg.bypassApps, cfg.bypassLan, running) {
         mutableStateOf(
-            running && AetherVpnService.appliedBypassApps != null && AetherVpnService.appliedBypassApps != cfg.bypassApps
+            running && (
+                (AetherVpnService.appliedBypassApps != null && AetherVpnService.appliedBypassApps != cfg.bypassApps) ||
+                (AetherVpnService.appliedBypassLan != null && AetherVpnService.appliedBypassLan != cfg.bypassLan)
+            )
         )
     }
 

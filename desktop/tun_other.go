@@ -11,6 +11,8 @@ type physicalRoute struct {
 
 func isTUNSupported() bool { return false }
 
+func RecoverTUNIfDirty() {}
+
 func preTUNDetect() (string, *physicalRoute, error) {
 	return "", nil, errors.New("Windows Wintun TUN mode is only available on Windows")
 }

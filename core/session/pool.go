@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -95,6 +94,10 @@ type ClientManager struct {
 	chaffWakeCh       chan struct{}
 	pathSeq           atomic.Uint64
 	hybridSeq         atomic.Uint64
+	inFlightDials     atomic.Int32
+	lastRoamNs        atomic.Int64
+	roaming           atomic.Bool
+	recoveringPrimary atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -324,25 +327,43 @@ func (m *ClientManager) chaffLoop() {
 	}
 }
 
-// TriggerRoaming is called on Android Wi-Fi <-> 5G network changes.
-// Proactively attaches fresh carriers on the new interface and retires stale pre-roam sockets.
+// TriggerRoaming is called on Android Wi-Fi <-> 5G network changes or laptop wake.
+// Debounces rapid OS network callback bursts and proactively attaches fresh carriers on the new interface.
 func (m *ClientManager) TriggerRoaming() {
 	if m.closed.Load() {
 		return
 	}
+	nowNs := time.Now().UnixNano()
+	prevNs := m.lastRoamNs.Load()
+	if nowNs-prevNs < int64(1500*time.Millisecond) {
+		return
+	}
+	if !m.roaming.CompareAndSwap(false, true) {
+		return
+	}
+	m.lastRoamNs.Store(nowNs)
+
 	m.mu.RLock()
 	s := m.sess
 	epIdx := m.epIndex
 	targetCarriers := m.cfg.Carriers
 	m.mu.RUnlock()
-	if s == nil {
+	if s == nil || epIdx >= len(m.cfg.Endpoints) {
+		m.roaming.Store(false)
 		return
 	}
 	ep := m.cfg.Endpoints[epIdx]
 	go func() {
+		defer m.roaming.Store(false)
 		// Dial at least one fresh carrier on the new network first so live streams survive seamlessly.
 		firstNewID, err := m.attachExtraCarrierWithID(s, ep)
 		if err != nil {
+			if errors.Is(err, carrier.ErrUnknownSession) {
+				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+				_ = m.failover(ctx, true)
+				cancel()
+				return
+			}
 			// Fall back to probing existing carriers if the new network isn't ready yet.
 			_ = s.Ping()
 			return
@@ -504,13 +525,18 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 
 func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint) (*Session, error) {
 	t0 := time.Now()
-	c, err := carrier.Dial(ctx, m.endpointForDial(ep), m.cfg.DialTimeout)
+	hsCtx, hsCancel := context.WithTimeout(ctx, m.cfg.DialTimeout)
+	defer hsCancel()
+
+	c, err := carrier.Dial(hsCtx, m.endpointForDial(ep), m.cfg.DialTimeout)
 	if err != nil {
 		return nil, err
 	}
+	stopWatch := context.AfterFunc(hsCtx, func() { _ = c.Close() })
 
 	kp, err := acrypto.GenerateKeyPair()
 	if err != nil {
+		stopWatch()
 		_ = c.Close()
 		return nil, err
 	}
@@ -538,10 +564,19 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	}, m.psk)
 
 	if err := c.WritePacket(hello); err != nil {
+		stopWatch()
 		_ = c.Close()
 		return nil, err
 	}
 	respBytes, err := c.ReadPacket()
+	if !stopWatch() {
+		// Handshake deadline expired and AfterFunc closed c
+		_ = c.Close()
+		if err == nil {
+			err = hsCtx.Err()
+		}
+		return nil, err
+	}
 	if err != nil {
 		_ = c.Close()
 		return nil, err
@@ -598,6 +633,9 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 	if s.closed.Load() || m.closed.Load() {
 		return 0, ErrSessionClosed
 	}
+	m.inFlightDials.Add(1)
+	defer m.inFlightDials.Add(-1)
+
 	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 	defer cancel()
 
@@ -605,19 +643,34 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 	if err != nil {
 		return 0, err
 	}
+	stopWatch := context.AfterFunc(ctx, func() { _ = c.Close() })
+
+	// Populate PubKey with 32 random nonce bytes so parallel carrier attaches within the
+	// same Unix second produce unique AuthTags and never collide in server ReplayGuard!
+	var attachNonce [32]byte
+	_, _ = rand.Read(attachNonce[:])
 
 	hello := carrier.EncodeClientHello(carrier.ClientHello{
 		Version:   proto.Version,
 		Mode:      carrier.ModeAttachCarrier,
 		SessionID: s.ID,
+		PubKey:    attachNonce,
 		Timestamp: time.Now().Unix(),
 	}, m.psk)
 
 	if err := c.WritePacket(hello); err != nil {
+		stopWatch()
 		_ = c.Close()
 		return 0, err
 	}
 	respBytes, err := c.ReadPacket()
+	if !stopWatch() {
+		_ = c.Close()
+		if err == nil {
+			err = ctx.Err()
+		}
+		return 0, err
+	}
 	if err != nil {
 		_ = c.Close()
 		return 0, err
@@ -646,21 +699,42 @@ func (m *ClientManager) onCarrierDetach(s *Session, ep carrier.Endpoint) func(ca
 		if m.closed.Load() || s.closed.Load() {
 			return
 		}
+		// Never respawn intentionally retired carriers (connection rotation, roaming, or idle scale-down).
+		if s.IsCarrierRetired(c.CarrierID()) {
+			return
+		}
 		log.Printf("[aether] carrier #%d detached from %s: %v (remaining=%d)", c.CarrierID(), ep.Name, err, s.ActiveCarriers())
 		go func() {
-			time.Sleep(300 * time.Millisecond)
+			timer := time.NewTimer(300 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-m.ctx.Done():
+				return
+			}
+			if m.closed.Load() || s.closed.Load() {
+				return
+			}
+			target := m.cfg.Carriers
+			if m.idleMode.Load() {
+				target = 1
+			}
+			if s.ActiveCarriers()+int(m.inFlightDials.Load()) >= target {
+				return
+			}
 			if err := m.attachExtraCarrier(s, ep); err != nil {
-				if errors.Is(err, carrier.ErrUnknownSession) || s.ActiveCarriers() == 0 {
+				unknown := errors.Is(err, carrier.ErrUnknownSession)
+				if unknown || s.ActiveCarriers() == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
 					defer cancel()
-					_ = m.failover(ctx)
+					_ = m.failover(ctx, unknown)
 				}
 			}
 		}()
 	}
 }
 
-func (m *ClientManager) failover(ctx context.Context) error {
+func (m *ClientManager) failover(ctx context.Context, force bool) error {
 	m.failoverMu.Lock()
 	defer m.failoverMu.Unlock()
 
@@ -670,7 +744,7 @@ func (m *ClientManager) failover(ctx context.Context) error {
 	n := len(m.cfg.Endpoints)
 	m.mu.RUnlock()
 
-	if curSess != nil && curSess.ActiveCarriers() > 0 {
+	if !force && curSess != nil && curSess.ActiveCarriers() > 0 {
 		return nil
 	}
 
@@ -698,26 +772,6 @@ func (m *ClientManager) failover(ctx context.Context) error {
 		return nil
 	}
 	return ErrNoCarriers
-}
-
-func (m *ClientManager) probeHealth(ep carrier.Endpoint) bool {
-	u := strings.Replace(ep.URL, "wss://", "https://", 1)
-	u = strings.Replace(u, "ws://", "http://", 1)
-	if idx := strings.Index(u, "://"); idx > 0 {
-		rest := u[idx+3:]
-		if slash := strings.IndexByte(rest, '/'); slash > 0 {
-			u = u[:idx+3+slash] + "/health"
-		} else {
-			u += "/health"
-		}
-	}
-	hc := &http.Client{Timeout: 4 * time.Second}
-	resp, err := hc.Get(u)
-	if err != nil {
-		return false
-	}
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
 }
 
 func (m *ClientManager) watchdogLoop() {
@@ -786,7 +840,7 @@ func (m *ClientManager) watchdogLoop() {
 				active := s.ActiveCarriers()
 				if active == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-					_ = m.failover(ctx)
+					_ = m.failover(ctx, false)
 					cancel()
 					continue
 				}
@@ -795,36 +849,52 @@ func (m *ClientManager) watchdogLoop() {
 						s.ScaleDownCarriers(1)
 						log.Printf("[aether] idle power mode active — scaled carriers %d -> 1", active)
 					}
-				} else if !m.idleMode.Load() && active < targetCarriers && epIdx < len(m.cfg.Endpoints) {
+				} else if !m.idleMode.Load() && active+int(m.inFlightDials.Load()) < targetCarriers && epIdx < len(m.cfg.Endpoints) {
 					ep := m.cfg.Endpoints[epIdx]
 					go m.attachExtraCarrier(s, ep)
 				}
 			}
 
-			// 5. Auto-return to primary endpoint when recovered (if enabled)
+			// 5. Auto-return to primary endpoint when recovered (async via carrier.Dial — respects uTLS/ECH/BindInterface!)
 			if m.autoReturnPrimary.Load() && tickNow.Sub(lastPrimaryProbeAt) >= 30*time.Second {
 				lastPrimaryProbeAt = tickNow
-				if epIdx > 0 && len(m.cfg.Endpoints) > 0 {
+				if epIdx > 0 && len(m.cfg.Endpoints) > 0 && m.recoveringPrimary.CompareAndSwap(false, true) {
 					primary := m.cfg.Endpoints[0]
-					if m.probeHealth(primary) {
-						ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
-						if newS, err := m.dialNewSession(ctx, primary); err == nil {
-							m.mu.Lock()
-							old := m.sess
-							m.sess = newS
-							m.epIndex = 0
-							m.mu.Unlock()
-							if old != nil {
-								newS.RecordFailover()
-								_ = old.Close()
-							}
-							log.Printf("[aether] primary %s recovered — switched back automatically", primary.Name)
-							for k := 1; k < targetCarriers; k++ {
-								go m.attachExtraCarrier(newS, primary)
-							}
+					go func(prim carrier.Endpoint, count int) {
+						defer m.recoveringPrimary.Store(false)
+						m.failoverMu.Lock()
+						defer m.failoverMu.Unlock()
+						m.mu.RLock()
+						stillBackup := m.epIndex > 0
+						m.mu.RUnlock()
+						if !stillBackup || m.closed.Load() {
+							return
 						}
-						cancel()
-					}
+						ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
+						defer cancel()
+						newS, err := m.dialNewSession(ctx, prim)
+						if err != nil {
+							return
+						}
+						m.mu.Lock()
+						if m.closed.Load() || m.epIndex == 0 {
+							m.mu.Unlock()
+							_ = newS.Close()
+							return
+						}
+						old := m.sess
+						m.sess = newS
+						m.epIndex = 0
+						m.mu.Unlock()
+						if old != nil {
+							newS.RecordFailover()
+							_ = old.Close()
+						}
+						log.Printf("[aether] primary %s recovered — switched back automatically", prim.Name)
+						for k := 1; k < count; k++ {
+							go m.attachExtraCarrier(newS, prim)
+						}
+					}(primary, targetCarriers)
 				}
 			}
 		case <-m.ctx.Done():

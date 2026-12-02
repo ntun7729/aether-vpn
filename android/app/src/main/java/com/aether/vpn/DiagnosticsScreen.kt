@@ -31,11 +31,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -111,6 +114,7 @@ fun DiagnosticsSubScreen(
     onSelectTransport: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var testingSpeed by remember { mutableStateOf(false) }
     var speedResult by remember { mutableStateOf<SpeedTestState?>(null) }
@@ -120,35 +124,37 @@ fun DiagnosticsSubScreen(
 
     var liveConns by remember { mutableStateOf<List<ConnInspectItem>>(emptyList()) }
 
-    // Auto-refresh Live Connection Inspector every 2s while screen is visible
-    LaunchedEffect(isRunning) {
-        while (true) {
-            if (isRunning) {
-                val parsed = withContext(Dispatchers.IO) {
-                    try {
-                        val raw = Aethermobile.getConnectionsJSON()
-                        val arr = JSONArray(raw)
-                        List(arr.length()) { i ->
-                            val o = arr.getJSONObject(i)
-                            ConnInspectItem(
-                                id = o.optLong("id"),
-                                host = o.optString("host", ""),
-                                port = o.optInt("port", 0),
-                                transport = o.optString("transport", ""),
-                                status = o.optString("status", "OPEN"),
-                                txBytes = o.optLong("tx_bytes", 0L),
-                                rxBytes = o.optLong("rx_bytes", 0L)
-                            )
+    // Auto-refresh Live Connection Inspector every 2s ONLY while Activity is STARTED (saves battery)
+    LaunchedEffect(isRunning, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                if (isRunning) {
+                    val parsed = withContext(Dispatchers.IO) {
+                        try {
+                            val raw = Aethermobile.getConnectionsJSON()
+                            val arr = JSONArray(raw)
+                            List(arr.length()) { i ->
+                                val o = arr.getJSONObject(i)
+                                ConnInspectItem(
+                                    id = o.optLong("id"),
+                                    host = o.optString("host", ""),
+                                    port = o.optInt("port", 0),
+                                    transport = o.optString("transport", ""),
+                                    status = o.optString("status", "OPEN"),
+                                    txBytes = o.optLong("tx_bytes", 0L),
+                                    rxBytes = o.optLong("rx_bytes", 0L)
+                                )
+                            }
+                        } catch (_: Throwable) {
+                            emptyList()
                         }
-                    } catch (_: Throwable) {
-                        emptyList()
                     }
+                    liveConns = parsed
+                } else {
+                    liveConns = emptyList()
                 }
-                liveConns = parsed
-            } else {
-                liveConns = emptyList()
+                delay(2000L)
             }
-            delay(2000L)
         }
     }
 

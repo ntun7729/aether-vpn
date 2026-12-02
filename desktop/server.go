@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -16,12 +20,23 @@ import (
 var embeddedUIHTML []byte
 
 type UIServer struct {
-	engine  *DesktopEngine
-	onQuit  func()
-	onOpen  func()
-	ln      net.Listener
-	srv     *http.Server
-	baseURL string
+	engine      *DesktopEngine
+	onQuit      func()
+	ln          net.Listener
+	srv         *http.Server
+	baseURL     string
+	allowedHost string
+	altHost     string
+	apiToken    string
+	renderedUI  []byte
+}
+
+func generateAPIToken() string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return hex.EncodeToString([]byte(time.Now().UTC().Format(time.RFC3339Nano)))
+	}
+	return hex.EncodeToString(b[:])
 }
 
 func StartUIServer(engine *DesktopEngine, onQuit func()) (*UIServer, error) {
@@ -33,38 +48,56 @@ func StartUIServer(engine *DesktopEngine, onQuit func()) (*UIServer, error) {
 			return nil, err
 		}
 	}
+	return startUIServerOnListener(ln, engine, onQuit), nil
+}
+
+func startUIServerOnListener(ln net.Listener, engine *DesktopEngine, onQuit func()) *UIServer {
+	addr := ln.Addr().String()
+	_, port, _ := net.SplitHostPort(addr)
+	tok := generateAPIToken()
+	metaTag := []byte(`<meta name="aether-token" content="` + tok + `" />`)
+	rendered := bytes.Replace(embeddedUIHTML, []byte("<head>"), append([]byte("<head>\n"), metaTag...), 1)
 
 	u := &UIServer{
-		engine:  engine,
-		onQuit:  onQuit,
-		ln:      ln,
-		baseURL: "http://" + ln.Addr().String(),
+		engine:      engine,
+		onQuit:      onQuit,
+		ln:          ln,
+		baseURL:     "http://" + addr,
+		allowedHost: addr,
+		altHost:     "localhost:" + port,
+		apiToken:    tok,
+		renderedUI:  rendered,
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", u.handleIndex)
-	mux.HandleFunc("/api/state", u.handleState)
-	mux.HandleFunc("/api/connect", u.handleConnect)
-	mux.HandleFunc("/api/disconnect", u.handleDisconnect)
-	mux.HandleFunc("/api/config", u.handleConfig)
-	mux.HandleFunc("/api/import-uri", u.handleImportURI)
-	mux.HandleFunc("/api/export-uri", u.handleExportURI)
-	mux.HandleFunc("/api/ping", u.handlePing)
-	mux.HandleFunc("/api/bench", u.handleBench)
-	mux.HandleFunc("/api/speedtest", u.handleSpeedtest)
-	mux.HandleFunc("/api/cf-scan", u.handleCFScan)
-	mux.HandleFunc("/api/ech-probe", u.handleECHProbe)
-	mux.HandleFunc("/api/connections", u.handleConnections)
-	mux.HandleFunc("/api/logs", u.handleLogs)
-	mux.HandleFunc("/api/elevate", u.handleElevate)
-	mux.HandleFunc("/api/quit", u.handleQuit)
+	mux.HandleFunc("/", u.guardPage(u.handleIndex))
+	mux.HandleFunc("/api/state", u.guardAPI(u.handleState))
+	mux.HandleFunc("/api/connect", u.guardAPI(u.handleConnect))
+	mux.HandleFunc("/api/disconnect", u.guardAPI(u.handleDisconnect))
+	mux.HandleFunc("/api/config", u.guardAPI(u.handleConfig))
+	mux.HandleFunc("/api/import-uri", u.guardAPI(u.handleImportURI))
+	mux.HandleFunc("/api/export-uri", u.guardAPI(u.handleExportURI))
+	mux.HandleFunc("/api/ping", u.guardAPI(u.handlePing))
+	mux.HandleFunc("/api/bench", u.guardAPI(u.handleBench))
+	mux.HandleFunc("/api/speedtest", u.guardAPI(u.handleSpeedtest))
+	mux.HandleFunc("/api/cf-scan", u.guardAPI(u.handleCFScan))
+	mux.HandleFunc("/api/ech-probe", u.guardAPI(u.handleECHProbe))
+	mux.HandleFunc("/api/connections", u.guardAPI(u.handleConnections))
+	mux.HandleFunc("/api/logs", u.guardAPI(u.handleLogs))
+	mux.HandleFunc("/api/elevate", u.guardAPI(u.handleElevate))
+	mux.HandleFunc("/api/quit", u.guardAPI(u.handleQuit))
 
-	u.srv = &http.Server{Handler: mux}
+	u.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() { _ = u.srv.Serve(ln) }()
-	return u, nil
+	return u
 }
 
-func (u *UIServer) URL() string { return u.baseURL }
+func (u *UIServer) URL() string   { return u.baseURL }
+func (u *UIServer) Token() string { return u.apiToken }
 
 func (u *UIServer) Close() {
 	if u == nil || u.srv == nil {
@@ -73,6 +106,64 @@ func (u *UIServer) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = u.srv.Shutdown(ctx)
+}
+
+func (u *UIServer) isValidHost(r *http.Request) bool {
+	h := strings.ToLower(strings.TrimSpace(r.Host))
+	return h == strings.ToLower(u.allowedHost) || h == strings.ToLower(u.altHost)
+}
+
+func (u *UIServer) isValidOrigin(r *http.Request) bool {
+	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
+		o := strings.ToLower(orig)
+		if o != "http://"+strings.ToLower(u.allowedHost) && o != "http://"+strings.ToLower(u.altHost) {
+			return false
+		}
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
+			return false
+		}
+	}
+	return true
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
+}
+
+func (u *UIServer) guardPage(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		if !u.isValidHost(r) || !u.isValidOrigin(r) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+		next(w, r)
+	}
+}
+
+func (u *UIServer) guardAPI(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		if !u.isValidHost(r) || !u.isValidOrigin(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "forbidden origin/host"})
+			return
+		}
+		got := r.Header.Get("X-Aether-Token")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(u.apiToken)) != 1 {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "unauthorized"})
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
+		next(w, r)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -88,8 +179,7 @@ func (u *UIServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(embeddedUIHTML)
+	_, _ = w.Write(u.renderedUI)
 }
 
 func (u *UIServer) handleState(w http.ResponseWriter, _ *http.Request) {
@@ -157,7 +247,7 @@ func (u *UIServer) handleImportURI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u.engine.logf("Imported aether:// configuration (%d nodes)", len(cfg.Endpoints))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": u.engine.Config()})
 }
 
 func (u *UIServer) handleExportURI(w http.ResponseWriter, _ *http.Request) {
@@ -171,6 +261,10 @@ func (u *UIServer) handlePing(w http.ResponseWriter, _ *http.Request) {
 		Name  string `json:"name"`
 		URL   string `json:"url"`
 		RTTMs int64  `json:"rtt_ms"`
+	}
+	if len(cfg.Endpoints) == 0 {
+		writeJSON(w, http.StatusOK, []pingRes{})
+		return
 	}
 	res := make([]pingRes, len(cfg.Endpoints))
 	done := make(chan struct{}, len(cfg.Endpoints))
@@ -200,16 +294,27 @@ func (u *UIServer) handleCFScan(w http.ResponseWriter, r *http.Request) {
 	if rawURL == "" {
 		cfg := u.engine.Config()
 		for _, ep := range cfg.Endpoints {
-			if strings.Contains(strings.ToLower(ep.Name), "cloudflare") || strings.Contains(strings.ToLower(ep.URL), "novv.tech") {
+			if strings.Contains(strings.ToLower(ep.Name), "cloudflare") || strings.Contains(strings.ToLower(ep.Name), "edge") {
 				rawURL = ep.URL
 				break
 			}
 		}
 		if rawURL == "" && len(cfg.Endpoints) > 0 {
-			rawURL = cfg.Endpoints[cfg.ActiveNodeIdx].URL
+			idx := cfg.ActiveNodeIdx
+			if idx < 0 || idx >= len(cfg.Endpoints) {
+				idx = 0
+			}
+			rawURL = cfg.Endpoints[idx].URL
 		}
 	}
+	if rawURL == "" {
+		writeJSON(w, http.StatusOK, []CFScanEntry{})
+		return
+	}
 	res := ScanCloudflareCleanIPs(rawURL, 24)
+	if res == nil {
+		res = []CFScanEntry{}
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -234,13 +339,12 @@ func (u *UIServer) handleElevate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	// Save routing_mode = "tun" before relaunching as Administrator
 	cfg := u.engine.Config()
 	cfg.RoutingMode = "tun"
 	_ = u.engine.SaveConfig(cfg)
 	u.engine.Disconnect()
 
-	if err := RelaunchElevated("--tun --autoconnect"); err != nil {
+	if err := RelaunchElevated("--tun --autoconnect --wait-elevate"); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}

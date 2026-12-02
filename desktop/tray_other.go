@@ -15,14 +15,14 @@ func RelaunchElevated(_ string) error {
 	return errors.New("UAC elevation is only supported on Windows")
 }
 
-func acquireSingleInstanceMutex() (uintptr, bool) { return 0, false }
-func releaseSingleInstanceMutex(_ uintptr)        {}
+func acquireSingleInstanceMutex(_ bool) (uintptr, bool) { return 0, false }
+func releaseSingleInstanceMutex(_ uintptr)              {}
 
 type TrayController struct {
 	done chan struct{}
 }
 
-func newTrayController(_, _ func(), _ func(string), _ func()) *TrayController {
+func newTrayController(_, _ func(), _ func(string), _, _ func()) *TrayController {
 	return &TrayController{done: make(chan struct{})}
 }
 

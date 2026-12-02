@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>AetherVPN v6.1.0</title>
+<title>AetherVPN v7.0.0</title>
 <style>
   :root {
     --bg: #070b14;
@@ -65,7 +65,7 @@
   .card-title {
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.9px;
     color: var(--muted); font-weight: 700; margin-bottom: 10px;
-    display: flex; align-items: center; justify-content: space-between;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
 
   /* Power Orb */
@@ -148,6 +148,10 @@
   .node-row.active { border-color: var(--emerald); background: rgba(16,185,129,0.1); }
   .node-name { font-size: 13px; font-weight: 700; }
   .node-url { font-size: 11px; color: var(--muted); max-width: 270px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty-state {
+    padding: 16px 12px; border-radius: 12px; border: 1px dashed var(--card-border);
+    background: rgba(7,11,20,0.45); text-align: center; color: var(--muted); font-size: 12px;
+  }
 
   /* Forms & Controls */
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
@@ -177,6 +181,7 @@
   .btn.primary {
     background: linear-gradient(135deg, #10b981, #06b6d4); color: #04121b; border: none; font-weight: 700;
   }
+  .btn.danger { color: #fda4af; border-color: rgba(244,63,94,0.35); background: rgba(244,63,94,0.08); }
   .btn.sm { padding: 5px 9px; font-size: 11px; }
   .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
 
@@ -234,7 +239,7 @@
       <div class="brand-logo">A</div>
       <div>
         <h1>AetherVPN</h1>
-        <small id="verLine">v6.1.0 · Smooth-Stream Desktop</small>
+        <small id="verLine">v7.0.0 · Smooth-Stream Desktop</small>
       </div>
     </div>
     <div class="top-badges">
@@ -263,7 +268,7 @@
       </div>
 
       <div id="statusText" class="status-line">Disconnected</div>
-      <div id="subStatus" class="sub-status">Ready · Select a node or tap Connect</div>
+      <div id="subStatus" class="sub-status">Ready · Add a server node or import aether:// URI</div>
 
       <div id="cryptoStrip" class="crypto-strip">
         <span id="pillTransport" class="pill cyan">AUTO</span>
@@ -292,7 +297,10 @@
     <div class="card">
       <div class="card-title">
         <span>Server Nodes</span>
-        <button class="btn sm" onclick="pingAllNodes()">Ping All</button>
+        <div class="btn-row">
+          <button class="btn sm" onclick="pingAllNodes()">Ping All</button>
+          <button class="btn sm" onclick="openServersTab()">Manage</button>
+        </div>
       </div>
       <div id="homeNodes"></div>
     </div>
@@ -301,7 +309,7 @@
   <!-- TAB 2: PROTOCOLS & STEALTH -->
   <div id="tab-proto" class="tab">
     <div class="card">
-      <div class="card-title"><span>Transport Protocol (Smooth-Stream v6.1)</span></div>
+      <div class="card-title"><span>Transport Protocol (Smooth-Stream v7.0)</span></div>
       <div id="protoGrid" class="proto-grid"></div>
       <div class="grid2">
         <div class="field">
@@ -378,6 +386,7 @@
             <option value="aes-256-gcm">AES-256-GCM (AES-NI)</option>
             <option value="aes-128-gcm">AES-128-GCM</option>
             <option value="chacha20-poly1305">ChaCha20-Poly1305</option>
+            <option value="none">None (TLS-Only Fast)</option>
           </select>
         </div>
       </div>
@@ -402,12 +411,20 @@
         <input id="cfgFilterAAAA" type="checkbox" onchange="pushConfig()" />
       </div>
       <div class="toggle-row">
+        <div><strong>Block DNS-over-TLS (:853)</strong><small>Prevents OS/browser DoT from bypassing TUN AdGuard DNS</small></div>
+        <input id="cfgBlockDoT" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="toggle-row">
         <div><strong>Auto-Set Windows System Proxy</strong><small>Automatically configures Windows proxy in Proxy mode</small></div>
         <input id="cfgAutoSysProxy" type="checkbox" onchange="pushConfig()" />
       </div>
       <div class="toggle-row">
         <div><strong>Auto-Connect on Launch</strong><small>Connect immediately when AetherVPN starts</small></div>
         <input id="cfgAutoConnect" type="checkbox" onchange="pushConfig()" />
+      </div>
+      <div class="toggle-row">
+        <div><strong>Start with Windows</strong><small>Launch minimized to system tray on sign-in</small></div>
+        <input id="cfgStartWithWindows" type="checkbox" onchange="pushConfig()" />
       </div>
       <div class="grid2" style="margin-top:8px">
         <div class="field">
@@ -431,7 +448,7 @@
     <div class="card">
       <div class="card-title"><span>1-Tap aether:// Sync (Phone ↔ Laptop)</span></div>
       <div class="field">
-        <textarea id="uriInput" rows="2" placeholder="Paste aether://... link from your phone or Railway dashboard"></textarea>
+        <textarea id="uriInput" rows="2" placeholder="Paste aether://... link from your phone or server dashboard"></textarea>
       </div>
       <div class="btn-row">
         <button class="btn primary" onclick="importURI()">Import aether://</button>
@@ -440,10 +457,13 @@
     </div>
 
     <div class="card">
-      <div class="card-title"><span>Pre-Shared Key (PSK) & Nodes</span></div>
+      <div class="card-title">
+        <span>Pre-Shared Key (PSK) & Nodes</span>
+        <button class="btn sm danger" onclick="clearAllNodes()">Clear All</button>
+      </div>
       <div class="field">
         <label>AETHER_PSK</label>
-        <input id="cfgPSK" type="password" onchange="pushConfig()" />
+        <input id="cfgPSK" type="password" placeholder="Paste your server PSK" onchange="pushConfig()" />
       </div>
       <div id="serverEditor"></div>
       <button class="btn" style="width:100%;margin-top:6px" onclick="addNode()">+ Add Server Node</button>
@@ -454,7 +474,7 @@
         <span>Cloudflare Clean IP Scanner</span>
         <button class="btn sm primary" onclick="runCFScan()">Scan 24 IPs</button>
       </div>
-      <div id="cfScanOut" class="list-box">Click "Scan 24 IPs" to find the lowest-latency Cloudflare Clean IP for sync.novv.tech.</div>
+      <div id="cfScanOut" class="list-box">Click "Scan 24 IPs" to find the lowest-latency Cloudflare Clean IP for your active node.</div>
     </div>
   </div>
 
@@ -470,7 +490,7 @@
 
     <div class="card">
       <div class="card-title">
-        <span>Live 12-Protocol Benchmarker</span>
+        <span>Live 13-Protocol Benchmarker</span>
         <button id="btnBench" class="btn sm" onclick="runBench()">Test All Protocols</button>
       </div>
       <div id="benchOut" class="list-box">Tap "Test All Protocols" to live-probe every transport against your active node.</div>
@@ -492,25 +512,41 @@
 </div>
 
 <div class="nav">
-  <button class="active" onclick="showTab('home',this)">⚡ Home</button>
-  <button onclick="showTab('proto',this)">🛡️ Stealth</button>
-  <button onclick="showTab('servers',this)">🌐 Servers</button>
-  <button onclick="showTab('diag',this)">📊 Diag</button>
+  <button id="nav-home" class="active" onclick="showTab('home',this)">⚡ Home</button>
+  <button id="nav-proto" onclick="showTab('proto',this)">🛡️ Stealth</button>
+  <button id="nav-servers" onclick="showTab('servers',this)">🌐 Servers</button>
+  <button id="nav-diag" onclick="showTab('diag',this)">📊 Diag</button>
 </div>
 
 <script>
+const API_TOKEN = (document.querySelector('meta[name="aether-token"]') || {}).content || '';
+
 const PROTOS = [
-  ['auto','Auto Race'],['ws','WebSocket'],['media','Aether-Media'],
-  ['range','Range 206'],['h2','HTTP/2'],['grpc','gRPC'],
-  ['rpc','Protobuf'],['xhttp','XHTTP'],['wsh2','WS-H2'],
-  ['asset','WebP Asset'],['h3','HTTP/3 QUIC'],['pulse','Pulse Burst'],
-  ['doh','DNS-HTTPS'],['hybrid','Hybrid']
+  ['auto','Auto Race'],['ws','WebSocket'],['quic','QUIC / H3'],
+  ['h3','HTTP/3 UDP'],['media','Aether-Media'],['range','Range 206'],
+  ['h2','HTTP/2'],['grpc','gRPC'],['rpc','Protobuf'],
+  ['xhttp','XHTTP'],['wsh2','WS-H2'],['asset','WebP Asset'],
+  ['pulse','Pulse Burst'],['doh','DNS-HTTPS'],['hybrid','Hybrid']
 ];
 
 let state = null;
-let cfgLoaded = false;
+let lastConfigSig = '';
 let pingMap = {};
 let speedHistory = new Array(40).fill(0);
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function apiFetch(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {}, { 'X-Aether-Token': API_TOKEN });
+  return fetch(url, Object.assign({}, opts, { headers }));
+}
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -524,8 +560,12 @@ function showTab(name, btn) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.nav button').forEach(b => b.classList.remove('active'));
   document.getElementById('tab-' + name).classList.add('active');
-  btn.classList.add('active');
+  if (btn) btn.classList.add('active');
   if (name === 'diag') refreshDiag();
+}
+
+function openServersTab() {
+  showTab('servers', document.getElementById('nav-servers'));
 }
 
 function fmtBytes(b) {
@@ -569,8 +609,8 @@ function drawSpark() {
 function renderProtoGrid(activeTr) {
   const g = document.getElementById('protoGrid');
   g.innerHTML = PROTOS.map(([k, lbl]) => `
-    <div class="proto-chip ${activeTr===k?'active':''}" onclick="setProto('${k}')">
-      ${k.toUpperCase()}<small>${lbl}</small>
+    <div class="proto-chip ${activeTr===k?'active':''}" onclick="setProto('${esc(k)}')">
+      ${esc(k.toUpperCase())}<small>${esc(lbl)}</small>
     </div>`).join('');
 }
 
@@ -578,14 +618,28 @@ function renderNodes() {
   if (!state) return;
   const eps = state.config.endpoints || [];
   const activeIdx = state.config.active_node_idx || 0;
+
+  if (eps.length === 0) {
+    document.getElementById('homeNodes').innerHTML = `
+      <div class="empty-state">
+        <div style="margin-bottom:8px">No server nodes configured yet.</div>
+        <button class="btn sm primary" onclick="openServersTab()">Import aether:// or Add Node</button>
+      </div>`;
+    document.getElementById('serverEditor').innerHTML = `
+      <div class="empty-state" style="margin-bottom:8px">
+        No server nodes saved. Paste an <strong>aether://</strong> link above or click <strong>+ Add Server Node</strong>.
+      </div>`;
+    return;
+  }
+
   document.getElementById('homeNodes').innerHTML = eps.map((ep, i) => {
     const p = pingMap[i];
-    const pBadge = p === undefined ? '' : (p >= 0 ? `<span class="pill ok">${p} ms</span>` : `<span class="pill warn">timeout</span>`);
+    const pBadge = p === undefined ? '' : (p >= 0 ? `<span class="pill ok">${esc(p)} ms</span>` : `<span class="pill warn">timeout</span>`);
     return `
       <div class="node-row ${i===activeIdx?'active':''}" onclick="selectNode(${i})">
         <div>
-          <div class="node-name">${ep.name || 'Node '+(i+1)} ${ep.resolve_ip ? '<span class="pill cyan">'+ep.resolve_ip+'</span>' : ''}</div>
-          <div class="node-url">${ep.url}</div>
+          <div class="node-name">${esc(ep.name || ('Node ' + (i + 1)))} ${ep.resolve_ip ? '<span class="pill cyan">' + esc(ep.resolve_ip) + '</span>' : ''}</div>
+          <div class="node-url">${esc(ep.url || '')}</div>
         </div>
         ${pBadge}
       </div>`;
@@ -594,22 +648,31 @@ function renderNodes() {
   document.getElementById('serverEditor').innerHTML = eps.map((ep, i) => `
     <div style="border:1px solid var(--card-border);border-radius:12px;padding:10px;margin-bottom:8px;background:rgba(7,11,20,0.45)">
       <div class="grid2">
-        <div class="field"><label>Name</label><input type="text" value="${ep.name||''}" onchange="editNode(${i},'name',this.value)" /></div>
-        <div class="field"><label>CF Clean IP (optional)</label><input type="text" value="${ep.resolve_ip||''}" placeholder="e.g. 104.16.x.x" onchange="editNode(${i},'resolve_ip',this.value)" /></div>
+        <div class="field"><label>Name</label><input type="text" value="${esc(ep.name||'')}" onchange="editNode(${i},'name',this.value)" /></div>
+        <div class="field"><label>CF Clean IP (optional)</label><input type="text" value="${esc(ep.resolve_ip||'')}" placeholder="e.g. 104.16.x.x" onchange="editNode(${i},'resolve_ip',this.value)" /></div>
       </div>
-      <div class="field"><label>Server URL</label><input type="text" value="${ep.url||''}" onchange="editNode(${i},'url',this.value)" /></div>
+      <div class="field"><label>Server URL</label><input type="text" value="${esc(ep.url||'')}" placeholder="wss://your-server.example/ws/sync" onchange="editNode(${i},'url',this.value)" /></div>
       <div class="grid2">
-        <div class="field"><label>Custom SNI (optional)</label><input type="text" value="${ep.sni_host||''}" onchange="editNode(${i},'sni_host',this.value)" /></div>
+        <div class="field"><label>Custom SNI (optional)</label><input type="text" value="${esc(ep.sni_host||'')}" onchange="editNode(${i},'sni_host',this.value)" /></div>
         <div class="field" style="display:flex;align-items:flex-end;justify-content:flex-end">
-          ${eps.length>1 ? `<button class="btn sm" style="color:#fda4af" onclick="removeNode(${i})">Remove</button>` : ''}
+          <button class="btn sm danger" onclick="removeNode(${i})">Delete Node</button>
         </div>
       </div>
     </div>`).join('');
 }
 
-function hydrateFormOnce() {
-  if (!state || cfgLoaded) return;
-  cfgLoaded = true;
+function isEditingForm() {
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function hydrateFormIfChanged(force) {
+  if (!state) return;
+  const sig = JSON.stringify(state.config);
+  if (!force && (sig === lastConfigSig || isEditingForm())) return;
+  lastConfigSig = sig;
   const c = state.config;
   renderProtoGrid(c.transport);
   document.getElementById('cfgMediaProfile').value = c.media_profile || 'cdn_video';
@@ -618,7 +681,7 @@ function hydrateFormOnce() {
   document.getElementById('cfgECH').checked = !!c.ech_enabled;
   const echSel = document.getElementById('cfgECHDomain');
   const doms = ['auto', ...(state.ech_domains || [])];
-  echSel.innerHTML = doms.map(d => `<option value="${d}">${d === 'auto' ? 'Auto (Curated Public ECH)' : d}</option>`).join('');
+  echSel.innerHTML = doms.map(d => `<option value="${esc(d)}">${esc(d === 'auto' ? 'Auto (Curated Public ECH)' : d)}</option>`).join('');
   echSel.value = c.ech_domain || 'auto';
   document.getElementById('cfgALPN').value = c.alpn_mode || 'auto';
   document.getElementById('cfgFP').value = c.fingerprint || 'chrome';
@@ -627,8 +690,10 @@ function hydrateFormOnce() {
   document.getElementById('cfgWindow').value = c.window_profile || 'max';
   document.getElementById('cfgFakeIP').checked = !!c.fake_ip;
   document.getElementById('cfgFilterAAAA').checked = !!c.filter_aaaa;
+  document.getElementById('cfgBlockDoT').checked = !!c.block_dot;
   document.getElementById('cfgAutoSysProxy').checked = !!c.auto_system_proxy;
   document.getElementById('cfgAutoConnect').checked = !!c.auto_connect;
+  document.getElementById('cfgStartWithWindows').checked = !!c.start_with_windows;
   document.getElementById('cfgPort').value = c.proxy_port || 10809;
   document.getElementById('cfgQUIC').value = c.quic_mode || 'full';
   document.getElementById('cfgPSK').value = c.psk || '';
@@ -637,7 +702,7 @@ function hydrateFormOnce() {
 
 function updateUI() {
   if (!state) return;
-  hydrateFormOnce();
+  hydrateFormIfChanged(false);
   const c = state.config;
   const st = state.stats || {};
 
@@ -656,10 +721,13 @@ function updateUI() {
   document.getElementById('statusText').textContent =
     state.status === 'connected' ? `Connected · ${(st.active_transport || c.transport).toUpperCase()}` :
     state.status === 'connecting' ? 'Establishing Encrypted Tunnel...' : 'Disconnected';
+  const epCount = (c.endpoints || []).length;
   document.getElementById('subStatus').textContent =
     state.status === 'connected'
       ? `${st.endpoint || ''} · ${state.tun_active ? 'Full TUN (Wintun)' : (state.sys_proxy_active ? 'System Proxy Active' : 'Local Proxy Only')} · ${st.active_carriers || 0} carriers`
-      : `Mode: ${c.routing_mode === 'tun' ? 'Full TUN (Wintun)' : 'System Proxy'} · Ready`;
+      : (epCount === 0
+          ? 'No server configured · Open Servers tab to import or add'
+          : `Mode: ${c.routing_mode === 'tun' ? 'Full TUN (Wintun)' : 'System Proxy'} · Ready`);
 
   const errEl = document.getElementById('errBanner');
   if (state.error) { errEl.textContent = state.error; errEl.style.display = 'block'; }
@@ -689,8 +757,10 @@ function updateUI() {
 }
 
 async function pollState() {
+  if (document.hidden) return;
   try {
-    const r = await fetch('/api/state');
+    const r = await apiFetch('/api/state');
+    if (!r.ok) return;
     state = await r.json();
     updateUI();
   } catch (_) {}
@@ -699,9 +769,9 @@ async function pollState() {
 async function toggleConnect() {
   if (!state) return;
   if (state.status === 'disconnected') {
-    await fetch('/api/connect', { method: 'POST' });
+    await apiFetch('/api/connect', { method: 'POST' });
   } else {
-    await fetch('/api/disconnect', { method: 'POST' });
+    await apiFetch('/api/disconnect', { method: 'POST' });
   }
   setTimeout(pollState, 150);
 }
@@ -714,7 +784,7 @@ async function selectMode(mode) {
 }
 
 async function elevateForTUN() {
-  const r = await fetch('/api/elevate', { method: 'POST' });
+  const r = await apiFetch('/api/elevate', { method: 'POST' });
   const d = await r.json();
   if (!d.ok) toast('Elevation cancelled: ' + (d.error || ''));
   else toast('Relaunching as Administrator...');
@@ -751,8 +821,10 @@ async function pushConfig() {
   c.window_profile = document.getElementById('cfgWindow').value;
   c.fake_ip = document.getElementById('cfgFakeIP').checked;
   c.filter_aaaa = document.getElementById('cfgFilterAAAA').checked;
+  c.block_dot = document.getElementById('cfgBlockDoT').checked;
   c.auto_system_proxy = document.getElementById('cfgAutoSysProxy').checked;
   c.auto_connect = document.getElementById('cfgAutoConnect').checked;
+  c.start_with_windows = document.getElementById('cfgStartWithWindows').checked;
   c.proxy_port = parseInt(document.getElementById('cfgPort').value, 10) || 10809;
   c.quic_mode = document.getElementById('cfgQUIC').value;
   c.psk = document.getElementById('cfgPSK').value.trim();
@@ -761,19 +833,25 @@ async function pushConfig() {
 }
 
 async function saveCfg(c) {
-  const r = await fetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(c) });
+  const r = await apiFetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(c) });
   const d = await r.json();
-  if (d.ok && state) { state.config = d.config; updateUI(); }
+  if (d.ok && state) {
+    state.config = d.config;
+    lastConfigSig = JSON.stringify(d.config);
+    updateUI();
+  }
 }
 
 function editNode(i, field, val) {
+  if (!state.config.endpoints[i]) return;
   state.config.endpoints[i][field] = val.trim();
   saveCfg(state.config);
   renderNodes();
 }
 
 function addNode() {
-  state.config.endpoints.push({ name: 'Custom Node', url: 'wss://example.com/ws/sync', priority: state.config.endpoints.length });
+  if (!state.config.endpoints) state.config.endpoints = [];
+  state.config.endpoints.push({ name: 'Server ' + (state.config.endpoints.length + 1), url: '', priority: state.config.endpoints.length });
   saveCfg(state.config);
   renderNodes();
 }
@@ -781,24 +859,37 @@ function addNode() {
 function removeNode(i) {
   state.config.endpoints.splice(i, 1);
   if (state.config.active_node_idx >= state.config.endpoints.length) state.config.active_node_idx = 0;
+  pingMap = {};
   saveCfg(state.config);
   renderNodes();
+  toast('Server node deleted');
+}
+
+function clearAllNodes() {
+  if (!state) return;
+  state.config.endpoints = [];
+  state.config.active_node_idx = 0;
+  pingMap = {};
+  saveCfg(state.config);
+  renderNodes();
+  toast('All server nodes cleared');
 }
 
 async function importURI() {
   const uri = document.getElementById('uriInput').value.trim();
   if (!uri) return;
-  const r = await fetch('/api/import-uri', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({uri}) });
+  const r = await apiFetch('/api/import-uri', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({uri}) });
   const d = await r.json();
-  if (!d.ok) { toast('Import failed: ' + d.error); return; }
-  cfgLoaded = false;
+  if (!d.ok) { toast('Import failed: ' + (d.error || 'unknown error')); return; }
+  lastConfigSig = '';
   await pollState();
+  hydrateFormIfChanged(true);
   document.getElementById('uriInput').value = '';
   toast('Imported aether:// config!');
 }
 
 async function exportURI() {
-  const r = await fetch('/api/export-uri');
+  const r = await apiFetch('/api/export-uri');
   const d = await r.json();
   await navigator.clipboard.writeText(d.uri);
   toast('Copied aether:// URI to clipboard!');
@@ -806,16 +897,16 @@ async function exportURI() {
 
 async function pingAllNodes() {
   toast('Pinging nodes...');
-  const r = await fetch('/api/ping');
+  const r = await apiFetch('/api/ping');
   const list = await r.json();
-  list.forEach(item => { pingMap[item.index] = item.rtt_ms; });
+  (list || []).forEach(item => { pingMap[item.index] = item.rtt_ms; });
   renderNodes();
 }
 
 async function probeECH() {
   const dom = document.getElementById('cfgECHDomain').value;
   document.getElementById('echProbeOut').textContent = 'Probing HTTPS/ECH DNS record...';
-  const r = await fetch('/api/ech-probe?domain=' + encodeURIComponent(dom));
+  const r = await apiFetch('/api/ech-probe?domain=' + encodeURIComponent(dom));
   const d = await r.json();
   document.getElementById('echProbeOut').textContent = d.ok
     ? `✓ ${d.domain} · outer=${d.public_name} (${d.bytes} B, ${d.rtt_ms} ms)`
@@ -824,22 +915,29 @@ async function probeECH() {
 
 async function runCFScan() {
   const box = document.getElementById('cfScanOut');
+  if (!state || !(state.config.endpoints || []).length) {
+    box.textContent = 'Add a server node first before scanning Cloudflare Clean IPs.';
+    return;
+  }
   box.textContent = 'Scanning 24 random Cloudflare Anycast IPs...';
-  const r = await fetch('/api/cf-scan');
+  const r = await apiFetch('/api/cf-scan');
   const list = await r.json();
   if (!list || !list.length) { box.textContent = 'No reachable Cloudflare IPs found.'; return; }
   box.innerHTML = list.map(it => `
     <div class="conn-item">
-      <span><strong>${it.ip}</strong></span>
-      <span><span class="pill ok">${it.rtt_ms} ms</span>
-      <button class="btn sm" style="margin-left:6px" onclick="applyCFIP('${it.ip}')">Use</button></span>
+      <span><strong>${esc(it.ip)}</strong></span>
+      <span><span class="pill ok">${esc(it.rtt_ms)} ms</span>
+      <button class="btn sm" style="margin-left:6px" onclick="applyCFIP('${esc(it.ip)}')">Use</button></span>
     </div>`).join('');
 }
 
 function applyCFIP(ip) {
-  const idx = state.config.endpoints.findIndex(e => (e.name||'').toLowerCase().includes('cloudflare') || (e.url||'').includes('novv.tech'));
-  const target = idx >= 0 ? idx : state.config.active_node_idx;
-  state.config.endpoints[target].resolve_ip = ip;
+  const eps = state.config.endpoints || [];
+  if (!eps.length) return;
+  const idx = eps.findIndex(e => (e.name||'').toLowerCase().includes('cloudflare') || (e.name||'').toLowerCase().includes('edge'));
+  const target = idx >= 0 ? idx : (state.config.active_node_idx || 0);
+  if (!eps[target]) return;
+  eps[target].resolve_ip = ip;
   saveCfg(state.config);
   renderNodes();
   toast(`Applied Clean IP ${ip}`);
@@ -851,14 +949,14 @@ async function runSpeedtest() {
   btn.disabled = true; btn.textContent = 'Testing...';
   out.textContent = 'Running 10 MB download + 24-image burst through tunnel...';
   try {
-    const r = await fetch('/api/speedtest');
+    const r = await apiFetch('/api/speedtest');
     const d = await r.json();
-    if (!d.ok) out.innerHTML = `<span style="color:#fda4af">✗ ${d.error}</span>`;
+    if (!d.ok) out.innerHTML = `<span style="color:#fda4af">✗ ${esc(d.error || 'Speedtest failed')}</span>`;
     else out.innerHTML = `
       <div class="metrics" style="grid-template-columns:repeat(3,1fr);margin-top:6px">
-        <div class="metric"><div class="v" style="color:#34d399">${d.down_mbps.toFixed(2)}</div><div class="k">Mbps (10 MB)</div></div>
-        <div class="metric"><div class="v" style="color:#38bdf8">${d.latency_ms} ms</div><div class="k">Latency</div></div>
-        <div class="metric"><div class="v" style="color:#c4b5fd">${d.burst24_ms} ms</div><div class="k">24-Img (${d.burst24_ok}/24)</div></div>
+        <div class="metric"><div class="v" style="color:#34d399">${esc((d.down_mbps||0).toFixed(2))}</div><div class="k">Mbps (10 MB)</div></div>
+        <div class="metric"><div class="v" style="color:#38bdf8">${esc(d.latency_ms)} ms</div><div class="k">Latency</div></div>
+        <div class="metric"><div class="v" style="color:#c4b5fd">${esc(d.burst24_ms)} ms</div><div class="k">24-Img (${esc(d.burst24_ok)}/24)</div></div>
       </div>`;
   } finally {
     btn.disabled = false; btn.textContent = 'Run Speedtest';
@@ -869,14 +967,14 @@ async function runBench() {
   const btn = document.getElementById('btnBench');
   const out = document.getElementById('benchOut');
   btn.disabled = true; btn.textContent = 'Probing...';
-  out.textContent = 'Dialing all 12 Aether transports in parallel...';
+  out.textContent = 'Dialing all 13 Aether transports in parallel...';
   try {
-    const r = await fetch('/api/bench');
+    const r = await apiFetch('/api/bench');
     const list = await r.json();
-    out.innerHTML = list.map(it => `
+    out.innerHTML = (list || []).map(it => `
       <div class="conn-item">
-        <strong>${it.transport.toUpperCase()}</strong>
-        <span>${it.ok ? `<span class="pill ok">${it.rtt_ms} ms</span> <button class="btn sm" onclick="setProto('${it.transport}')">Use</button>` : `<span class="pill warn">Blocked/Fail</span>`}</span>
+        <strong>${esc((it.transport||'').toUpperCase())}</strong>
+        <span>${it.ok ? `<span class="pill ok">${esc(it.rtt_ms)} ms</span> <button class="btn sm" onclick="setProto('${esc(it.transport)}')">Use</button>` : `<span class="pill warn">${esc(it.error ? 'Fail' : 'Blocked/Fail')}</span>`}</span>
       </div>`).join('');
   } finally {
     btn.disabled = false; btn.textContent = 'Test All Protocols';
@@ -884,28 +982,34 @@ async function runBench() {
 }
 
 async function refreshDiag() {
+  if (document.hidden) return;
   try {
-    const [cr, lr] = await Promise.all([fetch('/api/connections'), fetch('/api/logs')]);
+    const [cr, lr] = await Promise.all([apiFetch('/api/connections'), apiFetch('/api/logs')]);
+    if (!cr.ok || !lr.ok) return;
     const conns = await cr.json();
     const logs = await lr.json();
-    document.getElementById('connCount').textContent = conns.length;
-    document.getElementById('connList').innerHTML = conns.length
+    document.getElementById('connCount').textContent = (conns || []).length;
+    document.getElementById('connList').innerHTML = (conns && conns.length)
       ? conns.slice(-40).reverse().map(c => `
           <div class="conn-item">
-            <span style="overflow:hidden;text-overflow:ellipsis;max-width:250px;white-space:nowrap"><strong>${c.host}</strong>:${c.port}</span>
-            <span class="pill ${c.status==='OPEN'?'ok':''}">${(c.transport||'').toUpperCase()} · ${fmtBytes((c.rx_bytes||0)+(c.tx_bytes||0))}</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;max-width:250px;white-space:nowrap"><strong>${esc(c.host)}</strong>:${esc(c.port)}</span>
+            <span class="pill ${c.status==='OPEN'?'ok':''}">${esc((c.transport||'').toUpperCase())} · ${esc(fmtBytes((c.rx_bytes||0)+(c.tx_bytes||0)))}</span>
           </div>`).join('')
       : 'No active streams yet.';
     const lb = document.getElementById('logBox');
-    lb.textContent = logs.join('\n');
+    lb.textContent = (logs || []).join('\n');
     lb.scrollTop = lb.scrollHeight;
   } catch (_) {}
 }
 
 async function quitApp() {
-  await fetch('/api/quit', { method: 'POST' });
+  await apiFetch('/api/quit', { method: 'POST' });
   window.close();
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) pollState();
+});
 
 pollState();
 setInterval(() => {

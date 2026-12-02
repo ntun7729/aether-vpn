@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 const (
@@ -28,9 +30,13 @@ const (
 	wintunTunnelType   = "AetherVPN"
 	wintunLocalIP      = "10.233.0.2"
 	wintunGatewayIP    = "10.233.0.1"
+	wintunLocalIPv6    = "fd00:ae7e::2/126"
+	wintunGatewayIPv6  = "fd00:ae7e::1"
 	wintunDNSIP        = "198.18.0.1"
 	wintunRingCapacity = 0x400000 // 4 MiB ring buffer for zero-drop throughput
 	wintunMTU          = 1420
+
+	nrptRegPath = `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig\AetherVPN`
 )
 
 var (
@@ -81,6 +87,81 @@ type mibIPForwardRow struct {
 type physicalRoute struct {
 	Gateway string
 	IfIndex uint32
+}
+
+type savedTUNState struct {
+	Active    bool     `json:"active"`
+	BypassIPs []string `json:"bypass_ips"`
+}
+
+func tunBackupPath() string {
+	return filepath.Join(appDataDir(), "tun_backup.json")
+}
+
+func installNRPTRule(dnsIP string) error {
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, nrptRegPath, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if err := k.SetDWordValue("Version", 2); err != nil {
+		return err
+	}
+	if err := k.SetStringsValue("Name", []string{"."}); err != nil {
+		return err
+	}
+	// ConfigOptions = 0x8 (Generic DNS servers enabled)
+	if err := k.SetDWordValue("ConfigOptions", 8); err != nil {
+		return err
+	}
+	if err := k.SetStringValue("GenericDNSServers", dnsIP); err != nil {
+		return err
+	}
+	if err := k.SetStringValue("Comment", "AetherVPN DNS Leak Protection"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func removeNRPTRule() {
+	_ = registry.DeleteKey(registry.LOCAL_MACHINE, nrptRegPath)
+}
+
+func cleanupTUNRoutesAndDNS(bypassIPs []string) {
+	_, _ = runHiddenCmd("route", "delete", "0.0.0.0", "mask", "128.0.0.0", wintunGatewayIP)
+	_, _ = runHiddenCmd("route", "delete", "128.0.0.0", "mask", "128.0.0.0", wintunGatewayIP)
+	_, _ = runHiddenCmd("route", "delete", "198.18.0.0", "mask", "255.254.0.0", wintunGatewayIP)
+	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "delete", "route", "::/1", wintunAdapterName)
+	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "delete", "route", "8000::/1", wintunAdapterName)
+	seen := make(map[string]struct{})
+	for _, ip := range bypassIPs {
+		if parsed := net.ParseIP(strings.TrimSpace(ip)).To4(); parsed != nil {
+			s := parsed.String()
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				_, _ = runHiddenCmd("route", "delete", s, "mask", "255.255.255.255")
+			}
+		}
+	}
+	removeNRPTRule()
+	_, _ = runHiddenCmd("ipconfig", "/flushdns")
+}
+
+// RecoverTUNIfDirty cleans up stale Wintun routes and NRPT DNS rules if a previous elevated run crashed.
+func RecoverTUNIfDirty() {
+	raw, err := os.ReadFile(tunBackupPath())
+	if err != nil {
+		return
+	}
+	var st savedTUNState
+	if json.Unmarshal(raw, &st) == nil && st.Active {
+		if IsAdmin() {
+			cleanupTUNRoutesAndDNS(st.BypassIPs)
+			_ = os.Remove(tunBackupPath())
+		}
+		return
+	}
+	_ = os.Remove(tunBackupPath())
 }
 
 func detectPhysicalRoute() (*physicalRoute, error) {
@@ -145,6 +226,7 @@ func runHiddenCmd(name string, args ...string) (string, error) {
 }
 
 type windowsTunDevice struct {
+	sessMu      sync.RWMutex // Guards d.session against Use-After-Free during concurrent Close()
 	adapter     uintptr
 	session     uintptr
 	readEvent   windows.Handle
@@ -180,7 +262,6 @@ func openPlatformTUN(phys *physicalRoute, bypassIPs []string, logf func(string, 
 	namePtr, _ := windows.UTF16PtrFromString(wintunAdapterName)
 	typePtr, _ := windows.UTF16PtrFromString(wintunTunnelType)
 
-	// Try creating (or reopening if stale) the Wintun adapter
 	adapter, _, callErr := procWintunCreateAdapter.Call(
 		uintptr(unsafe.Pointer(namePtr)),
 		uintptr(unsafe.Pointer(typePtr)),
@@ -225,7 +306,6 @@ func openPlatformTUN(phys *physicalRoute, bypassIPs []string, logf func(string, 
 }
 
 func (d *windowsTunDevice) configureWindowsNetwork() error {
-	// Wait briefly for Windows to register the Wintun interface in IP Helper
 	var tunIf *net.Interface
 	for i := 0; i < 25; i++ {
 		if iface, err := net.InterfaceByName(wintunAdapterName); err == nil && iface.Index > 0 {
@@ -246,8 +326,19 @@ func (d *windowsTunDevice) configureWindowsNetwork() error {
 		d.logf("TUN DNS warning: %v (%s)", err, out)
 	}
 	_, _ = runHiddenCmd("netsh", "interface", "ipv4", "set", "subinterface", wintunAdapterName, "mtu="+strconv.Itoa(wintunMTU), "store=active")
+	_, _ = runHiddenCmd("netsh", "interface", "ipv4", "set", "interface", wintunAdapterName, "metric=1")
 
-	// Add /32 physical bypass routes for every VPN server & ECH DoH IP BEFORE adding default TUN routes!
+	// Capture IPv6 on Wintun too so dual-stack Windows apps cannot bypass TUN via IPv6.
+	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "set", "address", "interface="+wintunAdapterName, "address="+wintunLocalIPv6, "store=active")
+	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "set", "subinterface", wintunAdapterName, "mtu="+strconv.Itoa(wintunMTU), "store=active")
+
+	// Persist crash-recovery marker BEFORE modifying routing table / NRPT.
+	if raw, err := json.Marshal(savedTUNState{Active: true, BypassIPs: d.bypassIPs}); err == nil {
+		_ = os.WriteFile(tunBackupPath(), raw, 0600)
+	}
+	d.routesAdded = true
+
+	// Add /32 physical bypass routes for VPN server IPs BEFORE adding default TUN routes.
 	if d.origRoute != nil && d.origRoute.Gateway != "" && d.origRoute.Gateway != "0.0.0.0" {
 		origIf := strconv.FormatUint(uint64(d.origRoute.IfIndex), 10)
 		seen := make(map[string]struct{})
@@ -266,7 +357,7 @@ func (d *windowsTunDevice) configureWindowsNetwork() error {
 	}
 
 	tunIfStr := strconv.Itoa(d.tunIfIndex)
-	// Route FakeIP + Virtual DNS (198.18.0.0/15) + full IPv4 (0.0.0.0/1 + 128.0.0.0/1) through Wintun!
+	// Route FakeIP + Virtual DNS (198.18.0.0/15) + full IPv4 (0.0.0.0/1 + 128.0.0.0/1) through Wintun.
 	_, _ = runHiddenCmd("route", "add", "198.18.0.0", "mask", "255.254.0.0", wintunGatewayIP, "metric", "1", "if", tunIfStr)
 	if out, err := runHiddenCmd("route", "add", "0.0.0.0", "mask", "128.0.0.0", wintunGatewayIP, "metric", "5", "if", tunIfStr); err != nil {
 		return fmt.Errorf("route add 0.0.0.0/1 failed: %v (%s)", err, out)
@@ -274,14 +365,20 @@ func (d *windowsTunDevice) configureWindowsNetwork() error {
 	if out, err := runHiddenCmd("route", "add", "128.0.0.0", "mask", "128.0.0.0", wintunGatewayIP, "metric", "5", "if", tunIfStr); err != nil {
 		return fmt.Errorf("route add 128.0.0.0/1 failed: %v (%s)", err, out)
 	}
-	d.routesAdded = true
+	// Route full IPv6 (::/1 + 8000::/1) through Wintun to prevent IPv6 leaks.
+	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "add", "route", "::/1", wintunAdapterName, wintunGatewayIPv6, "metric=1", "store=active")
+	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "add", "route", "8000::/1", wintunAdapterName, wintunGatewayIPv6, "metric=1", "store=active")
+
+	// Install Windows NRPT catch-all rule so Windows Smart Multi-Homed Name Resolution (SMHNR) cannot leak DNS to physical NIC.
+	if err := installNRPTRule(wintunDNSIP); err != nil {
+		d.logf("NRPT DNS policy warning: %v", err)
+	}
 	_, _ = runHiddenCmd("ipconfig", "/flushdns")
-	d.logf("Wintun TUN active (%s, MTU %d, if=%d, physIf=%d)", wintunLocalIP, wintunMTU, d.tunIfIndex, d.origRoute.IfIndex)
+	d.logf("Wintun TUN active (%s + IPv6 + NRPT, MTU %d, if=%d, physIf=%d)", wintunLocalIP, wintunMTU, d.tunIfIndex, d.origRoute.IfIndex)
 	return nil
 }
 
 func nativeBytesSlice(addr uintptr, n int) []byte {
-	// Convert DLL-allocated ring buffer address (outside Go heap) into a byte slice cleanly for go vet.
 	var p *byte
 	*(*uintptr)(unsafe.Pointer(&p)) = addr
 	return unsafe.Slice(p, n)
@@ -293,8 +390,14 @@ func (d *windowsTunDevice) ReadPacket(dst []byte) (int, error) {
 		if d.closed.Load() {
 			return 0, net.ErrClosed
 		}
+		d.sessMu.RLock()
+		sess := d.session
+		if sess == 0 || d.closed.Load() {
+			d.sessMu.RUnlock()
+			return 0, net.ErrClosed
+		}
 		var pktSize uint32
-		ptr, _, callErr := procWintunReceivePacket.Call(d.session, uintptr(unsafe.Pointer(&pktSize)))
+		ptr, _, callErr := procWintunReceivePacket.Call(sess, uintptr(unsafe.Pointer(&pktSize)))
 		if ptr != 0 {
 			n := int(pktSize)
 			if n > len(dst) {
@@ -302,9 +405,12 @@ func (d *windowsTunDevice) ReadPacket(dst []byte) (int, error) {
 			}
 			src := nativeBytesSlice(ptr, n)
 			copy(dst[:n], src)
-			_, _, _ = procWintunReleaseReceivePacket.Call(d.session, ptr)
+			_, _, _ = procWintunReleaseReceivePacket.Call(sess, ptr)
+			d.sessMu.RUnlock()
 			return n, nil
 		}
+		d.sessMu.RUnlock()
+
 		if callErr != windows.ERROR_NO_MORE_ITEMS {
 			if d.closed.Load() {
 				return 0, net.ErrClosed
@@ -322,17 +428,22 @@ func (d *windowsTunDevice) WritePacket(pkt []byte) error {
 	if d.closed.Load() || len(pkt) == 0 {
 		return net.ErrClosed
 	}
-	ptr, _, callErr := procWintunAllocateSendPacket.Call(d.session, uintptr(uint32(len(pkt))))
+	d.sessMu.RLock()
+	defer d.sessMu.RUnlock()
+	sess := d.session
+	if sess == 0 || d.closed.Load() {
+		return net.ErrClosed
+	}
+	ptr, _, callErr := procWintunAllocateSendPacket.Call(sess, uintptr(uint32(len(pkt))))
 	if ptr == 0 {
 		if callErr == windows.ERROR_BUFFER_OVERFLOW {
-			// Ring temporarily full under extreme burst: drop packet like a real NIC (TCP handles congestion)
 			return nil
 		}
 		return fmt.Errorf("WintunAllocateSendPacket: %w", callErr)
 	}
 	dst := nativeBytesSlice(ptr, len(pkt))
 	copy(dst, pkt)
-	_, _, _ = procWintunSendPacket.Call(d.session, ptr)
+	_, _, _ = procWintunSendPacket.Call(sess, ptr)
 	return nil
 }
 
@@ -342,21 +453,11 @@ func (d *windowsTunDevice) Close() error {
 		_ = windows.SetEvent(d.closeEvent)
 
 		if d.routesAdded {
-			_, _ = runHiddenCmd("route", "delete", "0.0.0.0", "mask", "128.0.0.0", wintunGatewayIP)
-			_, _ = runHiddenCmd("route", "delete", "128.0.0.0", "mask", "128.0.0.0", wintunGatewayIP)
-			_, _ = runHiddenCmd("route", "delete", "198.18.0.0", "mask", "255.254.0.0", wintunGatewayIP)
-			seen := make(map[string]struct{})
-			for _, ip := range d.bypassIPs {
-				if parsed := net.ParseIP(strings.TrimSpace(ip)).To4(); parsed != nil {
-					s := parsed.String()
-					if _, ok := seen[s]; !ok {
-						seen[s] = struct{}{}
-						_, _ = runHiddenCmd("route", "delete", s, "mask", "255.255.255.255")
-					}
-				}
-			}
-			_, _ = runHiddenCmd("ipconfig", "/flushdns")
+			cleanupTUNRoutesAndDNS(d.bypassIPs)
+			_ = os.Remove(tunBackupPath())
 		}
+		// Exclusive lock guarantees no ReadPacket/WritePacket is touching d.session before WintunEndSession.
+		d.sessMu.Lock()
 		if d.session != 0 {
 			_, _, _ = procWintunEndSession.Call(d.session)
 			d.session = 0
@@ -365,6 +466,7 @@ func (d *windowsTunDevice) Close() error {
 			_, _, _ = procWintunCloseAdapter.Call(d.adapter)
 			d.adapter = 0
 		}
+		d.sessMu.Unlock()
 		_ = windows.CloseHandle(d.closeEvent)
 	})
 	return nil

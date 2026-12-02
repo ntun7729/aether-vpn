@@ -18,26 +18,30 @@ data class ServerNode(
 )
 
 fun defaultSavedNodes(
-    primaryUrl: String = "wss://aether-server-production.up.railway.app/ws/sync",
-    fallbackUrl: String = "wss://sync.novv.tech/ws/sync",
+    primaryUrl: String = "",
+    fallbackUrl: String = "",
     cfCleanIp: String = ""
 ): List<ServerNode> {
     val list = mutableListOf<ServerNode>()
     if (primaryUrl.isNotBlank()) {
+        val u = primaryUrl.trim()
+        val label = try { java.net.URI(u).host?.takeIf { it.isNotBlank() } ?: "Primary Node" } catch (_: Exception) { "Primary Node" }
         list.add(
             ServerNode(
                 id = "node_primary",
-                name = if (primaryUrl.contains("railway.app", ignoreCase = true)) "Railway Direct" else "Primary Node",
-                url = primaryUrl.trim()
+                name = label,
+                url = u
             )
         )
     }
     if (fallbackUrl.isNotBlank() && !fallbackUrl.trim().equals(primaryUrl.trim(), ignoreCase = true)) {
+        val u = fallbackUrl.trim()
+        val label = try { java.net.URI(u).host?.takeIf { it.isNotBlank() } ?: "Fallback Node" } catch (_: Exception) { "Fallback Node" }
         list.add(
             ServerNode(
-                id = "node_cf",
-                name = if (fallbackUrl.contains("novv.tech", ignoreCase = true)) "Cloudflare Edge" else "Fallback Node",
-                url = fallbackUrl.trim(),
+                id = "node_fallback",
+                name = label,
+                url = u,
                 cfCleanIp = cfCleanIp.trim()
             )
         )
@@ -65,8 +69,10 @@ fun encodeSavedNodes(nodes: List<ServerNode>): String {
     return arr.toString()
 }
 
+// Never resurrects deleted nodes: an explicit "[]" JSON array stays empty so users can freely delete every node.
 fun decodeSavedNodes(raw: String?, primaryUrl: String, fallbackUrl: String, cfCleanIp: String): List<ServerNode> {
-    if (raw.isNullOrBlank()) return defaultSavedNodes(primaryUrl, fallbackUrl, cfCleanIp)
+    if (raw == null) return defaultSavedNodes(primaryUrl, fallbackUrl, cfCleanIp)
+    if (raw.isBlank()) return emptyList()
     return try {
         val arr = JSONArray(raw)
         val out = mutableListOf<ServerNode>()
@@ -79,7 +85,7 @@ fun decodeSavedNodes(raw: String?, primaryUrl: String, fallbackUrl: String, cfCl
                     id = o.optString("id", "node_$i").ifBlank { "node_$i" },
                     name = o.optString("name", u).ifBlank { u },
                     url = u,
-                    cfCleanIp = o.optString("cf_clean_ip", "").trim(),
+                    cfCleanIp = o.optString("cf_clean_ip", o.optString("resolve_ip", "")).trim(),
                     sniHost = o.optString("sni_host", "").trim(),
                     hostHeader = o.optString("host_header", "").trim(),
                     transport = o.optString("transport", "").trim(),
@@ -88,16 +94,16 @@ fun decodeSavedNodes(raw: String?, primaryUrl: String, fallbackUrl: String, cfCl
                 )
             )
         }
-        if (out.isEmpty()) defaultSavedNodes(primaryUrl, fallbackUrl, cfCleanIp) else out
+        out
     } catch (_: Exception) {
-        defaultSavedNodes(primaryUrl, fallbackUrl, cfCleanIp)
+        emptyList()
     }
 }
 
 data class AetherConfig(
     val psk: String = "",
-    val primaryUrl: String = "wss://aether-server-production.up.railway.app/ws/sync",
-    val fallbackUrl: String = "wss://sync.novv.tech/ws/sync",
+    val primaryUrl: String = "",
+    val fallbackUrl: String = "",
     val cfCleanIp: String = "",
     val protocolProfile: String = "mux", // mux | fast | ghost | custom
     val transport: String = "auto", // auto | ws | media | range | h3 | quic | xhttp | grpc | h2 | rpc | wsh2 | asset | pulse | doh | hybrid
@@ -143,7 +149,7 @@ data class AetherConfig(
     val configUpdatedAt: Long = 0L,
     val bypassLan: Boolean = true,
     val bypassApps: String = "", // comma-separated Android package names
-    val savedNodes: List<ServerNode> = defaultSavedNodes(),
+    val savedNodes: List<ServerNode> = emptyList(),
     val cfScanCidrs: String = "", // optional custom CIDRs for CF scanner (blank = all 14 official CF CIDRs)
     val cfScanCount: Int = 50,    // number of IPs to sample across CIDRs (10..500)
     val accentTheme: String = "emerald", // emerald | cyan | amber | monochrome
@@ -223,7 +229,8 @@ data class AetherConfig(
             return JSONObject().apply {
                 put("name", matchedNode?.name?.ifBlank { hostLabel(u, fallbackLabel) } ?: hostLabel(u, fallbackLabel))
                 put("url", u)
-                if (effectiveCleanIp.isNotBlank() && !u.contains("railway.app", ignoreCase = true) && !u.contains("onrender.com", ignoreCase = true)) {
+                val nodeHasOwnIp = !matchedNode?.cfCleanIp.isNullOrBlank()
+                if (effectiveCleanIp.isNotBlank() && (nodeHasOwnIp || (!u.contains("railway.app", ignoreCase = true) && !u.contains("onrender.com", ignoreCase = true)))) {
                     put("resolve_ip", effectiveCleanIp)
                 }
                 if (effectiveSni.isNotBlank()) put("sni_host", effectiveSni)
@@ -248,7 +255,7 @@ data class AetherConfig(
         if (primaryUrl.isNotBlank()) {
             endpoints.put(buildEndpoint(primaryUrl, "primary", 0))
         }
-        if (fallbackUrl.isNotBlank()) {
+        if (fallbackUrl.isNotBlank() && !fallbackUrl.trim().equals(primaryUrl.trim(), ignoreCase = true)) {
             endpoints.put(buildEndpoint(fallbackUrl, "fallback", 1))
         }
         return JSONObject().apply {
@@ -269,6 +276,7 @@ data class AetherConfig(
             put("pq_enabled", pqEnabled)
             put("fake_ip", fakeIp)
             put("filter_aaaa", filterAaaa)
+            put("block_dot", blockDot)
             put("idle_power", idlePower)
             put("auto_sync", autoSync)
             put("endpoints", endpoints)
@@ -478,16 +486,49 @@ data class AetherConfig(
     }
 
     fun toShareUri(): String {
+        val epsArr = JSONArray()
+        val ordered = mutableListOf<ServerNode>()
+        fun addUnique(u: String, fallbackName: String) {
+            val clean = u.trim()
+            if (clean.isBlank()) return
+            if (ordered.any { it.url.trim().equals(clean, ignoreCase = true) }) return
+            val existing = savedNodes.firstOrNull { it.url.trim().equals(clean, ignoreCase = true) }
+            ordered.add(existing ?: ServerNode(id = "node_${ordered.size}", name = hostLabel(clean, fallbackName), url = clean))
+        }
+        addUnique(primaryUrl, "Primary")
+        addUnique(fallbackUrl, "Fallback")
+        savedNodes.forEach { n -> addUnique(n.url, n.name) }
+        ordered.forEachIndexed { idx, n ->
+            epsArr.put(JSONObject().apply {
+                put("name", n.name.ifBlank { hostLabel(n.url, "Node ${idx + 1}") })
+                put("url", n.url.trim())
+                if (n.cfCleanIp.isNotBlank()) put("resolve_ip", n.cfCleanIp.trim())
+                if (n.sniHost.isNotBlank()) put("sni_host", n.sniHost.trim())
+                if (n.hostHeader.isNotBlank()) put("host_header", n.hostHeader.trim())
+                if (n.transport.isNotBlank()) put("transport", n.transport.trim())
+                if (n.customPath.isNotBlank()) put("custom_path", n.customPath.trim())
+                if (n.fingerprint.isNotBlank()) put("fingerprint", n.fingerprint.trim())
+                put("priority", idx)
+            })
+        }
+
         val j = JSONObject().apply {
             put("psk", psk.trim())
-            put("primary_url", primaryUrl.trim())
+            if (primaryUrl.isNotBlank()) put("primary_url", primaryUrl.trim())
             if (fallbackUrl.isNotBlank()) put("fallback_url", fallbackUrl.trim())
+            if (epsArr.length() > 0) put("endpoints", epsArr)
             if (cfCleanIp.isNotBlank()) put("cf_clean_ip", cfCleanIp.trim())
             put("protocol_profile", protocolProfile)
             put("transport", transport)
             put("media_profile", mediaProfile)
             put("ech_enabled", echEnabled)
             put("ech_domain", echDomain.trim().ifBlank { "auto" })
+            put("pq_enabled", pqEnabled)
+            put("fake_ip", fakeIp)
+            put("filter_aaaa", filterAaaa)
+            put("block_dot", blockDot)
+            put("adblock_sni", adblockSni)
+            put("dns_preset", dnsPreset)
             put("cipher", cipher)
             put("fingerprint", fingerprint)
             put("padding_mode", paddingMode)
@@ -537,16 +578,85 @@ data class AetherConfig(
                 )
                 val j = JSONObject(raw)
                 val importedPsk = j.optString("psk", "").trim()
+
+                // Parse unified endpoints[] (Desktop/v7) AND legacy primary_url / fallback_url
+                val importedNodes = mutableListOf<ServerNode>()
+                val epsArr = j.optJSONArray("endpoints")
+                if (epsArr != null) {
+                    for (i in 0 until epsArr.length()) {
+                        val o = epsArr.optJSONObject(i) ?: continue
+                        val u = o.optString("url", "").trim()
+                        if (u.isBlank()) continue
+                        val hostLabel = try { java.net.URI(u).host?.takeIf { it.isNotBlank() } ?: u } catch (_: Exception) { u }
+                        importedNodes.add(
+                            ServerNode(
+                                id = "node_imp_${System.currentTimeMillis()}_$i",
+                                name = o.optString("name", hostLabel).ifBlank { hostLabel },
+                                url = u,
+                                cfCleanIp = o.optString("resolve_ip", o.optString("cf_clean_ip", "")).trim(),
+                                sniHost = o.optString("sni_host", "").trim(),
+                                hostHeader = o.optString("host_header", "").trim(),
+                                transport = o.optString("transport", "").trim(),
+                                customPath = o.optString("custom_path", "").trim(),
+                                fingerprint = o.optString("fingerprint", "").trim()
+                            )
+                        )
+                    }
+                }
+                val rawPrimary = j.optString("primary_url", "").trim()
+                val rawFallback = j.optString("fallback_url", "").trim()
+                val importedCleanIp = j.optString("cf_clean_ip", current.cfCleanIp).trim()
+
+                val nextPrimary = when {
+                    rawPrimary.isNotBlank() -> rawPrimary
+                    importedNodes.isNotEmpty() -> importedNodes[0].url
+                    else -> current.primaryUrl
+                }
+                val nextFallback = when {
+                    rawFallback.isNotBlank() -> rawFallback
+                    importedNodes.size > 1 -> importedNodes[1].url
+                    j.has("fallback_url") -> ""
+                    else -> current.fallbackUrl
+                }
+
+                // Merge imported nodes with primary/fallback so Saved Nodes list stays in sync immediately!
+                val mergedNodes = mutableListOf<ServerNode>()
+                fun appendNode(n: ServerNode) {
+                    if (n.url.isBlank()) return
+                    if (mergedNodes.none { it.url.trim().equals(n.url.trim(), ignoreCase = true) }) {
+                        mergedNodes.add(n)
+                    }
+                }
+                if (importedNodes.isNotEmpty()) {
+                    importedNodes.forEach { appendNode(it) }
+                }
+                if (rawPrimary.isNotBlank()) {
+                    val lbl = try { java.net.URI(rawPrimary).host?.takeIf { it.isNotBlank() } ?: "Primary" } catch (_: Exception) { "Primary" }
+                    appendNode(ServerNode(id = "node_imp_p_${System.currentTimeMillis()}", name = lbl, url = rawPrimary))
+                }
+                if (rawFallback.isNotBlank()) {
+                    val lbl = try { java.net.URI(rawFallback).host?.takeIf { it.isNotBlank() } ?: "Fallback" } catch (_: Exception) { "Fallback" }
+                    appendNode(ServerNode(id = "node_imp_f_${System.currentTimeMillis()}", name = lbl, url = rawFallback, cfCleanIp = importedCleanIp))
+                }
+                current.savedNodes.forEach { appendNode(it) }
+
                 current.copy(
                     psk = if (importedPsk.isNotBlank()) importedPsk else current.psk,
-                    primaryUrl = j.optString("primary_url", current.primaryUrl).ifBlank { current.primaryUrl },
-                    fallbackUrl = j.optString("fallback_url", current.fallbackUrl),
-                    cfCleanIp = j.optString("cf_clean_ip", current.cfCleanIp),
+                    primaryUrl = nextPrimary,
+                    fallbackUrl = nextFallback,
+                    savedNodes = mergedNodes,
+                    cfCleanIp = importedCleanIp,
                     protocolProfile = j.optString("protocol_profile", current.protocolProfile).ifBlank { current.protocolProfile },
                     transport = j.optString("transport", current.transport).ifBlank { current.transport },
                     mediaProfile = j.optString("media_profile", current.mediaProfile).ifBlank { current.mediaProfile },
                     echEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", current.echEnabled) else current.echEnabled,
                     echDomain = if (j.has("ech_domain")) j.optString("ech_domain", current.echDomain).trim().ifBlank { "auto" } else current.echDomain,
+                    pqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", current.pqEnabled) else current.pqEnabled,
+                    fakeIp = if (j.has("fake_ip")) j.optBoolean("fake_ip", current.fakeIp) else current.fakeIp,
+                    filterAaaa = if (j.has("filter_aaaa")) j.optBoolean("filter_aaaa", current.filterAaaa) else current.filterAaaa,
+                    blockDot = if (j.has("block_dot")) j.optBoolean("block_dot", current.blockDot) else current.blockDot,
+                    adblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", current.adblockSni) else current.adblockSni,
+                    dnsPreset = j.optString("dns_preset", current.dnsPreset).ifBlank { current.dnsPreset },
                     cipher = j.optString("cipher", current.cipher).ifBlank { current.cipher },
                     fingerprint = j.optString("fingerprint", current.fingerprint).ifBlank { current.fingerprint },
                     paddingMode = j.optString("padding_mode", current.paddingMode).ifBlank { current.paddingMode },
@@ -584,10 +694,11 @@ object ConfigStore {
 
     fun load(context: Context): AetherConfig {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val primary = p.getString("primary_url", "wss://aether-server-production.up.railway.app/ws/sync") ?: ""
-        val fallback = p.getString("fallback_url", "wss://sync.novv.tech/ws/sync") ?: ""
+        val primary = p.getString("primary_url", "") ?: ""
+        val fallback = p.getString("fallback_url", "") ?: ""
         val cleanIp = p.getString("cf_clean_ip", "") ?: ""
-        val savedNodes = decodeSavedNodes(p.getString("saved_nodes_json", null), primary, fallback, cleanIp)
+        val rawNodes = if (p.contains("saved_nodes_json")) p.getString("saved_nodes_json", "[]") else null
+        val savedNodes = decodeSavedNodes(rawNodes, primary, fallback, cleanIp)
         return AetherConfig(
             psk = p.getString("psk", "") ?: "",
             primaryUrl = primary,

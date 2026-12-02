@@ -65,6 +65,7 @@ func TestSmoothStreamTurboProfiles(t *testing.T) {
 					_, _ = w.Write(prof.Preamble)
 				}
 				flusher.Flush()
+				sc.StartDownlink()
 
 				for {
 					pkt, err := sc.ReadPacket()
@@ -142,6 +143,7 @@ func TestSmoothStreamMediaAndBurst(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(spec.Preamble[:])
 			flusher.Flush()
+			mc.StartDownlink()
 			for {
 				pkt, err := mc.ReadPacket()
 				if err != nil {

@@ -1,10 +1,12 @@
 package proto
 
 import (
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net"
+	"strconv"
 )
 
 // Protocol version and frame types.
@@ -34,7 +36,7 @@ const (
 )
 
 const (
-	MaxPayloadSize = 64 * 1024
+	MaxPayloadSize = 65535 // uint16 wire maximum (prevents 65536 -> 0 wraparound!)
 	MaxPaddingSize = 255
 	HeaderSize     = 1 + 4 + 8 + 2 + 1 // type(1) + streamID(4) + seq(8) + payloadLen(2) + padLen(1) = 16 bytes
 )
@@ -64,10 +66,8 @@ func (f *Frame) EncodeInto(dst []byte, maxPad int) (int, error) {
 		if maxPad > MaxPaddingSize {
 			maxPad = MaxPaddingSize
 		}
-		var b [1]byte
-		if _, err := rand.Read(b[:]); err == nil {
-			padLen = int(b[0]) % (maxPad + 1)
-		}
+		// Fast userspace ChaCha8 PRNG (padding is inside AEAD+TLS; avoids 2 getrandom syscalls/frame)
+		padLen = rand.IntN(maxPad + 1)
 	}
 	total := HeaderSize + len(f.Payload) + padLen
 	if len(dst) < total {
@@ -80,7 +80,15 @@ func (f *Frame) EncodeInto(dst []byte, maxPad int) (int, error) {
 	dst[15] = byte(padLen)
 	copy(dst[HeaderSize:HeaderSize+len(f.Payload)], f.Payload)
 	if padLen > 0 {
-		_, _ = rand.Read(dst[HeaderSize+len(f.Payload) : total])
+		pad := dst[HeaderSize+len(f.Payload) : total]
+		for i := 0; i < len(pad); {
+			v := rand.Uint64()
+			for j := 0; j < 8 && i < len(pad); j++ {
+				pad[i] = byte(v)
+				v >>= 8
+				i++
+			}
+		}
 	}
 	return total, nil
 }
@@ -142,7 +150,7 @@ type Address struct {
 }
 
 func (a Address) String() string {
-	return fmt.Sprintf("%s:%d", a.Host, a.Port)
+	return net.JoinHostPort(a.Host, strconv.Itoa(int(a.Port)))
 }
 
 // EncodeAddress encodes host:port compactly (SOCKS5-style).
@@ -184,16 +192,7 @@ func DecodeAddress(data []byte) (Address, int, error) {
 		if len(data) < 19 {
 			return Address{}, 0, ErrInvalidAddr
 		}
-		host := fmt.Sprintf("[%x:%x:%x:%x:%x:%x:%x:%x]",
-			binary.BigEndian.Uint16(data[1:3]),
-			binary.BigEndian.Uint16(data[3:5]),
-			binary.BigEndian.Uint16(data[5:7]),
-			binary.BigEndian.Uint16(data[7:9]),
-			binary.BigEndian.Uint16(data[9:11]),
-			binary.BigEndian.Uint16(data[11:13]),
-			binary.BigEndian.Uint16(data[13:15]),
-			binary.BigEndian.Uint16(data[15:17]),
-		)
+		host := net.IP(data[1:17]).String()
 		port := binary.BigEndian.Uint16(data[17:19])
 		return Address{Host: host, Port: port}, 19, nil
 	default:

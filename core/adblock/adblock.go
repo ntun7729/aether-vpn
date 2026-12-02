@@ -197,7 +197,7 @@ func (b *Blocker) IsBlocked(host string) bool {
 
 // ExtractDNSQueryName parses the QNAME from a raw UDP DNS query packet.
 func ExtractDNSQueryName(pkt []byte) (string, bool) {
-	if len(pkt) < 13 {
+	if len(pkt) < 17 {
 		return "", false
 	}
 	if pkt[2]&0x80 != 0 || binary.BigEndian.Uint16(pkt[4:6]) == 0 {
@@ -205,32 +205,57 @@ func ExtractDNSQueryName(pkt []byte) (string, bool) {
 	}
 	pos := 12
 	var parts []string
+	foundRoot := false
 	for pos < len(pkt) {
 		l := int(pkt[pos])
 		if l == 0 {
+			pos++
+			foundRoot = true
 			break
 		}
-		if l&0xc0 != 0 || pos+1+l > len(pkt) {
+		if l&0xc0 != 0 || l > 63 || pos+1+l > len(pkt) {
 			return "", false
 		}
 		parts = append(parts, string(pkt[pos+1:pos+1+l]))
 		pos += 1 + l
 	}
-	if len(parts) == 0 {
+	if !foundRoot || len(parts) == 0 || pos+4 > len(pkt) {
 		return "", false
 	}
 	return strings.Join(parts, "."), true
 }
 
-// BuildNXDomain crafts a minimal valid DNS NXDOMAIN response for a blocked query.
+// BuildNXDomain crafts a minimal valid DNS NXDOMAIN response for a blocked query (cleanly stripping EDNS0 OPT).
 func BuildNXDomain(query []byte) []byte {
 	if len(query) < 12 {
 		return nil
 	}
-	resp := make([]byte, len(query))
-	copy(resp, query)
-	resp[2] = (query[2] & 0x01) | 0x81
-	resp[3] = 0x83
+	end := 0
+	pos := 12
+	foundRoot := false
+	for pos < len(query) {
+		l := int(query[pos])
+		pos++
+		if l == 0 {
+			if pos+4 <= len(query) {
+				end = pos + 4
+				foundRoot = true
+			}
+			break
+		}
+		if l&0xc0 != 0 || l > 63 || pos+l > len(query) {
+			return nil
+		}
+		pos += l
+	}
+	if !foundRoot || end < 17 {
+		return nil
+	}
+	resp := make([]byte, end)
+	copy(resp, query[:end])
+	resp[2] = (query[2] & 0x01) | 0x80 // QR=1, preserve RD bit accurately
+	resp[3] = 0x83                     // RA=1, RCODE=3 (NXDOMAIN)
+	binary.BigEndian.PutUint16(resp[4:6], 1)
 	binary.BigEndian.PutUint16(resp[6:8], 0)
 	binary.BigEndian.PutUint16(resp[8:10], 0)
 	binary.BigEndian.PutUint16(resp[10:12], 0)
