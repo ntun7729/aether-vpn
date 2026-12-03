@@ -755,11 +755,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "9.0.2"
+    val name = pi.versionName ?: "9.0.3"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "9.0.2" to 38L
+    "9.0.3" to 39L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {

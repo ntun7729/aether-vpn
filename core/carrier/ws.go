@@ -726,6 +726,14 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 	if err != nil {
 		return nil, err
 	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "":
+		u.Scheme = "wss"
+		dialURL = u.String()
+	case "http":
+		u.Scheme = "ws"
+		dialURL = u.String()
+	}
 	host := u.Hostname()
 	port := u.Port()
 	if port == "" {

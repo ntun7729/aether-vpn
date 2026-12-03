@@ -124,14 +124,35 @@ type SyncConfig struct {
 	FallbackURL       string   `json:"fallback_url"`
 }
 
+// FlexibleStringList accepts either a JSON array (["a.com","b.com"]) or a comma/newline string ("a.com, b.com").
+type FlexibleStringList []string
+
+func (f *FlexibleStringList) UnmarshalJSON(data []byte) error {
+	var arr []string
+	if err := json.Unmarshal(data, &arr); err == nil {
+		*f = arr
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		if strings.TrimSpace(s) == "" {
+			*f = nil
+		} else {
+			*f = []string{s}
+		}
+		return nil
+	}
+	return errors.New("expected string or []string")
+}
+
 type SyncPatch struct {
-	ProtocolProfile   string  `json:"protocol_profile"`
-	DNSPreset         string  `json:"dns_preset"`
-	CustomDNS         string  `json:"custom_dns"`
-	BlockDoT          *bool     `json:"block_dot"`
-	AdblockSNI        *bool     `json:"adblock_sni"`
-	AdblockBlock      *[]string `json:"adblock_block"`
-	AdblockAllow      *[]string `json:"adblock_allow"`
+	ProtocolProfile   string              `json:"protocol_profile"`
+	DNSPreset         string              `json:"dns_preset"`
+	CustomDNS         string              `json:"custom_dns"`
+	BlockDoT          *bool               `json:"block_dot"`
+	AdblockSNI        *bool               `json:"adblock_sni"`
+	AdblockBlock      *FlexibleStringList `json:"adblock_block"`
+	AdblockAllow      *FlexibleStringList `json:"adblock_allow"`
 	FilterAAAA        *bool     `json:"filter_aaaa"`
 	Cipher            string    `json:"cipher"`
 	Transport         string    `json:"transport"`
@@ -761,11 +782,11 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 		adblockChanged = true
 	}
 	if patch.AdblockBlock != nil {
-		s.adblockBlock = adblock.ParseDomainList(*patch.AdblockBlock)
+		s.adblockBlock = adblock.ParseDomainList([]string(*patch.AdblockBlock))
 		adblockChanged = true
 	}
 	if patch.AdblockAllow != nil {
-		s.adblockAllow = adblock.ParseDomainList(*patch.AdblockAllow)
+		s.adblockAllow = adblock.ParseDomainList([]string(*patch.AdblockAllow))
 		adblockChanged = true
 	}
 	if adblockChanged {
