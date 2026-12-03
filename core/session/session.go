@@ -24,8 +24,10 @@ const (
 	StreamChunkSize       = 60 * 1024 // 60 KB bulk chunks (minimizes framing & TLS record overhead)
 	DefaultMaxPad         = 24
 	InitialStreamWindow   = 16 << 20  // 16 MB per-stream flow control window (saturates high-BDP Wi-Fi/5G links)
-	WindowUpdateThreshold = 512 << 10 // Send WINDOW_UPDATE every 512 KB drained
-	MaxStreamBuffer       = 24 << 20  // 24 MB hard cap per stream ring buffer
+	WindowUpdateThreshold        = 512 << 10 // Send WINDOW_UPDATE every 512 KB drained (pinned)
+	StripedWindowUpdateThreshold = 192 << 10 // Faster 192 KB credit return on striped streams to keep pipe smooth
+	StripedInitialWindow         = 1 << 20   // 1 MB BDP-safe window for striped streams (prevents 3s SO_SNDBUF bloat!)
+	MaxStreamBuffer              = 24 << 20  // 24 MB hard cap per stream ring buffer
 	MaxConcurrentStreams  = 512       // Hard cap on active streams per session (prevents resource exhaustion)
 	ReorderStallTimeout   = 15 * time.Second
 	CarrierDeadTimeout    = 25 * time.Second // Max time without any RX after Ping before declaring carrier zombie
@@ -34,9 +36,9 @@ const (
 	// - Small streams (<= 512 KB: TLS handshakes, API JSON, web/manhua images) stay 100% pinned.
 	// - Bulk transfers use contiguous bursts (240-480 KB) across RTT-matched, non-degraded carriers
 	//   so a slow/jittery carrier can never HoL-block fast carriers down to 3-5 Mbps.
-	SmartStripeThreshold = 512 * 1024 // 512 KB real byte threshold before smart striping activates
-	SmartBurstFrames     = 12         // 720 KB contiguous burst per carrier in smart overflow mode
-	StripedBurstFrames   = 8          // 480 KB contiguous burst per carrier in BLEST/MinRTT striped mode
+	SmartStripeThreshold = 512 * 1024 // 512 KB real byte threshold before smart mode evaluates migration
+	SmartBurstFrames     = 16         // 960 KB sticky burst on the hot carrier in smart mode
+	StripedBurstFrames   = 2          // 120 KB fine-grained bursts under BDP-bounded window (prevents SO_SNDBUF bloat)
 
 	stripeModePinned  int32 = 0
 	stripeModeStriped int32 = 1
@@ -221,8 +223,9 @@ type Session struct {
 	retiredCarriers map[uint64]struct{}
 	carrierLastRx   map[uint64]int64 // UnixNano of last received packet per carrier
 	carrierPingSent map[uint64]int64 // UnixNano of unacknowledged Ping per carrier
-	carrierRTTNs    map[uint64]int64 // Per-carrier EWMA RTT in nanoseconds (for RTT-gated striping)
-	carrierJitterNs map[uint64]int64 // Per-carrier EWMA jitter in nanoseconds
+	carrierRTTNs     map[uint64]int64 // Per-carrier EWMA RTT in nanoseconds
+	carrierBaseRTTNs map[uint64]int64 // Per-carrier min propagation RTT (immune to self-induced queue bloat)
+	carrierJitterNs  map[uint64]int64 // Per-carrier EWMA jitter in nanoseconds
 	carrierTxBytes  map[uint64]*atomic.Uint64
 	carrierRxBytes  map[uint64]*atomic.Uint64
 	carrierRateBps  map[uint64]*atomic.Int64 // Per-carrier live EWMA write-drain throughput (bytes/sec)
@@ -289,8 +292,9 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		retiredCarriers: make(map[uint64]struct{}),
 		carrierLastRx:   make(map[uint64]int64),
 		carrierPingSent: make(map[uint64]int64),
-		carrierRTTNs:    make(map[uint64]int64),
-		carrierJitterNs: make(map[uint64]int64),
+		carrierRTTNs:     make(map[uint64]int64),
+		carrierBaseRTTNs: make(map[uint64]int64),
+		carrierJitterNs:  make(map[uint64]int64),
 		carrierTxBytes:  make(map[uint64]*atomic.Uint64),
 		carrierRxBytes:  make(map[uint64]*atomic.Uint64),
 		carrierRateBps:  make(map[uint64]*atomic.Int64),
@@ -431,6 +435,9 @@ func (s *Session) SetStripedMode(mode string) {
 	s.streamMu.RLock()
 	for _, st := range s.streams {
 		st.mode.Store(code)
+		if code == stripeModeStriped {
+			st.capStripedWindow()
+		}
 	}
 	s.streamMu.RUnlock()
 }
@@ -843,6 +850,7 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 	delete(s.carrierLastRx, cid)
 	delete(s.carrierPingSent, cid)
 	delete(s.carrierRTTNs, cid)
+	delete(s.carrierBaseRTTNs, cid)
 	delete(s.carrierJitterNs, cid)
 	delete(s.carrierTxBytes, cid)
 	delete(s.carrierRxBytes, cid)
@@ -907,6 +915,9 @@ func (s *Session) recordCarrierRTT(cid uint64, rttNs int64) {
 			s.jitterMs.Store(newJit / int64(time.Millisecond))
 			// Smooth EWMA (alpha = 0.25) resists single jitter spikes while reacting quickly to path shifts.
 			s.carrierRTTNs[cid] = (prev*3 + rttNs) / 4
+		}
+		if base := s.carrierBaseRTTNs[cid]; base <= 0 || rttNs < base {
+			s.carrierBaseRTTNs[cid] = rttNs
 		}
 		if ch, ok := s.carrierPongWait[cid]; ok {
 			delete(s.carrierPongWait, cid)
@@ -1131,7 +1142,7 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		return s.carriers[0]
 	}
 
-	var bestRTT int64
+	var bestBaseRTT int64
 	var bestRate int64
 	for _, c := range s.carriers {
 		if c.IsClosed() || c.Degraded() {
@@ -1141,8 +1152,12 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		if _, retired := s.retiredCarriers[cid]; retired {
 			continue
 		}
-		if r := s.carrierRTTNs[cid]; r > 0 && (bestRTT == 0 || r < bestRTT) {
-			bestRTT = r
+		br := s.carrierBaseRTTNs[cid]
+		if br <= 0 {
+			br = s.carrierRTTNs[cid]
+		}
+		if br > 0 && (bestBaseRTT == 0 || br < bestBaseRTT) {
+			bestBaseRTT = br
 		}
 		if rt := s.carrierRateBps[cid]; rt != nil {
 			if bps := rt.Load(); bps > bestRate {
@@ -1151,21 +1166,17 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		}
 	}
 
-	rttLimit := int64(0)
-	jitterLimit := int64(25 * time.Millisecond)
-	if bestRTT > 0 {
-		slack := bestRTT / 4
-		if slack < int64(20*time.Millisecond) {
-			slack = int64(20 * time.Millisecond)
+	baseRTTLimit := int64(0)
+	if bestBaseRTT > 0 {
+		slack := bestBaseRTT / 3
+		if slack < int64(25*time.Millisecond) {
+			slack = int64(25 * time.Millisecond)
 		}
-		rttLimit = bestRTT + slack
-		if jl := bestRTT / 3; jl > jitterLimit {
-			jitterLimit = jl
-		}
+		baseRTTLimit = bestBaseRTT + slack
 	}
 	rateFloor := int64(0)
-	if bestRate >= 256*1024 {
-		rateFloor = bestRate * 45 / 100
+	if bestRate >= 512*1024 {
+		rateFloor = bestRate * 40 / 100
 	}
 
 	isEligible := func(c carrier.Conn) bool {
@@ -1176,13 +1187,14 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		if _, retired := s.retiredCarriers[cid]; retired {
 			return false
 		}
-		if rttLimit > 0 {
-			if r := s.carrierRTTNs[cid]; r > rttLimit {
+		if baseRTTLimit > 0 {
+			br := s.carrierBaseRTTNs[cid]
+			if br <= 0 {
+				br = s.carrierRTTNs[cid]
+			}
+			if br > baseRTTLimit {
 				return false
 			}
-		}
-		if jit := s.carrierJitterNs[cid]; jit > jitterLimit {
-			return false
 		}
 		if rateFloor > 0 {
 			if rt := s.carrierRateBps[cid]; rt != nil {
@@ -1194,20 +1206,20 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		return true
 	}
 
-	// Smart mode stickiness: stay 100% glued to cur whenever cur is eligible and not deeply saturated (QueueLen < 12).
-	// When cur IS saturated (QueueLen >= 12), only spill if a strictly eligible, genuinely idle sibling (QueueLen <= 2) exists.
+	// Smart mode stickiness: stay 100% glued to cur whenever cur is eligible (zero cross-carrier HoL reordering!),
+	// spilling ONLY if cur reaches deep saturation (QueueLen >= 14) while a strictly eligible idle sibling exists.
 	if smart && isEligible(cur) {
-		if cur.QueueLen() < 12 {
+		if cur.QueueLen() < 14 {
 			return cur
 		}
 		var bestIdle carrier.Conn
 		bestIdleETA := int64(1 << 60)
 		for _, c := range s.carriers {
-			if c.CarrierID() == cur.CarrierID() || !isEligible(c) || c.QueueLen() > 2 {
+			if c.CarrierID() == cur.CarrierID() || !isEligible(c) || c.QueueLen() > 1 {
 				continue
 			}
 			cid := c.CarrierID()
-			eta := (s.carrierRTTNs[cid] + s.carrierJitterNs[cid]*2) / int64(time.Millisecond)
+			eta := s.carrierRTTNs[cid] / int64(time.Millisecond)
 			eta += int64(c.QueueLen()) * 15
 			if eta < bestIdleETA {
 				bestIdleETA = eta
@@ -1221,7 +1233,7 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 	}
 
 	chunkBytes := int64(s.getChunkSize())
-	bestRTTMs := bestRTT / int64(time.Millisecond)
+	bestRTTMs := bestBaseRTT / int64(time.Millisecond)
 	if bestRTTMs <= 0 {
 		bestRTTMs = 50
 	}
@@ -1237,11 +1249,19 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		cid := c.CarrierID()
 		eligible := isEligible(c)
 
+		brMs := s.carrierBaseRTTNs[cid] / int64(time.Millisecond)
 		rttMs := s.carrierRTTNs[cid] / int64(time.Millisecond)
-		if rttMs <= 0 {
-			rttMs = bestRTTMs
+		if brMs <= 0 {
+			brMs = bestRTTMs
 		}
-		jitMs := s.carrierJitterNs[cid] / int64(time.Millisecond)
+		if rttMs <= 0 {
+			rttMs = brMs
+		}
+		// Queue bloat over true baseRTT penalizes bloated sockets smoothly without false bans
+		bloatMs := rttMs - brMs
+		if bloatMs < 0 {
+			bloatMs = 0
+		}
 
 		frameMs := int64(10)
 		if rt := s.carrierRateBps[cid]; rt != nil {
@@ -1257,9 +1277,9 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 
 		// BLEST estimated delivery time in ms
 		qLen := int64(c.QueueLen())
-		score := rttMs + jitMs*2 + (qLen+1)*frameMs
-		if qLen >= 10 {
-			score += 200 // avoid blocking on nearly-full bulkCh
+		score := brMs + bloatMs/2 + (qLen+1)*frameMs
+		if qLen >= 8 {
+			score += 200
 		}
 		if !eligible {
 			score += 500000
@@ -1270,9 +1290,7 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		if _, retired := s.retiredCarriers[cid]; retired {
 			score += 2000000
 		}
-		// In striped mode, after completing a full contiguous 480 KB burst on cur, apply a mild
-		// tie-breaker (+10ms) so equally fast, low-jitter eligible siblings share load cleanly;
-		// slower/jittery carriers remain excluded by the +500000 eligibility penalty.
+		// In striped mode, after completing a contiguous burst on cur, rotate smoothly across equally fast siblings.
 		if !smart && cur != nil && cid == cur.CarrierID() {
 			score += 10
 		}
@@ -1464,6 +1482,7 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 		switch f.Seq {
 		case 1:
 			st.mode.Store(stripeModeStriped)
+			st.capStripedWindow()
 		case 2:
 			st.smartStriped = true
 			st.mode.Store(stripeModeSmart)
@@ -1956,6 +1975,9 @@ func newStream(sess *Session, id uint32, pinned carrier.Conn, striped bool) *Str
 	}
 	if striped {
 		st.mode.Store(stripeModeStriped)
+		if st.sendWindow > StripedInitialWindow {
+			st.sendWindow = StripedInitialWindow
+		}
 	}
 	st.readCond = sync.NewCond(&st.readMu)
 	st.winCond = sync.NewCond(&st.winMu)
@@ -1993,10 +2015,9 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 	}
 
 	if mode == stripeModeSmart {
-		// Smart overflow burst striping: stay 100% glued to the warm lowest-RTT carrier while QueueLen < 12
-		// (avoiding needless cross-carrier HoL reordering on normal downloads), and only spill 720 KB bursts
-		// onto strictly RTT/jitter/goodput-matched idle siblings under genuine sustained per-flow backpressure.
-		if st.burstFrames == 0 || st.burstFrames >= SmartBurstFrames || cur.Degraded() || cur.QueueLen() >= 12 {
+		// Smart mode: stay 100% glued to the warm lowest-baseRTT carrier (zero cross-carrier HoL reordering!),
+		// only spilling onto an idle fast sibling under deep saturation (QueueLen >= 14) or carrier degradation.
+		if st.burstFrames == 0 || st.burstFrames >= SmartBurstFrames || cur.Degraded() || cur.QueueLen() >= 14 {
 			next := st.sess.pickStripedCarrier(cur, true)
 			if next != nil {
 				if cur == nil || next.CarrierID() != cur.CarrierID() {
@@ -2010,9 +2031,9 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 		return cur
 	}
 
-	// Full striped mode (MPTCP BLEST / MinRTT): send 480 KB contiguous bursts per carrier across
-	// strictly RTT/jitter/goodput-matched carriers, switching early when QueueLen >= 6 or degraded.
-	if st.burstFrames == 0 || st.burstFrames >= StripedBurstFrames || cur.Degraded() || cur.QueueLen() >= 6 {
+	// Full striped mode (BDP-bounded BLEST/MinRTT): fine-grained 120 KB bursts under a 1 MB in-flight cap
+	// so no carrier accumulates multi-second kernel SO_SNDBUF bufferbloat.
+	if st.burstFrames == 0 || st.burstFrames >= StripedBurstFrames || cur.Degraded() || cur.QueueLen() >= 4 {
 		next := st.sess.pickStripedCarrier(cur, false)
 		if next != nil {
 			if cur == nil || next.CarrierID() != cur.CarrierID() {
@@ -2032,6 +2053,14 @@ func (st *Stream) repinIfMatch(deadID uint64, replacement carrier.Conn) {
 		st.pinned = replacement
 	}
 	st.pinMu.Unlock()
+}
+
+func (st *Stream) capStripedWindow() {
+	st.winMu.Lock()
+	if st.sendWindow > StripedInitialWindow {
+		st.sendWindow = StripedInitialWindow
+	}
+	st.winMu.Unlock()
 }
 
 func (st *Stream) addSendWindow(delta int64) {
@@ -2062,6 +2091,9 @@ func (st *Stream) applyWindowUpdate(seq uint64, delta int64) {
 		}
 	}
 	st.sendWindow += delta
+	if st.mode.Load() == stripeModeStriped && st.sendWindow > StripedInitialWindow {
+		st.sendWindow = StripedInitialWindow
+	}
 	st.winCond.Broadcast()
 	st.winMu.Unlock()
 }
@@ -2256,7 +2288,11 @@ func (st *Stream) Read(p []byte) (int, error) {
 		n := st.rb.read(p)
 		st.readDrained += n
 		var credit uint32
-		if st.readDrained >= WindowUpdateThreshold {
+		thresh := WindowUpdateThreshold
+		if st.mode.Load() == stripeModeStriped {
+			thresh = StripedWindowUpdateThreshold
+		}
+		if st.readDrained >= thresh {
 			credit = uint32(st.readDrained)
 			st.readDrained = 0
 		}

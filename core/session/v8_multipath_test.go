@@ -138,6 +138,7 @@ func TestWindowUpdateOutOfOrderNoLeak(t *testing.T) {
 	c1, _ := newFakeCarrierPair(7101, 8101, 0, 0)
 	client.AttachCarrier(c1, nil)
 	st := newStream(client, 1, c1, true)
+	st.sendWindow -= 10000 // simulate 10 KB in flight under the 1 MB striped window cap
 	base := st.sendWindow
 
 	// Deliver seqs 1, 3, 2 (out-of-order!), then duplicate 3, duplicate 2, then 4

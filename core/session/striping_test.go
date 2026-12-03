@@ -244,9 +244,9 @@ func TestStripedAndSmartExcludeSlowAndDegradedCarriers(t *testing.T) {
 			server.recordCarrierRTT(sSlow.CarrierID(), int64(220*time.Millisecond))
 			server.recordCarrierRTT(sDeg.CarrierID(), int64(20*time.Millisecond))
 
-			// In smart mode, simulate primary carrier queuing so overflow spilling is exercised too
+			// In smart mode, simulate primary carrier deep saturation (QueueLen >= 14 on 16-slot bulkCh)
 			if mode == "smart" {
-				sFast1.queueLen.Store(4)
+				sFast1.queueLen.Store(14)
 				sFast2.queueLen.Store(0)
 			}
 
