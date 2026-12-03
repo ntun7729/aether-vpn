@@ -12,12 +12,62 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/aether-vpn/aether/core/netguard"
 )
 
+// restrictPrivateUpstreams blocks dialing private/loopback/metadata IPs on custom DNS upstreams (SSRF protection).
+var restrictPrivateUpstreams atomic.Bool
+
+// SetRestrictPrivateUpstreams enables or disables SSRF IP blocking for DoH/DoT/UDP upstream dials.
+func SetRestrictPrivateUpstreams(restrict bool) {
+	restrictPrivateUpstreams.Store(restrict)
+}
+
+func dialUpstreamGuarded(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if !restrictPrivateUpstreams.Load() {
+		d := &net.Dialer{Timeout: timeout}
+		return d.DialContext(ctx, network, addr)
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, strings.Trim(host, "[]"))
+	if err != nil || len(ips) == 0 {
+		if err == nil {
+			err = errors.New("dns upstream resolved to no IPs")
+		}
+		return nil, err
+	}
+	d := &net.Dialer{Timeout: timeout}
+	var lastErr error
+	for _, ia := range ips {
+		if netguard.IsBlockedIP(ia.IP) {
+			lastErr = fmt.Errorf("blocked private upstream IP %s", ia.IP)
+			continue
+		}
+		conn, derr := d.DialContext(ctx, network, net.JoinHostPort(ia.IP.String(), port))
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+	}
+	if lastErr == nil {
+		lastErr = errors.New("all upstream IPs blocked")
+	}
+	return nil, lastErr
+}
+
 // Shared persistent HTTP/2 client for RFC 8484 DNS-over-HTTPS (DoH) upstreams.
+// Redirects are strictly disabled to prevent SSRF via 307 redirects to private/metadata IPs.
 var dohHTTPClient = &http.Client{
 	Timeout: 3 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 	Transport: &http.Transport{
 		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        32,
@@ -25,6 +75,9 @@ var dohHTTPClient = &http.Client{
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 2500 * time.Millisecond,
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialUpstreamGuarded(ctx, network, addr, 2*time.Second)
+		},
 	},
 }
 
@@ -89,12 +142,13 @@ func queryDoT(ctx context.Context, hostPort string, query []byte) ([]byte, error
 		target = net.JoinHostPort(strings.Trim(target, "[]"), "853")
 		host = strings.Trim(host, "[]")
 	}
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: 2 * time.Second},
-		Config:    &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", target)
+	rawConn, err := dialUpstreamGuarded(ctx, "tcp", target, 2*time.Second)
 	if err != nil {
+		return nil, err
+	}
+	conn := tls.Client(rawConn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	if err := conn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
 		return nil, err
 	}
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -133,9 +187,7 @@ func queryUDP(ctx context.Context, addr string, query []byte) ([]byte, error) {
 	if _, _, err := net.SplitHostPort(addr); err != nil {
 		addr = net.JoinHostPort(strings.Trim(addr, "[]"), "53")
 	}
-	var nd net.Dialer
-	nd.Timeout = 1500 * time.Millisecond
-	conn, err := nd.DialContext(ctx, "udp", addr)
+	conn, err := dialUpstreamGuarded(ctx, "udp", addr, 1500*time.Millisecond)
 	if err != nil {
 		return nil, err
 	}

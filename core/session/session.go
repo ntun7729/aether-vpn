@@ -242,12 +242,16 @@ type Session struct {
 	nextUDPDedSeq atomic.Uint64
 
 	// Key rotation serialization
-	rekeyMu sync.Mutex
+	rekeyMu       sync.Mutex
+	lastAutoRekey atomic.Int64
 
 	// Streams
-	streamMu     sync.RWMutex
-	streams      map[uint32]*Stream
-	nextStreamID atomic.Uint32
+	streamMu         sync.RWMutex
+	streams          map[uint32]*Stream
+	closedStreamSet  map[uint32]struct{}
+	closedStreamRing [256]uint32
+	closedStreamPos  int
+	nextStreamID     atomic.Uint32
 
 	// Telemetry
 	txBytes         atomic.Uint64
@@ -302,6 +306,7 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		udpDedupSet:     make(map[uint64]struct{}, 256),
 		carrierWait:     make(chan struct{}),
 		streams:         make(map[uint32]*Stream),
+		closedStreamSet: make(map[uint32]struct{}, 256),
 		connByID:        make(map[uint32]*ConnRecord, 80),
 		ctx:             ctx,
 		cancel:          cancel,
@@ -606,6 +611,26 @@ func (s *Session) repinStreams(stale, kept []carrier.Conn) {
 	s.streamMu.RUnlock()
 }
 
+// CloseCarrier retires and closes a single carrier by ID (e.g., when a Make-Before-Break probe fails).
+func (s *Session) CloseCarrier(carrierID uint64) {
+	var target carrier.Conn
+	s.carrierMu.Lock()
+	for i, c := range s.carriers {
+		if c.CarrierID() == carrierID {
+			target = c
+			s.carriers = append(s.carriers[:i], s.carriers[i+1:]...)
+			s.retiredCarriers[carrierID] = struct{}{}
+			break
+		}
+	}
+	kept := append([]carrier.Conn(nil), s.carriers...)
+	s.carrierMu.Unlock()
+	if target != nil {
+		s.repinStreams([]carrier.Conn{target}, kept)
+		_ = target.Close()
+	}
+}
+
 // ScaleDownCarriers gracefully drains and closes excess carriers down to keepN (used by Idle Power Mode).
 func (s *Session) ScaleDownCarriers(keepN int) {
 	if keepN < 1 {
@@ -725,9 +750,11 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 			}
 		}
 	})
+	s.rekeyMu.Lock()
 	s.carrierMu.Lock()
 	if s.closed.Load() {
 		s.carrierMu.Unlock()
+		s.rekeyMu.Unlock()
 		_ = c.Close()
 		if onDetach != nil {
 			onDetach(c, ErrSessionClosed)
@@ -749,6 +776,7 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 	waitCh := s.carrierWait
 	s.carrierWait = make(chan struct{})
 	s.carrierMu.Unlock()
+	s.rekeyMu.Unlock()
 	close(waitCh)
 
 	go s.readLoop(c, onDetach)
@@ -1471,7 +1499,7 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 			_ = s.sendOnCarrier(src, &proto.Frame{Type: proto.FrameStreamRst, StreamID: f.StreamID}, 0, true)
 			return
 		}
-		st, created, rejected := s.registerStreamChecked(f.StreamID, src, f.Seq > 0)
+		st, created, rejected := s.registerStreamChecked(f.StreamID, src, f.Seq == 1)
 		if rejected {
 			_ = s.sendOnCarrier(src, &proto.Frame{Type: proto.FrameStreamRst, StreamID: f.StreamID}, 0, true)
 			return
@@ -1527,7 +1555,15 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 
 	case proto.FrameRekey:
 		if len(f.Payload) >= 16 {
-			_ = s.Cipher.RotateRecvKey(f.Payload)
+			if err := s.Cipher.RotateRecvKey(f.Payload); err == nil && s.IsServer {
+				// Bidirectional forward-secret rekey: when the client initiates a rekey,
+				// also rotate the server->client download key (rate-limited across redundant carrier copies).
+				now := time.Now().UnixNano()
+				prev := s.lastAutoRekey.Load()
+				if now-prev >= int64(5*time.Second) && s.lastAutoRekey.CompareAndSwap(prev, now) {
+					go func() { _ = s.RotateKeys() }()
+				}
+			}
 		}
 
 	case proto.FrameChaff:
@@ -1738,7 +1774,6 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 		striped = true
 		openSeq = 1
 	case "smart":
-		striped = true
 		smart = true
 		openSeq = 2
 	}
@@ -1778,7 +1813,8 @@ func (s *Session) registerStream(id uint32, pinned carrier.Conn, striped bool) *
 }
 
 // registerStreamChecked enforces MaxConcurrentStreams and distinguishes benign redundant
-// duplicate FrameStreamOpen frames from capacity rejections.
+// duplicate FrameStreamOpen frames (including late duplicates of recently-closed streams)
+// from capacity rejections.
 func (s *Session) registerStreamChecked(id uint32, pinned carrier.Conn, striped bool) (st *Stream, created bool, rejected bool) {
 	if id == 0 {
 		return nil, false, true
@@ -1787,6 +1823,10 @@ func (s *Session) registerStreamChecked(id uint32, pinned carrier.Conn, striped 
 	if existing, exists := s.streams[id]; exists {
 		s.streamMu.Unlock()
 		return existing, false, false
+	}
+	if _, recentlyClosed := s.closedStreamSet[id]; recentlyClosed {
+		s.streamMu.Unlock()
+		return nil, false, false
 	}
 	if len(s.streams) >= MaxConcurrentStreams {
 		s.streamMu.Unlock()
@@ -1809,6 +1849,17 @@ func (s *Session) removeStream(id uint32) {
 	s.streamMu.Lock()
 	st := s.streams[id]
 	delete(s.streams, id)
+	if id != 0 && s.closedStreamSet != nil {
+		if _, exists := s.closedStreamSet[id]; !exists {
+			old := s.closedStreamRing[s.closedStreamPos]
+			if old != 0 {
+				delete(s.closedStreamSet, old)
+			}
+			s.closedStreamRing[s.closedStreamPos] = id
+			s.closedStreamPos = (s.closedStreamPos + 1) % len(s.closedStreamRing)
+			s.closedStreamSet[id] = struct{}{}
+		}
+	}
 	s.streamMu.Unlock()
 	if st != nil {
 		s.recordConnClose(id, st.txBytes.Load(), st.rxBytes.Load())

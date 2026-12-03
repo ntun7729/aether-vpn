@@ -401,7 +401,11 @@ func (m *ClientManager) TriggerRoaming() {
 			return
 		}
 		// Make-Before-Break: verify end-to-end encrypted data plane on the new carrier before retiring old ones!
-		_, _ = s.PingCarrier(firstNewID, 1500*time.Millisecond)
+		if _, perr := s.PingCarrier(firstNewID, 1500*time.Millisecond); perr != nil {
+			s.CloseCarrier(firstNewID)
+			_ = s.Ping()
+			return
+		}
 		// Immediately retire old sockets bound to the previous Wi-Fi/5G IP!
 		s.ReplaceOldCarriers(firstNewID)
 		missing := targetCarriers - s.ActiveCarriers()
@@ -443,11 +447,21 @@ func (m *ClientManager) OpenStream(ctx context.Context, host string, port uint16
 }
 
 // SendUDP sends a UDP datagram on the active session.
+// If Idle Power Mode had scaled carriers down to 1, immediately bursts back to full carrier count!
 func (m *ClientManager) SendUDP(flowID uint32, host string, port uint16, payload []byte) error {
 	m.lastActivity.Store(time.Now().Unix())
 	s, err := m.Session()
 	if err != nil {
 		return err
+	}
+	if m.idleMode.Swap(false) {
+		m.mu.RLock()
+		ep := m.cfg.Endpoints[m.epIndex]
+		m.mu.RUnlock()
+		missing := m.cfg.Carriers - s.ActiveCarriers()
+		for k := 0; k < missing; k++ {
+			go m.attachExtraCarrier(s, ep)
+		}
 	}
 	return s.SendUDP(flowID, host, port, payload)
 }
@@ -874,6 +888,7 @@ func (m *ClientManager) watchdogLoop() {
 						if firstNewID, err := m.attachExtraCarrierWithID(targetSess, targetEp); err == nil {
 							// Make-Before-Break: probe RTT on the replacement carrier before draining old carriers!
 							if _, perr := targetSess.PingCarrier(firstNewID, 1500*time.Millisecond); perr != nil {
+								targetSess.CloseCarrier(firstNewID)
 								return
 							}
 							targetSess.DrainOldCarriers(firstNewID, 6*time.Second)

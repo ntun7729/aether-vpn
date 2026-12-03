@@ -39,8 +39,9 @@ type H3Carrier struct {
 	tr         *http3.Transport
 	qtr        *quic.Transport
 	udpConn    *net.UDPConn
-	quicConn   atomic.Pointer[quic.Conn]
-	turboSeq   bool
+	quicConn       atomic.Pointer[quic.Conn]
+	rawDatagramsOK atomic.Bool
+	turboSeq       bool
 	highCh     chan []byte
 	bulkCh     chan []byte
 	jobsCh     chan turboSendJob
@@ -72,10 +73,16 @@ func (c *H3Carrier) IsClosed() bool        { return c.closed.Load() }
 func (c *H3Carrier) Degraded() bool        { return c.degraded.Load() }
 func (c *H3Carrier) QueueLen() int         { return len(c.bulkCh) }
 
-// SupportsDatagrams reports whether the active QUIC connection negotiated RFC 9221 unreliable datagrams.
+// SupportsDatagrams reports whether BOTH the QUIC transport AND the Aether server explicitly
+// negotiated raw RFC 9221 Aether datagrams (X-Aether-Datagrams: 1). Cloudflare HTTP/3 edge advertises
+// QUIC datagrams for MASQUE/CONNECT-UDP but drops raw non-H3 datagrams, so requiring explicit server opt-in
+// prevents silent UDP/DNS blackholing through CDN proxies.
 func (c *H3Carrier) SupportsDatagrams() bool {
+	if !c.rawDatagramsOK.Load() || c.closed.Load() {
+		return false
+	}
 	qc := c.quicConn.Load()
-	if qc == nil || c.closed.Load() {
+	if qc == nil {
 		return false
 	}
 	return qc.ConnectionState().SupportsDatagrams.Remote
@@ -208,9 +215,11 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	}
 
 	var echList []byte
+	var echPubName string
 	if ep.ECHEnabled && !isECHNegCached(sni) {
-		if cfgList, _, eerr := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(cfgList) >= 16 {
+		if cfgList, pubName, eerr := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(cfgList) >= 16 {
 			echList = cfgList
+			echPubName = pubName
 		} else if eerr != nil {
 			log.Printf("[aether/h3] ECH config lookup failed (%v) — continuing QUIC without ECH", eerr)
 		}
@@ -271,7 +280,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 				}
 				if qerr == nil && qconn != nil {
 					dialedQC.Store(qconn)
-					RecordECHAccepted(sni, qconn.ConnectionState().TLS.ECHAccepted)
+					RecordECHResult(sni, qconn.ConnectionState().TLS.ECHAccepted, echPubName, ep.ECHDomain)
 				}
 				return qconn, qerr
 			},
@@ -336,12 +345,17 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		return nil, ctx.Err()
 	}
 
-	if resp.StatusCode != http.StatusOK {
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if resp.StatusCode != http.StatusOK || strings.HasPrefix(ct, "text/html") {
 		_ = resp.Body.Close()
 		reqCancel()
 		cleanupTransport()
+		if strings.HasPrefix(ct, "text/html") {
+			return fallbackTCP("decoy HTML response on H3 path")
+		}
 		return fallbackTCP(fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
+	rawDatagrams := strings.TrimSpace(resp.Header.Get("X-Aether-Datagrams")) == "1"
 
 	serverLanes := 1
 	turboSeq := false
@@ -373,10 +387,11 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		pendingDown: make(map[uint64][]byte, 32),
 	}
 	c.downCond = sync.NewCond(&c.downMu)
+	c.rawDatagramsOK.Store(rawDatagrams)
 	c.trackBody(resp.Body)
 	if qc := dialedQC.Load(); qc != nil {
 		c.quicConn.Store(qc)
-		if qc.ConnectionState().SupportsDatagrams.Remote {
+		if rawDatagrams && qc.ConnectionState().SupportsDatagrams.Remote {
 			go c.readDatagramLoop(qc)
 		}
 	}

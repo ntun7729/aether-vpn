@@ -95,13 +95,18 @@ class AetherTileService : TileService() {
     }
 
     private fun updateTileUi(active: Boolean, subtitle: String) {
-        val tile = qsTile ?: return
-        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "AetherVPN"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = subtitle
+        mainHandler.post {
+            try {
+                val tile = qsTile ?: return@post
+                tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+                tile.label = "AetherVPN"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    tile.subtitle = subtitle
+                }
+                tile.updateTile()
+            } catch (_: Throwable) {
+            }
         }
-        tile.updateTile()
     }
 
     override fun onDestroy() {

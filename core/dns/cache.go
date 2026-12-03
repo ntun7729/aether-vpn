@@ -33,9 +33,15 @@ type Cache struct {
 	gen       uint64
 	upstreams []string
 	resolver  *net.Resolver
-	rrIdx     atomic.Uint32
-	flightMu  sync.Mutex
-	flights   map[string]*lookupFlight
+	rrIdx      atomic.Uint32
+	filterAAAA atomic.Bool
+	flightMu   sync.Mutex
+	flights    map[string]*lookupFlight
+}
+
+// SetFilterAAAA toggles whether encrypted DNS LookupIP skips AAAA fallback when A records are absent.
+func (c *Cache) SetFilterAAAA(filter bool) {
+	c.filterAAAA.Store(filter)
 }
 
 // NewCache creates a DNS cache with a default TTL.
@@ -161,11 +167,12 @@ func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 		}
 	}
 	if hasEncrypted {
-		q, qerr := BuildSimpleQuery(uint16(c.rrIdx.Add(1)), clean, 1) // A record first (IPv4-first container hosts)
-		if qerr != nil {
-			err = qerr
-		} else {
-			start := int(c.rrIdx.Add(1)-1) % len(upstreams)
+		start := int(c.rrIdx.Add(1)-1) % len(upstreams)
+		queryQType := func(qtype uint16) ([]net.IP, error) {
+			q, qerr := BuildSimpleQuery(uint16(c.rrIdx.Add(1)), clean, qtype)
+			if qerr != nil {
+				return nil, qerr
+			}
 			var lastErr error
 			for i := 0; i < len(upstreams); i++ {
 				target := upstreams[(start+i)%len(upstreams)]
@@ -173,16 +180,21 @@ func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 				if uerr == nil {
 					parsed := ParseAnswerIPs(wire)
 					if len(parsed) > 0 {
-						ips = parsed
-						lastErr = nil
-						break
+						return parsed, nil
 					}
-					lastErr = fmt.Errorf("no A records for %s", clean)
+					lastErr = fmt.Errorf("no records (qtype=%d) for %s", qtype, clean)
 				} else {
 					lastErr = uerr
 				}
 			}
-			err = lastErr
+			return nil, lastErr
+		}
+		ips, err = queryQType(1) // A record first (IPv4-first container hosts)
+		if (err != nil || len(ips) == 0) && !c.filterAAAA.Load() {
+			if v6ips, v6err := queryQType(28); v6err == nil && len(v6ips) > 0 {
+				ips = v6ips
+				err = nil
+			}
 		}
 	} else {
 		var addrs []net.IPAddr

@@ -755,11 +755,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "9.0.3"
+    val name = pi.versionName ?: "9.0.4"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "9.0.3" to 39L
+    "9.0.4" to 40L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -942,6 +942,7 @@ private fun AetherApp(
     var peakMbps by remember { mutableDoubleStateOf(0.0) }
     var errorText by remember { mutableStateOf<String?>(null) }
     var syncJob by remember { mutableStateOf<Job?>(null) }
+    var pendingReconnect by remember { mutableStateOf(false) }
     var dnsPullGen by remember { mutableIntStateOf(0) }
 
     fun reconnectTunnel(nextCfg: AetherConfig) {
@@ -953,9 +954,13 @@ private fun AetherApp(
         val stamped = newCfg.copy(configUpdatedAt = System.currentTimeMillis())
         cfg = stamped
         onSave(stamped)
+        if (reconnectIfNeeded) {
+            pendingReconnect = true
+        }
 
         syncJob?.cancel()
         syncJob = scope.launch {
+            val shouldReconnect = pendingReconnect
             var serverUpdatedAt: Long? = null
             val synced = if (stamped.psk.isNotBlank()) {
                 withContext(Dispatchers.IO) {
@@ -973,16 +978,21 @@ private fun AetherApp(
                             false
                         }
                     }
-                    if (pushed) {
-                        if (reconnectIfNeeded) {
-                            // Give carrier writerLoop time to flush FrameConfigSync before tearing down the socket
-                            delay(220L)
-                        }
-                        true
-                    } else {
+                    // When reconnecting (tearing down the tunnel right away) OR when offline, confirm via HTTPS /cfg
+                    // so serverUpdatedAt is authoritative and FrameConfigSync can never be dropped in flight!
+                    if (shouldReconnect || !pushed) {
                         val ts = postConfigOverHttps(stamped, includeFallback = includeFallback)
-                        serverUpdatedAt = ts
-                        ts != null
+                        if (ts != null) {
+                            serverUpdatedAt = ts
+                            true
+                        } else {
+                            if (pushed && shouldReconnect) {
+                                delay(260L)
+                            }
+                            pushed
+                        }
+                    } else {
+                        true
                     }
                 }
             } else {
@@ -1001,7 +1011,8 @@ private fun AetherApp(
                 Toast.LENGTH_SHORT
             ).show()
 
-            if (reconnectIfNeeded) {
+            if (shouldReconnect) {
+                pendingReconnect = false
                 val stillRunning = withContext(Dispatchers.IO) {
                     try {
                         Aethermobile.isRunning()
@@ -1049,9 +1060,19 @@ private fun AetherApp(
         var smoothDown = 0.0
         var smoothUp = 0.0
         var lastSyncSeq = 0L
+        var lastReloadGen = AetherVpnService.configReloadGen
 
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
+            val curReloadGen = AetherVpnService.configReloadGen
+            if (curReloadGen != lastReloadGen) {
+                lastReloadGen = curReloadGen
+                val reloaded = ConfigStore.load(context)
+                val cur = latestCfg
+                if (reloaded.primaryUrl != cur.primaryUrl || reloaded.fallbackUrl != cur.fallbackUrl) {
+                    cfg = cur.copy(primaryUrl = reloaded.primaryUrl, fallbackUrl = reloaded.fallbackUrl)
+                }
+            }
             val isConnectingNow = AetherVpnService.isConnecting
             val isRun = withContext(Dispatchers.IO) {
                 try {
@@ -1727,7 +1748,8 @@ private fun AetherApp(
                                                     rose = SignalRose
                                                 ),
                                                 onSelectTransport = { tr ->
-                                                    val updated = cfg.copy(transport = tr)
+                                                    val next = cfg.copy(transport = tr)
+                                                    val updated = next.copy(protocolProfile = inferProtocolProfile(next))
                                                     syncToRailway(updated, reconnectIfNeeded = true)
                                                     Toast.makeText(context, "Switched transport to ${transportLabel(tr)}", Toast.LENGTH_SHORT).show()
                                                 }
@@ -2261,6 +2283,7 @@ private fun TunnelTab(
         }
 
         // Status Headline + U9 Swipe-to-Switch Active Node Telemetry Pill
+        val latestOnCycleNode by rememberUpdatedState(onCycleNode)
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -2287,10 +2310,10 @@ private fun TunnelTab(
                             onDragEnd = {
                                 if (swipeAccum > 60f) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onCycleNode(-1)
+                                    latestOnCycleNode(-1)
                                 } else if (swipeAccum < -60f) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onCycleNode(1)
+                                    latestOnCycleNode(1)
                                 }
                                 swipeAccum = 0f
                             },
@@ -3340,7 +3363,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Encryption & Stealth",
-            subtitle = "${shortCipherName(cfg.cipher)} · ${if (cfg.pqEnabled) "PQ ML-KEM-768" else "X25519"} · ${if (cfg.echEnabled) "ECH ON" else "uTLS ${fingerprintLabel(cfg.fingerprint)}"}",
+            subtitle = "${shortCipherName(cfg.cipher)} · ${when { !cfg.pqEnabled || cfg.pqLevel == "off" -> "X25519"; cfg.pqLevel == "1024" -> "PQ ML-KEM-1024"; else -> "PQ ML-KEM-768" }} · ${if (cfg.echEnabled) "ECH ON" else "uTLS ${fingerprintLabel(cfg.fingerprint)}"}",
             icon = { ShieldLockIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ENCRYPTION) }
         )
@@ -6820,7 +6843,11 @@ private fun AccessKeySubScreen(
             }
             val specs = listOf(
                 "Protocol" to "Aether v$verName · ${protocolProfileLabel(cfg.protocolProfile)}",
-                "Post-Quantum" to if (cfg.pqEnabled) "X25519 + ML-KEM-768 (FIPS 203)" else "Classical X25519",
+                "Post-Quantum" to when {
+                    !cfg.pqEnabled || cfg.pqLevel == "off" -> "Classical X25519"
+                    cfg.pqLevel == "1024" -> "X25519 + ML-KEM-1024 (FIPS 203)"
+                    else -> "X25519 + ML-KEM-768 (FIPS 203)"
+                },
                 "Active Cipher" to "${fullCipherName(cfg.cipher)} · Rekey ${rekeyLabel(cfg.rekeyIntervalMin)}",
                 "Transport" to "${transportLabel(cfg.transport)} · ${cfg.carriers}C · ${stripedLabel(cfg.stripedMode)}",
                 "Media Persona" to "${mediaProfileLabel(cfg.mediaProfile)} · 4×DL / 6×UL Binary",

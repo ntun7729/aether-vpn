@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/url"
@@ -371,6 +372,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		dstHost := dstIP
 
 		if !isDNS {
+			// Locally drop DoQ/DoT over UDP/853 when BlockDoT is enabled, and drop non-53 UDP aimed at virtual TUN DNS IP
+			if (id.LocalPort == 853 && (inst.blockDoT.Load() || dstIP == "198.18.0.1")) || dstIP == "198.18.0.1" {
+				return false
+			}
 			if adns.IsFakeIP(dstIP) {
 				if realDom, ok := inst.fakeIP.LookupDomain(dstIP); ok {
 					dstHost = realDom
@@ -942,7 +947,10 @@ func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
 		if !strings.HasPrefix(basePath, "/") {
 			basePath = "/" + basePath
 		}
-		syncURL := u.Scheme + "://" + u.Host + basePath + "/cfg"
+		candidatePaths := []string{basePath}
+		if basePath != "/ws/sync" {
+			candidatePaths = append(candidatePaths, "/ws/sync")
+		}
 
 		dialPort := u.Port()
 		if dialPort == "" {
@@ -957,59 +965,62 @@ func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
 			sni = u.Hostname()
 		}
 		resolveIP := strings.TrimSpace(ep.ResolveIP)
-		tr := &http.Transport{
-			DisableKeepAlives: true,
-			TLSClientConfig: &tls.Config{
-				ServerName: sni,
-				MinVersion: tls.VersionTLS12,
-			},
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				d := &net.Dialer{Timeout: 4500 * time.Millisecond}
-				if resolveIP != "" {
-					return d.DialContext(ctx, "tcp4", net.JoinHostPort(resolveIP, dialPort))
-				}
-				return d.DialContext(ctx, network, addr)
-			},
-		}
-		hc := &http.Client{Timeout: 6500 * time.Millisecond, Transport: tr}
+		for _, candPath := range candidatePaths {
+			syncURL := u.Scheme + "://" + u.Host + candPath + "/cfg"
+			tr := &http.Transport{
+				DisableKeepAlives: true,
+				TLSClientConfig: &tls.Config{
+					ServerName: sni,
+					MinVersion: tls.VersionTLS12,
+				},
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					d := &net.Dialer{Timeout: 4500 * time.Millisecond}
+					if resolveIP != "" {
+						return d.DialContext(ctx, "tcp", net.JoinHostPort(resolveIP, dialPort))
+					}
+					return d.DialContext(ctx, network, addr)
+				},
+			}
+			hc := &http.Client{Timeout: 6500 * time.Millisecond, Transport: tr}
 
-		var reader io.Reader
-		if len(body) > 0 {
-			reader = bytes.NewReader(body)
-		}
-		req, err := http.NewRequest(method, syncURL, reader)
-		if err != nil {
+			var reader io.Reader
+			if len(body) > 0 {
+				reader = bytes.NewReader(body)
+			}
+			req, err := http.NewRequest(method, syncURL, reader)
+			if err != nil {
+				tr.CloseIdleConnections()
+				lastErr = err
+				continue
+			}
+			if hh := strings.TrimSpace(ep.HostHeader); hh != "" {
+				req.Host = hh
+			} else {
+				req.Host = u.Host
+			}
+			req.Header.Set("X-Sync-Ts", tsStr)
+			req.Header.Set("X-Sync-Auth", authHex)
+			if len(body) > 0 {
+				req.Header.Set("Content-Type", "application/json")
+			}
+
+			resp, err := hc.Do(req)
+			if err != nil {
+				tr.CloseIdleConnections()
+				lastErr = err
+				break // transport error on this endpoint: move to next endpoint
+			}
+			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+			_ = resp.Body.Close()
 			tr.CloseIdleConnections()
-			lastErr = err
-			continue
-		}
-		if hh := strings.TrimSpace(ep.HostHeader); hh != "" {
-			req.Host = hh
-		} else {
-			req.Host = u.Host
-		}
-		req.Header.Set("X-Sync-Ts", tsStr)
-		req.Header.Set("X-Sync-Auth", authHex)
-		if len(body) > 0 {
-			req.Header.Set("Content-Type", "application/json")
-		}
 
-		resp, err := hc.Do(req)
-		if err != nil {
-			tr.CloseIdleConnections()
-			lastErr = err
-			continue
+			ct := strings.ToLower(resp.Header.Get("Content-Type"))
+			trimmed := bytes.TrimSpace(respBody)
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 && (strings.Contains(ct, "json") || (len(trimmed) > 0 && trimmed[0] == '{')) {
+				return string(trimmed), nil
+			}
+			lastErr = fmt.Errorf("sync rejected (HTTP %d) on %s%s/cfg", resp.StatusCode, u.Host, candPath)
 		}
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-		_ = resp.Body.Close()
-		tr.CloseIdleConnections()
-
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		trimmed := bytes.TrimSpace(respBody)
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 && (strings.Contains(ct, "json") || (len(trimmed) > 0 && trimmed[0] == '{')) {
-			return string(trimmed), nil
-		}
-		lastErr = fmt.Errorf("sync rejected (HTTP %d) on %s", resp.StatusCode, u.Host)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all sync endpoints failed")
@@ -1035,6 +1046,10 @@ func PingEndpoint(rawURL string) int64 {
 // PingEndpointWithIP probes an endpoint's /health URL using an optional ResolveIP (e.g. CF Clean IP)
 // and optional custom TLS SNI hostname, returning RTT in milliseconds (or -1 on error).
 func PingEndpointWithIP(rawURL, resolveIP, sniHost string) int64 {
+	return pingEndpointFull(rawURL, resolveIP, sniHost, "")
+}
+
+func pingEndpointFull(rawURL, resolveIP, sniHost, hostHeader string) int64 {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return -1
@@ -1077,7 +1092,7 @@ func PingEndpointWithIP(rawURL, resolveIP, sniHost string) int64 {
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			d := &net.Dialer{Timeout: 3500 * time.Millisecond}
 			if targetIP != "" {
-				return d.DialContext(ctx, "tcp4", net.JoinHostPort(targetIP, dialPort))
+				return d.DialContext(ctx, "tcp", net.JoinHostPort(targetIP, dialPort))
 			}
 			return d.DialContext(ctx, network, addr)
 		},
@@ -1089,7 +1104,11 @@ func PingEndpointWithIP(rawURL, resolveIP, sniHost string) int64 {
 	if err != nil {
 		return -1
 	}
-	req.Host = parsed.Host
+	if hh := strings.TrimSpace(hostHeader); hh != "" {
+		req.Host = hh
+	} else {
+		req.Host = parsed.Host
+	}
 	t0 := time.Now()
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -1184,7 +1203,7 @@ func sampleUniqueIPsFromCIDRs(cidrInputs []string, count int) []string {
 	maxAttempts := count * 6
 	for attempt := 0; attempt < maxAttempts && len(out) < count; attempt++ {
 		_, _ = rand.Read(rnd[:])
-		rIdx := int(binary.BigEndian.Uint32(rnd[0:4])) % len(ranges)
+		rIdx := int(binary.BigEndian.Uint32(rnd[0:4]) % uint32(len(ranges)))
 		rg := ranges[rIdx]
 		var offset uint32
 		if rg.size > 2 {
@@ -1218,7 +1237,7 @@ func probeCFIPFast(healthURL, host, port, ip string) int64 {
 		},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			d := &net.Dialer{Timeout: 2200 * time.Millisecond}
-			return d.DialContext(ctx, "tcp4", net.JoinHostPort(ip, port))
+			return d.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
 		},
 	}
 	defer tr.CloseIdleConnections()
@@ -1477,6 +1496,7 @@ func BenchmarkProtocols(configJSON string) string {
 	psk := []byte(cfg.PSK)
 	cipherID := acrypto.ParseCipher(cfg.Cipher)
 	pqWanted := cfg.PQEnabled == nil || *cfg.PQEnabled
+	pqLevel := acrypto.NormalizePQLevel(cfg.PQLevel, pqWanted)
 
 	allTransports := []string{"ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh"}
 	results := make([]protoRes, len(allTransports))
@@ -1492,6 +1512,14 @@ func BenchmarkProtocols(configJSON string) string {
 
 			ep := baseEp
 			ep.Transport = tr
+			ep.PSK = cfg.PSK
+			// Clear ALPN override when probing incompatible transports so benchmarks test each transport cleanly
+			if tr != "h3" && tr != "quic" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
+				ep.ALPNMode = ""
+			}
+			if tr == "ws" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
+				ep.ALPNMode = ""
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
 
@@ -1513,7 +1541,12 @@ func BenchmarkProtocols(configJSON string) string {
 				return
 			}
 			var pqEncap []byte
-			if pqWanted {
+			switch pqLevel {
+			case "1024":
+				if dk, perr := acrypto.GeneratePQ1024KeyPair(); perr == nil {
+					pqEncap = dk.EncapsulationKey().Bytes()
+				}
+			case "768":
 				if dk, perr := acrypto.GeneratePQKeyPair(); perr == nil {
 					pqEncap = dk.EncapsulationKey().Bytes()
 				}
@@ -1551,12 +1584,13 @@ func BenchmarkProtocols(configJSON string) string {
 					host = u.Hostname()
 				}
 			}
+			pqOK := len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize || len(sh.PQCiphertext) == acrypto.MLKEM1024CiphertextSize
 			results[idx] = protoRes{
 				Transport: tr,
 				OK:        true,
 				DialMs:    ms,
-				PQ:        len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize || (sh.Status == carrier.StatusUnknownSession && pqWanted),
-				ECH:       carrier.WasECHAccepted(host),
+				PQ:        pqOK,
+				ECH:       ep.ECHEnabled && carrier.WasECHAccepted(host),
 			}
 		}(i, trName)
 	}
@@ -1754,9 +1788,16 @@ func clampTCPMSSInSlice(tcpHdr []byte, maxMSS int) {
 			if int(oldMSS) > maxMSS {
 				newMSS := uint16(maxMSS)
 				binary.BigEndian.PutUint16(tcpHdr[i+2:i+4], newMSS)
-				// RFC 1624 incremental 1's-complement checksum update
+				// RFC 1624 incremental 1's-complement checksum update.
+				// If the 2-byte MSS value starts at an odd byte offset in the TCP header,
+				// swap byte lanes so the checksum delta matches the 16-bit word alignment.
+				oldWord, newWord := oldMSS, newMSS
+				if (i+2)&1 != 0 {
+					oldWord = bits.RotateLeft16(oldMSS, 8)
+					newWord = bits.RotateLeft16(newMSS, 8)
+				}
 				csum := ^binary.BigEndian.Uint16(tcpHdr[16:18])
-				sum := uint32(csum) + uint32(^oldMSS) + uint32(newMSS)
+				sum := uint32(csum) + uint32(^oldWord) + uint32(newWord)
 				for sum>>16 != 0 {
 					sum = (sum & 0xFFFF) + (sum >> 16)
 				}
@@ -1772,6 +1813,10 @@ func clampIPv4TCPMSS(pkt []byte, maxMSS int) {
 	if len(pkt) < 44 || pkt[9] != 6 {
 		return
 	}
+	// Skip non-initial IPv4 fragments (Fragment Offset bits 0..12 != 0)
+	if (binary.BigEndian.Uint16(pkt[6:8]) & 0x1FFF) != 0 {
+		return
+	}
 	ihl := int(pkt[0]&0x0F) * 4
 	if ihl < 20 || ihl+24 > len(pkt) {
 		return
@@ -1780,10 +1825,42 @@ func clampIPv4TCPMSS(pkt []byte, maxMSS int) {
 }
 
 func clampIPv6TCPMSS(pkt []byte, maxMSS int) {
-	if len(pkt) < 64 || pkt[6] != 6 {
+	if len(pkt) < 64 {
 		return
 	}
-	clampTCPMSSInSlice(pkt[40:], maxMSS)
+	nextHdr := pkt[6]
+	off := 40
+	// Walk standard IPv6 extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, DestOpts=60)
+	for hops := 0; hops < 8 && nextHdr != 6; hops++ {
+		switch nextHdr {
+		case 0, 43, 60:
+			if off+2 > len(pkt) {
+				return
+			}
+			extLen := (int(pkt[off+1]) + 1) * 8
+			if off+extLen > len(pkt) {
+				return
+			}
+			nextHdr = pkt[off]
+			off += extLen
+		case 44: // Fragment header (fixed 8 bytes)
+			if off+8 > len(pkt) {
+				return
+			}
+			// Skip non-initial IPv6 fragments (Fragment Offset is top 13 bits of bytes [off+2:off+4])
+			if (binary.BigEndian.Uint16(pkt[off+2:off+4]) & 0xFFF8) != 0 {
+				return
+			}
+			nextHdr = pkt[off]
+			off += 8
+		default:
+			return
+		}
+	}
+	if nextHdr != 6 || off+24 > len(pkt) {
+		return
+	}
+	clampTCPMSSInSlice(pkt[off:], maxMSS)
 }
 
 // ProbeEndpoints concurrently measures real TCP+TLS /health latency across a JSON array of endpoints
@@ -1806,7 +1883,7 @@ func ProbeEndpoints(endpointsJSON string) string {
 		wg.Add(1)
 		go func(idx int, e carrier.Endpoint) {
 			defer wg.Done()
-			ms := PingEndpointWithIP(e.URL, e.ResolveIP, e.SNIHost)
+			ms := pingEndpointFull(e.URL, e.ResolveIP, e.SNIHost, e.HostHeader)
 			results[idx] = probeOut{
 				Index: idx,
 				Name:  e.Name,
@@ -1898,19 +1975,32 @@ func RunSecurityCheck() string {
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	_ = resp.Body.Close()
-	res.DNSOK = true
 	res.DNSLatencyMs = time.Since(t0).Milliseconds()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		res.OK = false
+		res.DNSOK = false
+		res.Error = fmt.Sprintf("Exit probe returned HTTP %d", resp.StatusCode)
+		b, _ := json.Marshal(res)
+		return string(b)
+	}
 	for _, line := range strings.Split(string(body), "\n") {
 		switch {
 		case strings.HasPrefix(line, "ip="):
-			res.ExitIP = strings.TrimPrefix(line, "ip=")
+			res.ExitIP = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
 		case strings.HasPrefix(line, "loc="):
-			res.Country = strings.TrimPrefix(line, "loc=")
+			res.Country = strings.TrimSpace(strings.TrimPrefix(line, "loc="))
 		case strings.HasPrefix(line, "colo="):
-			res.Colo = strings.TrimPrefix(line, "colo=")
+			res.Colo = strings.TrimSpace(strings.TrimPrefix(line, "colo="))
 		case strings.HasPrefix(line, "tls="):
-			res.TLSVersion = strings.TrimPrefix(line, "tls=")
+			res.TLSVersion = strings.TrimSpace(strings.TrimPrefix(line, "tls="))
 		}
+	}
+	if res.ExitIP == "" {
+		res.OK = false
+		res.DNSOK = false
+		res.Error = "Exit probe returned empty IP"
+	} else {
+		res.DNSOK = true
 	}
 
 	b, _ := json.Marshal(res)

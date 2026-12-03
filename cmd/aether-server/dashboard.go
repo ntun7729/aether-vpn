@@ -15,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "9.0.3"
+const serverVersion = "9.0.4"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -233,6 +233,8 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"upstream_dns":     sc.UpstreamDNS,
 			"block_dot":           sc.BlockDoT,
 			"adblock_sni":         sc.AdblockSNI,
+			"adblock_block":       sc.AdblockBlock,
+			"adblock_allow":       sc.AdblockAllow,
 			"filter_aaaa":         sc.FilterAAAA,
 			"cipher":              sc.Cipher,
 			"transport":           sc.Transport,
@@ -240,11 +242,16 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"ech_enabled":         sc.ECHEnabled,
 			"ech_domain":          sc.ECHDomain,
 			"pq_enabled":          sc.PQEnabled,
+			"pq_level":            sc.PQLevel,
 			"fake_ip":             sc.FakeIP,
 			"fingerprint":         sc.Fingerprint,
 			"padding_mode":        sc.PaddingMode,
 			"fragment_mode":       sc.FragmentMode,
 			"frag_delay_ms":       sc.FragDelayMs,
+			"record_split":        sc.RecordSplit,
+			"wire_mask":           sc.WireMask,
+			"morph_mode":          sc.MorphMode,
+			"redundant_ctrl":      sc.RedundantCtrl,
 			"ua_profile":          sc.UAProfile,
 			"custom_referer":      sc.CustomReferer,
 			"alpn_mode":           sc.ALPNMode,
@@ -276,7 +283,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 	var body SyncPatch
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 		return
 	}
@@ -2001,7 +2008,7 @@ const dashboardHTML = `<!doctype html>
         </svg>
       </div>
       <h1 class="brand-name">AetherVPN</h1>
-      <span class="pill pill-mono" id="verPill">v9.0.3</span>
+      <span class="pill pill-mono" id="verPill">v9.0.4</span>
       <span class="status-pill" id="statusPill" data-state="ok">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="statusText">OPERATIONAL</span>
@@ -2527,11 +2534,33 @@ const dashboardHTML = `<!doctype html>
             id="customDnsInput"
             class="text-input"
             placeholder="Custom UDP, DoH (https://dns.nextdns.io/id), or DoT (tls://1.1.1.1:853)"
-            pattern="^[0-9a-zA-Z.:,/_\s-]+$"
+            pattern="^[0-9a-zA-Z.:,/_\[\]?=&\s-]+$"
             autocomplete="off"
             spellcheck="false"
           >
           <button type="submit" class="btn" id="btnApplyCustomDns">Apply</button>
+        </form>
+
+        <form id="adblockListsForm" class="inline-form" style="margin-top:10px;flex-wrap:wrap;gap:8px" novalidate>
+          <input
+            type="text"
+            id="adblockBlockInput"
+            class="text-input"
+            style="flex:1 1 200px"
+            placeholder="Custom AdBlock Blocklist (e.g. ads.example.com, tracker.net)"
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <input
+            type="text"
+            id="adblockAllowInput"
+            class="text-input"
+            style="flex:1 1 200px"
+            placeholder="Custom AdBlock Allowlist (e.g. ok.example.com)"
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <button type="submit" class="btn" id="btnApplyAdblockLists">Save Lists</button>
         </form>
 
         <div class="switch-list" role="group" aria-label="Traffic shield policies">
@@ -3429,6 +3458,14 @@ const dashboardHTML = `<!doctype html>
 
     var pqChk = document.getElementById('chkPqEnabled');
     var pqEnabled = typeof sc.pq_enabled === 'boolean' ? sc.pq_enabled : (pqChk ? Boolean(pqChk.checked) : true);
+    var pqLevel = sc.pq_level || getCheckedVal('pq_level', pqEnabled ? '768' : 'off');
+    var rsChk = document.getElementById('chkRecordSplit');
+    var recordSplit = typeof sc.record_split === 'boolean' ? sc.record_split : Boolean(rsChk && rsChk.checked);
+    var wmChk = document.getElementById('chkWireMask');
+    var wireMask = typeof sc.wire_mask === 'boolean' ? sc.wire_mask : Boolean(wmChk && wmChk.checked);
+    var morphMode = sc.morph_mode || getCheckedVal('morph_mode', 'off');
+    var rcChk = document.getElementById('chkRedundantCtrl');
+    var redundantCtrl = typeof sc.redundant_ctrl === 'boolean' ? sc.redundant_ctrl : Boolean(rcChk && rcChk.checked);
     var fakeIpChk = document.getElementById('chkFakeIp');
     var fakeIp = typeof sc.fake_ip === 'boolean' ? sc.fake_ip : (fakeIpChk ? Boolean(fakeIpChk.checked) : true);
     var aaaaChk = document.getElementById('chkFilterAaaa');
@@ -3437,6 +3474,8 @@ const dashboardHTML = `<!doctype html>
     var blockDot = typeof sc.block_dot === 'boolean' ? sc.block_dot : (blockDotChk ? Boolean(blockDotChk.checked) : true);
     var adblockChk = document.getElementById('chkAdblockSni');
     var adblockSni = typeof sc.adblock_sni === 'boolean' ? sc.adblock_sni : Boolean(adblockChk && adblockChk.checked);
+    var adblockBlock = Array.isArray(sc.adblock_block) ? sc.adblock_block : [];
+    var adblockAllow = Array.isArray(sc.adblock_allow) ? sc.adblock_allow : [];
     var retChk = document.getElementById('chkAutoReturn');
     var autoReturnPrimary = typeof sc.auto_return_primary === 'boolean' ? sc.auto_return_primary : (retChk ? Boolean(retChk.checked) : true);
     var dnsPreset = sc.dns_preset || getCheckedVal('dns_preset', 'adguard');
@@ -3452,8 +3491,12 @@ const dashboardHTML = `<!doctype html>
       'frag:' + fragmentMode,
       carriers + 'c'
     ];
-    if (pqEnabled) summaryParts.push('PQ');
+    if (pqEnabled) summaryParts.push(pqLevel === '1024' ? 'PQ-1024' : 'PQ-768');
     if (echEnabled) summaryParts.push('ECH');
+    if (recordSplit) summaryParts.push('sni-split');
+    if (wireMask) summaryParts.push('wire-mask');
+    if (morphMode && morphMode !== 'off') summaryParts.push('morph:' + morphMode);
+    if (redundantCtrl) summaryParts.push('fec-ctrl');
     if (chaffMode && chaffMode !== 'off') summaryParts.push('chaff:' + chaffMode);
     if (rotatePaths) summaryParts.push('rot-path');
     if (connRotateSec > 0) summaryParts.push('rot:' + connRotateSec + 's');
@@ -3499,16 +3542,23 @@ const dashboardHTML = `<!doctype html>
       ech_enabled: echEnabled,
       ech_domain: echDomain,
       pq_enabled: pqEnabled,
+      pq_level: pqLevel,
       fake_ip: fakeIp,
       filter_aaaa: filterAaaa,
       block_dot: blockDot,
       adblock_sni: adblockSni,
+      adblock_block: adblockBlock,
+      adblock_allow: adblockAllow,
       dns_preset: dnsPreset,
       auto_return_primary: autoReturnPrimary,
       fingerprint: fingerprint,
       padding_mode: paddingMode,
       fragment_mode: fragmentMode,
       frag_delay_ms: fragDelayMs,
+      record_split: recordSplit,
+      wire_mask: wireMask,
+      morph_mode: morphMode,
+      redundant_ctrl: redundantCtrl,
       ua_profile: uaProfile,
       alpn_mode: alpnMode,
       quic_mode: quicMode,
@@ -3540,11 +3590,16 @@ const dashboardHTML = `<!doctype html>
       ' -padding ' + paddingMode;
     if (fragmentMode && fragmentMode !== 'off') cliFlags += ' -fragment ' + fragmentMode;
     if (fragDelayMs > 0) cliFlags += ' -frag-delay ' + fragDelayMs;
+    if (recordSplit) cliFlags += ' -record-split';
+    if (wireMask) cliFlags += ' -wire-mask';
+    if (morphMode && morphMode !== 'off') cliFlags += ' -morph ' + morphMode;
+    if (redundantCtrl) cliFlags += ' -redundant-ctrl';
     if (uaProfile && uaProfile !== 'auto') cliFlags += ' -ua ' + uaProfile;
     if (alpnMode && alpnMode !== 'auto') cliFlags += ' -alpn ' + alpnMode;
     if (mediaProfile && mediaProfile !== 'cdn_video') cliFlags += ' -media-profile ' + mediaProfile;
     if (echEnabled) cliFlags += ' -ech -ech-domain ' + sq(echDomain);
-    if (!pqEnabled) cliFlags += ' -pq=false';
+    if (!pqEnabled || pqLevel === 'off') cliFlags += ' -pq=false';
+    else if (pqLevel === '1024') cliFlags += ' -pq-level 1024';
     if (!autoReturnPrimary) cliFlags += ' -auto-return=false';
     if (windowProfile && windowProfile !== 'max') cliFlags += ' -window ' + windowProfile;
     if (stripedMode && stripedMode !== 'pinned') cliFlags += ' -striped ' + stripedMode;
@@ -3995,6 +4050,14 @@ const dashboardHTML = `<!doctype html>
         if (sc.custom_dns && document.activeElement !== customDnsInp) {
           customDnsInp.value = sc.custom_dns;
         }
+        var adbBlkInp = document.getElementById('adblockBlockInput');
+        if (adbBlkInp && document.activeElement !== adbBlkInp && Array.isArray(sc.adblock_block)) {
+          adbBlkInp.value = sc.adblock_block.join(', ');
+        }
+        var adbAlwInp = document.getElementById('adblockAllowInput');
+        if (adbAlwInp && document.activeElement !== adbAlwInp && Array.isArray(sc.adblock_allow)) {
+          adbAlwInp.value = sc.adblock_allow.join(', ');
+        }
 
         document.getElementById('chkBlockDot').checked = Boolean(sc.block_dot);
         document.getElementById('chkAdblockSni').checked = Boolean(sc.adblock_sni);
@@ -4009,15 +4072,22 @@ const dashboardHTML = `<!doctype html>
           sc.ech_enabled ? '1' : '0',
           sc.ech_domain || '',
           sc.pq_enabled ? '1' : '0',
+          sc.pq_level || '',
           sc.fake_ip ? '1' : '0',
           sc.block_dot ? '1' : '0',
           sc.adblock_sni ? '1' : '0',
+          Array.isArray(sc.adblock_block) ? sc.adblock_block.join(',') : '',
+          Array.isArray(sc.adblock_allow) ? sc.adblock_allow.join(',') : '',
           sc.dns_preset || '',
           sc.custom_dns || '',
           sc.fingerprint || '',
           sc.padding_mode || '',
           sc.fragment_mode || '',
           sc.frag_delay_ms || 0,
+          sc.record_split ? '1' : '0',
+          sc.wire_mask ? '1' : '0',
+          sc.morph_mode || '',
+          sc.redundant_ctrl ? '1' : '0',
           sc.ua_profile || '',
           sc.custom_referer || '',
           sc.alpn_mode || '',
@@ -4104,6 +4174,36 @@ const dashboardHTML = `<!doctype html>
   document.getElementById('chkAdblockSni').addEventListener('change', function (ev) {
     setFlag('adblock_sni', ev.target.checked);
   });
+
+  var adbListsForm = document.getElementById('adblockListsForm');
+  if (adbListsForm) {
+    adbListsForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var blkRaw = (document.getElementById('adblockBlockInput').value || '').trim();
+      var alwRaw = (document.getElementById('adblockAllowInput').value || '').trim();
+      var parseList = function (s) {
+        return s ? s.split(/[\s,;]+/).map(function (x) { return x.trim().toLowerCase(); }).filter(Boolean) : [];
+      };
+      var payload = { adblock_block: parseList(blkRaw), adblock_allow: parseList(alwRaw) };
+      fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }).then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      }).then(function (data) {
+        if (lastData && data && data.sync_config) {
+          lastData.sync_config = data.sync_config;
+        }
+        toast('Custom AdBlock lists saved & synced', 'ok');
+        renderLinks();
+        poll(false);
+      }).catch(function () {
+        toast('Failed to save custom AdBlock lists', 'error');
+      });
+    });
+  }
 
   document.getElementById('btnFlushDns').addEventListener('click', flushDNS);
 

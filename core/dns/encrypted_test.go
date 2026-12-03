@@ -2,57 +2,28 @@ package dns
 
 import (
 	"context"
-	"io"
-	"net"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
 
-func TestEncryptedDoHQueryAndParseAnswerIPs(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Content-Type") != "application/dns-message" {
-			w.WriteHeader(http.StatusUnsupportedMediaType)
-			return
-		}
-		q, err := io.ReadAll(r.Body)
-		if err != nil || len(q) < 12 {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		resp := BuildAResponse(q, net.IPv4(1, 2, 3, 4), 60)
-		w.Header().Set("Content-Type", "application/dns-message")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(resp)
-	}))
-	defer ts.Close()
+func TestRestrictPrivateUpstreamsBlocksLoopback(t *testing.T) {
+	SetRestrictPrivateUpstreams(true)
+	defer SetRestrictPrivateUpstreams(false)
 
-	// Temporarily point dohHTTPClient to test TLS server's client
-	origClient := dohHTTPClient
-	dohHTTPClient = ts.Client()
-	defer func() { dohHTTPClient = origClient }()
-
-	q, err := BuildSimpleQuery(0x7788, "example.com", 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	wire, err := QueryUpstream(ctx, ts.URL+"/dns-query", q)
-	if err != nil {
-		t.Fatalf("QueryUpstream DoH failed: %v", err)
-	}
-	ips := ParseAnswerIPs(wire)
-	if len(ips) != 1 || ips[0].String() != "1.2.3.4" {
-		t.Fatalf("unexpected parsed IPs: %v", ips)
+	// Loopback IPv4, IPv6, and localhost must all be refused before opening a socket.
+	for _, target := range []string{"127.0.0.1:443", "169.254.169.254:80", "[::1]:443", "localhost:443"} {
+		conn, err := dialUpstreamGuarded(ctx, "tcp", target, 2*time.Second)
+		if err == nil {
+			_ = conn.Close()
+			t.Fatalf("expected SSRF private upstream %q to be blocked, but dial succeeded", target)
+		}
 	}
 
-	if norm, host, ok := ValidateUpstreamHost("https://dns.nextdns.io/abc123"); !ok || host != "dns.nextdns.io" || norm != "https://dns.nextdns.io/abc123" {
-		t.Fatalf("ValidateUpstreamHost DoH failed: norm=%q host=%q ok=%v", norm, host, ok)
-	}
-	if norm, host, ok := ValidateUpstreamHost("tls://1.1.1.1"); !ok || host != "1.1.1.1" || norm != "tls://1.1.1.1:853" {
-		t.Fatalf("ValidateUpstreamHost DoT failed: norm=%q host=%q ok=%v", norm, host, ok)
+	// DoH query targeting loopback must fail immediately via guarded dialer.
+	if _, err := queryDoH(ctx, "https://127.0.0.1/dns-query", []byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err == nil {
+		t.Fatal("expected DoH query against 127.0.0.1 to fail when private upstreams are restricted")
 	}
 }

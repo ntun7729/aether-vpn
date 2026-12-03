@@ -387,7 +387,12 @@ func main() {
 	rekeyIntervalMin := flag.Int("rekey-min", 10, "Live AEAD key rotation interval in minutes (-1=off, 2/5/10/30)")
 	dialTimeoutSec := flag.Int("dial-timeout", 8, "Carrier dial timeout in seconds (5, 8, 15)")
 	autoReturnPrimary := flag.Bool("auto-return", true, "Auto-return to primary endpoint after failover recovery")
-	pqEnabled := flag.Bool("pq", true, "Enable Post-Quantum Hybrid handshake (X25519 + ML-KEM-768)")
+	pqEnabled := flag.Bool("pq", true, "Enable Post-Quantum Hybrid handshake (X25519 + ML-KEM-768/1024)")
+	pqLevel := flag.String("pq-level", "768", "Post-Quantum ML-KEM level: 768, 1024, or off")
+	recordSplit := flag.Bool("record-split", false, "Split TLS ClientHello record across the SNI hostname")
+	wireMask := flag.Bool("wire-mask", false, "Enable PSK-derived ChaCha20 outer frame wire masking")
+	morphMode := flag.String("morph", "off", "Traffic morphing profile: off, https, or video")
+	redundantCtrl := flag.Bool("redundant-ctrl", false, "Mirror critical control/DNS frames across 2 fast carriers")
 	idlePower := flag.Bool("idle-power", false, "Auto-scale carriers down to 1 when idle >60s")
 	psk := flag.String("psk", "", "Pre-shared secret key")
 	carriers := flag.Int("carriers", 4, "Number of parallel carriers (1..8)")
@@ -433,13 +438,16 @@ func main() {
 			DialTimeoutSec:    *dialTimeoutSec,
 			AutoReturnPrimary: autoReturnPrimary,
 			PQEnabled:         pqEnabled,
+			PQLevel:           *pqLevel,
+			MorphMode:         *morphMode,
+			RedundantCtrl:     *redundantCtrl,
 			IdlePower:         *idlePower,
 		}
 		if *serverURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, RecordSplit: *recordSplit, WireMask: *wireMask, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
 		}
 		if *fallbackURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, RecordSplit: *recordSplit, WireMask: *wireMask, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
 		}
 	}
 	if cip := strings.TrimSpace(*cleanIP); cip != "" {
@@ -484,6 +492,15 @@ func main() {
 	if cfg.PQEnabled == nil {
 		cfg.PQEnabled = pqEnabled
 	}
+	if cfg.PQLevel == "" {
+		cfg.PQLevel = *pqLevel
+	}
+	if cfg.MorphMode == "" {
+		cfg.MorphMode = *morphMode
+	}
+	if !cfg.RedundantCtrl && *redundantCtrl {
+		cfg.RedundantCtrl = true
+	}
 	if !cfg.IdlePower && *idlePower {
 		cfg.IdlePower = true
 	}
@@ -505,6 +522,11 @@ func main() {
 			"dial_timeout_sec":    cfg.DialTimeoutSec,
 			"auto_return_primary": *cfg.AutoReturnPrimary,
 			"pq_enabled":          *cfg.PQEnabled,
+			"pq_level":            cfg.PQLevel,
+			"morph_mode":          cfg.MorphMode,
+			"redundant_ctrl":      cfg.RedundantCtrl,
+			"record_split":        *recordSplit,
+			"wire_mask":           *wireMask,
 			"idle_power":          cfg.IdlePower,
 			"transport":           *transport,
 			"media_profile":       *mediaProfile,
@@ -554,6 +576,12 @@ func main() {
 			}
 			if ep0.FragDelayMs > 0 {
 				shareObj["frag_delay_ms"] = ep0.FragDelayMs
+			}
+			if ep0.RecordSplit {
+				shareObj["record_split"] = true
+			}
+			if ep0.WireMask {
+				shareObj["wire_mask"] = true
 			}
 			if ep0.UAProfile != "" {
 				shareObj["ua_profile"] = ep0.UAProfile
@@ -609,6 +637,8 @@ func main() {
 				PaddingMode       string `json:"padding_mode"`
 				WindowProfile     string `json:"window_profile"`
 				StripedMode       string `json:"striped_mode"`
+				MorphMode         string `json:"morph_mode"`
+				RedundantCtrl     *bool  `json:"redundant_ctrl"`
 				ChaffMode         string `json:"chaff_mode"`
 				DNSPreset         string `json:"dns_preset"`
 				Cipher            string `json:"cipher"`
@@ -628,6 +658,12 @@ func main() {
 					}
 					if sc.StripedMode != "" {
 						mgr.SetStripedMode(sc.StripedMode)
+					}
+					if sc.MorphMode != "" {
+						mgr.SetMorphMode(sc.MorphMode)
+					}
+					if sc.RedundantCtrl != nil {
+						mgr.SetRedundantCtrl(*sc.RedundantCtrl)
 					}
 					if sc.ChaffMode != "" {
 						mgr.SetChaffMode(sc.ChaffMode)
@@ -726,6 +762,10 @@ func parseAetherURI(rawURI string) (Config, error) {
 		PaddingMode       string             `json:"padding_mode"`
 		FragmentMode      string             `json:"fragment_mode"`
 		FragDelayMs       int                `json:"frag_delay_ms"`
+		RecordSplit       bool               `json:"record_split"`
+		WireMask          bool               `json:"wire_mask"`
+		MorphMode         string             `json:"morph_mode"`
+		RedundantCtrl     bool               `json:"redundant_ctrl"`
 		UAProfile         string             `json:"ua_profile"`
 		CustomReferer     string             `json:"custom_referer"`
 		ALPNMode          string             `json:"alpn_mode"`
@@ -742,6 +782,7 @@ func parseAetherURI(rawURI string) (Config, error) {
 		DialTimeoutSec    int                `json:"dial_timeout_sec"`
 		AutoReturnPrimary *bool              `json:"auto_return_primary"`
 		PQEnabled         *bool              `json:"pq_enabled"`
+		PQLevel           string             `json:"pq_level"`
 		IdlePower         bool               `json:"idle_power"`
 	}
 	if err := json.Unmarshal(dec, &obj); err != nil {
@@ -762,6 +803,9 @@ func parseAetherURI(rawURI string) (Config, error) {
 		DialTimeoutSec:    obj.DialTimeoutSec,
 		AutoReturnPrimary: obj.AutoReturnPrimary,
 		PQEnabled:         obj.PQEnabled,
+		PQLevel:           obj.PQLevel,
+		MorphMode:         obj.MorphMode,
+		RedundantCtrl:     obj.RedundantCtrl,
 		IdlePower:         obj.IdlePower,
 	}
 	if cfg.Carriers <= 0 {
@@ -792,6 +836,12 @@ func parseAetherURI(rawURI string) (Config, error) {
 		}
 		if ep.FragDelayMs == 0 {
 			ep.FragDelayMs = obj.FragDelayMs
+		}
+		if !ep.RecordSplit && obj.RecordSplit {
+			ep.RecordSplit = true
+		}
+		if !ep.WireMask && obj.WireMask {
+			ep.WireMask = true
 		}
 		if ep.UAProfile == "" {
 			ep.UAProfile = obj.UAProfile

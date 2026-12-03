@@ -315,14 +315,14 @@ fun AetherAuroraBackdrop(
             brush = Brush.radialGradient(
                 colors = listOf(animAccent.copy(alpha = 0.24f * animIntensity), Color.Transparent),
                 center = c1,
-                radius = size.width * 0.95f
+                radius = (size.width * 0.95f).coerceAtLeast(1f)
             )
         )
         drawRect(
             brush = Brush.radialGradient(
                 colors = listOf(animBright.copy(alpha = 0.14f * animIntensity), Color.Transparent),
                 center = c2,
-                radius = size.width * 0.75f
+                radius = (size.width * 0.75f).coerceAtLeast(1f)
             )
         )
     }

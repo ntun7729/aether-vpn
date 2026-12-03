@@ -270,7 +270,7 @@ func TestV71ServerFixesStripedModeTrimmedPSKCustomDNSAndUDPAdblock(t *testing.T)
 	}
 	_ = json.NewDecoder(goodAdmin.Body).Decode(&statsBody)
 	goodAdmin.Body.Close()
-	if statsBody.Version != "9.0.3" || !strings.HasSuffix(statsBody.WSURL, "/api/v2/events") {
+	if statsBody.Version != "9.0.4" || !strings.HasSuffix(statsBody.WSURL, "/api/v2/events") {
 		t.Fatalf("unexpected statsBody: %+v", statsBody)
 	}
 
@@ -316,5 +316,55 @@ func TestV71ServerFixesStripedModeTrimmedPSKCustomDNSAndUDPAdblock(t *testing.T)
 	}
 	if !foundBlocked {
 		t.Fatal("expected UDP:443 ad domain doubleclick.net to be blocked and recorded by adblockSNI")
+	}
+}
+
+func TestSyncClearAdblockEmitsEmptyArraysAndMonotonicTimestamp(t *testing.T) {
+	psk := "test-sync-clear-v904"
+	srv := NewServer(psk, "admin-key-904", "/ws/sync", true, true, true, []string{"1.1.1.1:53"}, "")
+	defer srv.CloseAll()
+
+	// 1. Set custom adblock lists and custom_path + session_ttl_sec via non-admin PSK patch
+	cp := "/api/v2/events"
+	ttl := 120
+	blk := FlexibleStringList{"ads.example.com", "track.example.net"}
+	alw := FlexibleStringList{"ok.example.com"}
+	cfg1, err := srv.applySyncPatch(SyncPatch{
+		ProtocolProfile: "mux",
+		Transport:       "h3", // overrides mux preset -> must recompute to "custom"!
+		CustomPath:      &cp,
+		SessionTTLSec:   &ttl,
+		AdblockBlock:    &blk,
+		AdblockAllow:    &alw,
+	}, [16]byte{}, false, false)
+	if err != nil {
+		t.Fatalf("applySyncPatch 1: %v", err)
+	}
+	if cfg1.ProtocolProfile != "custom" {
+		t.Fatalf("expected protocol_profile=custom after overriding mux transport, got %q", cfg1.ProtocolProfile)
+	}
+	if cfg1.CustomPath != "/api/v2/events" || cfg1.SessionTTLSec != 120 {
+		t.Fatalf("expected PSK-authenticated custom_path and session_ttl_sec to apply, got path=%q ttl=%d", cfg1.CustomPath, cfg1.SessionTTLSec)
+	}
+
+	// 2. Clear both custom adblock lists and verify JSON explicitly emits [] (never omitted or null)
+	empty := FlexibleStringList{}
+	cfg2, err := srv.applySyncPatch(SyncPatch{
+		AdblockBlock: &empty,
+		AdblockAllow: &empty,
+	}, [16]byte{}, false, false)
+	if err != nil {
+		t.Fatalf("applySyncPatch 2: %v", err)
+	}
+	if cfg2.UpdatedAt <= cfg1.UpdatedAt {
+		t.Fatalf("expected strictly monotonic updated_at: %d <= %d", cfg2.UpdatedAt, cfg1.UpdatedAt)
+	}
+	raw, err := json.Marshal(cfg2)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, `"adblock_block":[]`) || !strings.Contains(s, `"adblock_allow":[]`) {
+		t.Fatalf("expected cleared adblock lists to serialize explicitly as [], got: %s", s)
 	}
 }

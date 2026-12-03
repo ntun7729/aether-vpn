@@ -82,8 +82,8 @@ type SyncConfig struct {
 	CustomDNS         string   `json:"custom_dns,omitempty"`
 	BlockDoT          bool     `json:"block_dot"`
 	AdblockSNI        bool     `json:"adblock_sni"`
-	AdblockBlock      []string `json:"adblock_block,omitempty"`
-	AdblockAllow      []string `json:"adblock_allow,omitempty"`
+	AdblockBlock      []string `json:"adblock_block"`
+	AdblockAllow      []string `json:"adblock_allow"`
 	FilterAAAA        bool     `json:"filter_aaaa"`
 	Cipher            string   `json:"cipher"`
 	Transport         string   `json:"transport"`
@@ -361,8 +361,10 @@ func buildDecoyProxy(decoyURL string, guard *netguard.Guard) (*httputil.ReverseP
 }
 
 func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, blockDoT bool, upstreamDNS []string, decoyURL string) *Server {
+	adns.SetRestrictPrivateUpstreams(!allowPrivate)
 	dnsCache := adns.NewCache(60 * time.Second)
 	dnsCache.SetUpstreams(upstreamDNS)
+	dnsCache.SetFilterAAAA(true)
 	guard := &netguard.Guard{AllowPrivate: allowPrivate, LookupFn: dnsCache.LookupIP}
 	proxy, _ := buildDecoyProxy(decoyURL, guard)
 
@@ -556,6 +558,10 @@ func (s *Server) rateLoop() {
 func (s *Server) getSyncConfig() SyncConfig {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
+	adblockBlock := make([]string, len(s.adblockBlock))
+	copy(adblockBlock, s.adblockBlock)
+	adblockAllow := make([]string, len(s.adblockAllow))
+	copy(adblockAllow, s.adblockAllow)
 	return SyncConfig{
 		UpdatedAt:         s.cfgUpdated,
 		ProtocolProfile:   s.protocolProfile,
@@ -564,8 +570,8 @@ func (s *Server) getSyncConfig() SyncConfig {
 		CustomDNS:         s.customDNS,
 		BlockDoT:          s.blockDoT,
 		AdblockSNI:        s.adblockSNI,
-		AdblockBlock:      append([]string(nil), s.adblockBlock...),
-		AdblockAllow:      append([]string(nil), s.adblockAllow...),
+		AdblockBlock:      adblockBlock,
+		AdblockAllow:      adblockAllow,
 		FilterAAAA:        s.filterAAAA,
 		Cipher:            s.cipherName,
 		Transport:         s.transport,
@@ -795,6 +801,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	if patch.FilterAAAA != nil {
 		s.filterAAAA = *patch.FilterAAAA
+		s.dnsCache.SetFilterAAAA(s.filterAAAA)
 		s.udpDNSCache.Flush()
 	}
 	if patch.Cipher != "" {
@@ -915,7 +922,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.stripedMode = strings.ToLower(strings.TrimSpace(patch.StripedMode))
 		}
 	}
-	if isAdmin && patch.CustomPath != nil {
+	if patch.CustomPath != nil {
 		if clean := sanitizeTunnelPath(*patch.CustomPath); clean != "" {
 			s.customPath = clean
 		}
@@ -978,7 +985,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	if patch.AutoReturnPrimary != nil {
 		s.autoReturnPrimary = *patch.AutoReturnPrimary
 	}
-	if isAdmin && patch.SessionTTLSec != nil {
+	if patch.SessionTTLSec != nil {
 		v := *patch.SessionTTLSec
 		if v < 30 {
 			v = 30
@@ -1008,20 +1015,22 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	if isAdmin && patch.FallbackURL != nil {
 		s.fallbackURL = strings.TrimSpace(*patch.FallbackURL)
 	}
-	// Recompute effective protocol_profile when individual knobs change without an explicit preset
-	if patch.ProtocolProfile == "" {
-		switch {
-		case s.cipherName == "none" && s.transport == "ws" && s.paddingMode == "off" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
-			s.protocolProfile = "fast"
-		case s.cipherName == "xchacha20-poly1305" && s.transport == "xhttp" && s.fingerprint == "randomized" && s.paddingMode == "stealth" && s.fragmentMode == "strict" && s.windowProfile == "balanced" && s.carriers == 4:
-			s.protocolProfile = "ghost"
-		case s.cipherName == "xchacha20-poly1305" && s.transport == "auto" && s.fingerprint == "chrome" && s.paddingMode == "balanced" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
-			s.protocolProfile = "mux"
-		default:
-			s.protocolProfile = "custom"
-		}
+	// Always recompute effective protocol_profile after applying any field overrides
+	switch {
+	case s.cipherName == "none" && s.transport == "ws" && s.paddingMode == "off" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
+		s.protocolProfile = "fast"
+	case s.cipherName == "xchacha20-poly1305" && s.transport == "xhttp" && s.fingerprint == "randomized" && s.paddingMode == "stealth" && s.fragmentMode == "strict" && s.windowProfile == "balanced" && s.carriers == 4:
+		s.protocolProfile = "ghost"
+	case s.cipherName == "xchacha20-poly1305" && s.transport == "auto" && s.fingerprint == "chrome" && s.paddingMode == "balanced" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
+		s.protocolProfile = "mux"
+	default:
+		s.protocolProfile = "custom"
 	}
-	s.cfgUpdated = time.Now().UnixMilli()
+	nowMs := time.Now().UnixMilli()
+	if nowMs <= s.cfgUpdated {
+		nowMs = s.cfgUpdated + 1
+	}
+	s.cfgUpdated = nowMs
 	s.cfgModified = true
 	s.cfgMu.Unlock()
 
@@ -1631,7 +1640,12 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 				}
 				return
 			}
-			_, _ = s.applySyncPatch(patch, ch.SessionID, true, false)
+			updated, err := s.applySyncPatch(patch, ch.SessionID, true, false)
+			if err == nil {
+				if raw, merr := json.Marshal(updated); merr == nil {
+					_ = sess.SendConfigSync(raw)
+				}
+			}
 		}
 	})
 	ss.sess = sess

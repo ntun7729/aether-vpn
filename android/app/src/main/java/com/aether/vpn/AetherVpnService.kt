@@ -66,6 +66,9 @@ class AetherVpnService : VpnService() {
         @Volatile
         var systemAlwaysOnEnabled: Boolean = false
 
+        @Volatile
+        var configReloadGen: Long = 0L
+
         // Non-RFC1918 IPv4 route table used when bypassLan=true on Android 8-12 (API 26-32),
         // where VpnService.Builder.excludeRoute() is unavailable.
         private val nonLanIpv4Routes = listOf(
@@ -100,6 +103,12 @@ class AetherVpnService : VpnService() {
 
     @Volatile
     private var lastNetwork: Network? = null
+
+    @Volatile
+    private var hadActiveNetwork: Boolean = false
+
+    @Volatile
+    private var networkLostPending: Boolean = false
 
     @Volatile
     private var notifTask: ScheduledFuture<*>? = null
@@ -226,6 +235,7 @@ class AetherVpnService : VpnService() {
                     fallbackUrl = cfg.primaryUrl
                 )
                 ConfigStore.save(this, nextCfg)
+                configReloadGen += 1L
                 nextCfg
             } else {
                 cfg
@@ -252,7 +262,13 @@ class AetherVpnService : VpnService() {
                 cfg = pickFastestConfigIfEnabled(cfg)
             }
 
-            val effMtu = when (cfg.transport.lowercase(Locale.US)) {
+            val primaryNodeTr = cfg.savedNodes
+                .firstOrNull { it.url.trim().equals(cfg.primaryUrl.trim(), ignoreCase = true) }
+                ?.transport
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: cfg.transport
+            val effMtu = when (primaryNodeTr.lowercase(Locale.US)) {
                 "h3", "quic", "hybrid" -> 1360
                 else -> 1420
             }
@@ -411,15 +427,23 @@ class AetherVpnService : VpnService() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         unregisterRoamingCallback()
         lastNetwork = null
+        hadActiveNetwork = false
+        networkLostPending = false
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val prev = lastNetwork
+                val wasActive = hadActiveNetwork
+                val wasLost = networkLostPending
                 lastNetwork = network
+                hadActiveNetwork = true
+                networkLostPending = false
                 try {
                     setUnderlyingNetworks(arrayOf(network))
                 } catch (_: Throwable) {
                 }
-                if (prev == null || prev == network) return
+                // Trigger roaming on any subsequent network switch OR recovery after onLost (e.g. Wi-Fi dropped -> 5G)
+                val shouldRoam = wasActive && (wasLost || (prev != null && prev != network))
+                if (!shouldRoam) return
                 try {
                     Aethermobile.onNetworkChanged()
                 } catch (_: Throwable) {
@@ -429,6 +453,7 @@ class AetherVpnService : VpnService() {
             override fun onLost(network: Network) {
                 if (lastNetwork == network) {
                     lastNetwork = null
+                    networkLostPending = true
                     try {
                         setUnderlyingNetworks(null)
                     } catch (_: Throwable) {
@@ -447,6 +472,8 @@ class AetherVpnService : VpnService() {
         val cb = networkCallback ?: return
         networkCallback = null
         lastNetwork = null
+        hadActiveNetwork = false
+        networkLostPending = false
         try {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
         } catch (_: Exception) {

@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -187,6 +188,8 @@ fun HolographicGlobe3D(
     var velPitch by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     var packetPhase by remember { mutableFloatStateOf(0f) }
+    val latestOnTapToggle by rememberUpdatedState(onTapToggle)
+    val latestThroughputMbps by rememberUpdatedState(throughputMbps)
 
     LaunchedEffect(reducedMotion, isResumed, running, connecting) {
         if (reducedMotion || !isResumed) return@LaunchedEffect
@@ -195,10 +198,11 @@ fun HolographicGlobe3D(
             withFrameNanos { ns ->
                 if (lastNs != 0L) {
                     val dt = ((ns - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    val curMbps = latestThroughputMbps.toFloat()
                     if (!dragging) {
                         val baseSpin = when {
                             connecting -> 0.58f
-                            running -> 0.28f + (throughputMbps.toFloat() / 180f).coerceIn(0f, 0.35f)
+                            running -> 0.28f + (curMbps / 180f).coerceIn(0f, 0.35f)
                             else -> 0.14f
                         }
                         yaw += (baseSpin + velYaw) * dt
@@ -206,7 +210,7 @@ fun HolographicGlobe3D(
                         velYaw *= 0.92f
                         velPitch *= 0.92f
                     }
-                    val pktSpeed = if (running) 0.55f + (throughputMbps.toFloat() / 120f).coerceIn(0f, 0.85f) else 0.25f
+                    val pktSpeed = if (running) 0.55f + (curMbps / 120f).coerceIn(0f, 0.85f) else 0.25f
                     packetPhase = (packetPhase + dt * pktSpeed) % 1f
                 }
                 lastNs = ns
@@ -229,7 +233,7 @@ fun HolographicGlobe3D(
         modifier = modifier
             .size(236.dp)
             .pointerInput(Unit) {
-                detectTapGestures(onTap = { onTapToggle() })
+                detectTapGestures(onTap = { latestOnTapToggle() })
             }
             .pointerInput(Unit) {
                 detectDragGestures(
@@ -270,7 +274,7 @@ fun HolographicGlobe3D(
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
-                    radius = radius * 1.24f
+                    radius = (radius * 1.24f).coerceAtLeast(1f)
                 ),
                 radius = radius * 1.24f,
                 center = Offset(cx, cy)
@@ -445,6 +449,7 @@ fun CarrierOrbitalRingsOverlay(
     }
 
     var phase by remember { mutableFloatStateOf(0f) }
+    val latestOrbitalMbps by rememberUpdatedState(throughputMbps)
     LaunchedEffect(reducedMotion, isResumed, running, connecting) {
         if (reducedMotion || !isResumed) return@LaunchedEffect
         var lastNs = 0L
@@ -454,7 +459,7 @@ fun CarrierOrbitalRingsOverlay(
                     val dt = ((ns - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
                     val mult = when {
                         connecting -> 1.85f
-                        running -> 0.85f + (throughputMbps.toFloat() / 65f).coerceIn(0f, 1.8f)
+                        running -> 0.85f + (latestOrbitalMbps.toFloat() / 65f).coerceIn(0f, 1.8f)
                         else -> 0.22f
                     }
                     phase += dt * mult

@@ -772,7 +772,10 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 			if ep.ResolveIP != "" {
 				target = net.JoinHostPort(ep.ResolveIP, port)
 			}
-			return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), ep, []string{"http/1.1"})
+			// WebSocket RFC 6455 requires HTTP/1.1 Upgrade; never negotiate ALPN h2 on WS sockets.
+			epWS := ep
+			epWS.ALPNMode = "http/1.1"
+			return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), epWS, []string{"http/1.1"})
 		},
 	}
 

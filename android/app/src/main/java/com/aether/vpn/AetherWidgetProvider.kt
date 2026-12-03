@@ -4,6 +4,7 @@ import aethermobile.Aethermobile
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -55,17 +56,6 @@ class AetherWidgetProvider : AppWidgetProvider() {
                     )
                     views.setTextViewText(R.id.widget_toggle_btn, btnText)
 
-                    val toggleIntent = Intent(context, AetherWidgetProvider::class.java).apply {
-                        action = ACTION_WIDGET_TOGGLE
-                    }
-                    val togglePi = PendingIntent.getBroadcast(
-                        context,
-                        101,
-                        toggleIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                    views.setOnClickPendingIntent(R.id.widget_toggle_btn, togglePi)
-
                     val openIntent = Intent(context, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                     }
@@ -76,6 +66,28 @@ class AetherWidgetProvider : AppWidgetProvider() {
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )
                     views.setOnClickPendingIntent(R.id.widget_root, openPi)
+
+                    val needsSetup = cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())
+                    val needsVpnPerm = try {
+                        VpnService.prepare(context) != null
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    // On Android 14-16 BAL blocks startActivity() from BroadcastReceivers: bind directly to Activity PI when setup/permission is needed!
+                    val togglePi = if (!isRun && !connecting && (needsSetup || needsVpnPerm)) {
+                        openPi
+                    } else {
+                        val toggleIntent = Intent(context, ToggleReceiver::class.java).apply {
+                            action = ACTION_WIDGET_TOGGLE
+                        }
+                        PendingIntent.getBroadcast(
+                            context,
+                            101,
+                            toggleIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                    }
+                    views.setOnClickPendingIntent(R.id.widget_toggle_btn, togglePi)
 
                     mgr.updateAppWidget(id, views)
                 }
@@ -88,9 +100,13 @@ class AetherWidgetProvider : AppWidgetProvider() {
         updateAllWidgets(context)
     }
 
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        if (intent.action == ACTION_WIDGET_TOGGLE) {
+    /**
+     * Non-exported receiver (android:exported="false") so external apps cannot spoof WIDGET_TOGGLE
+     * to disconnect or start the user's VPN tunnel.
+     */
+    class ToggleReceiver : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != ACTION_WIDGET_TOGGLE) return
             val running = try {
                 Aethermobile.isRunning()
             } catch (_: Throwable) {
@@ -110,13 +126,8 @@ class AetherWidgetProvider : AppWidgetProvider() {
                 val cfg = ConfigStore.load(context)
                 val needsSetup = cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())
                 if (needsSetup || VpnService.prepare(context) != null) {
-                    val ui = Intent(context, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    try {
-                        context.startActivity(ui)
-                    } catch (_: Throwable) {
-                    }
+                    // Refresh widget PendingIntent to Activity launch for next tap (BAL-safe)
+                    updateAllWidgets(context, running = false, connecting = false, speedLine = "Open app to authorize VPN")
                     return
                 }
                 val start = Intent(context, AetherVpnService::class.java).apply {

@@ -94,20 +94,68 @@ export default {
       }
       const origins = orderOriginsByHealth(rawOrigins);
 
+      const isCfgPost = request.method === "POST" && url.pathname.endsWith("/cfg");
+      let bufferedBody;
       if (request.method === "POST") {
-        const cl = parseInt(request.headers.get("Content-Length") || "0", 10);
+        const clHeader = request.headers.get("Content-Length");
+        const cl = clHeader ? parseInt(clHeader, 10) : NaN;
         if (Number.isFinite(cl) && cl > MAX_POST_BYTES) {
           return new Response("", { status: 413 });
         }
+        // Buffer when multi-origin failover/fan-out OR when Content-Length is absent (chunked POST size cap)
+        if (origins.length > 1 || !Number.isFinite(cl)) {
+          const buf = await request.arrayBuffer();
+          if (buf.byteLength > MAX_POST_BYTES) {
+            return new Response("", { status: 413 });
+          }
+          bufferedBody = buf;
+        }
       }
 
-      let bufferedBody;
-      if (request.method === "POST" && origins.length > 1) {
-        const buf = await request.arrayBuffer();
-        if (buf.byteLength > MAX_POST_BYTES) {
-          return new Response("", { status: 413 });
+      // Fan-out config sync POSTs to every configured origin so secondary origins stay in sync
+      if (isCfgPost && origins.length > 1) {
+        const results = await Promise.all(
+          origins.map(async (originBase) => {
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), ORIGIN_TIMEOUT_MS);
+            try {
+              const target = new URL(url.pathname + url.search, originBase);
+              const headers = new Headers(request.headers);
+              headers.set("Host", target.host);
+              const resp = await fetch(target.toString(), {
+                method: "POST",
+                headers,
+                body: bufferedBody,
+                redirect: "manual",
+                cf: { cacheEverything: false, cacheTtl: -1 },
+                signal: ac.signal,
+              });
+              clearTimeout(timer);
+              if (resp.status < 500) {
+                originCooldownUntil.delete(originBase);
+              } else {
+                originCooldownUntil.set(originBase, Date.now() + ORIGIN_COOLDOWN_MS);
+              }
+              return resp;
+            } catch (_) {
+              clearTimeout(timer);
+              originCooldownUntil.set(originBase, Date.now() + ORIGIN_COOLDOWN_MS);
+              return null;
+            }
+          })
+        );
+        const okResp = results.find((r) => r && r.status < 500);
+        for (const r of results) {
+          if (r && r !== okResp && r.body) {
+            try {
+              await r.body.cancel();
+            } catch (_) {}
+          }
         }
-        bufferedBody = buf;
+        if (okResp) {
+          return okResp;
+        }
+        return new Response("", { status: 502 });
       }
 
       for (let i = 0; i < origins.length; i++) {

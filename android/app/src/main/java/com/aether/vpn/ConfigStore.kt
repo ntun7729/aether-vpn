@@ -411,7 +411,11 @@ data class AetherConfig(
             val nextEchEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", echEnabled) else echEnabled
             val nextEchDomain = if (j.has("ech_domain")) j.optString("ech_domain", echDomain).trim().ifBlank { "auto" } else echDomain
             val nextPqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", pqEnabled) else pqEnabled
-            val nextPqLevel = if (j.has("pq_level")) j.optString("pq_level", pqLevel).trim().ifBlank { if (nextPqEnabled) "768" else "off" } else pqLevel
+            val nextPqLevel = when {
+                j.has("pq_level") -> j.optString("pq_level", pqLevel).trim().ifBlank { if (nextPqEnabled) "768" else "off" }
+                j.has("pq_enabled") -> if (nextPqEnabled) pqLevel.takeIf { it != "off" && it.isNotBlank() } ?: "768" else "off"
+                else -> pqLevel
+            }
             val nextFakeIp = if (j.has("fake_ip")) j.optBoolean("fake_ip", fakeIp) else fakeIp
             val nextFingerprint = j.optString("fingerprint", fingerprint).ifBlank { fingerprint }
             val nextPadding = j.optString("padding_mode", paddingMode).ifBlank { paddingMode }
@@ -452,16 +456,24 @@ data class AetherConfig(
             val nextAdblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", adblockSni) else adblockSni
             val nextAdblockBlock = if (j.has("adblock_block")) {
                 val arr = j.optJSONArray("adblock_block")
-                if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.joinToString(", ") else ""
+                if (arr != null) {
+                    (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.joinToString(", ")
+                } else {
+                    j.optString("adblock_block", "").trim()
+                }
             } else adblockBlock
             val nextAdblockAllow = if (j.has("adblock_allow")) {
                 val arr = j.optJSONArray("adblock_allow")
-                if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.joinToString(", ") else ""
+                if (arr != null) {
+                    (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.joinToString(", ")
+                } else {
+                    j.optString("adblock_allow", "").trim()
+                }
             } else adblockAllow
             val nextFallback = if (j.has("fallback_url")) {
                 val rawFb = j.optString("fallback_url").trim()
                 when {
-                    rawFb.isBlank() -> ""
+                    rawFb.isBlank() -> if (force) "" else fallbackUrl
                     !rawFb.equals(primaryUrl.trim(), ignoreCase = true) -> rawFb
                     else -> fallbackUrl
                 }
@@ -648,9 +660,9 @@ data class AetherConfig(
     companion object {
         fun fromShareUri(uri: String, current: AetherConfig): AetherConfig? {
             val trimmed = uri.trim()
-            if (!trimmed.startsWith("aether://")) return null
+            if (!trimmed.startsWith("aether://", ignoreCase = true)) return null
             return try {
-                val b64 = trimmed.removePrefix("aether://").substringBefore('#')
+                val b64 = trimmed.substring(9).substringBefore('#')
                 val raw = String(
                     Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING),
                     Charsets.UTF_8
@@ -725,6 +737,29 @@ data class AetherConfig(
                 }
                 current.savedNodes.forEach { appendNode(it) }
 
+                val parsedPqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", current.pqEnabled) else current.pqEnabled
+                val parsedPqLevel = when {
+                    j.has("pq_level") -> j.optString("pq_level", current.pqLevel).trim().ifBlank { if (parsedPqEnabled) "768" else "off" }
+                    j.has("pq_enabled") -> if (parsedPqEnabled) current.pqLevel.takeIf { it != "off" && it.isNotBlank() } ?: "768" else "off"
+                    else -> current.pqLevel
+                }
+                val parsedAdblockBlock = if (j.has("adblock_block")) {
+                    val arr = j.optJSONArray("adblock_block")
+                    if (arr != null) {
+                        (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.joinToString(", ")
+                    } else {
+                        j.optString("adblock_block", "").trim()
+                    }
+                } else current.adblockBlock
+                val parsedAdblockAllow = if (j.has("adblock_allow")) {
+                    val arr = j.optJSONArray("adblock_allow")
+                    if (arr != null) {
+                        (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.joinToString(", ")
+                    } else {
+                        j.optString("adblock_allow", "").trim()
+                    }
+                } else current.adblockAllow
+
                 current.copy(
                     psk = if (importedPsk.isNotBlank()) importedPsk else current.psk,
                     primaryUrl = nextPrimary,
@@ -736,8 +771,8 @@ data class AetherConfig(
                     mediaProfile = j.optString("media_profile", current.mediaProfile).ifBlank { current.mediaProfile },
                     echEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", current.echEnabled) else current.echEnabled,
                     echDomain = if (j.has("ech_domain")) j.optString("ech_domain", current.echDomain).trim().ifBlank { "auto" } else current.echDomain,
-                    pqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", current.pqEnabled) else current.pqEnabled,
-                    pqLevel = if (j.has("pq_level")) j.optString("pq_level", current.pqLevel).trim().ifBlank { current.pqLevel } else current.pqLevel,
+                    pqEnabled = parsedPqEnabled,
+                    pqLevel = parsedPqLevel,
                     recordSplit = if (j.has("record_split")) j.optBoolean("record_split", current.recordSplit) else current.recordSplit,
                     wireMask = if (j.has("wire_mask")) j.optBoolean("wire_mask", current.wireMask) else current.wireMask,
                     morphMode = if (j.has("morph_mode")) j.optString("morph_mode", current.morphMode).trim().ifBlank { "off" } else current.morphMode,
@@ -746,8 +781,8 @@ data class AetherConfig(
                     filterAaaa = if (j.has("filter_aaaa")) j.optBoolean("filter_aaaa", current.filterAaaa) else current.filterAaaa,
                     blockDot = if (j.has("block_dot")) j.optBoolean("block_dot", current.blockDot) else current.blockDot,
                     adblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", current.adblockSni) else current.adblockSni,
-                    adblockBlock = if (j.has("adblock_block")) j.optString("adblock_block", "").trim() else current.adblockBlock,
-                    adblockAllow = if (j.has("adblock_allow")) j.optString("adblock_allow", "").trim() else current.adblockAllow,
+                    adblockBlock = parsedAdblockBlock,
+                    adblockAllow = parsedAdblockAllow,
                     dnsPreset = j.optString("dns_preset", current.dnsPreset).ifBlank { current.dnsPreset },
                     customDns = if (j.has("custom_dns")) j.optString("custom_dns", "").trim() else current.customDns,
                     cipher = j.optString("cipher", current.cipher).ifBlank { current.cipher },
