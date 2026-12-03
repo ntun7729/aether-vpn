@@ -39,6 +39,7 @@ type H3Carrier struct {
 	tr         *http3.Transport
 	qtr        *quic.Transport
 	udpConn    *net.UDPConn
+	quicConn   atomic.Pointer[quic.Conn]
 	turboSeq   bool
 	highCh     chan []byte
 	bulkCh     chan []byte
@@ -70,6 +71,31 @@ func (c *H3Carrier) GetEndpoint() Endpoint { return c.endpoint }
 func (c *H3Carrier) IsClosed() bool        { return c.closed.Load() }
 func (c *H3Carrier) Degraded() bool        { return c.degraded.Load() }
 func (c *H3Carrier) QueueLen() int         { return len(c.bulkCh) }
+
+// SupportsDatagrams reports whether the active QUIC connection negotiated RFC 9221 unreliable datagrams.
+func (c *H3Carrier) SupportsDatagrams() bool {
+	qc := c.quicConn.Load()
+	if qc == nil || c.closed.Load() {
+		return false
+	}
+	return qc.ConnectionState().SupportsDatagrams.Remote
+}
+
+// WriteDatagram transmits a small encrypted UDP/control packet over RFC 9221 QUIC datagrams (zero HoL blocking).
+func (c *H3Carrier) WriteDatagram(data []byte) error {
+	qc := c.quicConn.Load()
+	if qc == nil || c.closed.Load() {
+		ReleaseFrameBuf(data)
+		return net.ErrClosed
+	}
+	err := qc.SendDatagram(data)
+	n := len(data)
+	ReleaseFrameBuf(data)
+	if err == nil {
+		c.notifyWritten(n)
+	}
+	return err
+}
 
 func (c *H3Carrier) SetOnWritten(fn func(int)) {
 	if fn != nil {
@@ -190,6 +216,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		}
 	}
 
+	var dialedQC atomic.Pointer[quic.Conn]
 	buildH3Transport := func(useECH []byte) *http3.Transport {
 		tlsCfg := &tls.Config{
 			ServerName:                     sni,
@@ -202,6 +229,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 			HandshakeIdleTimeout:           hsTimeout,
 			MaxIdleTimeout:                 90 * time.Second,
 			KeepAlivePeriod:                keepAlive,
+			EnableDatagrams:                true,
 			MaxIncomingStreams:             256,
 			InitialStreamReceiveWindow:     4 * 1024 * 1024,
 			MaxStreamReceiveWindow:         12 * 1024 * 1024,
@@ -242,6 +270,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 					}
 				}
 				if qerr == nil && qconn != nil {
+					dialedQC.Store(qconn)
 					RecordECHAccepted(sni, qconn.ConnectionState().TLS.ECHAccepted)
 				}
 				return qconn, qerr
@@ -345,6 +374,12 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	}
 	c.downCond = sync.NewCond(&c.downMu)
 	c.trackBody(resp.Body)
+	if qc := dialedQC.Load(); qc != nil {
+		c.quicConn.Store(qc)
+		if qc.ConnectionState().SupportsDatagrams.Remote {
+			go c.readDatagramLoop(qc)
+		}
+	}
 
 	go func() {
 		<-c.closeCh
@@ -465,6 +500,18 @@ func (c *H3Carrier) deliverDownlinkPacket(seq uint64, pkt []byte) {
 	}
 }
 
+func (c *H3Carrier) readDatagramLoop(qc *quic.Conn) {
+	for {
+		dgram, err := qc.ReceiveDatagram(c.runCtx)
+		if err != nil {
+			return
+		}
+		if len(dgram) > 0 {
+			c.deliverDownlinkPacket(0, dgram)
+		}
+	}
+}
+
 func (c *H3Carrier) failDownlink(err error) {
 	c.downMu.Lock()
 	if c.downErr == nil {
@@ -496,7 +543,7 @@ func (c *H3Carrier) batcherLoop() {
 			releaseBuf(buf)
 			return
 		case pkt := <-c.highCh:
-			appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+			appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 			payloadBytes += len(pkt)
 			pktCount++
 			hasHigh = true
@@ -506,12 +553,12 @@ func (c *H3Carrier) batcherLoop() {
 				releaseBuf(buf)
 				return
 			case pkt := <-c.highCh:
-				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+				appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 				payloadBytes += len(pkt)
 				pktCount++
 				hasHigh = true
 			case pkt := <-c.bulkCh:
-				appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+				appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 				payloadBytes += len(pkt)
 				pktCount++
 			}
@@ -521,7 +568,7 @@ func (c *H3Carrier) batcherLoop() {
 			for buf.Len() < maxBytes && pktCount < 64 {
 				select {
 				case pkt := <-c.highCh:
-					appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
 					hasHigh = true
@@ -530,7 +577,7 @@ func (c *H3Carrier) batcherLoop() {
 				}
 				select {
 				case pkt := <-c.bulkCh:
-					appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
 					continue
@@ -550,7 +597,7 @@ func (c *H3Carrier) batcherLoop() {
 					releaseBuf(buf)
 					return
 				case pkt := <-c.highCh:
-					appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)
@@ -558,7 +605,7 @@ func (c *H3Carrier) batcherLoop() {
 						break coalesceLoop
 					}
 				case pkt := <-c.bulkCh:
-					appendTurboFrame(buf, FrameLen4, 0, pkt, false)
+					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)

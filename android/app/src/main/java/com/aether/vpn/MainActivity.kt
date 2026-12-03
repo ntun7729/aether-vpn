@@ -544,6 +544,19 @@ private fun protocolProfileLabel(profile: String): String = when (profile.lowerc
 private fun fragmentLabel(mode: String): String = when (mode.lowercase(Locale.US)) {
     "balanced" -> "Balanced"
     "strict" -> "Strict"
+    "record" -> "SNI Split"
+    else -> "Off"
+}
+
+private fun pqLevelLabel(level: String, pqEnabled: Boolean): String = when {
+    !pqEnabled || level.equals("off", ignoreCase = true) -> "X25519 ONLY"
+    level.equals("1024", ignoreCase = true) -> "ML-KEM-1024 ✓"
+    else -> "ML-KEM-768 ✓"
+}
+
+private fun morphModeLabel(mode: String): String = when (mode.lowercase(Locale.US)) {
+    "https" -> "HTTPS"
+    "video" -> "Video"
     else -> "Off"
 }
 
@@ -556,12 +569,14 @@ private fun quicLabel(mode: String): String = when (mode.lowercase(Locale.US)) {
 private fun windowProfileShort(profile: String): String = when (profile.lowercase(Locale.US)) {
     "balanced" -> "Balanced"
     "gaming" -> "Gaming"
+    "auto" -> "Auto"
     else -> "Max Speed"
 }
 
 private fun windowProfileDetail(profile: String): String = when (profile.lowercase(Locale.US)) {
     "balanced" -> "32KB / 8MB"
     "gaming" -> "16KB / 1MB"
+    "auto" -> "RTT Adaptive"
     else -> "60KB / 16MB"
 }
 
@@ -596,6 +611,9 @@ private fun inferProtocolProfile(c: AetherConfig): String = when {
 }
 
 private fun dnsLabel(preset: String): String = when (preset.lowercase(Locale.US)) {
+    "adguard_doh" -> "AdGuard DoH"
+    "cloudflare_doh" -> "CF DoH"
+    "quad9_doh" -> "Quad9 DoH"
     "cloudflare" -> "Cloudflare"
     "google" -> "Google"
     "custom" -> "Custom"
@@ -685,11 +703,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "7.2.0"
+    val name = pi.versionName ?: "8.0.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "7.2.0" to 34L
+    "8.0.0" to 35L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -1459,10 +1477,13 @@ private fun AetherApp(
                                                 onApplyAndSync = { updated ->
                                                     val reconnect = updated.cipher != cfg.cipher ||
                                                         updated.pqEnabled != cfg.pqEnabled ||
+                                                        updated.pqLevel != cfg.pqLevel ||
                                                         updated.echEnabled != cfg.echEnabled ||
                                                         updated.echDomain != cfg.echDomain ||
                                                         updated.fingerprint != cfg.fingerprint ||
                                                         updated.fragmentMode != cfg.fragmentMode ||
+                                                        updated.recordSplit != cfg.recordSplit ||
+                                                        updated.wireMask != cfg.wireMask ||
                                                         updated.fragDelayMs != cfg.fragDelayMs ||
                                                         updated.uaProfile != cfg.uaProfile ||
                                                         updated.customReferer != cfg.customReferer ||
@@ -3448,27 +3469,37 @@ private fun RoutesSubScreen(
                         racing = true
                         scope.launch {
                             val measured = withContext(Dispatchers.IO) {
-                                coroutineScope {
-                                    nodes.map { node ->
-                                        async {
-                                            val useIp = if (!node.url.contains("railway.app", ignoreCase = true) &&
-                                                !node.url.contains("onrender.com", ignoreCase = true)
-                                            ) {
-                                                node.cfCleanIp.ifBlank { cfCleanIp }.trim()
-                                            } else ""
-                                            val rtt = try {
-                                                Aethermobile.pingEndpointWithIP(
-                                                    node.url,
-                                                    useIp,
-                                                    node.sniHost.ifBlank { cfg.sniHost }
-                                                )
-                                            } catch (_: Throwable) {
-                                                -1L
-                                            }
-                                            node to rtt
-                                        }
-                                    }.awaitAll()
+                                val reqArr = JSONArray()
+                                nodes.forEach { node ->
+                                    val useIp = if (!node.url.contains("railway.app", ignoreCase = true) &&
+                                        !node.url.contains("onrender.com", ignoreCase = true)
+                                    ) {
+                                        node.cfCleanIp.ifBlank { cfCleanIp }.trim()
+                                    } else ""
+                                    reqArr.put(JSONObject().apply {
+                                        put("name", node.name)
+                                        put("url", node.url)
+                                        if (useIp.isNotBlank()) put("resolve_ip", useIp)
+                                        val sni = node.sniHost.ifBlank { cfg.sniHost }
+                                        if (sni.isNotBlank()) put("sni_host", sni)
+                                    })
                                 }
+                                val raw = try {
+                                    Aethermobile.probeEndpoints(reqArr.toString())
+                                } catch (_: Throwable) {
+                                    "[]"
+                                }
+                                val parsed = mutableMapOf<Int, Long>()
+                                try {
+                                    val arr = JSONArray(raw)
+                                    for (i in 0 until arr.length()) {
+                                        val obj = arr.optJSONObject(i) ?: continue
+                                        val idx = obj.optInt("index", i)
+                                        val ms = if (obj.optBoolean("ok", false)) obj.optLong("rtt_ms", -1L) else -1L
+                                        parsed[idx] = ms
+                                    }
+                                } catch (_: Throwable) {}
+                                nodes.mapIndexed { idx, node -> node to (parsed[idx] ?: -1L) }
                             }
                             nodePings = measured.associate { (n, ms) -> n.id to ms }
                             val ranked = measured.filter { it.second >= 0L }.sortedBy { it.second }
@@ -4372,11 +4403,13 @@ private fun ProtocolSubScreen(
     var selectedConnRotate by remember(cfg.connRotateSec, pullGen) { mutableIntStateOf(cfg.connRotateSec) }
     var selectedPingSec by remember(cfg.pingIntervalSec, pullGen) { mutableIntStateOf(if (cfg.pingIntervalSec in listOf(10, 15, 30, 60)) cfg.pingIntervalSec else 15) }
     var idlePower by remember(cfg.idlePower, pullGen) { mutableStateOf(cfg.idlePower) }
+    var redundantCtrl by remember(cfg.redundantCtrl, pullGen) { mutableStateOf(cfg.redundantCtrl) }
 
     fun buildProtocolConfig(
         overrideStriped: String = selectedStriped,
         overrideRotate: Int = selectedConnRotate,
-        overridePing: Int = selectedPingSec
+        overridePing: Int = selectedPingSec,
+        overrideRedundant: Boolean = redundantCtrl
     ): AetherConfig {
         val next = cfg.copy(
             transport = selectedTransport,
@@ -4386,7 +4419,8 @@ private fun ProtocolSubScreen(
             stripedMode = overrideStriped,
             connRotateSec = overrideRotate,
             pingIntervalSec = overridePing,
-            idlePower = idlePower
+            idlePower = idlePower,
+            redundantCtrl = overrideRedundant
         )
         return next.copy(protocolProfile = inferProtocolProfile(next))
     }
@@ -4398,11 +4432,12 @@ private fun ProtocolSubScreen(
         !selectedStriped.equals(cfg.stripedMode.ifBlank { "pinned" }, ignoreCase = true) ||
         selectedConnRotate != cfg.connRotateSec ||
         selectedPingSec != cfg.pingIntervalSec ||
-        idlePower != cfg.idlePower
+        idlePower != cfg.idlePower ||
+        redundantCtrl != cfg.redundantCtrl
 
     LaunchedEffect(
         isDirty, selectedTransport, selectedMediaProfile, selectedCarriers, selectedWindow,
-        selectedStriped, selectedConnRotate, selectedPingSec, idlePower, cfg
+        selectedStriped, selectedConnRotate, selectedPingSec, idlePower, redundantCtrl, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
@@ -4449,7 +4484,8 @@ private fun ProtocolSubScreen(
     val windows = listOf(
         Triple("max", "Max Speed", "60KB / 16MB"),
         Triple("balanced", "Balanced", "32KB / 8MB"),
-        Triple("gaming", "Gaming", "16KB / 1MB")
+        Triple("gaming", "Gaming", "16KB / 1MB"),
+        Triple("auto", "Auto", "RTT Adaptive")
     )
 
     val stripedModes = listOf(
@@ -4758,23 +4794,35 @@ private fun ProtocolSubScreen(
                 )
             }
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                windows.forEach { (key, title, detail) ->
-                    SegmentedChipWithSub(
-                        label = title,
-                        sublabel = detail,
-                        selected = selectedWindow.equals(key, ignoreCase = true),
-                        onClick = { selectedWindow = key },
-                        modifier = Modifier.weight(1f)
-                    )
+            windows.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { (key, title, detail) ->
+                        SegmentedChipWithSub(
+                            label = title,
+                            sublabel = detail,
+                            selected = selectedWindow.equals(key, ignoreCase = true),
+                            onClick = { selectedWindow = key },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }
 
-        SectionCard(title = "POWER & CARRIER SCALING") {
+        SectionCard(title = "POWER, FEC & CARRIER SCALING") {
+            SwitchSettingRow(
+                title = "Redundant Express Lane (Live)",
+                subtitle = "Mirror stream opens, window updates & small DNS packets across 2 fast carriers with receiver dedup to eliminate cellular tail spikes",
+                checked = redundantCtrl,
+                onCheckedChange = {
+                    redundantCtrl = it
+                    onApplyAndSync(buildProtocolConfig(overrideRedundant = it))
+                }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "Idle Power Mode",
                 subtitle = "Scale pool → 1 carrier when idle > 60s to save battery",
@@ -4803,7 +4851,18 @@ private fun EncryptionSubScreen(
 ) {
     val scope = rememberCoroutineScope()
     var selectedCipher by remember(cfg.cipher, pullGen) { mutableStateOf(cfg.cipher.ifBlank { "xchacha20-poly1305" }) }
-    var pqEnabled by remember(cfg.pqEnabled, pullGen) { mutableStateOf(cfg.pqEnabled) }
+    var selectedPqLevel by remember(cfg.pqLevel, cfg.pqEnabled, pullGen) {
+        mutableStateOf(
+            when {
+                !cfg.pqEnabled || cfg.pqLevel.equals("off", ignoreCase = true) -> "off"
+                cfg.pqLevel.equals("1024", ignoreCase = true) -> "1024"
+                else -> "768"
+            }
+        )
+    }
+    var recordSplit by remember(cfg.recordSplit, pullGen) { mutableStateOf(cfg.recordSplit) }
+    var wireMask by remember(cfg.wireMask, pullGen) { mutableStateOf(cfg.wireMask) }
+    var selectedMorph by remember(cfg.morphMode, pullGen) { mutableStateOf(cfg.morphMode.ifBlank { "off" }) }
     var echEnabled by remember(cfg.echEnabled, pullGen) { mutableStateOf(cfg.echEnabled) }
     var echDomainDraft by remember(cfg.echDomain, pullGen) { mutableStateOf(cfg.echDomain.ifBlank { "auto" }) }
     var probingEch by remember { mutableStateOf(false) }
@@ -4824,11 +4883,17 @@ private fun EncryptionSubScreen(
 
     fun buildEncryptionConfig(
         overrideChaff: String = selectedChaff,
+        overrideMorph: String = selectedMorph,
         overrideRekey: Int = selectedRekeyMin
     ): AetherConfig {
+        val effPqEnabled = !selectedPqLevel.equals("off", ignoreCase = true)
         val next = cfg.copy(
             cipher = selectedCipher,
-            pqEnabled = pqEnabled,
+            pqEnabled = effPqEnabled,
+            pqLevel = selectedPqLevel,
+            recordSplit = recordSplit,
+            wireMask = wireMask,
+            morphMode = overrideMorph,
             echEnabled = echEnabled,
             echDomain = echDomainDraft.trim().ifBlank { "auto" },
             fingerprint = selectedFingerprint,
@@ -4848,8 +4913,16 @@ private fun EncryptionSubScreen(
         return next.copy(protocolProfile = inferProtocolProfile(next))
     }
 
+    val initialPqLevel = when {
+        !cfg.pqEnabled || cfg.pqLevel.equals("off", ignoreCase = true) -> "off"
+        cfg.pqLevel.equals("1024", ignoreCase = true) -> "1024"
+        else -> "768"
+    }
     val isDirty = !selectedCipher.equals(cfg.cipher.ifBlank { "xchacha20-poly1305" }, ignoreCase = true) ||
-        pqEnabled != cfg.pqEnabled ||
+        !selectedPqLevel.equals(initialPqLevel, ignoreCase = true) ||
+        recordSplit != cfg.recordSplit ||
+        wireMask != cfg.wireMask ||
+        !selectedMorph.equals(cfg.morphMode.ifBlank { "off" }, ignoreCase = true) ||
         echEnabled != cfg.echEnabled ||
         !echDomainDraft.trim().ifBlank { "auto" }.equals(cfg.echDomain.ifBlank { "auto" }, ignoreCase = true) ||
         !selectedFingerprint.equals(cfg.fingerprint.ifBlank { "chrome" }, ignoreCase = true) ||
@@ -4867,7 +4940,7 @@ private fun EncryptionSubScreen(
         hostHeaderDraft.trim() != cfg.hostHeader.trim()
 
     LaunchedEffect(
-        isDirty, selectedCipher, pqEnabled, echEnabled, echDomainDraft, selectedFingerprint, selectedPadding,
+        isDirty, selectedCipher, selectedPqLevel, recordSplit, wireMask, selectedMorph, echEnabled, echDomainDraft, selectedFingerprint, selectedPadding,
         selectedFragment, selectedFragDelay, selectedUa, customRefererDraft, selectedAlpn, selectedRekeyMin,
         selectedChaff, rotatePaths, customPathDraft, sniHostDraft, hostHeaderDraft, cfg
     ) {
@@ -4899,7 +4972,8 @@ private fun EncryptionSubScreen(
     val fragments = listOf(
         Triple("off", "Off", "Standard"),
         Triple("balanced", "Balanced", "40–80B"),
-        Triple("strict", "Strict", "10–30B")
+        Triple("strict", "Strict", "10–30B"),
+        Triple("record", "SNI Split", "TLS Rec")
     )
 
     val fragDelays = listOf(
@@ -4922,8 +4996,21 @@ private fun EncryptionSubScreen(
         Triple("heavy", "Heavy", "0.35–1.2s decoy")
     )
 
+    val morphModes = listOf(
+        Triple("off", "Off", "Raw frames"),
+        Triple("https", "HTTPS", "512–1380B"),
+        Triple("video", "Video", "1280B/MTU")
+    )
+
+    val pqLevels = listOf(
+        Triple("768", "ML-KEM-768", "FIPS 203 L3"),
+        Triple("1024", "ML-KEM-1024", "Max L5 PQ"),
+        Triple("off", "Off", "X25519 Only")
+    )
+
     val pathPresetsRow1 = listOf("/ws/sync", "/api/v2/events", "/cdn/assets/sync")
-    val pathPresetsRow2 = listOf("/v1/telemetry/batch", "/v1/chat/stream")
+    val pathPresetsRow2 = listOf("/v1/telemetry/batch", "/v1/chat/stream", "/graphql")
+    val pathPresetsRow3 = listOf("/v2/sync/delta", "/cdn-cgi/rum", "/player/heartbeat")
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         SectionCard(
@@ -4966,25 +5053,39 @@ private fun EncryptionSubScreen(
             )
         }
 
-        // Post-Quantum Hybrid Key Exchange (NIST FIPS 203 ML-KEM-768 + X25519)
+        // Post-Quantum Hybrid Key Exchange (NIST FIPS 203 ML-KEM-768 / ML-KEM-1024 + X25519 + Transcript-v4)
         SectionCard(
             title = "POST-QUANTUM HYBRID HANDSHAKE",
             trailing = {
                 Text(
-                    text = if (pqEnabled) "ML-KEM-768 ✓" else "X25519 ONLY",
+                    text = pqLevelLabel(selectedPqLevel, !selectedPqLevel.equals("off", ignoreCase = true)),
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    color = if (pqEnabled) SignalEmeraldBright else TextDim
+                    color = if (!selectedPqLevel.equals("off", ignoreCase = true)) SignalEmeraldBright else TextDim
                 )
             }
         ) {
-            SwitchSettingRow(
-                title = "Quantum-Resistant X25519 + ML-KEM-768",
-                subtitle = "Combines NIST FIPS 203 ML-KEM-768 with X25519 in every session handshake to defeat Harvest-Now-Decrypt-Later attacks",
-                checked = pqEnabled,
-                onCheckedChange = { pqEnabled = it }
+            Text(
+                text = "Combines NIST FIPS 203 ML-KEM-768 or ML-KEM-1024 with X25519 + SHA-256 Transcript-Bound HKDF v4 & blinded unlinkable SessionIDs.",
+                fontSize = 10.5.sp,
+                lineHeight = 14.5.sp,
+                color = TextSecondary
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                pqLevels.forEach { (key, title, sub) ->
+                    SegmentedChipWithSub(
+                        label = title,
+                        sublabel = sub,
+                        selected = selectedPqLevel.equals(key, ignoreCase = true),
+                        onClick = { selectedPqLevel = key },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
         }
 
         // Live AEAD Key Rotation (FrameRekey)
@@ -5274,19 +5375,21 @@ private fun EncryptionSubScreen(
             }
         }
 
-        SectionCard(title = "TLS CLIENTHELLO FRAGMENTATION & JITTER") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                fragments.forEach { (key, label, range) ->
-                    SegmentedChipWithSub(
-                        label = label,
-                        sublabel = range,
-                        selected = selectedFragment.equals(key, ignoreCase = true),
-                        onClick = { selectedFragment = key },
-                        modifier = Modifier.weight(1f)
-                    )
+        SectionCard(title = "TLS CLIENTHELLO FRAGMENTATION & WIRE STEALTH") {
+            fragments.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { (key, label, range) ->
+                        SegmentedChipWithSub(
+                            label = label,
+                            sublabel = range,
+                            selected = selectedFragment.equals(key, ignoreCase = true),
+                            onClick = { selectedFragment = key },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
             Text(
@@ -5307,6 +5410,58 @@ private fun EncryptionSubScreen(
                         sublabel = sub,
                         selected = selectedFragDelay == ms,
                         onClick = { selectedFragDelay = ms },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "SNI-Targeted TLS Record Splitting",
+                subtitle = "Always split TLS ClientHello into 3 RFC records right across the SNI hostname to defeat DPI even without TCP fragmentation",
+                checked = recordSplit,
+                onCheckedChange = { recordSplit = it }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "PSK ChaCha20 Wire Masking (Turbo)",
+                subtitle = "Mask Turbo frame length headers on XHTTP/H2/gRPC/RPC/Media/Range with a PSK-derived stream so headers look like high-entropy noise",
+                checked = wireMask,
+                onCheckedChange = { wireMask = it }
+            )
+        }
+
+        // Statistical Traffic Morphing (Live No-Restart)
+        SectionCard(
+            title = "STATISTICAL TRAFFIC MORPHING",
+            trailing = {
+                Text(
+                    text = "${morphModeLabel(selectedMorph)} · LIVE",
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SignalEmeraldBright
+                )
+            }
+        ) {
+            Text(
+                text = "Shapes packet-size distribution to mimic real HTTPS browsing or 4K video streaming against ML/statistical traffic classifiers.",
+                fontSize = 10.5.sp,
+                lineHeight = 14.5.sp,
+                color = TextSecondary
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                morphModes.forEach { (key, label, sub) ->
+                    SegmentedChipWithSub(
+                        label = label,
+                        sublabel = sub,
+                        selected = selectedMorph.equals(key, ignoreCase = true),
+                        onClick = {
+                            selectedMorph = key
+                            onApplyAndSync(buildEncryptionConfig(overrideMorph = key))
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -5345,83 +5500,49 @@ private fun EncryptionSubScreen(
             }
         }
 
-        // Feature #3: 5 Camouflage Path Presets + Rotating Paths per Carrier (incl. gRPC & H3)
+        // Feature #3: 9 Polymorphic Camouflage Path Presets + Rotating Paths per Carrier (incl. gRPC & H3)
         SectionCard(title = "CAMOUFLAGE PATH & ROTATION") {
             SwitchSettingRow(
                 title = "Rotate Path per Carrier",
-                subtitle = "Cycle 5 realistic HTTPS paths across parallel carriers (works across all 14 Aether transports & Hybrid)",
+                subtitle = "Cycle 9 polymorphic HTTPS paths across parallel carriers (works across all 14 Aether transports & Hybrid)",
                 checked = rotatePaths,
                 onCheckedChange = { rotatePaths = it }
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                pathPresetsRow1.forEach { preset ->
-                    val sel = !rotatePaths && normalizedPath(customPathDraft).equals(preset, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (sel) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
-                            .border(
-                                width = 1.dp,
-                                color = if (sel) SignalEmerald else BorderHairline,
-                                shape = RoundedCornerShape(10.dp)
+            listOf(pathPresetsRow1, pathPresetsRow2, pathPresetsRow3).forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    row.forEach { preset ->
+                        val sel = !rotatePaths && normalizedPath(customPathDraft).equals(preset, ignoreCase = true)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (sel) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (sel) SignalEmerald else BorderHairline,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable {
+                                    rotatePaths = false
+                                    customPathDraft = preset
+                                }
+                                .padding(horizontal = 6.dp, vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = preset,
+                                fontSize = 9.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                color = if (sel) SignalEmeraldBright else TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            .clickable {
-                                rotatePaths = false
-                                customPathDraft = preset
-                            }
-                            .padding(horizontal = 6.dp, vertical = 9.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = preset,
-                            fontSize = 9.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                            color = if (sel) SignalEmeraldBright else TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                pathPresetsRow2.forEach { preset ->
-                    val sel = !rotatePaths && normalizedPath(customPathDraft).equals(preset, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (sel) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
-                            .border(
-                                width = 1.dp,
-                                color = if (sel) SignalEmerald else BorderHairline,
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            .clickable {
-                                rotatePaths = false
-                                customPathDraft = preset
-                            }
-                            .padding(horizontal = 6.dp, vertical = 9.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = preset,
-                            fontSize = 9.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                            color = if (sel) SignalEmeraldBright else TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        }
                     }
                 }
             }
@@ -5480,6 +5601,8 @@ private fun DnsShieldSubScreen(
     var selectedQuic by remember(cfg.quicMode, pullGen) { mutableStateOf(cfg.quicMode.ifBlank { "full" }) }
     var blockDot by remember(cfg.blockDot, pullGen) { mutableStateOf(cfg.blockDot) }
     var adblockSni by remember(cfg.adblockSni, pullGen) { mutableStateOf(cfg.adblockSni) }
+    var adblockBlock by remember(cfg.adblockBlock, pullGen) { mutableStateOf(cfg.adblockBlock) }
+    var adblockAllow by remember(cfg.adblockAllow, pullGen) { mutableStateOf(cfg.adblockAllow) }
     var filterAaaa by remember(cfg.filterAaaa, pullGen) { mutableStateOf(cfg.filterAaaa) }
     var fakeIp by remember(cfg.fakeIp, pullGen) { mutableStateOf(cfg.fakeIp) }
     var killSwitch by remember(cfg.killSwitch, pullGen) { mutableStateOf(cfg.killSwitch) }
@@ -5492,13 +5615,15 @@ private fun DnsShieldSubScreen(
         !selectedQuic.equals(cfg.quicMode.ifBlank { "full" }, ignoreCase = true) ||
         blockDot != cfg.blockDot ||
         adblockSni != cfg.adblockSni ||
+        adblockBlock.trim() != cfg.adblockBlock.trim() ||
+        adblockAllow.trim() != cfg.adblockAllow.trim() ||
         filterAaaa != cfg.filterAaaa ||
         fakeIp != cfg.fakeIp ||
         killSwitch != cfg.killSwitch ||
         autoConnectBoot != cfg.autoConnectBoot ||
         autoSync != cfg.autoSync
 
-    LaunchedEffect(isDirty, selectedDns, customDns, selectedQuic, blockDot, adblockSni, filterAaaa, fakeIp, killSwitch, autoConnectBoot, autoSync, cfg) {
+    LaunchedEffect(isDirty, selectedDns, customDns, selectedQuic, blockDot, adblockSni, adblockBlock, adblockAllow, filterAaaa, fakeIp, killSwitch, autoConnectBoot, autoSync, cfg) {
         onFloatingSave(
             if (isDirty) {
                 FloatingSaveState("Sync to Railway") {
@@ -5509,6 +5634,8 @@ private fun DnsShieldSubScreen(
                             quicMode = selectedQuic,
                             blockDot = blockDot,
                             adblockSni = adblockSni,
+                            adblockBlock = adblockBlock.trim(),
+                            adblockAllow = adblockAllow.trim(),
                             filterAaaa = filterAaaa,
                             fakeIp = fakeIp,
                             killSwitch = killSwitch,
@@ -5523,10 +5650,13 @@ private fun DnsShieldSubScreen(
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     val dnsPresets = listOf(
-        Triple("adguard", "AdGuard DNS", "94.140.14.14 · Ad & tracker blocking"),
-        Triple("cloudflare", "Cloudflare", "1.1.1.1 · Ultra-low-latency resolver"),
-        Triple("google", "Google", "8.8.8.8 · Global Anycast resolver"),
-        Triple("custom", "Custom", "Use your own upstream DNS server(s)")
+        Triple("adguard", "AdGuard DNS (UDP)", "94.140.14.14 · Ad & tracker blocking"),
+        Triple("adguard_doh", "AdGuard DoH (Encrypted)", "HTTPS/2 RFC 8484 · Encrypted adblock"),
+        Triple("cloudflare_doh", "Cloudflare DoH (Encrypted)", "https://1.1.1.1/dns-query · Zero ISP snoop"),
+        Triple("quad9_doh", "Quad9 DoH (Encrypted)", "https://dns.quad9.net/dns-query · Malware shield"),
+        Triple("cloudflare", "Cloudflare (UDP)", "1.1.1.1 · Ultra-low-latency resolver"),
+        Triple("google", "Google (UDP)", "8.8.8.8 · Global Anycast resolver"),
+        Triple("custom", "Custom (UDP / DoH / DoT)", "Use https://, tls://, or IP:port upstreams")
     )
 
     val quicModes = listOf(
@@ -5536,7 +5666,7 @@ private fun DnsShieldSubScreen(
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        SectionCard(title = "UPSTREAM DNS PRESET") {
+        SectionCard(title = "UPSTREAM DNS PRESET (UDP / DoH / DoT)") {
             dnsPresets.forEach { (key, title, desc) ->
                 SelectableOptionCard(
                     title = title,
@@ -5550,8 +5680,8 @@ private fun DnsShieldSubScreen(
                 AetherTextField(
                     value = customDns,
                     onValueChange = { customDns = it },
-                    label = "Custom DNS Servers",
-                    placeholder = "9.9.9.9:53, 149.112.112.112:53"
+                    label = "Custom DNS Servers (UDP, https:// DoH, or tls:// DoT)",
+                    placeholder = "https://1.1.1.1/dns-query, tls://9.9.9.9:853, 9.9.9.9:53"
                 )
             }
         }
@@ -5586,6 +5716,8 @@ private fun DnsShieldSubScreen(
                                     quicMode = key,
                                     blockDot = blockDot,
                                     adblockSni = adblockSni,
+                                    adblockBlock = adblockBlock.trim(),
+                                    adblockAllow = adblockAllow.trim(),
                                     filterAaaa = filterAaaa,
                                     fakeIp = fakeIp,
                                     killSwitch = killSwitch,
@@ -5667,6 +5799,20 @@ private fun DnsShieldSubScreen(
                 checked = adblockSni,
                 onCheckedChange = { adblockSni = it }
             )
+            if (adblockSni) {
+                AetherTextField(
+                    value = adblockBlock,
+                    onValueChange = { adblockBlock = it },
+                    label = "Custom Blocklist Domains (comma or newline)",
+                    placeholder = "e.g. ads.example.com, tracker.net"
+                )
+                AetherTextField(
+                    value = adblockAllow,
+                    onValueChange = { adblockAllow = it },
+                    label = "Custom Allowlist Domains (overrides blocklist)",
+                    placeholder = "e.g. safe.example.com"
+                )
+            }
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "Filter IPv6 (AAAA)",
@@ -5693,6 +5839,8 @@ private fun DnsShieldSubScreen(
                         quicMode = selectedQuic,
                         blockDot = blockDot,
                         adblockSni = adblockSni,
+                        adblockBlock = adblockBlock.trim(),
+                        adblockAllow = adblockAllow.trim(),
                         filterAaaa = filterAaaa,
                         fakeIp = fakeIp,
                         killSwitch = killSwitch,

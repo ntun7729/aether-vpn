@@ -51,24 +51,32 @@ func NewCache(ttl time.Duration) *Cache {
 	}
 }
 
-// SetUpstreams configures custom DNS resolvers (host:port) for Cache.LookupIP and flushes stale entries.
-// Passing an empty slice reverts LookupIP to net.DefaultResolver.
+// SetUpstreams configures custom DNS resolvers (UDP host:port, DoH https://..., or DoT tls://...)
+// for Cache.LookupIP and flushes stale entries. Passing an empty slice reverts to net.DefaultResolver.
 func (c *Cache) SetUpstreams(addrs []string) {
 	cleaned := make([]string, 0, len(addrs))
+	var udpTargets []string
+	var encTargets []string
 	for _, a := range addrs {
 		s := strings.TrimSpace(a)
 		if s == "" {
+			continue
+		}
+		if IsEncryptedUpstream(s) {
+			cleaned = append(cleaned, s)
+			encTargets = append(encTargets, s)
 			continue
 		}
 		if _, _, err := net.SplitHostPort(s); err != nil {
 			s = net.JoinHostPort(strings.Trim(s, "[]"), "53")
 		}
 		cleaned = append(cleaned, s)
+		udpTargets = append(udpTargets, s)
 	}
 
 	var res *net.Resolver
-	if len(cleaned) > 0 {
-		targets := append([]string(nil), cleaned...)
+	if len(udpTargets) > 0 && len(encTargets) == 0 {
+		targets := append([]string(nil), udpTargets...)
 		res = &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -120,6 +128,7 @@ func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 		return ent.ips, nil
 	}
 	res := c.resolver
+	upstreams := append([]string(nil), c.upstreams...)
 	lookupGen := c.gen
 	c.mu.RUnlock()
 	if res == nil {
@@ -142,15 +151,52 @@ func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 	c.flightMu.Unlock()
 
 	lookupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	addrs, err := res.LookupIPAddr(lookupCtx, clean)
+	var ips []net.IP
+	var err error
+	hasEncrypted := false
+	for _, u := range upstreams {
+		if IsEncryptedUpstream(u) {
+			hasEncrypted = true
+			break
+		}
+	}
+	if hasEncrypted {
+		q, qerr := BuildSimpleQuery(uint16(c.rrIdx.Add(1)), clean, 1) // A record first (IPv4-first container hosts)
+		if qerr != nil {
+			err = qerr
+		} else {
+			start := int(c.rrIdx.Add(1)-1) % len(upstreams)
+			var lastErr error
+			for i := 0; i < len(upstreams); i++ {
+				target := upstreams[(start+i)%len(upstreams)]
+				wire, uerr := QueryUpstream(lookupCtx, target, q)
+				if uerr == nil {
+					parsed := ParseAnswerIPs(wire)
+					if len(parsed) > 0 {
+						ips = parsed
+						lastErr = nil
+						break
+					}
+					lastErr = fmt.Errorf("no A records for %s", clean)
+				} else {
+					lastErr = uerr
+				}
+			}
+			err = lastErr
+		}
+	} else {
+		var addrs []net.IPAddr
+		addrs, err = res.LookupIPAddr(lookupCtx, clean)
+		if err == nil {
+			ips = make([]net.IP, 0, len(addrs))
+			for _, a := range addrs {
+				ips = append(ips, a.IP)
+			}
+		}
+	}
 	cancel()
 
-	var ips []net.IP
-	if err == nil {
-		ips = make([]net.IP, 0, len(addrs))
-		for _, a := range addrs {
-			ips = append(ips, a.IP)
-		}
+	if err == nil && len(ips) > 0 {
 		now = time.Now()
 		c.mu.Lock()
 		if c.gen == lookupGen {

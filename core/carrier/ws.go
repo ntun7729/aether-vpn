@@ -25,12 +25,15 @@ import (
 const (
 	ModeNewSession    byte = 0x00
 	ModeAttachCarrier byte = 0x01
-	FlagPQHybrid      byte = 0x08 // Set in ClientHello.Mode low nibble when 1184B ML-KEM-768 EncapKey is attached
+	FlagBlindedSID    byte = 0x02 // Set in ClientHello.Mode low nibble when SessionID is PSK-blinded (unlinkable carriers)
+	FlagTranscriptV4  byte = 0x04 // Set in ClientHello.Mode low nibble to request v4 transcript-bound HKDF
+	FlagPQHybrid      byte = 0x08 // Set in ClientHello.Mode low nibble when ML-KEM-768 (1184B) or ML-KEM-1024 (1568B) key is attached
 
-	StatusOK             byte = 0x00
-	StatusUnknownSession byte = 0x01
-	StatusAuthFailed     byte = 0x02
-	ServerFlagPQHybrid   byte = 0x80 // Set in ServerHello.Status high bit when 1088B ML-KEM-768 Ciphertext is attached
+	StatusOK              byte = 0x00
+	StatusUnknownSession  byte = 0x01
+	StatusAuthFailed      byte = 0x02
+	ServerFlagTranscriptV4 byte = 0x40 // Echoed in ServerHello.Status bit 6 when server uses v4 transcript-bound HKDF
+	ServerFlagPQHybrid    byte = 0x80 // Set in ServerHello.Status high bit when ML-KEM-768 (1088B) or ML-KEM-1024 (1568B) ciphertext is attached
 
 	ClientHelloSize = 1 + 1 + 16 + 32 + 8 + 32 // 90 bytes
 	ServerHelloSize = 1 + 1 + 32 + 32          // 66 bytes
@@ -79,6 +82,9 @@ type Endpoint struct {
 	CustomPath    string `json:"custom_path,omitempty"`     // Optional custom camouflage path (e.g. "/api/v2/events")
 	Priority      int    `json:"priority,omitempty"`        // Lower = preferred (0=primary, 1=fallback)
 	BindInterface string `json:"bind_interface,omitempty"`  // Optional Linux interface (e.g. "eth0") to bypass local TUN
+	RecordSplit   bool   `json:"record_split,omitempty"`    // SNI-targeted TLS ClientHello record splitting
+	WireMask      bool   `json:"wire_mask,omitempty"`       // PSK-derived ChaCha20 outer frame masking (Turbo/Media/Burst)
+	PSK           string `json:"-"`                         // Internal runtime PSK for wire masking (never serialized!)
 }
 
 func effectiveSNI(ep Endpoint, fallbackHost string) string {
@@ -144,6 +150,21 @@ func applyStealthHeaders(h http.Header, ep Endpoint) {
 		h.Set("Sec-Ch-Ua-Mobile", "?1")
 		h.Set("Sec-Ch-Ua-Platform", `"Android"`)
 	}
+	// Polymorphic browser headers: vary Sec-Fetch & synthetic benign telemetry cookie per carrier
+	// without breaking WebSocket upgrade or custom caller headers.
+	if profile != "api_sdk" {
+		if h.Get("Sec-Fetch-Site") == "" {
+			h.Set("Sec-Fetch-Site", "same-origin")
+		}
+		if h.Get("Priority") == "" {
+			h.Set("Priority", "u=1, i")
+		}
+		if h.Get("Cookie") == "" {
+			var ck [6]byte
+			_, _ = rand.Read(ck[:])
+			h.Set("Cookie", fmt.Sprintf("_v=%x; _tz=0", ck[:]))
+		}
+	}
 	if ref := strings.TrimSpace(ep.CustomReferer); ref != "" {
 		h.Set("Referer", ref)
 		if ru, err := url.Parse(ref); err == nil && ru.Scheme != "" && ru.Host != "" {
@@ -174,14 +195,16 @@ func resolveEndpointURL(rawURL, customPath string) string {
 
 // ClientHello is the first binary message sent on a newly established carrier.
 type ClientHello struct {
-	Version    byte
-	Mode       byte // Low 3 bits: ModeNewSession (0) or ModeAttachCarrier (1); bit 3 (0x08): FlagPQHybrid
-	CipherID   byte // High nibble of wire Mode byte: 0=XChaCha20, 1=AES256GCM, 2=AES128GCM, 3=ChaCha20, 4=None
-	SessionID  [16]byte
-	PubKey     [acrypto.KeySize]byte
-	Timestamp  int64
-	AuthTag    [acrypto.AuthSize]byte // Verified HMAC-SHA256 tag (used by server ReplayGuard)
-	PQEncapKey []byte                 // Optional 1184-byte ML-KEM-768 encapsulation key (NIST FIPS 203)
+	Version      byte
+	Mode         byte // ModeNewSession (0) or ModeAttachCarrier (1)
+	CipherID     byte // High nibble of wire Mode byte: 0=XChaCha20, 1=AES256GCM, 2=AES128GCM, 3=ChaCha20, 4=None
+	SessionID    [16]byte
+	PubKey       [acrypto.KeySize]byte
+	Timestamp    int64
+	AuthTag      [acrypto.AuthSize]byte // Verified HMAC-SHA256 tag (used by server ReplayGuard)
+	PQEncapKey   []byte                 // Optional 1184B (ML-KEM-768) or 1568B (ML-KEM-1024) encapsulation key
+	BlindedSID   bool                   // Mask SessionID on the wire so parallel carriers are unlinkable
+	TranscriptV4 bool                   // Request v4 full-transcript SHA-256 HKDF key binding
 }
 
 func randomPadLen(minLen, maxLen int) int {
@@ -192,9 +215,9 @@ func randomPadLen(minLen, maxLen int) int {
 }
 
 // EncodeClientHello serializes and authenticates a variable-length ClientHello with optional
-// Post-Quantum Hybrid ML-KEM-768 encapsulation key (100% backward compatible with legacy peers).
+// Post-Quantum Hybrid ML-KEM-768/1024, blinded SessionID, and v4 transcript binding.
 func EncodeClientHello(h ClientHello, psk []byte) []byte {
-	hasPQ := len(h.PQEncapKey) == acrypto.MLKEM768EncapKeySize
+	hasPQ := len(h.PQEncapKey) == acrypto.MLKEM768EncapKeySize || len(h.PQEncapKey) == acrypto.MLKEM1024EncapKeySize
 	padLen := randomPadLen(38, 255)
 	total := ClientHelloSize + 1 + padLen
 	if hasPQ {
@@ -202,14 +225,24 @@ func EncodeClientHello(h ClientHello, psk []byte) []byte {
 	}
 	buf := make([]byte, total)
 	buf[0] = h.Version
-	modeWire := h.Mode & 0x07
+	modeWire := h.Mode & 0x01
+	if h.BlindedSID {
+		modeWire |= FlagBlindedSID
+	}
+	if h.TranscriptV4 {
+		modeWire |= FlagTranscriptV4
+	}
 	if hasPQ {
 		modeWire |= FlagPQHybrid
 	}
 	buf[1] = (h.CipherID << 4) | modeWire
-	copy(buf[2:18], h.SessionID[:])
 	copy(buf[18:50], h.PubKey[:])
 	binary.BigEndian.PutUint64(buf[50:58], uint64(h.Timestamp))
+	wireSID := h.SessionID
+	if h.BlindedSID {
+		wireSID = acrypto.MaskSessionID(psk, h.SessionID, buf[50:58], buf[18:50])
+	}
+	copy(buf[2:18], wireSID[:])
 	var tag [acrypto.AuthSize]byte
 	if hasPQ {
 		tag = acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), buf[:58], h.PQEncapKey)
@@ -225,7 +258,8 @@ func EncodeClientHello(h ClientHello, psk []byte) []byte {
 	return buf
 }
 
-// DecodeClientHello verifies PSK HMAC and timestamp window for legacy 90B, v2 padded, and v3 PQ ML-KEM-768 ClientHello.
+// DecodeClientHello verifies PSK HMAC and timestamp window for legacy 90B, v2 padded, v3 ML-KEM-768,
+// and v4 ML-KEM-1024 / blinded-SessionID / transcript-bound ClientHello messages.
 func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 	if len(data) < ClientHelloSize {
 		return ClientHello{}, ErrHandshakeFail
@@ -237,8 +271,8 @@ func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 			return ClientHello{}, ErrHandshakeFail
 		}
 		padLen := int(data[ClientHelloSize])
-		wantLen := ClientHelloSize + 1 + padLen + acrypto.MLKEM768EncapKeySize
-		if len(data) != wantLen {
+		rem := len(data) - (ClientHelloSize + 1 + padLen)
+		if rem != acrypto.MLKEM768EncapKeySize && rem != acrypto.MLKEM1024EncapKeySize {
 			return ClientHello{}, ErrHandshakeFail
 		}
 		pqKey = append([]byte(nil), data[ClientHelloSize+1+padLen:]...)
@@ -268,10 +302,15 @@ func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 	}
 	var h ClientHello
 	h.Version = data[0]
-	h.Mode = data[1] & 0x07
+	h.Mode = data[1] & 0x01
+	h.BlindedSID = (data[1] & FlagBlindedSID) != 0
+	h.TranscriptV4 = (data[1] & FlagTranscriptV4) != 0
 	h.CipherID = (data[1] >> 4) & 0x0F
 	copy(h.SessionID[:], data[2:18])
 	copy(h.PubKey[:], data[18:50])
+	if h.BlindedSID {
+		h.SessionID = acrypto.MaskSessionID(psk, h.SessionID, data[50:58], data[18:50])
+	}
 	h.Timestamp = ts
 	copy(h.AuthTag[:], data[58:90])
 	h.PQEncapKey = pqKey
@@ -283,12 +322,13 @@ type ServerHello struct {
 	Version      byte
 	Status       byte
 	PubKey       [acrypto.KeySize]byte
-	PQCiphertext []byte // Optional 1088-byte ML-KEM-768 ciphertext
+	PQCiphertext []byte // Optional 1088B (ML-KEM-768) or 1568B (ML-KEM-1024) ciphertext
+	TranscriptV4 bool   // True when server binds SHA-256(ClientHello||ServerHello) into HKDF
 }
 
-// EncodeServerHello serializes and authenticates a variable-length ServerHello with optional ML-KEM-768 ciphertext.
+// EncodeServerHello serializes and authenticates a variable-length ServerHello with optional ML-KEM-768/1024 ciphertext.
 func EncodeServerHello(h ServerHello, sessionID [16]byte, psk []byte) []byte {
-	hasPQ := len(h.PQCiphertext) == acrypto.MLKEM768CiphertextSize
+	hasPQ := len(h.PQCiphertext) == acrypto.MLKEM768CiphertextSize || len(h.PQCiphertext) == acrypto.MLKEM1024CiphertextSize
 	padLen := randomPadLen(24, 220)
 	total := ServerHelloSize + 1 + padLen
 	if hasPQ {
@@ -296,7 +336,10 @@ func EncodeServerHello(h ServerHello, sessionID [16]byte, psk []byte) []byte {
 	}
 	buf := make([]byte, total)
 	buf[0] = h.Version
-	statusWire := h.Status & 0x7F
+	statusWire := h.Status & 0x3F
+	if h.TranscriptV4 {
+		statusWire |= ServerFlagTranscriptV4
+	}
 	if hasPQ {
 		statusWire |= ServerFlagPQHybrid
 	}
@@ -317,7 +360,7 @@ func EncodeServerHello(h ServerHello, sessionID [16]byte, psk []byte) []byte {
 	return buf
 }
 
-// DecodeServerHello verifies PSK HMAC for legacy 66B, v2 padded, and v3 PQ ML-KEM-768 ServerHello.
+// DecodeServerHello verifies PSK HMAC for legacy 66B, v2 padded, v3 ML-KEM-768, and v4 ML-KEM-1024/transcript ServerHello.
 func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello, error) {
 	if len(data) < ServerHelloSize {
 		return ServerHello{}, ErrHandshakeFail
@@ -329,8 +372,8 @@ func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello
 			return ServerHello{}, ErrHandshakeFail
 		}
 		padLen := int(data[ServerHelloSize])
-		wantLen := ServerHelloSize + 1 + padLen + acrypto.MLKEM768CiphertextSize
-		if len(data) != wantLen {
+		rem := len(data) - (ServerHelloSize + 1 + padLen)
+		if rem != acrypto.MLKEM768CiphertextSize && rem != acrypto.MLKEM1024CiphertextSize {
 			return ServerHello{}, ErrHandshakeFail
 		}
 		pqCT = append([]byte(nil), data[ServerHelloSize+1+padLen:]...)
@@ -354,7 +397,8 @@ func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello
 	}
 	var h ServerHello
 	h.Version = data[0]
-	h.Status = data[1] & 0x7F
+	h.Status = data[1] & 0x3F
+	h.TranscriptV4 = (data[1] & ServerFlagTranscriptV4) != 0
 	copy(h.PubKey[:], data[2:34])
 	h.PQCiphertext = pqCT
 	return h, nil
@@ -428,12 +472,15 @@ func (c *Carrier) writerLoop() {
 			_ = c.conn.SetWriteDeadline(t0.Add(30 * time.Second))
 			lastDeadline = t0
 		}
-		if err := c.conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
+		err := c.conn.WriteMessage(websocket.BinaryMessage, data)
+		n := len(data)
+		ReleaseFrameBuf(data)
+		if err != nil {
 			_ = c.Close()
 			return false
 		}
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
-			fn(len(data))
+			fn(n)
 		}
 		c.degraded.Store(time.Since(t0) > 300*time.Millisecond)
 		return true
@@ -467,18 +514,25 @@ func (c *Carrier) writerLoop() {
 	}
 }
 
+// Shared uTLS session ticket cache enables fast TLS 1.3 resumption on carrier rotations & roaming.
+var utlsSessionCache = utls.NewLRUClientSessionCache(128)
+
 // dialUTLS performs a TLS handshake impersonating the selected browser fingerprint (chrome/firefox/safari/ios/randomized)
-// with optional TLS ClientHello fragmentation (off/balanced/strict) to defeat SNI-based DPI on port 443.
+// with optional SNI-targeted TLS record splitting and TCP fragmentation to defeat DPI on port 443.
 func dialUTLSEndpoint(ctx context.Context, rawConn net.Conn, serverName string, ep Endpoint, defaultALPN []string) (net.Conn, error) {
-	return dialUTLSWithDelay(ctx, rawConn, serverName, ep.Fingerprint, ep.FragmentMode, ep.FragDelayMs, effectiveALPN(ep, defaultALPN))
+	return dialUTLSWithOptions(ctx, rawConn, serverName, ep.Fingerprint, ep.FragmentMode, ep.FragDelayMs, ep.RecordSplit, effectiveALPN(ep, defaultALPN))
 }
 
 func dialUTLS(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fragmentMode string, alpn []string) (net.Conn, error) {
-	return dialUTLSWithDelay(ctx, rawConn, serverName, fingerprint, fragmentMode, 0, alpn)
+	return dialUTLSWithOptions(ctx, rawConn, serverName, fingerprint, fragmentMode, 0, false, alpn)
 }
 
 func dialUTLSWithDelay(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fragmentMode string, fragDelayMs int, alpn []string) (net.Conn, error) {
-	connForTLS := wrapTLSFragmentWithDelay(rawConn, fragmentMode, fragDelayMs)
+	return dialUTLSWithOptions(ctx, rawConn, serverName, fingerprint, fragmentMode, fragDelayMs, false, alpn)
+}
+
+func dialUTLSWithOptions(ctx context.Context, rawConn net.Conn, serverName, fingerprint, fragmentMode string, fragDelayMs int, recordSplit bool, alpn []string) (net.Conn, error) {
+	connForTLS := wrapTLSFragmentWithOptions(rawConn, fragmentMode, fragDelayMs, recordSplit)
 	var helloID utls.ClientHelloID
 	switch strings.ToLower(strings.TrimSpace(fingerprint)) {
 	case "firefox":
@@ -513,7 +567,10 @@ func dialUTLSWithDelay(ctx context.Context, rawConn net.Conn, serverName, finger
 			}
 		}
 	}
-	uConn := utls.UClient(connForTLS, &utls.Config{ServerName: serverName}, utls.HelloCustom)
+	uConn := utls.UClient(connForTLS, &utls.Config{
+		ServerName:         serverName,
+		ClientSessionCache: utlsSessionCache,
+	}, utls.HelloCustom)
 	if err := uConn.ApplyPreset(&spec); err != nil {
 		_ = rawConn.Close()
 		return nil, err

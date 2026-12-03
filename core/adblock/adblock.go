@@ -145,17 +145,25 @@ var DefaultBlockedSuffixes = []string{
 	"mathtag.com",
 }
 
-// Blocker checks domains against a fast hash-set suffix blocklist.
+// Blocker checks domains against a fast hash-set suffix blocklist with allowlist override.
 type Blocker struct {
-	enabled  bool
-	suffixes map[string]struct{}
+	enabled       bool
+	suffixes      map[string]struct{}
+	allowSuffixes map[string]struct{}
 }
 
-// New creates a Blocker. If enabled is false, IsBlocked always returns false.
+// New creates a Blocker with default blocked suffixes plus optional extra blocked domains.
 func New(enabled bool, extra ...string) *Blocker {
+	return NewWithRules(enabled, extra, nil)
+}
+
+// NewWithRules creates a Blocker with default + custom blocked suffixes and allowlist overrides.
+// Domains matching allowSuffixes are ALWAYS permitted even if listed in DefaultBlockedSuffixes.
+func NewWithRules(enabled bool, extraBlock, allow []string) *Blocker {
 	b := &Blocker{
-		enabled:  enabled,
-		suffixes: make(map[string]struct{}, len(DefaultBlockedSuffixes)+len(extra)),
+		enabled:       enabled,
+		suffixes:      make(map[string]struct{}, len(DefaultBlockedSuffixes)+len(extraBlock)),
+		allowSuffixes: make(map[string]struct{}, len(allow)),
 	}
 	if !enabled {
 		return b
@@ -163,13 +171,55 @@ func New(enabled bool, extra ...string) *Blocker {
 	for _, s := range DefaultBlockedSuffixes {
 		b.suffixes[strings.ToLower(strings.TrimSuffix(s, "."))] = struct{}{}
 	}
-	for _, s := range extra {
-		s = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(s, ".")))
+	for _, s := range extraBlock {
+		s = normalizeDomainRule(s)
 		if s != "" {
 			b.suffixes[s] = struct{}{}
 		}
 	}
+	for _, s := range allow {
+		s = normalizeDomainRule(s)
+		if s != "" {
+			b.allowSuffixes[s] = struct{}{}
+		}
+	}
 	return b
+}
+
+func normalizeDomainRule(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "*.")
+	s = strings.TrimPrefix(s, ".")
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || strings.HasPrefix(s, "#") || strings.ContainsAny(s, " /:\\\t\r\n") || !strings.Contains(s, ".") {
+		return ""
+	}
+	return s
+}
+
+// ParseDomainList cleans and deduplicates a user-provided list of domains (capped at 2048 entries).
+func ParseDomainList(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == '\n' || r == '\r' || r == ';' || r == ' ' || r == '\t'
+		}) {
+			norm := normalizeDomainRule(tok)
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+			if len(out) >= 2048 {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 // Enabled reports whether ad blocking is active.
@@ -177,12 +227,26 @@ func (b *Blocker) Enabled() bool {
 	return b != nil && b.enabled
 }
 
-// IsBlocked returns true if host matches or is a subdomain of a blocked domain.
+// IsBlocked returns true if host matches or is a subdomain of a blocked domain (and NOT allowlisted).
 func (b *Blocker) IsBlocked(host string) bool {
 	if b == nil || !b.enabled || host == "" {
 		return false
 	}
 	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	// Allowlist takes strict precedence over blocklist (including subdomains of allowlisted domains).
+	if len(b.allowSuffixes) > 0 {
+		cur := h
+		for {
+			if _, ok := b.allowSuffixes[cur]; ok {
+				return false
+			}
+			idx := strings.IndexByte(cur, '.')
+			if idx < 0 {
+				break
+			}
+			cur = cur[idx+1:]
+		}
+	}
 	for {
 		if _, ok := b.suffixes[h]; ok {
 			return true

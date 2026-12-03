@@ -110,7 +110,8 @@ data class AetherConfig(
     val mediaProfile: String = "cdn_video", // cdn_video | google_video | video_call | live_stream
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
     val echDomain: String = "auto", // Third-party public ECH domain (auto | cloudflare-ech.com | steamdb.info | ...)
-    val pqEnabled: Boolean = true, // Post-Quantum Hybrid handshake (X25519 + ML-KEM-768, NIST FIPS 203)
+    val pqEnabled: Boolean = true, // Post-Quantum Hybrid handshake (X25519 + ML-KEM-768/1024, NIST FIPS 203)
+    val pqLevel: String = "768", // 768 | 1024 | off
     val fakeIp: Boolean = true, // FakeIP zero-latency local DNS (<0.5ms -> 1-RTT stream open)
     val killSwitch: Boolean = false, // Strict Kill Switch (VpnService.Builder.setBlocking(true))
     val autoConnectBoot: Boolean = false, // Auto-connect VPN on device boot
@@ -118,18 +119,22 @@ data class AetherConfig(
     val cipher: String = "xchacha20-poly1305", // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
     val fingerprint: String = "chrome", // chrome | firefox | safari | ios | randomized
     val paddingMode: String = "balanced", // balanced | stealth | off
-    val fragmentMode: String = "off", // off | balanced | strict
+    val fragmentMode: String = "off", // off | balanced | record | strict
     val fragDelayMs: Int = 0, // 0 | 5 | 20
+    val recordSplit: Boolean = false, // SNI-targeted TLS ClientHello record splitting
+    val wireMask: Boolean = false, // PSK-derived ChaCha20 outer frame masking
+    val morphMode: String = "off", // off | https | video
+    val redundantCtrl: Boolean = false, // Mirror tiny control/DNS frames across 2 fast carriers
     val uaProfile: String = "auto", // auto | chrome | firefox | safari | ios | api_sdk | random
     val customReferer: String = "",
     val alpnMode: String = "auto", // auto | http/1.1 | h2 | h3
     val quicMode: String = "full", // full | force_tcp | dns_only
-    val windowProfile: String = "max", // max | balanced | gaming
+    val windowProfile: String = "max", // max | auto | balanced | gaming
     val stripedMode: String = "pinned", // pinned | smart | striped
     val customPath: String = "/ws/sync", // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
     val sniHost: String = "", // optional custom TLS SNI hostname
     val hostHeader: String = "", // optional custom HTTP Host header
-    val rotatePaths: Boolean = false, // cycle 5 realistic HTTPS camouflage paths per carrier
+    val rotatePaths: Boolean = false, // cycle 9 realistic HTTPS camouflage paths per carrier
     val chaffMode: String = "off", // off | light | heavy
     val connRotateSec: Int = 0, // 0=off, 75|180|300=all stateful protocols
     val pingIntervalSec: Int = 15, // 10 | 15 | 30 | 60
@@ -141,10 +146,12 @@ data class AetherConfig(
     val decoyUrl: String = "",
     val idlePower: Boolean = false,
     val carriers: Int = 4, // 1..8
-    val dnsPreset: String = "adguard", // adguard | cloudflare | google | custom
+    val dnsPreset: String = "adguard", // adguard | cloudflare | google | adguard_doh | cloudflare_doh | quad9_doh | custom
     val customDns: String = "",
     val blockDot: Boolean = true,
     val adblockSni: Boolean = false,
+    val adblockBlock: String = "", // comma/newline-separated custom blocked domains
+    val adblockAllow: String = "", // comma/newline-separated custom allowlisted domains
     val autoSync: Boolean = true,
     val configUpdatedAt: Long = 0L,
     val bypassLan: Boolean = true,
@@ -244,6 +251,8 @@ data class AetherConfig(
                 put("fingerprint", effectiveFp)
                 put("fragment_mode", fm)
                 if (fragDelayMs > 0) put("frag_delay_ms", fragDelayMs)
+                if (recordSplit) put("record_split", true)
+                if (wireMask) put("wire_mask", true)
                 if (ua != "auto") put("ua_profile", ua)
                 if (ref.isNotBlank()) put("custom_referer", ref)
                 if (alpn != "auto") put("alpn_mode", alpn)
@@ -265,6 +274,8 @@ data class AetherConfig(
             put("padding_mode", paddingMode.trim().ifBlank { "balanced" })
             put("window_profile", windowProfile.trim().ifBlank { "max" })
             put("striped_mode", stripedMode.trim().ifBlank { "pinned" })
+            put("morph_mode", morphMode.trim().ifBlank { "off" })
+            put("redundant_ctrl", redundantCtrl)
             put("quic_mode", quicMode.trim().ifBlank { "full" })
             put("chaff_mode", chaffMode.trim().ifBlank { "off" })
             put("rotate_paths", rotatePaths)
@@ -274,6 +285,7 @@ data class AetherConfig(
             put("dial_timeout_sec", dialTimeoutSec.coerceIn(3, 30))
             put("auto_return_primary", autoReturnPrimary)
             put("pq_enabled", pqEnabled)
+            put("pq_level", pqLevel.trim().ifBlank { if (pqEnabled) "768" else "off" })
             put("fake_ip", fakeIp)
             put("filter_aaaa", filterAaaa)
             put("block_dot", blockDot)
@@ -289,6 +301,8 @@ data class AetherConfig(
         if (customDns.isNotBlank()) put("custom_dns", customDns.trim())
         put("block_dot", blockDot)
         put("adblock_sni", adblockSni)
+        put("adblock_block", JSONArray(adblockBlock.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() }))
+        put("adblock_allow", JSONArray(adblockAllow.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() }))
         put("filter_aaaa", filterAaaa)
         put("cipher", cipher.ifBlank { "xchacha20-poly1305" })
         put("transport", transport.ifBlank { "auto" })
@@ -296,11 +310,16 @@ data class AetherConfig(
         put("ech_enabled", echEnabled)
         put("ech_domain", echDomain.trim().ifBlank { "auto" })
         put("pq_enabled", pqEnabled)
+        put("pq_level", pqLevel.ifBlank { if (pqEnabled) "768" else "off" })
         put("fake_ip", fakeIp)
         put("fingerprint", fingerprint.ifBlank { "chrome" })
         put("padding_mode", paddingMode.ifBlank { "balanced" })
         put("fragment_mode", fragmentMode.ifBlank { "off" })
         put("frag_delay_ms", fragDelayMs.coerceIn(0, 100))
+        put("record_split", recordSplit)
+        put("wire_mask", wireMask)
+        put("morph_mode", morphMode.ifBlank { "off" })
+        put("redundant_ctrl", redundantCtrl)
         put("ua_profile", uaProfile.ifBlank { "auto" })
         put("custom_referer", customReferer.trim())
         put("alpn_mode", alpnMode.ifBlank { "auto" })
@@ -336,11 +355,16 @@ data class AetherConfig(
             echEnabled == other.echEnabled &&
             echDomain == other.echDomain &&
             pqEnabled == other.pqEnabled &&
+            pqLevel == other.pqLevel &&
             fakeIp == other.fakeIp &&
             fingerprint == other.fingerprint &&
             paddingMode == other.paddingMode &&
             fragmentMode == other.fragmentMode &&
             fragDelayMs == other.fragDelayMs &&
+            recordSplit == other.recordSplit &&
+            wireMask == other.wireMask &&
+            morphMode == other.morphMode &&
+            redundantCtrl == other.redundantCtrl &&
             uaProfile == other.uaProfile &&
             customReferer == other.customReferer &&
             alpnMode == other.alpnMode &&
@@ -366,6 +390,8 @@ data class AetherConfig(
             customDns == other.customDns &&
             blockDot == other.blockDot &&
             adblockSni == other.adblockSni &&
+            adblockBlock == other.adblockBlock &&
+            adblockAllow == other.adblockAllow &&
             fallbackUrl == other.fallbackUrl
 
     fun mergeFromServerSync(rawJson: String, force: Boolean = false): Pair<AetherConfig, Boolean> {
@@ -383,11 +409,16 @@ data class AetherConfig(
             val nextEchEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", echEnabled) else echEnabled
             val nextEchDomain = if (j.has("ech_domain")) j.optString("ech_domain", echDomain).trim().ifBlank { "auto" } else echDomain
             val nextPqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", pqEnabled) else pqEnabled
+            val nextPqLevel = if (j.has("pq_level")) j.optString("pq_level", pqLevel).trim().ifBlank { if (nextPqEnabled) "768" else "off" } else pqLevel
             val nextFakeIp = if (j.has("fake_ip")) j.optBoolean("fake_ip", fakeIp) else fakeIp
             val nextFingerprint = j.optString("fingerprint", fingerprint).ifBlank { fingerprint }
             val nextPadding = j.optString("padding_mode", paddingMode).ifBlank { paddingMode }
             val nextFragment = j.optString("fragment_mode", fragmentMode).ifBlank { fragmentMode }
             val nextFragDelay = if (j.has("frag_delay_ms")) j.optInt("frag_delay_ms", fragDelayMs).coerceIn(0, 100) else fragDelayMs
+            val nextRecordSplit = if (j.has("record_split")) j.optBoolean("record_split", recordSplit) else recordSplit
+            val nextWireMask = if (j.has("wire_mask")) j.optBoolean("wire_mask", wireMask) else wireMask
+            val nextMorphMode = if (j.has("morph_mode")) j.optString("morph_mode", morphMode).ifBlank { "off" } else morphMode
+            val nextRedundantCtrl = if (j.has("redundant_ctrl")) j.optBoolean("redundant_ctrl", redundantCtrl) else redundantCtrl
             val nextUa = j.optString("ua_profile", uaProfile).ifBlank { uaProfile }
             val nextRef = if (j.has("custom_referer")) j.optString("custom_referer", customReferer).trim() else customReferer
             val nextAlpn = j.optString("alpn_mode", alpnMode).ifBlank { alpnMode }
@@ -417,6 +448,14 @@ data class AetherConfig(
             }
             val nextBlockDot = if (j.has("block_dot")) j.optBoolean("block_dot", blockDot) else blockDot
             val nextAdblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", adblockSni) else adblockSni
+            val nextAdblockBlock = if (j.has("adblock_block")) {
+                val arr = j.optJSONArray("adblock_block")
+                if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.joinToString(", ") else ""
+            } else adblockBlock
+            val nextAdblockAllow = if (j.has("adblock_allow")) {
+                val arr = j.optJSONArray("adblock_allow")
+                if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.joinToString(", ") else ""
+            } else adblockAllow
             val nextFallback = if (j.has("fallback_url")) {
                 val rawFb = j.optString("fallback_url").trim()
                 when {
@@ -443,9 +482,12 @@ data class AetherConfig(
                 nextEchEnabled != echEnabled ||
                 nextEchDomain != echDomain ||
                 nextPqEnabled != pqEnabled ||
+                nextPqLevel != pqLevel ||
                 nextFingerprint != fingerprint ||
                 nextFragment != fragmentMode ||
                 nextFragDelay != fragDelayMs ||
+                nextRecordSplit != recordSplit ||
+                nextWireMask != wireMask ||
                 nextUa != uaProfile ||
                 nextRef != customReferer ||
                 nextAlpn != alpnMode ||
@@ -465,11 +507,16 @@ data class AetherConfig(
                 echEnabled = nextEchEnabled,
                 echDomain = nextEchDomain,
                 pqEnabled = nextPqEnabled,
+                pqLevel = nextPqLevel,
                 fakeIp = nextFakeIp,
                 fingerprint = nextFingerprint,
                 paddingMode = nextPadding,
                 fragmentMode = nextFragment,
                 fragDelayMs = nextFragDelay,
+                recordSplit = nextRecordSplit,
+                wireMask = nextWireMask,
+                morphMode = nextMorphMode,
+                redundantCtrl = nextRedundantCtrl,
                 uaProfile = nextUa,
                 customReferer = nextRef,
                 alpnMode = nextAlpn,
@@ -495,6 +542,8 @@ data class AetherConfig(
                 customDns = nextCustomDns,
                 blockDot = nextBlockDot,
                 adblockSni = nextAdblockSni,
+                adblockBlock = nextAdblockBlock,
+                adblockAllow = nextAdblockAllow,
                 fallbackUrl = nextFallback,
                 savedNodes = nextSavedNodes,
                 configUpdatedAt = if (srvUpdated > 0L) srvUpdated else System.currentTimeMillis()
@@ -544,10 +593,17 @@ data class AetherConfig(
             put("ech_enabled", echEnabled)
             put("ech_domain", echDomain.trim().ifBlank { "auto" })
             put("pq_enabled", pqEnabled)
+            put("pq_level", pqLevel)
+            put("record_split", recordSplit)
+            put("wire_mask", wireMask)
+            put("morph_mode", morphMode)
+            put("redundant_ctrl", redundantCtrl)
             put("fake_ip", fakeIp)
             put("filter_aaaa", filterAaaa)
             put("block_dot", blockDot)
             put("adblock_sni", adblockSni)
+            if (adblockBlock.isNotBlank()) put("adblock_block", adblockBlock.trim())
+            if (adblockAllow.isNotBlank()) put("adblock_allow", adblockAllow.trim())
             put("dns_preset", dnsPreset)
             if (customDns.isNotBlank()) put("custom_dns", customDns.trim())
             put("cipher", cipher)
@@ -679,10 +735,17 @@ data class AetherConfig(
                     echEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", current.echEnabled) else current.echEnabled,
                     echDomain = if (j.has("ech_domain")) j.optString("ech_domain", current.echDomain).trim().ifBlank { "auto" } else current.echDomain,
                     pqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", current.pqEnabled) else current.pqEnabled,
+                    pqLevel = if (j.has("pq_level")) j.optString("pq_level", current.pqLevel).trim().ifBlank { current.pqLevel } else current.pqLevel,
+                    recordSplit = if (j.has("record_split")) j.optBoolean("record_split", current.recordSplit) else current.recordSplit,
+                    wireMask = if (j.has("wire_mask")) j.optBoolean("wire_mask", current.wireMask) else current.wireMask,
+                    morphMode = if (j.has("morph_mode")) j.optString("morph_mode", current.morphMode).trim().ifBlank { "off" } else current.morphMode,
+                    redundantCtrl = if (j.has("redundant_ctrl")) j.optBoolean("redundant_ctrl", current.redundantCtrl) else current.redundantCtrl,
                     fakeIp = if (j.has("fake_ip")) j.optBoolean("fake_ip", current.fakeIp) else current.fakeIp,
                     filterAaaa = if (j.has("filter_aaaa")) j.optBoolean("filter_aaaa", current.filterAaaa) else current.filterAaaa,
                     blockDot = if (j.has("block_dot")) j.optBoolean("block_dot", current.blockDot) else current.blockDot,
                     adblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", current.adblockSni) else current.adblockSni,
+                    adblockBlock = if (j.has("adblock_block")) j.optString("adblock_block", "").trim() else current.adblockBlock,
+                    adblockAllow = if (j.has("adblock_allow")) j.optString("adblock_allow", "").trim() else current.adblockAllow,
                     dnsPreset = j.optString("dns_preset", current.dnsPreset).ifBlank { current.dnsPreset },
                     customDns = if (j.has("custom_dns")) j.optString("custom_dns", "").trim() else current.customDns,
                     cipher = j.optString("cipher", current.cipher).ifBlank { current.cipher },
@@ -738,6 +801,7 @@ object ConfigStore {
             echEnabled = p.getBoolean("ech_enabled", false),
             echDomain = p.getString("ech_domain", "auto") ?: "auto",
             pqEnabled = p.getBoolean("pq_enabled", true),
+            pqLevel = p.getString("pq_level", "768") ?: "768",
             fakeIp = p.getBoolean("fake_ip", true),
             killSwitch = p.getBoolean("kill_switch", false),
             autoConnectBoot = p.getBoolean("auto_connect_boot", false),
@@ -747,6 +811,10 @@ object ConfigStore {
             paddingMode = p.getString("padding_mode", "balanced") ?: "balanced",
             fragmentMode = p.getString("fragment_mode", "off") ?: "off",
             fragDelayMs = p.getInt("frag_delay_ms", 0).coerceIn(0, 100),
+            recordSplit = p.getBoolean("record_split", false),
+            wireMask = p.getBoolean("wire_mask", false),
+            morphMode = p.getString("morph_mode", "off") ?: "off",
+            redundantCtrl = p.getBoolean("redundant_ctrl", false),
             uaProfile = p.getString("ua_profile", "auto") ?: "auto",
             customReferer = p.getString("custom_referer", "") ?: "",
             alpnMode = p.getString("alpn_mode", "auto") ?: "auto",
@@ -772,6 +840,8 @@ object ConfigStore {
             customDns = p.getString("custom_dns", "") ?: "",
             blockDot = p.getBoolean("block_dot", true),
             adblockSni = p.getBoolean("adblock_sni", false),
+            adblockBlock = p.getString("adblock_block", "") ?: "",
+            adblockAllow = p.getString("adblock_allow", "") ?: "",
             autoSync = p.getBoolean("auto_sync", true),
             configUpdatedAt = p.getLong("config_updated_at", 0L),
             bypassLan = p.getBoolean("bypass_lan", true),
@@ -796,6 +866,7 @@ object ConfigStore {
             .putBoolean("ech_enabled", cfg.echEnabled)
             .putString("ech_domain", cfg.echDomain.trim().ifBlank { "auto" })
             .putBoolean("pq_enabled", cfg.pqEnabled)
+            .putString("pq_level", cfg.pqLevel)
             .putBoolean("fake_ip", cfg.fakeIp)
             .putBoolean("kill_switch", cfg.killSwitch)
             .putBoolean("auto_connect_boot", cfg.autoConnectBoot)
@@ -805,6 +876,10 @@ object ConfigStore {
             .putString("padding_mode", cfg.paddingMode)
             .putString("fragment_mode", cfg.fragmentMode)
             .putInt("frag_delay_ms", cfg.fragDelayMs.coerceIn(0, 100))
+            .putBoolean("record_split", cfg.recordSplit)
+            .putBoolean("wire_mask", cfg.wireMask)
+            .putString("morph_mode", cfg.morphMode)
+            .putBoolean("redundant_ctrl", cfg.redundantCtrl)
             .putString("ua_profile", cfg.uaProfile)
             .putString("custom_referer", cfg.customReferer)
             .putString("alpn_mode", cfg.alpnMode)
@@ -830,6 +905,8 @@ object ConfigStore {
             .putString("custom_dns", cfg.customDns)
             .putBoolean("block_dot", cfg.blockDot)
             .putBoolean("adblock_sni", cfg.adblockSni)
+            .putString("adblock_block", cfg.adblockBlock)
+            .putString("adblock_allow", cfg.adblockAllow)
             .putBoolean("auto_sync", cfg.autoSync)
             .putLong("config_updated_at", cfg.configUpdatedAt)
             .putBoolean("bypass_lan", cfg.bypassLan)

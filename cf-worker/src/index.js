@@ -22,10 +22,36 @@ const DEFAULT_PREFIXES = [
   "/cdn/assets/sync",
   "/v1/telemetry/batch",
   "/v1/chat/stream",
+  "/graphql",
+  "/v2/sync/delta",
+  "/cdn-cgi/rum",
+  "/player/heartbeat",
 ];
 
 const MAX_POST_BYTES = 4 * 1024 * 1024;
 const ORIGIN_TIMEOUT_MS = 8000;
+const ORIGIN_COOLDOWN_MS = 30000;
+
+// In-isolate smart multi-origin health cache: puts healthy origins first so dead backends
+// are skipped instantly without waiting 8s per request, while keeping them as last-resort fallback.
+const originCooldownUntil = new Map();
+
+function orderOriginsByHealth(origins) {
+  if (origins.length <= 1) return origins;
+  const now = Date.now();
+  const healthy = [];
+  const cooling = [];
+  for (const orig of origins) {
+    const until = originCooldownUntil.get(orig) || 0;
+    if (until > now) {
+      cooling.push(orig);
+    } else {
+      if (until > 0) originCooldownUntil.delete(orig);
+      healthy.push(orig);
+    }
+  }
+  return healthy.concat(cooling);
+}
 
 function isAllowedRoute(pathname, env) {
   if (pathname === "/aether.v1.SyncService/Tunnel") return true;
@@ -58,14 +84,15 @@ export default {
     const isGrpcDefault = url.pathname === "/aether.v1.SyncService/Tunnel" && isGetOrPost;
 
     if ((allowed && isRealtime) || isTurbo || isPostBurst || isGrpcDefault) {
-      const origins = (env.ORIGIN_POOL || "")
+      const rawOrigins = (env.ORIGIN_POOL || "")
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
 
-      if (origins.length === 0) {
+      if (rawOrigins.length === 0) {
         return new Response("", { status: 503 });
       }
+      const origins = orderOriginsByHealth(rawOrigins);
 
       if (request.method === "POST") {
         const cl = parseInt(request.headers.get("Content-Length") || "0", 10);
@@ -102,12 +129,15 @@ export default {
           clearTimeout(timer);
 
           if (isRealtime && resp.status === 101 && resp.webSocket) {
+            originCooldownUntil.delete(originBase);
             return resp;
           }
           // Return client/origin responses (<500) directly without retrying healthy origins on 4xx (e.g. 410 Gone)
           if (!isRealtime && resp.status < 500) {
+            originCooldownUntil.delete(originBase);
             return resp;
           }
+          originCooldownUntil.set(originBase, Date.now() + ORIGIN_COOLDOWN_MS);
           if (resp.body) {
             try {
               await resp.body.cancel();
@@ -115,6 +145,7 @@ export default {
           }
         } catch (_) {
           clearTimeout(timer);
+          originCooldownUntil.set(originBase, Date.now() + ORIGIN_COOLDOWN_MS);
         }
       }
       return new Response("", { status: 502 });

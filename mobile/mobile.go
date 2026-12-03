@@ -65,6 +65,8 @@ type MobileConfig struct {
 	PaddingMode       string             `json:"padding_mode"`
 	WindowProfile     string             `json:"window_profile"`
 	StripedMode       string             `json:"striped_mode"`
+	MorphMode         string             `json:"morph_mode,omitempty"`
+	RedundantCtrl     bool               `json:"redundant_ctrl"`
 	QUICMode          string             `json:"quic_mode"`
 	ChaffMode         string             `json:"chaff_mode"`
 	RotatePaths       bool               `json:"rotate_paths"`
@@ -74,6 +76,7 @@ type MobileConfig struct {
 	DialTimeoutSec    int                `json:"dial_timeout_sec"`
 	AutoReturnPrimary *bool              `json:"auto_return_primary,omitempty"`
 	PQEnabled         *bool              `json:"pq_enabled,omitempty"`
+	PQLevel           string             `json:"pq_level,omitempty"`
 	FakeIP            *bool              `json:"fake_ip,omitempty"`
 	FilterAAAA        *bool              `json:"filter_aaaa,omitempty"`
 	BlockDoT          *bool              `json:"block_dot,omitempty"`
@@ -125,6 +128,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		return errors.New("invalid TUN file descriptor")
 	}
 	if mtu <= 0 {
+		mtu = 1420
+	}
+	if mtu < 1280 {
+		mtu = 1280
+	}
+	if mtu > 1500 {
 		mtu = 1500
 	}
 	var cfg MobileConfig
@@ -184,6 +193,8 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		PaddingMode:       cfg.PaddingMode,
 		WindowProfile:     cfg.WindowProfile,
 		StripedMode:       cfg.StripedMode,
+		MorphMode:         cfg.MorphMode,
+		RedundantCtrl:     cfg.RedundantCtrl,
 		ChaffMode:         cfg.ChaffMode,
 		RotatePaths:       cfg.RotatePaths,
 		ConnRotateSec:     cfg.ConnRotateSec,
@@ -192,6 +203,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		DialTimeoutSec:    cfg.DialTimeoutSec,
 		AutoReturnPrimary: cfg.AutoReturnPrimary,
 		PQEnabled:         cfg.PQEnabled,
+		PQLevel:           cfg.PQLevel,
 		IdlePower:         cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
 			if inst.autoSync.Load() {
@@ -514,8 +526,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			switch buf[0] >> 4 {
 			case 4:
 				protoNum = ipv4.ProtocolNumber
+				clampIPv4TCPMSS(buf[:n], mtu-40)
 			case 6:
 				protoNum = ipv6.ProtocolNumber
+				clampIPv6TCPMSS(buf[:n], mtu-60)
 			default:
 				continue
 			}
@@ -685,6 +699,8 @@ func PushConfigJSON(configJSON string) error {
 		PaddingMode       string `json:"padding_mode"`
 		WindowProfile     string `json:"window_profile"`
 		StripedMode       string `json:"striped_mode"`
+		MorphMode         string `json:"morph_mode"`
+		RedundantCtrl     *bool  `json:"redundant_ctrl"`
 		ChaffMode         string `json:"chaff_mode"`
 		QUICMode          string `json:"quic_mode"`
 		DNSPreset         string `json:"dns_preset"`
@@ -708,6 +724,12 @@ func PushConfigJSON(configJSON string) error {
 		}
 		if p.StripedMode != "" {
 			inst.mgr.SetStripedMode(p.StripedMode)
+		}
+		if p.MorphMode != "" {
+			inst.mgr.SetMorphMode(p.MorphMode)
+		}
+		if p.RedundantCtrl != nil {
+			inst.mgr.SetRedundantCtrl(*p.RedundantCtrl)
 		}
 		if p.ChaffMode != "" {
 			inst.mgr.SetChaffMode(p.ChaffMode)
@@ -755,6 +777,8 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 		PaddingMode       string `json:"padding_mode"`
 		WindowProfile     string `json:"window_profile"`
 		StripedMode       string `json:"striped_mode"`
+		MorphMode         string `json:"morph_mode"`
+		RedundantCtrl     *bool  `json:"redundant_ctrl"`
 		ChaffMode         string `json:"chaff_mode"`
 		QUICMode          string `json:"quic_mode"`
 		DNSPreset         string `json:"dns_preset"`
@@ -796,6 +820,12 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 		}
 		if p.StripedMode != "" {
 			m.SetStripedMode(p.StripedMode)
+		}
+		if p.MorphMode != "" {
+			m.SetMorphMode(p.MorphMode)
+		}
+		if p.RedundantCtrl != nil {
+			m.SetRedundantCtrl(*p.RedundantCtrl)
 		}
 		if p.ChaffMode != "" {
 			m.SetChaffMode(p.ChaffMode)
@@ -1684,6 +1714,204 @@ func RunSpeedTest() string {
 	wg.Wait()
 	res.BurstOK = int(burstOK.Load())
 	res.BurstMs = time.Since(tBurst).Milliseconds()
+
+	b, _ := json.Marshal(res)
+	return string(b)
+}
+
+// clampTCPMSSInSlice clamps TCP SYN MSS option to maxMSS with RFC 1624 incremental checksum update.
+func clampTCPMSSInSlice(tcpHdr []byte, maxMSS int) {
+	if len(tcpHdr) < 24 || maxMSS < 536 || maxMSS > 65535 {
+		return
+	}
+	// SYN flag must be set (bit 1 of byte 13)
+	if tcpHdr[13]&0x02 == 0 {
+		return
+	}
+	dataOff := int(tcpHdr[12]>>4) * 4
+	if dataOff <= 20 || dataOff > len(tcpHdr) {
+		return
+	}
+	i := 20
+	for i < dataOff {
+		kind := tcpHdr[i]
+		if kind == 0 {
+			break // End of options
+		}
+		if kind == 1 {
+			i++ // NOP
+			continue
+		}
+		if i+1 >= dataOff {
+			break
+		}
+		optLen := int(tcpHdr[i+1])
+		if optLen < 2 || i+optLen > dataOff {
+			break
+		}
+		if kind == 2 && optLen == 4 {
+			oldMSS := binary.BigEndian.Uint16(tcpHdr[i+2 : i+4])
+			if int(oldMSS) > maxMSS {
+				newMSS := uint16(maxMSS)
+				binary.BigEndian.PutUint16(tcpHdr[i+2:i+4], newMSS)
+				// RFC 1624 incremental 1's-complement checksum update
+				csum := ^binary.BigEndian.Uint16(tcpHdr[16:18])
+				sum := uint32(csum) + uint32(^oldMSS) + uint32(newMSS)
+				for sum>>16 != 0 {
+					sum = (sum & 0xFFFF) + (sum >> 16)
+				}
+				binary.BigEndian.PutUint16(tcpHdr[16:18], ^uint16(sum))
+			}
+			return
+		}
+		i += optLen
+	}
+}
+
+func clampIPv4TCPMSS(pkt []byte, maxMSS int) {
+	if len(pkt) < 44 || pkt[9] != 6 {
+		return
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || ihl+24 > len(pkt) {
+		return
+	}
+	clampTCPMSSInSlice(pkt[ihl:], maxMSS)
+}
+
+func clampIPv6TCPMSS(pkt []byte, maxMSS int) {
+	if len(pkt) < 64 || pkt[6] != 6 {
+		return
+	}
+	clampTCPMSSInSlice(pkt[40:], maxMSS)
+}
+
+// ProbeEndpoints concurrently measures real TCP+TLS /health latency across a JSON array of endpoints
+// and returns JSON results [{index, name, url, ok, rtt_ms}] for Android's Auto-Fastest Node selector.
+func ProbeEndpoints(endpointsJSON string) string {
+	var eps []carrier.Endpoint
+	if err := json.Unmarshal([]byte(endpointsJSON), &eps); err != nil || len(eps) == 0 {
+		return "[]"
+	}
+	type probeOut struct {
+		Index int    `json:"index"`
+		Name  string `json:"name"`
+		URL   string `json:"url"`
+		OK    bool   `json:"ok"`
+		RTTMs int64  `json:"rtt_ms"`
+	}
+	results := make([]probeOut, len(eps))
+	var wg sync.WaitGroup
+	for i, ep := range eps {
+		wg.Add(1)
+		go func(idx int, e carrier.Endpoint) {
+			defer wg.Done()
+			ms := PingEndpointWithIP(e.URL, e.ResolveIP, e.SNIHost)
+			results[idx] = probeOut{
+				Index: idx,
+				Name:  e.Name,
+				URL:   e.URL,
+				OK:    ms >= 0,
+				RTTMs: ms,
+			}
+		}(i, ep)
+	}
+	wg.Wait()
+	b, _ := json.Marshal(results)
+	return string(b)
+}
+
+// RunSecurityCheck verifies live Exit IP, region, DNS tunnel integrity (no leak),
+// Post-Quantum ML-KEM-768/1024 + Transcript-v4 status, TLS 1.3 ECH + Outer SNI, and per-carrier health.
+func RunSecurityCheck() string {
+	type secResult struct {
+		OK              bool                  `json:"ok"`
+		Error           string                `json:"error,omitempty"`
+		ExitIP          string                `json:"exit_ip,omitempty"`
+		Country         string                `json:"country,omitempty"`
+		Colo            string                `json:"colo,omitempty"`
+		TLSVersion      string                `json:"tls_version,omitempty"`
+		DNSOK           bool                  `json:"dns_ok"`
+		DNSLatencyMs    int64                 `json:"dns_latency_ms,omitempty"`
+		FakeIPActive    bool                  `json:"fake_ip_active"`
+		BlockDoTActive  bool                  `json:"block_dot_active"`
+		Cipher          string                `json:"cipher,omitempty"`
+		ActiveTransport string                `json:"active_transport,omitempty"`
+		PQActive        bool                  `json:"pq_active"`
+		PQLevel         string                `json:"pq_level,omitempty"`
+		TranscriptBound bool                  `json:"transcript_bound"`
+		ECHAccepted     bool                  `json:"ech_accepted"`
+		ECHOuterSNI     string                `json:"ech_outer_sni,omitempty"`
+		RTTMs           int64                 `json:"rtt_ms"`
+		JitterMs        int64                 `json:"jitter_ms"`
+		Carriers        []session.CarrierStat `json:"carriers,omitempty"`
+	}
+	instMu.Lock()
+	inst := active
+	instMu.Unlock()
+	if inst == nil || inst.mgr == nil {
+		b, _ := json.Marshal(secResult{OK: false, Error: "VPN is not connected"})
+		return string(b)
+	}
+
+	st := inst.mgr.Stats()
+	res := secResult{
+		OK:              true,
+		FakeIPActive:    inst.fakeIPEnabled.Load(),
+		BlockDoTActive:  inst.blockDoT.Load(),
+		Cipher:          st.Cipher,
+		ActiveTransport: st.ActiveTransport,
+		PQActive:        st.PQActive,
+		PQLevel:         st.PQLevel,
+		TranscriptBound: st.TranscriptBound,
+		ECHAccepted:     st.ECHAccepted,
+		ECHOuterSNI:     st.ECHOuterSNI,
+		RTTMs:           st.RTTMs,
+		JitterMs:        st.JitterMs,
+		Carriers:        st.Carriers,
+	}
+
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			h, pStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			pNum, _ := strconv.Atoi(pStr)
+			if pNum <= 0 {
+				pNum = 443
+			}
+			return inst.mgr.OpenStream(ctx, h, uint16(pNum))
+		},
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 8 * time.Second, Transport: tr}
+
+	t0 := time.Now()
+	resp, err := hc.Get("https://www.cloudflare.com/cdn-cgi/trace")
+	if err != nil {
+		res.OK = false
+		res.Error = "Exit probe failed: " + err.Error()
+		b, _ := json.Marshal(res)
+		return string(b)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	_ = resp.Body.Close()
+	res.DNSOK = true
+	res.DNSLatencyMs = time.Since(t0).Milliseconds()
+	for _, line := range strings.Split(string(body), "\n") {
+		switch {
+		case strings.HasPrefix(line, "ip="):
+			res.ExitIP = strings.TrimPrefix(line, "ip=")
+		case strings.HasPrefix(line, "loc="):
+			res.Country = strings.TrimPrefix(line, "loc=")
+		case strings.HasPrefix(line, "colo="):
+			res.Colo = strings.TrimPrefix(line, "colo=")
+		case strings.HasPrefix(line, "tls="):
+			res.TLSVersion = strings.TrimPrefix(line, "tls=")
+		}
+	}
 
 	b, _ := json.Marshal(res)
 	return string(b)

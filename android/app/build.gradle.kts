@@ -6,19 +6,20 @@ plugins {
 
 android {
     namespace = "com.aether.vpn"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.aether.vpn"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 34
-        versionName = "7.2.0"
+        targetSdk = 36
+        versionCode = 35
+        versionName = "8.0.0"
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("debug")
         }

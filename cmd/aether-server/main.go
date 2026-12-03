@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -81,23 +82,30 @@ type SyncConfig struct {
 	CustomDNS         string   `json:"custom_dns,omitempty"`
 	BlockDoT          bool     `json:"block_dot"`
 	AdblockSNI        bool     `json:"adblock_sni"`
+	AdblockBlock      []string `json:"adblock_block,omitempty"`
+	AdblockAllow      []string `json:"adblock_allow,omitempty"`
 	FilterAAAA        bool     `json:"filter_aaaa"`
 	Cipher            string   `json:"cipher"`
 	Transport         string   `json:"transport"`
 	MediaProfile      string   `json:"media_profile"`   // cdn_video | google_video | video_call | live_stream
 	ECHEnabled        bool     `json:"ech_enabled"`     // Genuine TLS 1.3 ECH
 	ECHDomain         string   `json:"ech_domain"`      // auto | cloudflare-ech.com | steamdb.info | ...
-	PQEnabled         bool     `json:"pq_enabled"`      // Post-Quantum Hybrid X25519 + ML-KEM-768
+	PQEnabled         bool     `json:"pq_enabled"`      // Post-Quantum Hybrid X25519 + ML-KEM-768/1024
+	PQLevel           string   `json:"pq_level"`        // 768 | 1024 | off
 	FakeIP            bool     `json:"fake_ip"`         // FakeIP zero-latency local DNS (<0.5ms)
 	Fingerprint       string   `json:"fingerprint"`
 	PaddingMode       string   `json:"padding_mode"`
-	FragmentMode      string   `json:"fragment_mode"`   // off | balanced | strict
+	FragmentMode      string   `json:"fragment_mode"`   // off | balanced | strict | record
 	FragDelayMs       int      `json:"frag_delay_ms"`   // 0 | 5 | 20
+	RecordSplit       bool     `json:"record_split"`    // SNI-targeted TLS ClientHello record splitting
+	WireMask          bool     `json:"wire_mask"`       // PSK-derived ChaCha20 outer frame masking
+	MorphMode         string   `json:"morph_mode"`      // off | https | video
+	RedundantCtrl     bool     `json:"redundant_ctrl"`  // Mirror tiny control/DNS frames across 2 fast carriers
 	UAProfile         string   `json:"ua_profile"`      // auto | chrome | firefox | safari | ios | api_sdk | random
 	CustomReferer     string   `json:"custom_referer"`  // optional custom Referer / Origin
-	ALPNMode          string   `json:"alpn_mode"`       // auto | h2 | http/1.1
+	ALPNMode          string   `json:"alpn_mode"`       // auto | h2 | http/1.1 | h3
 	QUICMode          string   `json:"quic_mode"`       // full | force_tcp | dns_only
-	WindowProfile     string   `json:"window_profile"`  // max | balanced | gaming
+	WindowProfile     string   `json:"window_profile"`  // max | balanced | gaming | auto
 	StripedMode       string   `json:"striped_mode"`    // pinned | smart | striped
 	CustomPath        string   `json:"custom_path"`     // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
 	SNIHost           string   `json:"sni_host"`        // optional custom TLS SNI hostname
@@ -120,20 +128,27 @@ type SyncPatch struct {
 	ProtocolProfile   string  `json:"protocol_profile"`
 	DNSPreset         string  `json:"dns_preset"`
 	CustomDNS         string  `json:"custom_dns"`
-	BlockDoT          *bool   `json:"block_dot"`
-	AdblockSNI        *bool   `json:"adblock_sni"`
-	FilterAAAA        *bool   `json:"filter_aaaa"`
-	Cipher            string  `json:"cipher"`
-	Transport         string  `json:"transport"`
-	MediaProfile      string  `json:"media_profile"`
-	ECHEnabled        *bool   `json:"ech_enabled"`
-	ECHDomain         *string `json:"ech_domain"`
-	PQEnabled         *bool   `json:"pq_enabled"`
-	FakeIP            *bool   `json:"fake_ip"`
-	Fingerprint       string  `json:"fingerprint"`
-	PaddingMode       string  `json:"padding_mode"`
-	FragmentMode      string  `json:"fragment_mode"`
-	FragDelayMs       *int    `json:"frag_delay_ms"`
+	BlockDoT          *bool     `json:"block_dot"`
+	AdblockSNI        *bool     `json:"adblock_sni"`
+	AdblockBlock      *[]string `json:"adblock_block"`
+	AdblockAllow      *[]string `json:"adblock_allow"`
+	FilterAAAA        *bool     `json:"filter_aaaa"`
+	Cipher            string    `json:"cipher"`
+	Transport         string    `json:"transport"`
+	MediaProfile      string    `json:"media_profile"`
+	ECHEnabled        *bool     `json:"ech_enabled"`
+	ECHDomain         *string   `json:"ech_domain"`
+	PQEnabled         *bool     `json:"pq_enabled"`
+	PQLevel           string    `json:"pq_level"`
+	FakeIP            *bool     `json:"fake_ip"`
+	Fingerprint       string    `json:"fingerprint"`
+	PaddingMode       string    `json:"padding_mode"`
+	FragmentMode      string    `json:"fragment_mode"`
+	FragDelayMs       *int      `json:"frag_delay_ms"`
+	RecordSplit       *bool     `json:"record_split"`
+	WireMask          *bool     `json:"wire_mask"`
+	MorphMode         string    `json:"morph_mode"`
+	RedundantCtrl     *bool     `json:"redundant_ctrl"`
 	UAProfile         string  `json:"ua_profile"`
 	CustomReferer     *string `json:"custom_referer"`
 	ALPNMode          string  `json:"alpn_mode"`
@@ -182,6 +197,8 @@ type Server struct {
 	customDNS         string
 	blockDoT          bool
 	adblockSNI        bool
+	adblockBlock      []string
+	adblockAllow      []string
 	filterAAAA        bool
 	blocker           *adblock.Blocker
 	protocolProfile   string
@@ -191,11 +208,16 @@ type Server struct {
 	echEnabled        bool
 	echDomain         string
 	pqEnabled         bool
+	pqLevel           string
 	fakeIP            bool
 	fingerprint       string
 	paddingMode       string
 	fragmentMode      string
 	fragDelayMs       int
+	recordSplit       bool
+	wireMask          bool
+	morphMode         string
+	redundantCtrl     bool
 	uaProfile         string
 	customReferer     string
 	alpnMode          string
@@ -365,11 +387,16 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		echEnabled:        false,
 		echDomain:         "auto",
 		pqEnabled:         true,
+		pqLevel:           "768",
 		fakeIP:            true,
 		fingerprint:       "chrome",
 		paddingMode:       "balanced",
 		fragmentMode:      "off",
 		fragDelayMs:       0,
+		recordSplit:       false,
+		wireMask:          false,
+		morphMode:         "off",
+		redundantCtrl:     false,
 		uaProfile:         "auto",
 		alpnMode:          "auto",
 		quicMode:          "full",
@@ -516,6 +543,8 @@ func (s *Server) getSyncConfig() SyncConfig {
 		CustomDNS:         s.customDNS,
 		BlockDoT:          s.blockDoT,
 		AdblockSNI:        s.adblockSNI,
+		AdblockBlock:      append([]string(nil), s.adblockBlock...),
+		AdblockAllow:      append([]string(nil), s.adblockAllow...),
 		FilterAAAA:        s.filterAAAA,
 		Cipher:            s.cipherName,
 		Transport:         s.transport,
@@ -523,11 +552,16 @@ func (s *Server) getSyncConfig() SyncConfig {
 		ECHEnabled:        s.echEnabled,
 		ECHDomain:         s.echDomain,
 		PQEnabled:         s.pqEnabled,
+		PQLevel:           s.pqLevel,
 		FakeIP:            s.fakeIP,
 		Fingerprint:       s.fingerprint,
 		PaddingMode:       s.paddingMode,
 		FragmentMode:      s.fragmentMode,
 		FragDelayMs:       s.fragDelayMs,
+		RecordSplit:       s.recordSplit,
+		WireMask:          s.wireMask,
+		MorphMode:         s.morphMode,
+		RedundantCtrl:     s.redundantCtrl,
 		UAProfile:         s.uaProfile,
 		CustomReferer:     s.customReferer,
 		ALPNMode:          s.alpnMode,
@@ -571,6 +605,8 @@ func (s *Server) broadcastSyncConfig(excludeID [16]byte, hasExclude bool) {
 		ss.sess.SetMaxPad(padBytes)
 		ss.sess.SetWindowProfile(cfg.WindowProfile)
 		ss.sess.SetStripedMode(cfg.StripedMode)
+		ss.sess.SetMorphMode(cfg.MorphMode)
+		ss.sess.SetRedundantCtrl(cfg.RedundantCtrl)
 		if hasExclude && id == excludeID {
 			continue
 		}
@@ -602,22 +638,20 @@ func sanitizeTunnelPath(p string) string {
 func validatePublicUpstreams(addrs []string, allowPrivate bool) []string {
 	var out []string
 	for _, a := range addrs {
-		h, port, err := net.SplitHostPort(strings.TrimSpace(a))
-		if err != nil || port == "" {
+		norm, host, ok := adns.ValidateUpstreamHost(a)
+		if !ok || host == "" {
 			continue
 		}
-		pNum, perr := strconv.Atoi(port)
-		if perr != nil || pNum <= 0 || pNum > 65535 {
+		lowHost := strings.ToLower(host)
+		if !allowPrivate && (lowHost == "localhost" || strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal")) {
 			continue
 		}
-		ip := net.ParseIP(strings.Trim(h, "[]"))
-		if ip == nil {
-			continue
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+			if !allowPrivate && netguard.IsBlockedIP(ip) {
+				continue
+			}
 		}
-		if !allowPrivate && netguard.IsBlockedIP(ip) {
-			continue
-		}
-		out = append(out, net.JoinHostPort(ip.String(), port))
+		out = append(out, norm)
 	}
 	return out
 }
@@ -689,6 +723,18 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.dnsPreset = "google"
 			s.upstreamDNS = []string{"8.8.8.8:53", "8.8.4.4:53"}
 			dnsChanged = true
+		case "adguard_doh":
+			s.dnsPreset = "adguard_doh"
+			s.upstreamDNS = []string{"https://dns.adguard-dns.com/dns-query"}
+			dnsChanged = true
+		case "cloudflare_doh":
+			s.dnsPreset = "cloudflare_doh"
+			s.upstreamDNS = []string{"https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query"}
+			dnsChanged = true
+		case "quad9_doh":
+			s.dnsPreset = "quad9_doh"
+			s.upstreamDNS = []string{"https://9.9.9.9:5053/dns-query"}
+			dnsChanged = true
 		case "custom":
 			if strings.TrimSpace(patch.CustomDNS) != "" {
 				parsed := parseUpstreams(patch.CustomDNS)
@@ -709,9 +755,21 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	if patch.BlockDoT != nil {
 		s.blockDoT = *patch.BlockDoT
 	}
+	adblockChanged := false
 	if patch.AdblockSNI != nil {
 		s.adblockSNI = *patch.AdblockSNI
-		s.blocker = adblock.New(*patch.AdblockSNI)
+		adblockChanged = true
+	}
+	if patch.AdblockBlock != nil {
+		s.adblockBlock = adblock.ParseDomainList(*patch.AdblockBlock)
+		adblockChanged = true
+	}
+	if patch.AdblockAllow != nil {
+		s.adblockAllow = adblock.ParseDomainList(*patch.AdblockAllow)
+		adblockChanged = true
+	}
+	if adblockChanged {
+		s.blocker = adblock.NewWithRules(s.adblockSNI, s.adblockBlock, s.adblockAllow)
 		s.udpDNSCache.Flush()
 	}
 	if patch.FilterAAAA != nil {
@@ -746,6 +804,16 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	if patch.PQEnabled != nil {
 		s.pqEnabled = *patch.PQEnabled
+		if !*patch.PQEnabled {
+			s.pqLevel = "off"
+		} else if s.pqLevel == "off" || s.pqLevel == "" {
+			s.pqLevel = "768"
+		}
+	}
+	if patch.PQLevel != "" {
+		lvl := acrypto.NormalizePQLevel(patch.PQLevel, s.pqEnabled)
+		s.pqLevel = lvl
+		s.pqEnabled = lvl != "off"
 	}
 	if patch.FakeIP != nil {
 		s.fakeIP = *patch.FakeIP
@@ -764,7 +832,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	if patch.FragmentMode != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.FragmentMode)) {
-		case "off", "balanced", "strict":
+		case "off", "balanced", "strict", "record":
 			s.fragmentMode = strings.ToLower(strings.TrimSpace(patch.FragmentMode))
 		}
 	}
@@ -777,6 +845,21 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			d = 100
 		}
 		s.fragDelayMs = d
+	}
+	if patch.RecordSplit != nil {
+		s.recordSplit = *patch.RecordSplit
+	}
+	if patch.WireMask != nil {
+		s.wireMask = *patch.WireMask
+	}
+	if patch.MorphMode != "" {
+		switch strings.ToLower(strings.TrimSpace(patch.MorphMode)) {
+		case "off", "https", "video":
+			s.morphMode = strings.ToLower(strings.TrimSpace(patch.MorphMode))
+		}
+	}
+	if patch.RedundantCtrl != nil {
+		s.redundantCtrl = *patch.RedundantCtrl
 	}
 	if patch.UAProfile != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.UAProfile)) {
@@ -801,7 +884,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	if patch.WindowProfile != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.WindowProfile)) {
-		case "max", "balanced", "gaming":
+		case "max", "balanced", "gaming", "auto":
 			s.windowProfile = strings.ToLower(strings.TrimSpace(patch.WindowProfile))
 		}
 	}
@@ -939,6 +1022,10 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 		"/cdn/assets/sync",
 		"/v1/telemetry/batch",
 		"/v1/chat/stream",
+		"/graphql",
+		"/v2/sync/delta",
+		"/cdn-cgi/rum",
+		"/player/heartbeat",
 	}
 	if cp != "" {
 		bases = append(bases, strings.TrimSuffix(cp, "/"))
@@ -1117,6 +1204,7 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 
 	turboSeq := r.URL.Query().Get("v") == "2"
 	tc := carrier.NewTurboServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr, Transport: prof.Name}, prof, turboSeq)
+	wireMasked := r.URL.Query().Get("xm") == "1" && tc.EnableWireMask(s.psk, id)
 	s.xhttpMu.Lock()
 	if _, dup := s.turboMap[key]; !dup && len(s.turboMap) >= maxActiveCarriers {
 		s.xhttpMu.Unlock()
@@ -1144,6 +1232,9 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 	w.Header().Set("X-Accel-Buffering", "no")
 	if turboSeq {
 		w.Header().Set("X-Turbo-Streams", "1")
+	}
+	if wireMasked {
+		w.Header().Set("X-Wire-Mask", "1")
 	}
 	w.WriteHeader(http.StatusOK)
 	if len(prof.Preamble) > 0 {
@@ -1386,7 +1477,8 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 	}
 	ch, err := carrier.DecodeClientHello(helloBytes, s.psk)
 	if err != nil || !s.replayGuard.CheckAndRecord(ch.AuthTag) {
-		// Stealth: silently close without sending a StatusAuthFailed oracle!
+		// Anti-probe timing normalization: jittered silent close (15-65ms) defeats timing-oracle active probes.
+		time.Sleep(time.Duration(15+mathrand.IntN(51)) * time.Millisecond)
 		_ = c.Close()
 		return
 	}
@@ -1431,7 +1523,18 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 	}
 
 	var pqShared, pqCT []byte
-	if len(ch.PQEncapKey) == acrypto.MLKEM768EncapKeySize {
+	var pqLevel string
+	switch len(ch.PQEncapKey) {
+	case acrypto.MLKEM1024EncapKeySize:
+		ssPQ, ctPQ, perr := acrypto.EncapsulatePQ1024(ch.PQEncapKey)
+		if perr != nil {
+			_ = c.Close()
+			return
+		}
+		pqShared = ssPQ
+		pqCT = ctPQ
+		pqLevel = "mlkem1024"
+	case acrypto.MLKEM768EncapKeySize:
 		ssPQ, ctPQ, perr := acrypto.EncapsulatePQ(ch.PQEncapKey)
 		if perr != nil {
 			_ = c.Close()
@@ -1439,20 +1542,30 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 		}
 		pqShared = ssPQ
 		pqCT = ctPQ
+		pqLevel = "mlkem768"
 	}
 
-	cipher, err := acrypto.DeriveSessionCipherPQ(s.psk, kp.Private, ch.PubKey, pqShared, ch.SessionID, true, ch.CipherID)
+	shBytes := carrier.EncodeServerHello(carrier.ServerHello{
+		Version:      proto.Version,
+		Status:       carrier.StatusOK,
+		PubKey:       kp.Public,
+		PQCiphertext: pqCT,
+		TranscriptV4: ch.TranscriptV4,
+	}, ch.SessionID, s.psk)
+
+	var transcriptHash []byte
+	if ch.TranscriptV4 {
+		th := acrypto.ComputeTranscriptHash(helloBytes, shBytes)
+		transcriptHash = th[:]
+	}
+
+	cipher, err := acrypto.DeriveSessionCipherV4(s.psk, kp.Private, ch.PubKey, pqShared, pqLevel, transcriptHash, ch.SessionID, true, ch.CipherID)
 	if err != nil {
 		_ = c.Close()
 		return
 	}
 
-	if err := c.WritePacket(carrier.EncodeServerHello(carrier.ServerHello{
-		Version:      proto.Version,
-		Status:       carrier.StatusOK,
-		PubKey:       kp.Public,
-		PQCiphertext: pqCT,
-	}, ch.SessionID, s.psk)); err != nil {
+	if err := c.WritePacket(shBytes); err != nil {
 		_ = c.Close()
 		return
 	}
@@ -1486,6 +1599,8 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 	}
 	sess.SetWindowProfile(curCfg.WindowProfile)
 	sess.SetStripedMode(curCfg.StripedMode)
+	sess.SetMorphMode(curCfg.MorphMode)
+	sess.SetRedundantCtrl(curCfg.RedundantCtrl)
 	sess.SetConfigSyncHandler(func(payload []byte) {
 		var patch SyncPatch
 		if err := json.Unmarshal(payload, &patch); err == nil {
@@ -1698,28 +1813,12 @@ func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.A
 					return
 				}
 			}
-			var nd net.Dialer
-			nd.Timeout = 1500 * time.Millisecond
-			conn, err := nd.DialContext(qctx, "udp", addr)
-			if err != nil {
-				return
-			}
-			stopClose := context.AfterFunc(qctx, func() { _ = conn.Close() })
-			defer func() {
-				stopClose()
-				_ = conn.Close()
-			}()
-			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-			if _, err := conn.Write(query); err != nil {
-				return
-			}
-			resp := make([]byte, 4096)
-			n, err := conn.Read(resp)
-			if err != nil || n < 12 || (resp[2]&0x80) == 0 {
+			resp, err := adns.QueryUpstream(qctx, addr, query)
+			if err != nil || len(resp) < 12 || (resp[2]&0x80) == 0 {
 				return
 			}
 			select {
-			case resCh <- resp[:n]:
+			case resCh <- resp:
 			default:
 			}
 		}(i, upstream)
@@ -1926,6 +2025,10 @@ func parseUpstreams(raw string) []string {
 	for _, part := range strings.Split(raw, ",") {
 		p := strings.TrimSpace(part)
 		if p == "" {
+			continue
+		}
+		if adns.IsEncryptedUpstream(p) {
+			out = append(out, p)
 			continue
 		}
 		if !strings.Contains(p, ":") {

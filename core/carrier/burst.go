@@ -164,6 +164,7 @@ func encodeBurstPkt(buf *bytes.Buffer, pkt []byte) {
 	binary.BigEndian.PutUint32(lb[:], uint32(len(pkt)))
 	buf.Write(lb[:])
 	buf.Write(pkt)
+	ReleaseFrameBuf(pkt)
 }
 
 func decodeBurstPkts(r io.Reader, mode BurstMode, expectRespPrefix bool) (uint64, [][]byte, error) {

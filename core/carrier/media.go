@@ -729,6 +729,7 @@ func (c *MediaCarrier) batcherLoop() {
 			copy(body[off+4:off+8], c.spec.BoxTag[:])
 			copy(body[off+8:off+8+len(pkt)], pkt)
 			off += 8 + len(pkt)
+			ReleaseFrameBuf(pkt)
 		}
 
 		select {
@@ -929,6 +930,7 @@ func (c *MediaServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 		binary.BigEndian.PutUint64(hdr[8:16], seq)
 		outBuf.Write(hdr[:])
 		outBuf.Write(data)
+		ReleaseFrameBuf(data)
 	}
 
 	for {

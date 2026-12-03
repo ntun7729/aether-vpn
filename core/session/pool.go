@@ -25,6 +25,10 @@ var rotatePathsList = []string{
 	"/cdn/assets/sync",
 	"/v1/telemetry/batch",
 	"/v1/chat/stream",
+	"/graphql",
+	"/v2/sync/delta",
+	"/cdn-cgi/rum",
+	"/player/heartbeat",
 }
 
 var (
@@ -41,6 +45,8 @@ type ClientConfig struct {
 	PaddingMode       string             `json:"padding_mode"`         // balanced (default) | stealth | off
 	WindowProfile     string             `json:"window_profile"`       // max (default) | balanced | gaming
 	StripedMode       string             `json:"striped_mode"`         // pinned (default) | smart | striped
+	MorphMode         string             `json:"morph_mode,omitempty"` // off (default) | https | video
+	RedundantCtrl     bool               `json:"redundant_ctrl"`       // Mirror tiny control/DNS frames across 2 fast carriers
 	ChaffMode         string             `json:"chaff_mode"`           // off (default) | light | heavy
 	RotatePaths       bool               `json:"rotate_paths"`         // Rotate camouflage endpoint path per carrier
 	ConnRotateSec     int                `json:"conn_rotate_sec"`      // 0=auto (75s for SSE only), -1=off, >0=rotate ALL protocols every N sec
@@ -48,7 +54,8 @@ type ClientConfig struct {
 	RekeyIntervalMin  int                `json:"rekey_interval_min"`   // 0=off, 2 | 5 | 10 (default) | 30
 	DialTimeoutSec    int                `json:"dial_timeout_sec"`     // 5 | 8 (default) | 15
 	AutoReturnPrimary *bool              `json:"auto_return_primary"`  // Auto-switch back to primary when it recovers (default true)
-	PQEnabled         *bool              `json:"pq_enabled"`           // Post-Quantum Hybrid X25519 + ML-KEM-768 (default true)
+	PQEnabled         *bool              `json:"pq_enabled"`           // Post-Quantum Hybrid X25519 + ML-KEM-768/1024 (default true)
+	PQLevel           string             `json:"pq_level,omitempty"`   // "768" (default) | "1024" | "off"
 	IdlePower         bool               `json:"idle_power"`           // Auto-scale carriers N->1 when idle >60s
 	DialTimeout       time.Duration      `json:"-"`
 	MaxPad            int                `json:"max_pad"`
@@ -231,6 +238,28 @@ func (m *ClientManager) SetStripedMode(mode string) {
 	}
 }
 
+// SetMorphMode updates statistical traffic morphing live (off | https | video).
+func (m *ClientManager) SetMorphMode(mode string) {
+	m.mu.Lock()
+	m.cfg.MorphMode = mode
+	s := m.sess
+	m.mu.Unlock()
+	if s != nil {
+		s.SetMorphMode(mode)
+	}
+}
+
+// SetRedundantCtrl toggles redundant express-lane control/DNS mirroring live.
+func (m *ClientManager) SetRedundantCtrl(enabled bool) {
+	m.mu.Lock()
+	m.cfg.RedundantCtrl = enabled
+	s := m.sess
+	m.mu.Unlock()
+	if s != nil {
+		s.SetRedundantCtrl(enabled)
+	}
+}
+
 // SetConnRotateSec updates seamless connection rotation interval live (0=SSE-only 75s, -1=off, >0=all protocols).
 func (m *ClientManager) SetConnRotateSec(sec int) {
 	m.connRotateSec.Store(int64(sec))
@@ -273,6 +302,9 @@ func (m *ClientManager) endpointForDial(ep carrier.Endpoint) carrier.Endpoint {
 	if m.cfg.RotatePaths {
 		idx := int(m.pathSeq.Add(1)-1) % len(rotatePathsList)
 		ep.CustomPath = rotatePathsList[idx]
+	}
+	if ep.WireMask {
+		ep.PSK = m.cfg.PSK
 	}
 	return ep
 }
@@ -368,6 +400,8 @@ func (m *ClientManager) TriggerRoaming() {
 			_ = s.Ping()
 			return
 		}
+		// Make-Before-Break: verify end-to-end encrypted data plane on the new carrier before retiring old ones!
+		_, _ = s.PingCarrier(firstNewID, 1500*time.Millisecond)
 		// Immediately retire old sockets bound to the previous Wi-Fi/5G IP!
 		s.ReplaceOldCarriers(firstNewID)
 		missing := targetCarriers - s.ActiveCarriers()
@@ -541,12 +575,19 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 		return nil, err
 	}
 
-	pqWanted := m.cfg.PQEnabled == nil || *m.cfg.PQEnabled
-	var pqDK *mlkem.DecapsulationKey768
+	pqLevel := acrypto.NormalizePQLevel(m.cfg.PQLevel, m.cfg.PQEnabled == nil || *m.cfg.PQEnabled)
+	var pqDK768 *mlkem.DecapsulationKey768
+	var pqDK1024 *mlkem.DecapsulationKey1024
 	var pqEncapKey []byte
-	if pqWanted {
+	switch pqLevel {
+	case "1024":
+		if dk, perr := acrypto.GeneratePQ1024KeyPair(); perr == nil {
+			pqDK1024 = dk
+			pqEncapKey = dk.EncapsulationKey().Bytes()
+		}
+	case "768":
 		if dk, perr := acrypto.GeneratePQKeyPair(); perr == nil {
-			pqDK = dk
+			pqDK768 = dk
 			pqEncapKey = dk.EncapsulationKey().Bytes()
 		}
 	}
@@ -554,13 +595,14 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	cipherID := acrypto.ParseCipher(m.cfg.Cipher)
 	sessID := NewSessionID()
 	hello := carrier.EncodeClientHello(carrier.ClientHello{
-		Version:    proto.Version,
-		Mode:       carrier.ModeNewSession,
-		CipherID:   cipherID,
-		SessionID:  sessID,
-		PubKey:     kp.Public,
-		Timestamp:  time.Now().Unix(),
-		PQEncapKey: pqEncapKey,
+		Version:      proto.Version,
+		Mode:         carrier.ModeNewSession,
+		CipherID:     cipherID,
+		SessionID:    sessID,
+		PubKey:       kp.Public,
+		Timestamp:    time.Now().Unix(),
+		PQEncapKey:   pqEncapKey,
+		TranscriptV4: true,
 	}, m.psk)
 
 	if err := c.WritePacket(hello); err != nil {
@@ -591,16 +633,32 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	}
 
 	var pqShared []byte
-	if pqDK != nil && len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize {
-		ss, derr := pqDK.Decapsulate(sh.PQCiphertext)
+	var activePQLevel string
+	if pqDK1024 != nil && len(sh.PQCiphertext) == acrypto.MLKEM1024CiphertextSize {
+		ss, derr := pqDK1024.Decapsulate(sh.PQCiphertext)
+		if derr != nil {
+			_ = c.Close()
+			return nil, fmt.Errorf("pq ml-kem-1024 decapsulate failed: %w", derr)
+		}
+		pqShared = ss
+		activePQLevel = "mlkem1024"
+	} else if pqDK768 != nil && len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize {
+		ss, derr := pqDK768.Decapsulate(sh.PQCiphertext)
 		if derr != nil {
 			_ = c.Close()
 			return nil, fmt.Errorf("pq ml-kem-768 decapsulate failed: %w", derr)
 		}
 		pqShared = ss
+		activePQLevel = "mlkem768"
 	}
 
-	cipher, err := acrypto.DeriveSessionCipherPQ(m.psk, kp.Private, sh.PubKey, pqShared, sessID, false, cipherID)
+	var transcriptHash []byte
+	if sh.TranscriptV4 {
+		th := acrypto.ComputeTranscriptHash(hello, respBytes)
+		transcriptHash = th[:]
+	}
+
+	cipher, err := acrypto.DeriveSessionCipherV4(m.psk, kp.Private, sh.PubKey, pqShared, activePQLevel, transcriptHash, sessID, false, cipherID)
 	if err != nil {
 		_ = c.Close()
 		return nil, err
@@ -610,6 +668,8 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	padMode := m.cfg.PaddingMode
 	winProf := m.cfg.WindowProfile
 	stripeMode := m.cfg.StripedMode
+	morphMode := m.cfg.MorphMode
+	redCtrl := m.cfg.RedundantCtrl
 	m.mu.RUnlock()
 
 	s := New(sessID, cipher, false, nil, m.onUDP)
@@ -617,6 +677,8 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	s.SetMaxPad(paddingBytesForMode(padMode, m.cfg.MaxPad))
 	s.SetWindowProfile(winProf)
 	s.SetStripedMode(stripeMode)
+	s.SetMorphMode(morphMode)
+	s.SetRedundantCtrl(redCtrl)
 	if m.cfg.OnConfigSync != nil {
 		s.SetConfigSyncHandler(m.cfg.OnConfigSync)
 	}
@@ -651,11 +713,12 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 	_, _ = rand.Read(attachNonce[:])
 
 	hello := carrier.EncodeClientHello(carrier.ClientHello{
-		Version:   proto.Version,
-		Mode:      carrier.ModeAttachCarrier,
-		SessionID: s.ID,
-		PubKey:    attachNonce,
-		Timestamp: time.Now().Unix(),
+		Version:    proto.Version,
+		Mode:       carrier.ModeAttachCarrier,
+		SessionID:  s.ID,
+		PubKey:     attachNonce,
+		Timestamp:  time.Now().Unix(),
+		BlindedSID: true,
 	}, m.psk)
 
 	if err := c.WritePacket(hello); err != nil {
@@ -809,6 +872,10 @@ func (m *ClientManager) watchdogLoop() {
 					lastRotateAt = tickNow
 					go func(targetSess *Session, targetEp carrier.Endpoint, count int) {
 						if firstNewID, err := m.attachExtraCarrierWithID(targetSess, targetEp); err == nil {
+							// Make-Before-Break: probe RTT on the replacement carrier before draining old carriers!
+							if _, perr := targetSess.PingCarrier(firstNewID, 1500*time.Millisecond); perr != nil {
+								return
+							}
 							targetSess.DrainOldCarriers(firstNewID, 6*time.Second)
 							missing := count - targetSess.ActiveCarriers()
 							for k := 0; k < missing; k++ {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"os"
 	"strings"
@@ -68,22 +69,40 @@ type ConnRecord struct {
 	StartedAt int64  `json:"started_at"`
 }
 
+// CarrierStat captures live per-carrier RTT, jitter, congestion, and byte telemetry.
+type CarrierStat struct {
+	ID        uint64 `json:"id"`
+	Transport string `json:"transport"`
+	Endpoint  string `json:"endpoint"`
+	RTTMs     int64  `json:"rtt_ms"`
+	JitterMs  int64  `json:"jitter_ms"`
+	QueueLen  int    `json:"queue_len"`
+	Degraded  bool   `json:"degraded"`
+	TxBytes   uint64 `json:"tx_bytes"`
+	RxBytes   uint64 `json:"rx_bytes"`
+}
+
 // Stats holds live session telemetry.
 type Stats struct {
-	SessionID       string `json:"session_id"`
-	ActiveCarriers  int    `json:"active_carriers"`
-	ActiveStreams   int    `json:"active_streams"`
-	TxBytes         uint64 `json:"tx_bytes"`
-	RxBytes         uint64 `json:"rx_bytes"`
-	RTTMs           int64  `json:"rtt_ms"`
-	Replays         uint64 `json:"replays"`
-	Failovers       uint64 `json:"failovers"`
-	Endpoint        string `json:"endpoint"`
-	Cipher          string `json:"cipher"`
-	ActiveTransport string `json:"active_transport"`
-	PQActive        bool   `json:"pq_active"`
-	ECHAccepted     bool   `json:"ech_accepted"`
-	HandshakeMs     int64  `json:"handshake_ms"`
+	SessionID       string        `json:"session_id"`
+	ActiveCarriers  int           `json:"active_carriers"`
+	ActiveStreams   int           `json:"active_streams"`
+	TxBytes         uint64        `json:"tx_bytes"`
+	RxBytes         uint64        `json:"rx_bytes"`
+	RTTMs           int64         `json:"rtt_ms"`
+	JitterMs        int64         `json:"jitter_ms"`
+	Replays         uint64        `json:"replays"`
+	Failovers       uint64        `json:"failovers"`
+	Endpoint        string        `json:"endpoint"`
+	Cipher          string        `json:"cipher"`
+	ActiveTransport string        `json:"active_transport"`
+	PQActive        bool          `json:"pq_active"`
+	PQLevel         string        `json:"pq_level,omitempty"`
+	TranscriptBound bool          `json:"transcript_bound"`
+	ECHAccepted     bool          `json:"ech_accepted"`
+	ECHOuterSNI     string        `json:"ech_outer_sni,omitempty"`
+	HandshakeMs     int64         `json:"handshake_ms"`
+	Carriers        []CarrierStat `json:"carriers,omitempty"`
 }
 
 // ConfigSyncHandler is invoked when a peer pushes a live encrypted JSON config update.
@@ -187,11 +206,14 @@ type Session struct {
 
 	onStreamOpen StreamOpenHandler
 	onUDP        UDPHandler
-	onConfigSync atomic.Value // ConfigSyncHandler
-	maxPad       atomic.Int32
-	chunkSize    atomic.Int32
-	initWindow   atomic.Int64
-	stripedMode  atomic.Value // "pinned" (default) | "smart" | "striped"
+	onConfigSync  atomic.Value // ConfigSyncHandler
+	maxPad        atomic.Int32
+	chunkSize     atomic.Int32
+	initWindow    atomic.Int64
+	adaptiveChunk atomic.Bool  // true when window_profile == "auto" (RTT/jitter-adaptive chunking)
+	stripedMode   atomic.Value // "pinned" (default) | "smart" | "striped"
+	morphMode     atomic.Value // "off" (default) | "https" | "video"
+	redundantCtrl atomic.Bool  // P10: mirror tiny critical control/DNS frames across 2 fast carriers
 
 	// Carrier pool
 	carrierMu       sync.RWMutex
@@ -200,9 +222,20 @@ type Session struct {
 	carrierLastRx   map[uint64]int64 // UnixNano of last received packet per carrier
 	carrierPingSent map[uint64]int64 // UnixNano of unacknowledged Ping per carrier
 	carrierRTTNs    map[uint64]int64 // Per-carrier EWMA RTT in nanoseconds (for RTT-gated striping)
+	carrierJitterNs map[uint64]int64 // Per-carrier EWMA jitter in nanoseconds
+	carrierTxBytes  map[uint64]*atomic.Uint64
+	carrierRxBytes  map[uint64]*atomic.Uint64
+	carrierPongWait map[uint64]chan time.Duration // Make-Before-Break PingCarrier probe waiters
 	serverProbeOnce sync.Once
 	pickIdx         atomic.Uint64
 	carrierWait     chan struct{} // closed & replaced on attach to broadcast to all waiters
+
+	// Redundant UDP deduplication ring (P10)
+	udpDedupMu    sync.Mutex
+	udpDedupSet   map[uint64]struct{}
+	udpDedupRing  [256]uint64
+	udpDedupPos   int
+	nextUDPDedSeq atomic.Uint64
 
 	// Key rotation serialization
 	rekeyMu sync.Mutex
@@ -216,10 +249,12 @@ type Session struct {
 	txBytes         atomic.Uint64
 	rxBytes         atomic.Uint64
 	rttMs           atomic.Int64
+	jitterMs        atomic.Int64
 	replays         atomic.Uint64
 	failovers       atomic.Uint64
 	handshakeMs     atomic.Int64
 	echAccepted     atomic.Bool
+	echOuterSNI     atomic.Value // string
 	endpoint        atomic.Value // string
 	activeTransport atomic.Value // string
 
@@ -254,6 +289,11 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		carrierLastRx:   make(map[uint64]int64),
 		carrierPingSent: make(map[uint64]int64),
 		carrierRTTNs:    make(map[uint64]int64),
+		carrierJitterNs: make(map[uint64]int64),
+		carrierTxBytes:  make(map[uint64]*atomic.Uint64),
+		carrierRxBytes:  make(map[uint64]*atomic.Uint64),
+		carrierPongWait: make(map[uint64]chan time.Duration),
+		udpDedupSet:     make(map[uint64]struct{}, 256),
 		carrierWait:     make(chan struct{}),
 		streams:         make(map[uint32]*Stream),
 		connByID:        make(map[uint32]*ConnRecord, 80),
@@ -262,10 +302,12 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 	}
 	s.endpoint.Store("")
 	s.activeTransport.Store("")
+	s.echOuterSNI.Store("")
 	s.maxPad.Store(DefaultMaxPad)
 	s.chunkSize.Store(StreamChunkSize)
 	s.initWindow.Store(InitialStreamWindow)
 	s.stripedMode.Store("pinned")
+	s.morphMode.Store("off")
 	return s
 }
 
@@ -398,30 +440,120 @@ func (s *Session) getStripedMode() string {
 	return "pinned"
 }
 
+// SetMorphMode configures statistical traffic-analysis resistance ("off" | "https" | "video") live.
+func (s *Session) SetMorphMode(mode string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "https", "web":
+		s.morphMode.Store("https")
+	case "video", "hls", "stream":
+		s.morphMode.Store("video")
+	default:
+		s.morphMode.Store("off")
+	}
+}
+
+func (s *Session) getMorphMode() string {
+	if v, ok := s.morphMode.Load().(string); ok && v != "" {
+		return v
+	}
+	return "off"
+}
+
+// SetRedundantCtrl toggles P10 redundant express-lane mirroring of tiny control/DNS frames across 2 fast carriers.
+func (s *Session) SetRedundantCtrl(enabled bool) {
+	s.redundantCtrl.Store(enabled)
+}
+
 // SetWindowProfile adjusts chunk size & initial per-stream flow window live:
+//   - "auto":     RTT/jitter-adaptive chunk pacing (16 KB <-> 60 KB automatically)
 //   - "gaming":   16 KB chunks / 1 MB window (lowest jitter)
-//   - "balanced": 32 KB chunks / 4 MB window
-//   - "max":      60 KB chunks / 8 MB window (highest throughput, default)
+//   - "balanced": 32 KB chunks / 8 MB window
+//   - "max":      60 KB chunks / 16 MB window (highest throughput, default)
 func (s *Session) SetWindowProfile(profile string) {
 	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "auto", "adaptive":
+		s.adaptiveChunk.Store(true)
+		s.chunkSize.Store(StreamChunkSize)
+		s.initWindow.Store(InitialStreamWindow)
 	case "gaming", "low_latency":
+		s.adaptiveChunk.Store(false)
 		s.chunkSize.Store(16 * 1024)
 		s.initWindow.Store(1 << 20)
 	case "balanced":
+		s.adaptiveChunk.Store(false)
 		s.chunkSize.Store(32 * 1024)
 		s.initWindow.Store(8 << 20)
 	default:
+		s.adaptiveChunk.Store(false)
 		s.chunkSize.Store(StreamChunkSize)
 		s.initWindow.Store(InitialStreamWindow)
 	}
 }
 
 func (s *Session) getChunkSize() int {
-	v := int(s.chunkSize.Load())
-	if v <= 0 {
-		return StreamChunkSize
+	base := int(s.chunkSize.Load())
+	if base <= 0 {
+		base = StreamChunkSize
 	}
-	return v
+	if s.adaptiveChunk.Load() {
+		rtt := s.rttMs.Load()
+		jit := s.jitterMs.Load()
+		switch {
+		case rtt >= 140 || jit >= 40:
+			base = 16 * 1024
+		case rtt >= 60 || jit >= 15:
+			base = 32 * 1024
+		default:
+			base = StreamChunkSize
+		}
+	}
+	switch s.getMorphMode() {
+	case "https":
+		// Vary chunk sizes across realistic HTTPS/HTTP2 response frames (12 KB .. 32 KB)
+		lim := 12*1024 + mathrand.IntN(20*1024)
+		if lim < base {
+			return lim
+		}
+	case "video":
+		// Smooth HLS/DASH video segment chunk sizes (32 KB .. 56 KB)
+		lim := 32*1024 + mathrand.IntN(24*1024)
+		if lim < base {
+			return lim
+		}
+	}
+	return base
+}
+
+// morphPadBytes returns statistical padding length for traffic-morphing modes (bounded by proto.MaxPaddingSize).
+func (s *Session) morphPadBytes(payloadLen int) int {
+	switch s.getMorphMode() {
+	case "https":
+		if payloadLen >= 1400 {
+			return mathrand.IntN(32)
+		}
+		// Pad tiny/medium packets toward realistic TLS record buckets (128, 256, 512, 1024, 1400)
+		buckets := [...]int{128, 256, 512, 1024, 1400}
+		for _, target := range buckets {
+			if payloadLen < target {
+				need := target - payloadLen + mathrand.IntN(24)
+				if need > proto.MaxPaddingSize {
+					return proto.MaxPaddingSize
+				}
+				return need
+			}
+		}
+		return mathrand.IntN(32)
+	case "video":
+		if payloadLen < 512 {
+			return 64 + mathrand.IntN(160)
+		}
+		return mathrand.IntN(24)
+	default:
+		if payloadLen >= 1024 {
+			return 0
+		}
+		return s.getMaxPad()
+	}
 }
 
 func (s *Session) getInitialWindow() int64 {
@@ -551,14 +683,20 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 			}
 			host = raw
 		}
-		if carrier.WasECHAccepted(host) {
+		if acc, pubName, _ := carrier.ActiveECHInfo(host); acc {
 			s.echAccepted.Store(true)
+			if pubName != "" {
+				s.echOuterSNI.Store(pubName)
+			}
 		}
 	}
+	txCtr := &atomic.Uint64{}
+	rxCtr := &atomic.Uint64{}
 	// Count txBytes AFTER actual socket write inside carrier (prevents fake RAM-queue Mbps spikes!)
 	c.SetOnWritten(func(n int) {
 		if n > 0 {
 			s.txBytes.Add(uint64(n))
+			txCtr.Add(uint64(n))
 		}
 	})
 	s.carrierMu.Lock()
@@ -570,9 +708,12 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 		}
 		return
 	}
+	cid := c.CarrierID()
 	s.carriers = append(s.carriers, c)
 	carrierCount := len(s.carriers)
-	s.carrierLastRx[c.CarrierID()] = time.Now().UnixNano()
+	s.carrierLastRx[cid] = time.Now().UnixNano()
+	s.carrierTxBytes[cid] = txCtr
+	s.carrierRxBytes[cid] = rxCtr
 	if ep.Name != "" {
 		s.endpoint.Store(ep.Name)
 	} else if ep.URL != "" {
@@ -682,6 +823,13 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 	delete(s.carrierLastRx, cid)
 	delete(s.carrierPingSent, cid)
 	delete(s.carrierRTTNs, cid)
+	delete(s.carrierJitterNs, cid)
+	delete(s.carrierTxBytes, cid)
+	delete(s.carrierRxBytes, cid)
+	if ch, ok := s.carrierPongWait[cid]; ok {
+		delete(s.carrierPongWait, cid)
+		close(ch)
+	}
 	var fallback carrier.Conn
 	if len(s.carriers) > 0 {
 		fallback = s.carriers[0]
@@ -728,11 +876,122 @@ func (s *Session) recordCarrierRTT(cid uint64, rttNs int64) {
 		if prev <= 0 {
 			s.carrierRTTNs[cid] = rttNs
 		} else {
+			diff := rttNs - prev
+			if diff < 0 {
+				diff = -diff
+			}
+			prevJit := s.carrierJitterNs[cid]
+			newJit := (prevJit*3 + diff) / 4
+			s.carrierJitterNs[cid] = newJit
+			s.jitterMs.Store(newJit / int64(time.Millisecond))
 			// Smooth EWMA (alpha = 0.25) resists single jitter spikes while reacting quickly to path shifts.
 			s.carrierRTTNs[cid] = (prev*3 + rttNs) / 4
 		}
+		if ch, ok := s.carrierPongWait[cid]; ok {
+			delete(s.carrierPongWait, cid)
+			select {
+			case ch <- time.Duration(rttNs):
+			default:
+			}
+		}
 	}
 	s.carrierMu.Unlock()
+}
+
+// PingCarrier verifies end-to-end encrypted data-plane liveness and measures RTT on a specific carrier
+// (used by Make-Before-Break seamless migration before draining/retiring old carriers).
+func (s *Session) PingCarrier(cid uint64, timeout time.Duration) (time.Duration, error) {
+	if s.closed.Load() {
+		return 0, ErrSessionClosed
+	}
+	if timeout <= 0 {
+		timeout = 1500 * time.Millisecond
+	}
+	s.carrierMu.Lock()
+	var target carrier.Conn
+	for _, c := range s.carriers {
+		if c.CarrierID() == cid && !c.IsClosed() {
+			target = c
+			break
+		}
+	}
+	if target == nil {
+		s.carrierMu.Unlock()
+		return 0, ErrNoCarriers
+	}
+	ch := make(chan time.Duration, 1)
+	s.carrierPongWait[cid] = ch
+	s.carrierMu.Unlock()
+
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(time.Now().UnixNano()))
+	if err := s.sendOnCarrier(target, &proto.Frame{Type: proto.FramePing, Payload: buf[:]}, 0, true); err != nil {
+		s.carrierMu.Lock()
+		if s.carrierPongWait[cid] == ch {
+			delete(s.carrierPongWait, cid)
+		}
+		s.carrierMu.Unlock()
+		return 0, err
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case rtt, ok := <-ch:
+		if !ok {
+			return 0, net.ErrClosed
+		}
+		return rtt, nil
+	case <-timer.C:
+		s.carrierMu.Lock()
+		if s.carrierPongWait[cid] == ch {
+			delete(s.carrierPongWait, cid)
+		}
+		s.carrierMu.Unlock()
+		return 0, context.DeadlineExceeded
+	case <-s.ctx.Done():
+		return 0, ErrSessionClosed
+	}
+}
+
+// pickBackupCarrier returns a second healthy, non-degraded carrier different from primary (for P10 redundant control).
+func (s *Session) pickBackupCarrier(primaryID uint64) carrier.Conn {
+	s.carrierMu.RLock()
+	defer s.carrierMu.RUnlock()
+	if len(s.carriers) < 2 {
+		return nil
+	}
+	var best carrier.Conn
+	bestScore := int64(1 << 60)
+	for _, c := range s.carriers {
+		if c.CarrierID() == primaryID || c.IsClosed() || c.Degraded() {
+			continue
+		}
+		score := int64(c.QueueLen())*100 + (s.carrierRTTNs[c.CarrierID()]/int64(time.Millisecond))/10
+		if score < bestScore {
+			bestScore = score
+			best = c
+		}
+	}
+	return best
+}
+
+func (s *Session) isDuplicateUDP(seq uint64) bool {
+	if seq == 0 {
+		return false
+	}
+	s.udpDedupMu.Lock()
+	defer s.udpDedupMu.Unlock()
+	if _, dup := s.udpDedupSet[seq]; dup {
+		return true
+	}
+	if old := s.udpDedupRing[s.udpDedupPos]; old != 0 {
+		delete(s.udpDedupSet, old)
+	}
+	s.udpDedupRing[s.udpDedupPos] = seq
+	s.udpDedupPos = (s.udpDedupPos + 1) % len(s.udpDedupRing)
+	s.udpDedupSet[seq] = struct{}{}
+	return false
 }
 
 // serverCarrierProbeLoop measures per-carrier RTT from the server side whenever >= 2 carriers are attached,
@@ -913,7 +1172,7 @@ func (s *Session) pickCarrierForFlow(flowID uint32) carrier.Conn {
 	return s.carriers[uint64(flowID)%uint64(n)]
 }
 
-// sendOnCarrier performs fused 1-allocation Frame encode + in-place XChaCha20-Poly1305 seal.
+// sendOnCarrier performs zero-alloc pooled Frame encode + in-place AEAD seal.
 func (s *Session) sendOnCarrier(c carrier.Conn, f *proto.Frame, pad int, highPriority bool) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
@@ -929,13 +1188,34 @@ func (s *Session) sendOnCarrier(c carrier.Conn, f *proto.Frame, pad int, highPri
 	}
 
 	maxPlain := proto.HeaderSize + len(f.Payload) + pad
-	buf := make([]byte, 8+maxPlain, 8+maxPlain+acrypto.TagSize)
+	need := 8 + maxPlain + acrypto.TagSize
+	raw := carrier.AcquireFrameBuf(need)
+	buf := raw[:8+maxPlain]
 	plainLen, err := f.EncodeInto(buf[8:], pad)
 	if err != nil {
+		carrier.ReleaseFrameBuf(raw)
 		return err
 	}
 	wire := s.Cipher.SealInPlace(buf[:8+plainLen], plainLen)
+	// Fast path: send small UDP datagrams over RFC 9221 QUIC unreliable datagrams when supported!
+	if f.Type == proto.FrameUDPPacket && len(wire) <= 1150 {
+		if dg, ok := c.(carrier.DatagramConn); ok && dg.SupportsDatagrams() {
+			if err := dg.WriteDatagram(wire); err == nil {
+				return nil
+			}
+			// Fall back to reliable high-priority lane if datagram send fails (e.g. PMTU)
+			raw = carrier.AcquireFrameBuf(need)
+			buf = raw[:8+maxPlain]
+			plainLen, err = f.EncodeInto(buf[8:], pad)
+			if err != nil {
+				carrier.ReleaseFrameBuf(raw)
+				return err
+			}
+			wire = s.Cipher.SealInPlace(buf[:8+plainLen], plainLen)
+		}
+	}
 	if err := c.WritePacketPriority(wire, highPriority); err != nil {
+		carrier.ReleaseFrameBuf(wire)
 		s.removeCarrier(c)
 		return err
 	}
@@ -962,6 +1242,11 @@ func (s *Session) readLoop(c carrier.Conn, onDetach func(carrier.Conn, error)) {
 			return
 		}
 		s.rxBytes.Add(uint64(len(wire)))
+		s.carrierMu.RLock()
+		if rxCtr := s.carrierRxBytes[cid]; rxCtr != nil {
+			rxCtr.Add(uint64(len(wire)))
+		}
+		s.carrierMu.RUnlock()
 
 		// Zero-allocation in-place decryption + zero-copy frame decode!
 		plain, err := s.Cipher.OpenInPlace(wire)
@@ -1002,7 +1287,7 @@ func (s *Session) markCarrierRx(cid uint64) {
 func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 	switch f.Type {
 	case proto.FrameUDPPacket:
-		if s.onUDP != nil {
+		if s.onUDP != nil && !s.isDuplicateUDP(f.Seq) {
 			addr, payload, err := proto.DecodeUDPPacket(f.Payload)
 			if err == nil {
 				s.onUDP(f.StreamID, addr, payload)
@@ -1029,7 +1314,7 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 		if len(f.Payload) == 4 {
 			delta := int64(binary.BigEndian.Uint32(f.Payload))
 			if st := s.getStream(f.StreamID); st != nil {
-				st.addSendWindow(delta)
+				st.applyWindowUpdate(f.Seq, delta)
 			}
 		}
 
@@ -1042,10 +1327,13 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 			_ = s.sendOnCarrier(src, &proto.Frame{Type: proto.FrameStreamRst, StreamID: f.StreamID}, 0, true)
 			return
 		}
-		st, ok := s.registerStreamChecked(f.StreamID, src, f.Seq > 0)
-		if !ok {
+		st, created, rejected := s.registerStreamChecked(f.StreamID, src, f.Seq > 0)
+		if rejected {
 			_ = s.sendOnCarrier(src, &proto.Frame{Type: proto.FrameStreamRst, StreamID: f.StreamID}, 0, true)
 			return
+		}
+		if !created {
+			return // Benign duplicate FrameStreamOpen from P10 redundant express lane
 		}
 		switch f.Seq {
 		case 1:
@@ -1176,11 +1464,20 @@ func (s *Session) RotateKeys() error {
 func (s *Session) sendWindowUpdate(st *Stream, delta uint32) {
 	var buf [4]byte
 	binary.BigEndian.PutUint32(buf[:], delta)
-	_ = s.sendOnCarrier(st.getPinnedOrHealthy(), &proto.Frame{
+	seq := st.nextWinUpdSeq.Add(1)
+	primary := st.getPinnedOrHealthy()
+	frame := &proto.Frame{
 		Type:     proto.FrameWindowUpdate,
 		StreamID: st.ID,
+		Seq:      seq,
 		Payload:  buf[:],
-	}, 0, true)
+	}
+	_ = s.sendOnCarrier(primary, frame, 0, true)
+	if s.redundantCtrl.Load() && primary != nil {
+		if backup := s.pickBackupCarrier(primary.CarrierID()); backup != nil {
+			_ = s.sendOnCarrier(backup, frame, 0, true)
+		}
+	}
 }
 
 // Ping sends an encrypted in-band RTT keepalive probe on EVERY active carrier and
@@ -1230,11 +1527,24 @@ func (s *Session) SendUDP(flowID uint32, host string, port uint16, payload []byt
 	if c == nil {
 		return ErrNoCarriers
 	}
-	return s.sendOnCarrier(c, &proto.Frame{
+	var dedupSeq uint64
+	redundant := s.redundantCtrl.Load() && port == 53 && len(payload) <= 512
+	if redundant {
+		dedupSeq = s.nextUDPDedSeq.Add(1)
+	}
+	frame := &proto.Frame{
 		Type:     proto.FrameUDPPacket,
 		StreamID: flowID,
+		Seq:      dedupSeq,
 		Payload:  proto.EncodeUDPPacket(host, port, payload),
-	}, 0, true)
+	}
+	err := s.sendOnCarrier(c, frame, 0, true)
+	if err == nil && redundant {
+		if backup := s.pickBackupCarrier(c.CarrierID()); backup != nil {
+			_ = s.sendOnCarrier(backup, frame, 0, true)
+		}
+	}
+	return err
 }
 
 // OpenStream opens a 0-RTT multiplexed TCP stream with multi-carrier ordered striping.
@@ -1292,15 +1602,21 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 	st.mode.Store(int32(openSeq))
 	s.recordConnOpen(id, host, port, c.GetEndpoint().Transport)
 
-	err := s.sendOnCarrier(c, &proto.Frame{
+	openFrame := &proto.Frame{
 		Type:     proto.FrameStreamOpen,
 		StreamID: id,
 		Seq:      openSeq,
 		Payload:  proto.EncodeAddress(host, port),
-	}, s.getMaxPad(), true) // High-priority express lane: strictly precedes seq=1 data on highCh & never stalls behind bulk downloads!
+	}
+	err := s.sendOnCarrier(c, openFrame, s.getMaxPad(), true) // High-priority express lane: strictly precedes seq=1 data on highCh & never stalls behind bulk downloads!
 	if err != nil {
 		s.removeStream(id)
 		return nil, err
+	}
+	if s.redundantCtrl.Load() {
+		if backup := s.pickBackupCarrier(c.CarrierID()); backup != nil {
+			_ = s.sendOnCarrier(backup, openFrame, s.getMaxPad(), true)
+		}
 	}
 	return st, nil
 }
@@ -1316,24 +1632,25 @@ func (s *Session) registerStream(id uint32, pinned carrier.Conn, striped bool) *
 	return st
 }
 
-// registerStreamChecked enforces MaxConcurrentStreams and rejects duplicate StreamIDs on the server.
-func (s *Session) registerStreamChecked(id uint32, pinned carrier.Conn, striped bool) (*Stream, bool) {
+// registerStreamChecked enforces MaxConcurrentStreams and distinguishes benign redundant
+// duplicate FrameStreamOpen frames from capacity rejections.
+func (s *Session) registerStreamChecked(id uint32, pinned carrier.Conn, striped bool) (st *Stream, created bool, rejected bool) {
 	if id == 0 {
-		return nil, false
+		return nil, false, true
 	}
 	s.streamMu.Lock()
+	if existing, exists := s.streams[id]; exists {
+		s.streamMu.Unlock()
+		return existing, false, false
+	}
 	if len(s.streams) >= MaxConcurrentStreams {
 		s.streamMu.Unlock()
-		return nil, false
+		return nil, false, true
 	}
-	if _, exists := s.streams[id]; exists {
-		s.streamMu.Unlock()
-		return nil, false
-	}
-	st := newStream(s, id, pinned, striped)
+	st = newStream(s, id, pinned, striped)
 	s.streams[id] = st
 	s.streamMu.Unlock()
-	return st, true
+	return st, true, false
 }
 
 func (s *Session) getStream(id uint32) *Stream {
@@ -1365,27 +1682,63 @@ func (s *Session) Stats() Stats {
 	s.streamMu.RUnlock()
 	ep, _ := s.endpoint.Load().(string)
 	activeTr, _ := s.activeTransport.Load().(string)
+	echOuter, _ := s.echOuterSNI.Load().(string)
 	cipherName := ""
 	pqActive := false
+	pqLevel := ""
+	transcriptBound := false
 	if s.Cipher != nil {
 		cipherName = acrypto.CipherName(s.Cipher.CipherID)
 		pqActive = s.Cipher.PQActive
+		pqLevel = s.Cipher.PQLevel
+		transcriptBound = s.Cipher.TranscriptBound
 	}
+	s.carrierMu.RLock()
+	carrierStats := make([]CarrierStat, 0, len(s.carriers))
+	for _, c := range s.carriers {
+		cid := c.CarrierID()
+		cep := c.GetEndpoint()
+		var cTx, cRx uint64
+		if ctr := s.carrierTxBytes[cid]; ctr != nil {
+			cTx = ctr.Load()
+		}
+		if ctr := s.carrierRxBytes[cid]; ctr != nil {
+			cRx = ctr.Load()
+		}
+		carrierStats = append(carrierStats, CarrierStat{
+			ID:        cid,
+			Transport: cep.Transport,
+			Endpoint:  cep.Name,
+			RTTMs:     s.carrierRTTNs[cid] / int64(time.Millisecond),
+			JitterMs:  s.carrierJitterNs[cid] / int64(time.Millisecond),
+			QueueLen:  c.QueueLen(),
+			Degraded:  c.Degraded(),
+			TxBytes:   cTx,
+			RxBytes:   cRx,
+		})
+	}
+	s.carrierMu.RUnlock()
+
 	return Stats{
 		SessionID:       fmt.Sprintf("%x", s.ID[:6]),
-		ActiveCarriers:  s.ActiveCarriers(),
+		ActiveCarriers:  len(carrierStats),
 		ActiveStreams:   activeStreams,
 		TxBytes:         s.txBytes.Load(),
 		RxBytes:         s.rxBytes.Load(),
 		RTTMs:           s.rttMs.Load(),
+		JitterMs:        s.jitterMs.Load(),
 		Replays:         s.replays.Load(),
 		Failovers:       s.failovers.Load(),
 		Endpoint:        ep,
 		Cipher:          cipherName,
 		ActiveTransport: activeTr,
 		PQActive:        pqActive,
+		PQLevel:         pqLevel,
+		TranscriptBound: transcriptBound,
 		ECHAccepted:     s.echAccepted.Load(),
+		ECHOuterSNI:     echOuter,
 		HandshakeMs:     s.handshakeMs.Load(),
+		Carriers:        carrierStats,
 	}
 }
 
@@ -1454,6 +1807,8 @@ type Stream struct {
 	winMu         sync.Mutex
 	winCond       *sync.Cond
 	sendWindow    int64
+	lastWinUpdSeq uint64
+	nextWinUpdSeq atomic.Uint64
 	writeDeadline time.Time
 	writeTimer    *time.Timer
 
@@ -1552,6 +1907,20 @@ func (st *Stream) repinIfMatch(deadID uint64, replacement carrier.Conn) {
 
 func (st *Stream) addSendWindow(delta int64) {
 	st.winMu.Lock()
+	st.sendWindow += delta
+	st.winCond.Broadcast()
+	st.winMu.Unlock()
+}
+
+func (st *Stream) applyWindowUpdate(seq uint64, delta int64) {
+	st.winMu.Lock()
+	if seq > 0 {
+		if seq <= st.lastWinUpdSeq {
+			st.winMu.Unlock()
+			return // Deduplicate mirrored P10 WindowUpdate!
+		}
+		st.lastWinUpdSeq = seq
+	}
 	st.sendWindow += delta
 	st.winCond.Broadcast()
 	st.winMu.Unlock()
@@ -1811,10 +2180,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 		// - Striped mode: bonds RTT-matched non-degraded carriers in 240 KB contiguous bursts.
 		c := st.selectCarrierForWrite(seq)
 
-		pad := st.sess.getMaxPad()
-		if len(chunk) >= 1024 {
-			pad = 0
-		}
+		pad := st.sess.morphPadBytes(len(chunk))
 		// Express Lane: send initial TLS handshakes, HTTP/2 settings & small GET/image headers (seq <= 4 && <= 8 KB)
 		// on highCh so concurrent image bursts never stall behind bulk downloads, while keeping FIFO once bulk starts.
 		highPrio := !st.sentBulk && seq <= 4 && len(chunk) <= 8192

@@ -21,7 +21,22 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
+
+	acrypto "github.com/aether-vpn/aether/core/crypto"
 )
+
+type maskedReader struct {
+	r    io.Reader
+	mask *acrypto.WireMask
+}
+
+func (m *maskedReader) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	if n > 0 && m.mask != nil {
+		m.mask.XORKeyStream(p[:n], p[:n])
+	}
+	return n, err
+}
 
 const (
 	MaxTurboPacketSize  = 256 * 1024
@@ -261,6 +276,11 @@ func appendTurboFrame(buf *bytes.Buffer, mode TurboFrameMode, seq uint64, payloa
 	}
 }
 
+func appendTurboFrameRelease(buf *bytes.Buffer, mode TurboFrameMode, seq uint64, payload []byte, withSeq bool) {
+	appendTurboFrame(buf, mode, seq, payload, withSeq)
+	ReleaseFrameBuf(payload)
+}
+
 // readTurboFrame reads the next non-keepalive frame from r.
 // Returns (seq, payload, nil). When withSeq==false, seq is 0.
 func readTurboFrame(r *bufio.Reader, mode TurboFrameMode, withSeq bool) (uint64, []byte, error) {
@@ -402,14 +422,18 @@ type turboSendJob struct {
 //   - Uplink:   6x pipelined concurrent HTTP/2 POST workers (512 KB coalesced binary batches)
 // Powers H2, gRPC, XHTTP (with H2+H1.1 dual-stack), Aether-RPC, Aether-WS-H2, and Aether-Asset!
 type TurboCarrier struct {
-	id         uint64
-	endpoint   Endpoint
-	profile    TurboProfile
-	baseURL    string
-	rt         http.RoundTripper
-	postRT     http.RoundTripper // Dedicated uplink transport (decouples POST ACKs/WindowUpdates from streaming GET downlink!)
-	closeRT    func()
-	turboSeq   bool // true only when legacy server responds with X-Turbo-Streams
+	id             uint64
+	endpoint       Endpoint
+	profile        TurboProfile
+	streamID       string
+	baseURL        string
+	rt             http.RoundTripper
+	postRT         http.RoundTripper // Dedicated uplink transport (decouples POST ACKs/WindowUpdates from streaming GET downlink!)
+	closeRT        func()
+	turboSeq       bool // true only when legacy server responds with X-Turbo-Streams
+	wireMaskActive bool
+	wireMaskPSK    []byte
+	downMask       *acrypto.WireMask
 	highCh     chan []byte
 	bulkCh     chan []byte
 	jobsCh     chan turboSendJob
@@ -545,6 +569,9 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 	_, _ = rand.Read(sid[:])
 	streamID := hex.EncodeToString(sid[:])
 	baseURL := baseNoQuery + "?id=" + streamID + "&v=3"
+	if ep.WireMask && ep.PSK != "" {
+		baseURL += "&xm=1"
+	}
 
 	netDialer := &net.Dialer{Timeout: timeout, KeepAlive: 25 * time.Second}
 	setDialerInterface(netDialer, ep.BindInterface)
@@ -708,23 +735,36 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		}
 	}
 
+	var downMask *acrypto.WireMask
+	wireMaskActive := false
+	if ep.WireMask && ep.PSK != "" && resp.Header.Get("X-Wire-Mask") == "1" {
+		if dm, merr := acrypto.NewWireMask([]byte(ep.PSK), streamID, "s2c"); merr == nil {
+			downMask = dm
+			wireMaskActive = true
+		}
+	}
+
 	c := &TurboCarrier{
-		id:          nextCarrierID.Add(1),
-		endpoint:    ep,
-		profile:     prof,
-		baseURL:     baseURL,
-		rt:          rt,
-		postRT:      postRT,
-		closeRT:     closeRT,
-		turboSeq:    turboSeq,
-		highCh:      make(chan []byte, 256),
-		bulkCh:      make(chan []byte, 16),
-		jobsCh:      make(chan turboSendJob),
-		closeCh:     make(chan struct{}),
-		runCtx:      reqCtx,
-		runCancel:   reqCancel,
-		nextDownSeq: 1,
-		pendingDown: make(map[uint64][]byte, 32),
+		id:             nextCarrierID.Add(1),
+		endpoint:       ep,
+		profile:        prof,
+		streamID:       streamID,
+		baseURL:        baseURL,
+		rt:             rt,
+		postRT:         postRT,
+		closeRT:        closeRT,
+		turboSeq:       turboSeq,
+		wireMaskActive: wireMaskActive,
+		wireMaskPSK:    []byte(ep.PSK),
+		downMask:       downMask,
+		highCh:         make(chan []byte, 256),
+		bulkCh:         make(chan []byte, 16),
+		jobsCh:         make(chan turboSendJob),
+		closeCh:        make(chan struct{}),
+		runCtx:         reqCtx,
+		runCancel:      reqCancel,
+		nextDownSeq:    1,
+		pendingDown:    make(map[uint64][]byte, 32),
 	}
 	c.downCond = sync.NewCond(&c.downMu)
 	c.trackBody(resp.Body)
@@ -792,6 +832,9 @@ func (c *TurboCarrier) readLaneLoop(body io.ReadCloser, isPrimary bool) {
 			}
 			return
 		}
+	}
+	if isPrimary && c.downMask != nil {
+		br = bufio.NewReaderSize(&maskedReader{r: br, mask: c.downMask}, 256*1024)
 	}
 
 	for {
@@ -896,7 +939,7 @@ func (c *TurboCarrier) batcherLoop() {
 			releaseBuf(buf)
 			return
 		case pkt := <-c.highCh:
-			appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+			appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 			payloadBytes += len(pkt)
 			pktCount++
 			hasHigh = true
@@ -906,12 +949,12 @@ func (c *TurboCarrier) batcherLoop() {
 				releaseBuf(buf)
 				return
 			case pkt := <-c.highCh:
-				appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+				appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 				payloadBytes += len(pkt)
 				pktCount++
 				hasHigh = true
 			case pkt := <-c.bulkCh:
-				appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+				appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 				payloadBytes += len(pkt)
 				pktCount++
 			}
@@ -921,7 +964,7 @@ func (c *TurboCarrier) batcherLoop() {
 			for buf.Len() < maxBytes && pktCount < 64 {
 				select {
 				case pkt := <-c.highCh:
-					appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
 					hasHigh = true
@@ -930,7 +973,7 @@ func (c *TurboCarrier) batcherLoop() {
 				}
 				select {
 				case pkt := <-c.bulkCh:
-					appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
 					continue
@@ -953,7 +996,7 @@ func (c *TurboCarrier) batcherLoop() {
 					releaseBuf(buf)
 					return
 				case pkt := <-c.highCh:
-					appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)
@@ -961,7 +1004,7 @@ func (c *TurboCarrier) batcherLoop() {
 						break coalesceLoop
 					}
 				case pkt := <-c.bulkCh:
-					appendTurboFrame(buf, c.profile.FrameMode, 0, pkt, false)
+					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
 					drainReady(256 * 1024)
@@ -982,6 +1025,11 @@ func (c *TurboCarrier) batcherLoop() {
 		releaseBuf(buf)
 
 		seq++
+		if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+			if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-"+strconv.FormatUint(seq, 10)); err == nil {
+				um.XORKeyStream(bodyCopy, bodyCopy)
+			}
+		}
 		job := turboSendJob{seq: seq, body: bodyCopy, payloadBytes: payloadBytes}
 		select {
 		case c.jobsCh <- job:
@@ -1113,11 +1161,15 @@ func (c *TurboCarrier) Close() error {
 // TurboServerCarrier is the matching multi-lane server carrier for H2, gRPC, XHTTP, H3/QUIC, RPC, WS-H2, and Asset.
 // Supports BOTH Turbo v3/v2 sequenced POSTs and legacy v1 single-stream clients!
 type TurboServerCarrier struct {
-	id         uint64
-	endpoint   Endpoint
-	profile    TurboProfile
-	turboSeq   bool
-	ctx        context.Context
+	id             uint64
+	endpoint       Endpoint
+	profile        TurboProfile
+	turboSeq       bool
+	wireMaskActive bool
+	wireMaskPSK    []byte
+	streamID       string
+	downMask       *acrypto.WireMask
+	ctx            context.Context
 	w          http.ResponseWriter
 	flusher    http.Flusher
 	highCh     chan []byte
@@ -1160,6 +1212,19 @@ func NewTurboServerCarrier(ctx context.Context, w http.ResponseWriter, flusher h
 		}()
 	}
 	return c
+}
+
+// EnableWireMask activates PSK-derived ChaCha20 outer frame masking (must be called before StartDownlink).
+func (c *TurboServerCarrier) EnableWireMask(psk []byte, streamID string) bool {
+	dm, err := acrypto.NewWireMask(psk, streamID, "s2c")
+	if err != nil {
+		return false
+	}
+	c.wireMaskActive = true
+	c.wireMaskPSK = append([]byte(nil), psk...)
+	c.streamID = streamID
+	c.downMask = dm
+	return true
 }
 
 // StartDownlink launches the downlink writer goroutine AFTER the caller has written HTTP headers,
@@ -1230,7 +1295,12 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 		case <-ctxDone:
 			return
 		case <-keepalive.C:
-			if _, err := w.Write(keepWire); err != nil {
+			kw := keepWire
+			if c.downMask != nil {
+				kw = append([]byte(nil), keepWire...)
+				c.downMask.XORKeyStream(kw, kw)
+			}
+			if _, err := w.Write(kw); err != nil {
 				_ = c.Close()
 				return
 			}
@@ -1240,7 +1310,7 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 			if c.turboSeq {
 				seq++
 			}
-			appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
+			appendTurboFrameRelease(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
 			payloadBytes += len(pkt)
 			hasHigh = true
 		default:
@@ -1250,7 +1320,12 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 			case <-ctxDone:
 				return
 			case <-keepalive.C:
-				if _, err := w.Write(keepWire); err != nil {
+				kw := keepWire
+				if c.downMask != nil {
+					kw = append([]byte(nil), keepWire...)
+					c.downMask.XORKeyStream(kw, kw)
+				}
+				if _, err := w.Write(kw); err != nil {
 					_ = c.Close()
 					return
 				}
@@ -1260,14 +1335,14 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 				if c.turboSeq {
 					seq++
 				}
-				appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
+				appendTurboFrameRelease(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
 				payloadBytes += len(pkt)
 				hasHigh = true
 			case pkt := <-c.bulkCh:
 				if c.turboSeq {
 					seq++
 				}
-				appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
+				appendTurboFrameRelease(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
 				payloadBytes += len(pkt)
 			}
 		}
@@ -1280,7 +1355,7 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 					if c.turboSeq {
 						seq++
 					}
-					appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
+					appendTurboFrameRelease(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
 					payloadBytes += len(pkt)
 					continue
 				default:
@@ -1294,7 +1369,7 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 					if c.turboSeq {
 						seq++
 					}
-					appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
+					appendTurboFrameRelease(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
 					payloadBytes += len(pkt)
 					goto flushNow
 				default:
@@ -1304,7 +1379,7 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 					if c.turboSeq {
 						seq++
 					}
-					appendTurboFrame(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
+					appendTurboFrameRelease(buf, c.profile.FrameMode, seq, pkt, c.turboSeq)
 					payloadBytes += len(pkt)
 					continue
 				default:
@@ -1313,8 +1388,12 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 			}
 		}
 	flushNow:
+		wireOut := buf.Bytes()
+		if c.downMask != nil {
+			c.downMask.XORKeyStream(wireOut, wireOut)
+		}
 		tWrite := time.Now()
-		if _, err := w.Write(buf.Bytes()); err != nil {
+		if _, err := w.Write(wireOut); err != nil {
 			_ = c.Close()
 			return
 		}
@@ -1334,7 +1413,13 @@ func (c *TurboServerCarrier) FeedPostBodyContext(ctx context.Context, r io.Reade
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
-	br := bufio.NewReaderSize(io.LimitReader(r, MaxTurboPostBytes), 64*1024)
+	src := io.LimitReader(r, MaxTurboPostBytes)
+	if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+		if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-"+strconv.FormatUint(batchSeq, 10)); err == nil {
+			src = &maskedReader{r: src, mask: um}
+		}
+	}
+	br := bufio.NewReaderSize(src, 64*1024)
 	var pkts [][]byte
 	for {
 		_, pkt, err := readTurboFrame(br, c.profile.FrameMode, false)

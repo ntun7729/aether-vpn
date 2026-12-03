@@ -252,9 +252,14 @@ class AetherVpnService : VpnService() {
                 cfg = pickFastestConfigIfEnabled(cfg)
             }
 
+            val effMtu = when (cfg.transport.lowercase(Locale.US)) {
+                "h3", "quic", "hybrid" -> 1360
+                else -> 1420
+            }
+
             val builder = Builder()
                 .setSession("AetherVPN")
-                .setMtu(MTU)
+                .setMtu(effMtu)
                 .addAddress("198.18.0.2", 30)
                 .addAddress("fd00:ae7e::2", 126)
                 .addRoute("::", 0)
@@ -305,7 +310,7 @@ class AetherVpnService : VpnService() {
             detachedFd = pfd.detachFd()
             tunInterface = null
 
-            Aethermobile.startVPN(detachedFd.toLong(), MTU.toLong(), cfg.toCoreJson())
+            Aethermobile.startVPN(detachedFd.toLong(), effMtu.toLong(), cfg.toCoreJson())
             detachedFd = -1
 
             if (sessionGen.get() != gen) {

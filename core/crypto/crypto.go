@@ -31,9 +31,11 @@ const (
 	CipherChaCha20  byte = 3
 	CipherNone      byte = 4 // VLESS-style: relies on outer uTLS 1.3 encryption (zero double-encrypt overhead)
 
-	// Post-Quantum Hybrid ML-KEM-768 (NIST FIPS 203) wire sizes
-	MLKEM768EncapKeySize   = mlkem.EncapsulationKeySize768 // 1184 bytes
-	MLKEM768CiphertextSize = mlkem.CiphertextSize768       // 1088 bytes
+	// Post-Quantum Hybrid ML-KEM-768 & ML-KEM-1024 (NIST FIPS 203) wire sizes
+	MLKEM768EncapKeySize    = mlkem.EncapsulationKeySize768  // 1184 bytes
+	MLKEM768CiphertextSize  = mlkem.CiphertextSize768        // 1088 bytes
+	MLKEM1024EncapKeySize   = mlkem.EncapsulationKeySize1024 // 1568 bytes
+	MLKEM1024CiphertextSize = mlkem.CiphertextSize1024       // 1568 bytes
 
 	// Legacy constants kept for tests/callers.
 	NonceSize = chacha20poly1305.NonceSizeX // 24 bytes
@@ -115,6 +117,65 @@ func EncapsulatePQ(encapKeyBytes []byte) (sharedSecret []byte, ciphertext []byte
 	}
 	ss, ct := ek.Encapsulate()
 	return ss, ct, nil
+}
+
+// GeneratePQ1024KeyPair creates an ephemeral NIST FIPS 203 ML-KEM-1024 decapsulation key pair (256-bit PQ security).
+func GeneratePQ1024KeyPair() (*mlkem.DecapsulationKey1024, error) {
+	return mlkem.GenerateKey1024()
+}
+
+// EncapsulatePQ1024 generates a fresh ML-KEM-1024 shared secret and 1568-byte ciphertext for a peer's 1568-byte encapsulation key.
+func EncapsulatePQ1024(encapKeyBytes []byte) (sharedSecret []byte, ciphertext []byte, err error) {
+	ek, err := mlkem.NewEncapsulationKey1024(encapKeyBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	ss, ct := ek.Encapsulate()
+	return ss, ct, nil
+}
+
+// NormalizePQLevel normalizes user-facing PQ level into "off", "768", or "1024".
+func NormalizePQLevel(level string, legacyEnabled bool) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "1024", "mlkem1024", "ml-kem-1024", "max", "ultra":
+		return "1024"
+	case "768", "mlkem768", "ml-kem-768", "hybrid":
+		return "768"
+	case "off", "none", "false", "0":
+		return "off"
+	default:
+		if legacyEnabled {
+			return "768"
+		}
+		return "off"
+	}
+}
+
+// ComputeTranscriptHash computes SHA-256(context || clientHello || serverHello) for transcript-bound HKDF.
+func ComputeTranscriptHash(clientHello, serverHello []byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("aether-transcript-v4:"))
+	var lb [4]byte
+	binary.BigEndian.PutUint32(lb[:], uint32(len(clientHello)))
+	h.Write(lb[:])
+	h.Write(clientHello)
+	binary.BigEndian.PutUint32(lb[:], uint32(len(serverHello)))
+	h.Write(lb[:])
+	h.Write(serverHello)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// MaskSessionID blinds or unblinds a 16-byte SessionID with HMAC-SHA256(psk, context || ts || nonce)
+// so parallel carrier attaches are cryptographically unlinkable on the wire.
+func MaskSessionID(psk []byte, sid [16]byte, tsBytes, nonceBytes []byte) [16]byte {
+	tag := ComputeAuthTag(psk, []byte("aether-sid-mask-v1"), tsBytes, nonceBytes)
+	var out [16]byte
+	for i := 0; i < 16; i++ {
+		out[i] = sid[i] ^ tag[i]
+	}
+	return out
 }
 
 // ComputeAuthTag computes HMAC-SHA256(psk, context || data...) to authenticate handshakes.
@@ -199,10 +260,12 @@ const maxPrevRecvKeys = 4
 // ChaCha20-Poly1305, or VLESS-style TLS-only passthrough) with monotonic counters mixed with
 // per-direction salts, RFC 6479 packet anti-replay, and zero-drop forward-secret key rotation.
 type SessionCipher struct {
-	CipherID  byte
-	PQActive  bool // True when keys were derived with Post-Quantum Hybrid X25519 + ML-KEM-768
-	nonceSize int
-	tagSize   int
+	CipherID        byte
+	PQActive        bool   // True when keys were derived with Post-Quantum Hybrid X25519 + ML-KEM-768/1024
+	PQLevel         string // "", "mlkem768", "mlkem1024"
+	TranscriptBound bool   // True when full SHA-256(ClientHello||ServerHello) transcript was bound into HKDF
+	nonceSize       int
+	tagSize         int
 
 	sendMu   sync.RWMutex
 	sendKey  [KeySize]byte
@@ -233,6 +296,16 @@ func DeriveSessionCipherWithID(psk []byte, localPriv, remotePub [KeySize]byte, s
 // DeriveSessionCipherPQ derives session keys via X25519 + optional Post-Quantum ML-KEM-768 hybrid secret + HKDF-SHA256.
 // When len(pqShared) == 0, it is 100% wire-compatible with classical X25519 peers.
 func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqShared []byte, sessionID [16]byte, isServer bool, cipherID byte) (*SessionCipher, error) {
+	pqLvl := ""
+	if len(pqShared) > 0 {
+		pqLvl = "mlkem768"
+	}
+	return DeriveSessionCipherV4(psk, localPriv, remotePub, pqShared, pqLvl, nil, sessionID, isServer, cipherID)
+}
+
+// DeriveSessionCipherV4 derives session keys via X25519 + optional ML-KEM-768/1024 + optional SHA-256 handshake transcript binding.
+// When transcriptHash is nil and pqLevel is "" or "mlkem768", outputs are byte-for-byte identical to v1–v3 peers.
+func DeriveSessionCipherV4(psk []byte, localPriv, remotePub [KeySize]byte, pqShared []byte, pqLevel string, transcriptHash []byte, sessionID [16]byte, isServer bool, cipherID byte) (*SessionCipher, error) {
 	privKey, err := ecdh.X25519().NewPrivateKey(localPriv[:])
 	if err != nil {
 		return nil, err
@@ -256,8 +329,20 @@ func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 	defer clear(ikm)
 
 	var info string
-	if len(pqShared) > 0 {
-		if cipherID != CipherXChaCha20 {
+	if len(transcriptHash) == 32 {
+		lvlTag := "x25519"
+		if len(pqShared) > 0 {
+			if pqLevel == "mlkem1024" || pqLevel == "1024" {
+				lvlTag = "mlkem1024"
+			} else {
+				lvlTag = "mlkem768"
+			}
+		}
+		info = fmt.Sprintf("aether-vpn-v4-%s-c%d-%x", lvlTag, cipherID, transcriptHash)
+	} else if len(pqShared) > 0 {
+		if pqLevel == "mlkem1024" || pqLevel == "1024" {
+			info = fmt.Sprintf("aether-vpn-v3-pq-mlkem1024-keys-%d", cipherID)
+		} else if cipherID != CipherXChaCha20 {
 			info = fmt.Sprintf("aether-vpn-v2-pq-mlkem768-keys-%d", cipherID)
 		} else {
 			info = "aether-vpn-v2-pq-mlkem768-keys"
@@ -289,10 +374,21 @@ func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 		sendSalt, recvSalt = c2sSalt, s2cSalt
 	}
 
+	normPQLvl := ""
+	if len(pqShared) > 0 {
+		if pqLevel == "mlkem1024" || pqLevel == "1024" {
+			normPQLvl = "mlkem1024"
+		} else {
+			normPQLvl = "mlkem768"
+		}
+	}
+
 	sc := &SessionCipher{
-		CipherID:      cipherID,
-		PQActive:      len(pqShared) > 0,
-		seenRekeySalt: make(map[[32]byte]struct{}, 8),
+		CipherID:        cipherID,
+		PQActive:        len(pqShared) > 0,
+		PQLevel:         normPQLvl,
+		TranscriptBound: len(transcriptHash) == 32,
+		seenRekeySalt:   make(map[[32]byte]struct{}, 8),
 	}
 	copy(sc.sendKey[:], sendKey)
 	copy(sc.recvKey[:], recvKey)

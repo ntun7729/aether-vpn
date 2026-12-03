@@ -31,12 +31,17 @@ var DefaultECHDomains = []string{
 	"sub.to",
 }
 
-// Public DoH endpoints used strictly for third-party ECH HTTPS (type 65) record lookup.
+// Public DoH endpoints raced in parallel for third-party ECH HTTPS (type 65) record lookup.
 var echDoHEndpoints = []string{
 	"https://1.1.1.1/dns-query",
+	"https://1.0.0.1/dns-query",
+	"https://9.9.9.9:5053/dns-query",
 	"https://dns.google/resolve",
 	"https://223.5.5.5/resolve",
 }
+
+// Shared TLS 1.3 LRU session cache enables fast 1-RTT/0-RTT resumption for ECH connections.
+var stdTLSSessionCache = tls.NewLRUClientSessionCache(128)
 
 type echCacheEntry struct {
 	configList []byte
@@ -418,8 +423,10 @@ func ProbeECHDomain(ctx context.Context, domain, bindIface string) ECHProbeResul
 }
 
 type echStatusEntry struct {
-	accepted  bool
-	updatedAt time.Time
+	accepted   bool
+	publicName string
+	sourceDom  string
+	updatedAt  time.Time
 }
 
 var (
@@ -429,6 +436,11 @@ var (
 
 // RecordECHAccepted stores whether the latest TLS 1.3 handshake to realSNI genuinely had ECHAccepted==true.
 func RecordECHAccepted(realSNI string, accepted bool) {
+	RecordECHResult(realSNI, accepted, "", "")
+}
+
+// RecordECHResult stores live ECH acceptance plus outer public_name and source domain for diagnostics.
+func RecordECHResult(realSNI string, accepted bool, publicName, sourceDom string) {
 	k := strings.ToLower(strings.TrimSpace(realSNI))
 	if k == "" {
 		return
@@ -437,7 +449,12 @@ func RecordECHAccepted(realSNI string, accepted bool) {
 	if len(echStatusMap) >= maxECHCacheEntries {
 		clear(echStatusMap)
 	}
-	echStatusMap[k] = echStatusEntry{accepted: accepted, updatedAt: time.Now()}
+	echStatusMap[k] = echStatusEntry{
+		accepted:   accepted,
+		publicName: publicName,
+		sourceDom:  sourceDom,
+		updatedAt:  time.Now(),
+	}
 	echStatusMu.Unlock()
 	if accepted {
 		clearECHNegCached(k)
@@ -446,28 +463,38 @@ func RecordECHAccepted(realSNI string, accepted bool) {
 
 // WasECHAccepted reports whether the most recent TLS handshake to host had genuine TLS 1.3 ECH accepted.
 func WasECHAccepted(host string) bool {
+	accepted, _, _ := ActiveECHInfo(host)
+	return accepted
+}
+
+// ActiveECHInfo returns the latest ECH verification status, outer public_name, and source domain for host.
+func ActiveECHInfo(host string) (accepted bool, publicName string, sourceDomain string) {
 	k := strings.ToLower(strings.TrimSpace(host))
 	if k == "" {
-		return false
+		return false, "", ""
 	}
 	echStatusMu.RLock()
 	ent, ok := echStatusMap[k]
 	echStatusMu.RUnlock()
-	return ok && ent.accepted && time.Since(ent.updatedAt) < 15*time.Minute
+	if !ok || time.Since(ent.updatedAt) >= 15*time.Minute {
+		return false, "", ""
+	}
+	return ent.accepted, ent.publicName, ent.sourceDom
 }
 
 // dialTLSWithECH performs a genuine TLS 1.3 Encrypted Client Hello handshake using a third-party ECHConfigList.
 // Automatically applies RFC 9849 retry_configs if the edge rotated its HPKE key.
 func dialTLSWithECH(ctx context.Context, rawConn net.Conn, realSNI string, ep Endpoint, alpn []string) (net.Conn, error) {
-	echList, _, err := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface)
+	echList, pubName, err := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface)
 	if err != nil {
 		return nil, fmt.Errorf("ech config lookup failed: %w", err)
 	}
-	wrapped := wrapTLSFragmentWithDelay(rawConn, ep.FragmentMode, ep.FragDelayMs)
+	wrapped := wrapTLSFragmentWithOptions(rawConn, ep.FragmentMode, ep.FragDelayMs, ep.RecordSplit)
 	tlsCfg := &tls.Config{
 		ServerName:                     realSNI,
 		MinVersion:                     tls.VersionTLS13,
 		NextProtos:                     effectiveALPN(ep, alpn),
+		ClientSessionCache:             stdTLSSessionCache,
 		EncryptedClientHelloConfigList: echList,
 	}
 	tc := tls.Client(wrapped, tlsCfg)
@@ -479,7 +506,11 @@ func dialTLSWithECH(ctx context.Context, rawConn net.Conn, realSNI string, ep En
 		}
 		return nil, err
 	}
-	RecordECHAccepted(realSNI, tc.ConnectionState().ECHAccepted)
+	srcDom := strings.TrimSpace(ep.ECHDomain)
+	if srcDom == "" {
+		srcDom = "auto"
+	}
+	RecordECHResult(realSNI, tc.ConnectionState().ECHAccepted, pubName, srcDom)
 	return tc, nil
 }
 

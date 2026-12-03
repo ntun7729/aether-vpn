@@ -15,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "7.2.0"
+const serverVersion = "8.0.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -102,18 +102,22 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	allocMB, sysMB := readMemUsageMB()
 
 	type sessInfo struct {
-		ID        string `json:"id"`
-		Cipher    string `json:"cipher"`
-		PQActive  bool   `json:"pq_active"`
-		Transport string `json:"transport"`
-		Carriers  int    `json:"carriers"`
-		Streams   int    `json:"streams"`
-		UDPFlows  int    `json:"udp_flows"`
-		TxBytes   uint64 `json:"tx_bytes"`
-		RxBytes   uint64 `json:"rx_bytes"`
-		RTTMs     int64  `json:"rtt_ms"`
-		AgeSec    int64  `json:"age_sec"`
-		createdAt time.Time
+		ID              string                `json:"id"`
+		Cipher          string                `json:"cipher"`
+		PQActive        bool                  `json:"pq_active"`
+		PQLevel         string                `json:"pq_level,omitempty"`
+		TranscriptBound bool                  `json:"transcript_bound"`
+		Transport       string                `json:"transport"`
+		Carriers        int                   `json:"carriers"`
+		CarrierDetails  []session.CarrierStat `json:"carrier_details,omitempty"`
+		Streams         int                   `json:"streams"`
+		UDPFlows        int                   `json:"udp_flows"`
+		TxBytes         uint64                `json:"tx_bytes"`
+		RxBytes         uint64                `json:"rx_bytes"`
+		RTTMs           int64                 `json:"rtt_ms"`
+		JitterMs        int64                 `json:"jitter_ms"`
+		AgeSec          int64                 `json:"age_sec"`
+		createdAt       time.Time
 	}
 
 	now := time.Now()
@@ -140,18 +144,22 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		liveTx += st.TxBytes
 		liveRx += st.RxBytes
 		sessions = append(sessions, sessInfo{
-			ID:        fmt.Sprintf("%x", id[:6]),
-			Cipher:    st.Cipher,
-			PQActive:  st.PQActive,
-			Transport: st.ActiveTransport,
-			Carriers:  st.ActiveCarriers,
-			Streams:   st.ActiveStreams,
-			UDPFlows:  uCount,
-			TxBytes:   st.TxBytes,
-			RxBytes:   st.RxBytes,
-			RTTMs:     st.RTTMs,
-			AgeSec:    int64(now.Sub(ss.createdAt).Seconds()),
-			createdAt: ss.createdAt,
+			ID:              fmt.Sprintf("%x", id[:6]),
+			Cipher:          st.Cipher,
+			PQActive:        st.PQActive,
+			PQLevel:         st.PQLevel,
+			TranscriptBound: st.TranscriptBound,
+			Transport:       st.ActiveTransport,
+			Carriers:        st.ActiveCarriers,
+			CarrierDetails:  st.Carriers,
+			Streams:         st.ActiveStreams,
+			UDPFlows:        uCount,
+			TxBytes:         st.TxBytes,
+			RxBytes:         st.RxBytes,
+			RTTMs:           st.RTTMs,
+			JitterMs:        st.JitterMs,
+			AgeSec:          int64(now.Sub(ss.createdAt).Seconds()),
+			createdAt:       ss.createdAt,
 		})
 	}
 	s.mu.Unlock()
@@ -1881,7 +1889,7 @@ const dashboardHTML = `<!doctype html>
         </svg>
       </div>
       <h1 class="brand-name">AetherVPN</h1>
-      <span class="pill pill-mono" id="verPill">v7.2.0</span>
+      <span class="pill pill-mono" id="verPill">v8.0.0</span>
       <span class="status-pill" id="statusPill" data-state="ok">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="statusText">OPERATIONAL</span>
@@ -2077,7 +2085,8 @@ const dashboardHTML = `<!doctype html>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="TLS fragmentation">
               <label class="seg-pill"><input type="radio" name="fragment_mode" value="off" data-label="Off" checked>Off</label>
               <label class="seg-pill"><input type="radio" name="fragment_mode" value="balanced" data-label="Balanced 40–80B">Balanced</label>
-              <label class="seg-pill"><input type="radio" name="fragment_mode" value="strict" data-label="Strict 10–30B">Strict</label>
+              <label class="seg-pill"><input type="radio" name="fragment_mode" value="record" data-label="SNI Record Split">SNI Split</label>
+              <label class="seg-pill"><input type="radio" name="fragment_mode" value="strict" data-label="Strict + Split">Strict</label>
             </div>
             <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="TLS fragment delay">
               <label class="seg-pill mono"><input type="radio" name="frag_delay_ms" value="0" data-label="0ms" checked>0ms</label>
@@ -2099,6 +2108,7 @@ const dashboardHTML = `<!doctype html>
             <legend class="field-label">Chunk &amp; Stream Striping</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Chunk and window profile">
               <label class="seg-pill"><input type="radio" name="window_profile" value="max" data-label="Max Speed" checked>Max</label>
+              <label class="seg-pill"><input type="radio" name="window_profile" value="auto" data-label="Adaptive Auto">Auto</label>
               <label class="seg-pill"><input type="radio" name="window_profile" value="balanced" data-label="Balanced">Balanced</label>
               <label class="seg-pill"><input type="radio" name="window_profile" value="gaming" data-label="Gaming">Gaming</label>
             </div>
@@ -2106,6 +2116,20 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill"><input type="radio" name="striped_mode" value="pinned" data-label="Pinned" checked>Pinned</label>
               <label class="seg-pill"><input type="radio" name="striped_mode" value="smart" data-label="Smart">Smart</label>
               <label class="seg-pill"><input type="radio" name="striped_mode" value="striped" data-label="Striped">Striped</label>
+            </div>
+          </fieldset>
+
+          <fieldset class="sync-col-2">
+            <legend class="field-label">PQ Level &amp; Traffic Morphing (v8)</legend>
+            <div class="seg-group seg-wrap" role="radiogroup" aria-label="Post-Quantum ML-KEM level">
+              <label class="seg-pill"><input type="radio" name="pq_level" value="768" data-label="ML-KEM-768" checked>ML-KEM-768</label>
+              <label class="seg-pill"><input type="radio" name="pq_level" value="1024" data-label="ML-KEM-1024">ML-KEM-1024</label>
+              <label class="seg-pill"><input type="radio" name="pq_level" value="off" data-label="Off">Off</label>
+            </div>
+            <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="Traffic morphing profile">
+              <label class="seg-pill"><input type="radio" name="morph_mode" value="off" data-label="Off" checked>Morph Off</label>
+              <label class="seg-pill"><input type="radio" name="morph_mode" value="https" data-label="HTTPS">HTTPS</label>
+              <label class="seg-pill"><input type="radio" name="morph_mode" value="video" data-label="Video">Video</label>
             </div>
           </fieldset>
 
@@ -2221,9 +2245,30 @@ const dashboardHTML = `<!doctype html>
               <label class="switch-row" for="chkRotatePaths">
                 <span class="switch-copy">
                   <span class="switch-title">Rotate Camouflage Paths</span>
-                  <span class="switch-desc">Cycle 5 realistic HTTPS paths per carrier</span>
+                  <span class="switch-desc">Cycle 9 realistic HTTPS/GraphQL paths per carrier</span>
                 </span>
                 <input type="checkbox" role="switch" id="chkRotatePaths" class="toggle-switch">
+              </label>
+              <label class="switch-row" for="chkRecordSplit">
+                <span class="switch-copy">
+                  <span class="switch-title">SNI TLS Record Split</span>
+                  <span class="switch-desc">Split ClientHello right through SNI across TLS records</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkRecordSplit" class="toggle-switch">
+              </label>
+              <label class="switch-row" for="chkWireMask">
+                <span class="switch-copy">
+                  <span class="switch-title">PSK Wire Masking</span>
+                  <span class="switch-desc">ChaCha20-mask outer frame headers on Turbo transports</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkWireMask" class="toggle-switch">
+              </label>
+              <label class="switch-row" for="chkRedundantCtrl">
+                <span class="switch-copy">
+                  <span class="switch-title">Redundant Express Lane</span>
+                  <span class="switch-desc">Mirror tiny control/DNS frames across 2 fast carriers</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkRedundantCtrl" class="toggle-switch">
               </label>
             </div>
           </div>
@@ -2301,6 +2346,33 @@ const dashboardHTML = `<!doctype html>
               <span class="radio-card-ip">8.8.8.8</span>
               <span class="radio-card-meta">Public DNS</span>
             </label>
+
+            <label class="radio-card">
+              <span class="radio-card-top">
+                <span class="radio-card-name">AdGuard DoH</span>
+                <input type="radio" name="dns_preset" value="adguard_doh">
+              </span>
+              <span class="radio-card-ip">HTTPS/2</span>
+              <span class="radio-card-meta">Encrypted AdBlock</span>
+            </label>
+
+            <label class="radio-card">
+              <span class="radio-card-top">
+                <span class="radio-card-name">Cloudflare DoH</span>
+                <input type="radio" name="dns_preset" value="cloudflare_doh">
+              </span>
+              <span class="radio-card-ip">1.1.1.1/doh</span>
+              <span class="radio-card-meta">Encrypted Fast</span>
+            </label>
+
+            <label class="radio-card">
+              <span class="radio-card-top">
+                <span class="radio-card-name">Quad9 DoH</span>
+                <input type="radio" name="dns_preset" value="quad9_doh">
+              </span>
+              <span class="radio-card-ip">9.9.9.9/doh</span>
+              <span class="radio-card-meta">Malware Shield</span>
+            </label>
           </div>
         </fieldset>
 
@@ -2310,8 +2382,8 @@ const dashboardHTML = `<!doctype html>
             type="text"
             id="customDnsInput"
             class="text-input"
-            placeholder="Custom DNS (e.g. 9.9.9.9:53, 1.1.1.2:53)"
-            pattern="^[0-9a-zA-Z.:,\s-]+$"
+            placeholder="Custom UDP, DoH (https://dns.nextdns.io/id), or DoT (tls://1.1.1.1:853)"
+            pattern="^[0-9a-zA-Z.:,/_\s-]+$"
             autocomplete="off"
             spellcheck="false"
           >
@@ -3090,6 +3162,8 @@ const dashboardHTML = `<!doctype html>
     if (sc.quic_mode) setRadioGroup('quic_mode', sc.quic_mode);
     if (sc.window_profile) setRadioGroup('window_profile', sc.window_profile);
     if (sc.striped_mode) setRadioGroup('striped_mode', sc.striped_mode);
+    if (sc.pq_level) setRadioGroup('pq_level', sc.pq_level);
+    if (sc.morph_mode) setRadioGroup('morph_mode', sc.morph_mode);
     if (sc.chaff_mode) setRadioGroup('chaff_mode', sc.chaff_mode);
     if (typeof sc.conn_rotate_sec === 'number') setRadioGroup('conn_rotate_sec', sc.conn_rotate_sec <= 0 ? 0 : sc.conn_rotate_sec);
     if (typeof sc.ping_interval_sec === 'number') setRadioGroup('ping_interval_sec', sc.ping_interval_sec);
@@ -3104,6 +3178,18 @@ const dashboardHTML = `<!doctype html>
     var rotChk = document.getElementById('chkRotatePaths');
     if (rotChk && typeof sc.rotate_paths === 'boolean') {
       rotChk.checked = sc.rotate_paths;
+    }
+    var rsChk = document.getElementById('chkRecordSplit');
+    if (rsChk && typeof sc.record_split === 'boolean') {
+      rsChk.checked = sc.record_split;
+    }
+    var wmChk = document.getElementById('chkWireMask');
+    if (wmChk && typeof sc.wire_mask === 'boolean') {
+      wmChk.checked = sc.wire_mask;
+    }
+    var rcChk = document.getElementById('chkRedundantCtrl');
+    if (rcChk && typeof sc.redundant_ctrl === 'boolean') {
+      rcChk.checked = sc.redundant_ctrl;
     }
     var aaaaChk = document.getElementById('chkFilterAaaa');
     if (aaaaChk && typeof sc.filter_aaaa === 'boolean') {
@@ -3366,6 +3452,9 @@ const dashboardHTML = `<!doctype html>
   var boolSyncFields = {
     idle_power: true,
     rotate_paths: true,
+    record_split: true,
+    wire_mask: true,
+    redundant_ctrl: true,
     filter_aaaa: true,
     auto_return_primary: true,
     ech_enabled: true,
@@ -3567,14 +3656,20 @@ const dashboardHTML = `<!doctype html>
       var sid = escHtml(s.id);
       var trLabel = escHtml(s.transport || 'ws');
       var pqBadge = s.pq_active
-        ? '<span class="rtt-pill good">ML-KEM</span>'
+        ? '<span class="rtt-pill good">' + escHtml(s.pq_level === 'mlkem1024' ? 'ML-KEM-1024' : 'ML-KEM-768') + (s.transcript_bound ? ' v4' : '') + '</span>'
         : '<span class="rtt-pill">X25519</span>';
+      var carrierTitle = '';
+      if (Array.isArray(s.carrier_details) && s.carrier_details.length > 0) {
+        carrierTitle = s.carrier_details.map(function (c) {
+          return '#' + c.id + ' ' + (c.transport || 'ws') + ' ' + c.rtt_ms + 'ms (±' + c.jitter_ms + 'ms) q=' + c.queue_len + (c.degraded ? ' [DEGRADED]' : '');
+        }).join(' | ');
+      }
       return '<tr>' +
         '<th scope="row"><span class="sess-id">' + sid + '</span></th>' +
         '<td>' + renderCipherPill(s.cipher) + '</td>' +
         '<td class="mono">' + trLabel + '</td>' +
         '<td>' + pqBadge + '</td>' +
-        '<td>' + renderCarrierDots(s.carriers) + '</td>' +
+        '<td title="' + escHtml(carrierTitle) + '">' + renderCarrierDots(s.carriers) + '</td>' +
         '<td class="mono">' + s.streams + '</td>' +
         '<td class="mono">' + s.udp_flows + '</td>' +
         '<td class="mono">' + fmtBytes(s.tx_bytes) + '</td>' +
@@ -3883,6 +3978,8 @@ const dashboardHTML = `<!doctype html>
     { name: 'quic_mode', title: 'QUIC / UDP' },
     { name: 'window_profile', title: 'Chunk & Window' },
     { name: 'striped_mode', title: 'Stream Striping' },
+    { name: 'pq_level', title: 'Post-Quantum Level' },
+    { name: 'morph_mode', title: 'Traffic Morphing' },
     { name: 'chaff_mode', title: 'Chaff Mode' },
     { name: 'conn_rotate_sec', title: 'Conn Auto-Rotate' },
     { name: 'ping_interval_sec', title: 'Keepalive Ping' },
@@ -3910,6 +4007,18 @@ const dashboardHTML = `<!doctype html>
 
   document.getElementById('chkRotatePaths').addEventListener('change', function (ev) {
     setSyncField('rotate_paths', ev.target.checked, 'Rotate Paths (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkRecordSplit').addEventListener('change', function (ev) {
+    setSyncField('record_split', ev.target.checked, 'SNI Record Split (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkWireMask').addEventListener('change', function (ev) {
+    setSyncField('wire_mask', ev.target.checked, 'PSK Wire Masking (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkRedundantCtrl').addEventListener('change', function (ev) {
+    setSyncField('redundant_ctrl', ev.target.checked, 'Redundant Express Lane (' + (ev.target.checked ? 'On' : 'Off') + ')');
   });
 
   document.getElementById('chkFilterAaaa').addEventListener('change', function (ev) {
