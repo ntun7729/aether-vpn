@@ -5010,7 +5010,7 @@ private fun EncryptionSubScreen(
 
     val pathPresetsRow1 = listOf("/ws/sync", "/api/v2/events", "/cdn/assets/sync")
     val pathPresetsRow2 = listOf("/v1/telemetry/batch", "/v1/chat/stream", "/graphql")
-    val pathPresetsRow3 = listOf("/v2/sync/delta", "/cdn-cgi/rum", "/player/heartbeat")
+    val pathPresetsRow3 = listOf("/v2/sync/delta", "/api/v1/rum", "/player/heartbeat")
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         SectionCard(

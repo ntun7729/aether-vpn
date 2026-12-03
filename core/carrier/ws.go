@@ -568,8 +568,9 @@ func dialUTLSWithOptions(ctx context.Context, rawConn net.Conn, serverName, fing
 		}
 	}
 	uConn := utls.UClient(connForTLS, &utls.Config{
-		ServerName:         serverName,
-		ClientSessionCache: utlsSessionCache,
+		ServerName:                         serverName,
+		ClientSessionCache:                 utlsSessionCache,
+		PreferSkipResumptionOnNilExtension: true,
 	}, utls.HelloCustom)
 	if err := uConn.ApplyPreset(&spec); err != nil {
 		_ = rawConn.Close()

@@ -27,7 +27,7 @@ var rotatePathsList = []string{
 	"/v1/chat/stream",
 	"/graphql",
 	"/v2/sync/delta",
-	"/cdn-cgi/rum",
+	"/api/v1/rum",
 	"/player/heartbeat",
 }
 

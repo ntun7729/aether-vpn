@@ -179,3 +179,68 @@ func TestTurboWireMaskRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected masked echo: %q", string(got))
 	}
 }
+
+func TestUTLSSessionResumptionNoPanic(t *testing.T) {
+	// Verify repeated uTLS handshakes with utlsSessionCache populated never panic on
+	// missing PreSharedKeyExtension (regression test for PreferSkipResumptionOnNilExtension).
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "resumption.test"},
+		DNSNames:     []string{"resumption.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(raw net.Conn) {
+				defer raw.Close()
+				sc := tls.Server(raw, &tls.Config{
+					Certificates: []tls.Certificate{cert},
+					MinVersion:   tls.VersionTLS13,
+				})
+				if err := sc.Handshake(); err != nil {
+					return
+				}
+				_, _ = sc.Write([]byte("ok"))
+			}(c)
+		}
+	}()
+
+	// Populate utlsSessionCache with a real ticket and immediately re-dial across all presets.
+	for _, fp := range []string{"chrome", "chrome", "firefox", "safari", "ios", "randomized"} {
+		raw, err := net.DialTimeout("tcp", ln.Addr().String(), 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial (%s): %v", fp, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		// Note: dialUTLSWithOptions verifies cert unless server matches; here we only verify no panic
+		// before/during ClientHello build & handshake with cached tickets.
+		conn, _ := dialUTLSWithOptions(ctx, raw, "resumption.test", fp, "off", 0, false, nil)
+		cancel()
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+}

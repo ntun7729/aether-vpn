@@ -42,6 +42,9 @@ type Config struct {
 	DialTimeoutSec    int                `json:"dial_timeout_sec"`
 	AutoReturnPrimary *bool              `json:"auto_return_primary,omitempty"`
 	PQEnabled         *bool              `json:"pq_enabled,omitempty"`
+	PQLevel           string             `json:"pq_level,omitempty"`
+	MorphMode         string             `json:"morph_mode,omitempty"`
+	RedundantCtrl     bool               `json:"redundant_ctrl,omitempty"`
 	IdlePower         bool               `json:"idle_power"`
 	Endpoints         []carrier.Endpoint `json:"endpoints"`
 }
@@ -597,6 +600,9 @@ func main() {
 		DialTimeoutSec:    cfg.DialTimeoutSec,
 		AutoReturnPrimary: cfg.AutoReturnPrimary,
 		PQEnabled:         cfg.PQEnabled,
+		PQLevel:           cfg.PQLevel,
+		MorphMode:         cfg.MorphMode,
+		RedundantCtrl:     cfg.RedundantCtrl,
 		IdlePower:         cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
 			var sc struct {
