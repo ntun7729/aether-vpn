@@ -1398,7 +1398,7 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 			return
 		}
 		flusher.Flush()
-		c.degraded.Store(time.Since(tWrite) > 300*time.Millisecond)
+		c.degraded.Store(time.Since(tWrite) > 150*time.Millisecond)
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
 			fn(payloadBytes)
 		}

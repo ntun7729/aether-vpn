@@ -103,3 +103,53 @@ func TestPhase3TelemetryMorphAdaptiveAndRedundantCtrl(t *testing.T) {
 		t.Fatalf("auto window profile at 20ms RTT expected 60KB chunk, got %d", gotChunk)
 	}
 }
+
+func TestStripingExcludesHighJitterAndLowGoodputCarrier(t *testing.T) {
+	client, server := newTestSessionPair(t, nil)
+	cFast, sFast := newFakeCarrierPair(7001, 8001, 0, 0)
+	cSlow, sSlow := newFakeCarrierPair(7002, 8002, 0, 0)
+	client.AttachCarrier(cFast, nil)
+	server.AttachCarrier(sFast, nil)
+	client.AttachCarrier(cSlow, nil)
+	server.AttachCarrier(sSlow, nil)
+
+	// Simulate real-world CF Edge spike: cFast at 60ms/2ms jitter & 5MB/s, cSlow at 690ms/623ms jitter & 400KB/s.
+	server.carrierMu.Lock()
+	server.carrierRTTNs[sFast.CarrierID()] = int64(60 * time.Millisecond)
+	server.carrierJitterNs[sFast.CarrierID()] = int64(2 * time.Millisecond)
+	server.carrierRateBps[sFast.CarrierID()].Store(5 * 1024 * 1024)
+	server.carrierRTTNs[sSlow.CarrierID()] = int64(690 * time.Millisecond)
+	server.carrierJitterNs[sSlow.CarrierID()] = int64(623 * time.Millisecond)
+	server.carrierRateBps[sSlow.CarrierID()].Store(400 * 1024)
+	server.carrierMu.Unlock()
+
+	for _, smart := range []bool{true, false} {
+		for i := 0; i < 40; i++ {
+			got := server.pickStripedCarrier(sFast, smart)
+			if got == nil || got.CarrierID() != sFast.CarrierID() {
+				t.Fatalf("smart=%v iter=%d picked high-jitter laggard carrier %v instead of fast %d", smart, i, got, sFast.CarrierID())
+			}
+		}
+	}
+}
+
+func TestWindowUpdateOutOfOrderNoLeak(t *testing.T) {
+	client, _ := newTestSessionPair(t, nil)
+	c1, _ := newFakeCarrierPair(7101, 8101, 0, 0)
+	client.AttachCarrier(c1, nil)
+	st := newStream(client, 1, c1, true)
+	base := st.sendWindow
+
+	// Deliver seqs 1, 3, 2 (out-of-order!), then duplicate 3, duplicate 2, then 4
+	st.applyWindowUpdate(1, 1000)
+	st.applyWindowUpdate(3, 1000)
+	st.applyWindowUpdate(2, 1000) // MUST NOT be dropped!
+	st.applyWindowUpdate(3, 1000) // duplicate -> must be ignored
+	st.applyWindowUpdate(2, 1000) // duplicate -> must be ignored
+	st.applyWindowUpdate(4, 1000)
+
+	want := base + 4000
+	if st.sendWindow != want {
+		t.Fatalf("sendWindow = %d, want %d (OOO WindowUpdate leaked or duplicate applied)", st.sendWindow, want)
+	}
+}

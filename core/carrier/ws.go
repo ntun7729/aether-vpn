@@ -482,7 +482,7 @@ func (c *Carrier) writerLoop() {
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
 			fn(n)
 		}
-		c.degraded.Store(time.Since(t0) > 300*time.Millisecond)
+		c.degraded.Store(time.Since(t0) > 120*time.Millisecond)
 		return true
 	}
 

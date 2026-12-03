@@ -35,8 +35,8 @@ const (
 	// - Bulk transfers use contiguous bursts (240-480 KB) across RTT-matched, non-degraded carriers
 	//   so a slow/jittery carrier can never HoL-block fast carriers down to 3-5 Mbps.
 	SmartStripeThreshold = 512 * 1024 // 512 KB real byte threshold before smart striping activates
-	SmartBurstFrames     = 8          // 480 KB contiguous burst per carrier in smart overflow mode
-	StripedBurstFrames   = 4          // 240 KB contiguous burst per carrier in full striped mode
+	SmartBurstFrames     = 12         // 720 KB contiguous burst per carrier in smart overflow mode
+	StripedBurstFrames   = 8          // 480 KB contiguous burst per carrier in BLEST/MinRTT striped mode
 
 	stripeModePinned  int32 = 0
 	stripeModeStriped int32 = 1
@@ -225,6 +225,7 @@ type Session struct {
 	carrierJitterNs map[uint64]int64 // Per-carrier EWMA jitter in nanoseconds
 	carrierTxBytes  map[uint64]*atomic.Uint64
 	carrierRxBytes  map[uint64]*atomic.Uint64
+	carrierRateBps  map[uint64]*atomic.Int64 // Per-carrier live EWMA write-drain throughput (bytes/sec)
 	carrierPongWait map[uint64]chan time.Duration // Make-Before-Break PingCarrier probe waiters
 	serverProbeOnce sync.Once
 	pickIdx         atomic.Uint64
@@ -292,6 +293,7 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		carrierJitterNs: make(map[uint64]int64),
 		carrierTxBytes:  make(map[uint64]*atomic.Uint64),
 		carrierRxBytes:  make(map[uint64]*atomic.Uint64),
+		carrierRateBps:  make(map[uint64]*atomic.Int64),
 		carrierPongWait: make(map[uint64]chan time.Duration),
 		udpDedupSet:     make(map[uint64]struct{}, 256),
 		carrierWait:     make(chan struct{}),
@@ -692,11 +694,28 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 	}
 	txCtr := &atomic.Uint64{}
 	rxCtr := &atomic.Uint64{}
-	// Count txBytes AFTER actual socket write inside carrier (prevents fake RAM-queue Mbps spikes!)
+	rateCtr := &atomic.Int64{}
+	var winBytes atomic.Uint64
+	var winStartNs atomic.Int64
+	winStartNs.Store(time.Now().UnixNano())
+	// Count txBytes & live EWMA write-drain goodput AFTER actual socket write (zero lock contention!)
 	c.SetOnWritten(func(n int) {
 		if n > 0 {
 			s.txBytes.Add(uint64(n))
 			txCtr.Add(uint64(n))
+			wb := winBytes.Add(uint64(n))
+			now := time.Now().UnixNano()
+			prevStart := winStartNs.Load()
+			elapsed := now - prevStart
+			if elapsed >= int64(300*time.Millisecond) && winStartNs.CompareAndSwap(prevStart, now) {
+				winBytes.Store(0)
+				instBps := int64(float64(wb) * 1e9 / float64(elapsed))
+				if prev := rateCtr.Load(); prev <= 0 {
+					rateCtr.Store(instBps)
+				} else {
+					rateCtr.Store((prev*2 + instBps) / 3)
+				}
+			}
 		}
 	})
 	s.carrierMu.Lock()
@@ -714,6 +733,7 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 	s.carrierLastRx[cid] = time.Now().UnixNano()
 	s.carrierTxBytes[cid] = txCtr
 	s.carrierRxBytes[cid] = rxCtr
+	s.carrierRateBps[cid] = rateCtr
 	if ep.Name != "" {
 		s.endpoint.Store(ep.Name)
 	} else if ep.URL != "" {
@@ -826,6 +846,7 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 	delete(s.carrierJitterNs, cid)
 	delete(s.carrierTxBytes, cid)
 	delete(s.carrierRxBytes, cid)
+	delete(s.carrierRateBps, cid)
 	if ch, ok := s.carrierPongWait[cid]; ok {
 		delete(s.carrierPongWait, cid)
 		close(ch)
@@ -994,10 +1015,11 @@ func (s *Session) isDuplicateUDP(seq uint64) bool {
 	return false
 }
 
-// serverCarrierProbeLoop measures per-carrier RTT from the server side whenever >= 2 carriers are attached,
-// so server->client smart/striped downloads never schedule frames onto a high-RTT laggard carrier.
+// serverCarrierProbeLoop measures per-carrier RTT & jitter from the server side whenever >= 2 carriers are attached.
+// Uses a 2s active cadence while smart/striped streams are transferring data (catching bufferbloat/jitter immediately)
+// and relaxes to 15s when idle or pinned so idle overhead stays near zero.
 func (s *Session) serverCarrierProbeLoop() {
-	initTimer := time.NewTimer(250 * time.Millisecond)
+	initTimer := time.NewTimer(200 * time.Millisecond)
 	select {
 	case <-initTimer.C:
 	case <-s.ctx.Done():
@@ -1005,17 +1027,32 @@ func (s *Session) serverCarrierProbeLoop() {
 		return
 	}
 	s.probeCarriersRTT()
+	lastProbe := time.Now()
 
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
-			s.probeCarriersRTT()
+		case now := <-ticker.C:
+			if s.hasActiveStripedStreams() || now.Sub(lastProbe) >= 15*time.Second {
+				s.probeCarriersRTT()
+				lastProbe = now
+			}
 		}
 	}
+}
+
+func (s *Session) hasActiveStripedStreams() bool {
+	s.streamMu.RLock()
+	defer s.streamMu.RUnlock()
+	for _, st := range s.streams {
+		if st.mode.Load() != stripeModePinned {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Session) probeCarriersRTT() {
@@ -1074,11 +1111,15 @@ func (s *Session) pickHealthyCarrier() carrier.Conn {
 	return s.carriers[start]
 }
 
-// pickStripedCarrier selects a fast, RTT-matched, non-degraded carrier for multi-carrier striping.
-//   - Any carrier with RTT > bestRTT + max(bestRTT/3, 25ms) or Degraded()==true is excluded so a single
-//     slow/jittery carrier can never HoL-block the stream and collapse throughput to 3-5 Mbps.
-//   - In smart mode, if cur is alive, fast-RTT-eligible, non-degraded, and NOT backpressured (QueueLen <= 1),
-//     it stays glued to cur for full-CWND single-TCP efficiency and only spills onto siblings when cur queues.
+// pickStripedCarrier implements an MPTCP MinRTT / BLEST arrival-time scheduler with strict
+// RTT, jitter, and live goodput gating so a congested or slow carrier can NEVER HoL-block a stream:
+//   - Strict eligibility gate: excludes any carrier with Degraded()==true, RTT > bestRTT + max(bestRTT/4, 20ms),
+//     jitter > max(bestRTT/3, 25ms), or measured drain rate < 45% of the fastest carrier (when >= 256 KB/s).
+//   - Smart mode: stays 100% glued to the single fastest eligible carrier while QueueLen < 12 (zero needless
+//     reordering or CWND fragmentation), spilling onto an idle eligible sibling (QueueLen <= 2) ONLY under
+//     genuine sustained per-flow saturation, and instantly migrating off cur if cur degrades/spikes.
+//   - Striped mode: routes across strictly eligible RTT/jitter/goodput-matched carriers by minimum estimated
+//     delivery time (ETA = RTT + 2*jitter + (QueueLen+1)*frameServiceMs), keeping warm bursts on low-queue carriers.
 func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn {
 	s.carrierMu.RLock()
 	defer s.carrierMu.RUnlock()
@@ -1091,41 +1132,98 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 	}
 
 	var bestRTT int64
+	var bestRate int64
 	for _, c := range s.carriers {
 		if c.IsClosed() || c.Degraded() {
 			continue
 		}
-		if r := s.carrierRTTNs[c.CarrierID()]; r > 0 && (bestRTT == 0 || r < bestRTT) {
+		cid := c.CarrierID()
+		if _, retired := s.retiredCarriers[cid]; retired {
+			continue
+		}
+		if r := s.carrierRTTNs[cid]; r > 0 && (bestRTT == 0 || r < bestRTT) {
 			bestRTT = r
 		}
-	}
-	rttLimit := int64(0)
-	if bestRTT > 0 {
-		slack := bestRTT / 3
-		if slack < int64(25*time.Millisecond) {
-			slack = int64(25 * time.Millisecond)
+		if rt := s.carrierRateBps[cid]; rt != nil {
+			if bps := rt.Load(); bps > bestRate {
+				bestRate = bps
+			}
 		}
-		rttLimit = bestRTT + slack
 	}
 
-	isFast := func(c carrier.Conn) bool {
+	rttLimit := int64(0)
+	jitterLimit := int64(25 * time.Millisecond)
+	if bestRTT > 0 {
+		slack := bestRTT / 4
+		if slack < int64(20*time.Millisecond) {
+			slack = int64(20 * time.Millisecond)
+		}
+		rttLimit = bestRTT + slack
+		if jl := bestRTT / 3; jl > jitterLimit {
+			jitterLimit = jl
+		}
+	}
+	rateFloor := int64(0)
+	if bestRate >= 256*1024 {
+		rateFloor = bestRate * 45 / 100
+	}
+
+	isEligible := func(c carrier.Conn) bool {
 		if c == nil || c.IsClosed() || c.Degraded() {
 			return false
 		}
+		cid := c.CarrierID()
+		if _, retired := s.retiredCarriers[cid]; retired {
+			return false
+		}
 		if rttLimit > 0 {
-			if r := s.carrierRTTNs[c.CarrierID()]; r > rttLimit {
+			if r := s.carrierRTTNs[cid]; r > rttLimit {
 				return false
+			}
+		}
+		if jit := s.carrierJitterNs[cid]; jit > jitterLimit {
+			return false
+		}
+		if rateFloor > 0 {
+			if rt := s.carrierRateBps[cid]; rt != nil {
+				if bps := rt.Load(); bps > 0 && bps < rateFloor {
+					return false
+				}
 			}
 		}
 		return true
 	}
 
-	// Smart mode stickiness: when cur is healthy, fast-RTT, and not queuing (QueueLen <= 1),
-	// keep feeding the warm full-CWND carrier instead of causing needless cross-carrier reordering.
-	if smart && cur != nil {
-		if _, retired := s.retiredCarriers[cur.CarrierID()]; !retired && isFast(cur) && cur.QueueLen() <= 1 {
+	// Smart mode stickiness: stay 100% glued to cur whenever cur is eligible and not deeply saturated (QueueLen < 12).
+	// When cur IS saturated (QueueLen >= 12), only spill if a strictly eligible, genuinely idle sibling (QueueLen <= 2) exists.
+	if smart && isEligible(cur) {
+		if cur.QueueLen() < 12 {
 			return cur
 		}
+		var bestIdle carrier.Conn
+		bestIdleETA := int64(1 << 60)
+		for _, c := range s.carriers {
+			if c.CarrierID() == cur.CarrierID() || !isEligible(c) || c.QueueLen() > 2 {
+				continue
+			}
+			cid := c.CarrierID()
+			eta := (s.carrierRTTNs[cid] + s.carrierJitterNs[cid]*2) / int64(time.Millisecond)
+			eta += int64(c.QueueLen()) * 15
+			if eta < bestIdleETA {
+				bestIdleETA = eta
+				bestIdle = c
+			}
+		}
+		if bestIdle != nil {
+			return bestIdle
+		}
+		return cur
+	}
+
+	chunkBytes := int64(s.getChunkSize())
+	bestRTTMs := bestRTT / int64(time.Millisecond)
+	if bestRTTMs <= 0 {
+		bestRTTMs = 50
 	}
 
 	start := s.pickIdx.Add(1) % uint64(n)
@@ -1136,19 +1234,47 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		if c.IsClosed() {
 			continue
 		}
-		// In striped burst rotation, avoid picking cur again when another fast carrier is equally unloaded.
-		score := int64(c.QueueLen()) * 100
-		if !isFast(c) {
-			score += 50000
+		cid := c.CarrierID()
+		eligible := isEligible(c)
+
+		rttMs := s.carrierRTTNs[cid] / int64(time.Millisecond)
+		if rttMs <= 0 {
+			rttMs = bestRTTMs
+		}
+		jitMs := s.carrierJitterNs[cid] / int64(time.Millisecond)
+
+		frameMs := int64(10)
+		if rt := s.carrierRateBps[cid]; rt != nil {
+			if bps := rt.Load(); bps >= 64*1024 {
+				frameMs = (chunkBytes * 1000) / bps
+				if frameMs < 2 {
+					frameMs = 2
+				} else if frameMs > 120 {
+					frameMs = 120
+				}
+			}
+		}
+
+		// BLEST estimated delivery time in ms
+		qLen := int64(c.QueueLen())
+		score := rttMs + jitMs*2 + (qLen+1)*frameMs
+		if qLen >= 10 {
+			score += 200 // avoid blocking on nearly-full bulkCh
+		}
+		if !eligible {
+			score += 500000
 		}
 		if c.Degraded() {
-			score += 100000
+			score += 1000000
 		}
-		if r := s.carrierRTTNs[c.CarrierID()]; r > 0 {
-			score += (r / int64(time.Millisecond)) / 10
+		if _, retired := s.retiredCarriers[cid]; retired {
+			score += 2000000
 		}
-		if !smart && cur != nil && c.CarrierID() == cur.CarrierID() {
-			score += 25 // mild tie-breaker to rotate across equally fast idle siblings in striped mode
+		// In striped mode, after completing a full contiguous 480 KB burst on cur, apply a mild
+		// tie-breaker (+10ms) so equally fast, low-jitter eligible siblings share load cleanly;
+		// slower/jittery carriers remain excluded by the +500000 eligibility penalty.
+		if !smart && cur != nil && cid == cur.CarrierID() {
+			score += 10
 		}
 		if score < bestScore {
 			bestScore = score
@@ -1807,7 +1933,8 @@ type Stream struct {
 	winMu         sync.Mutex
 	winCond       *sync.Cond
 	sendWindow    int64
-	lastWinUpdSeq uint64
+	winUpdMaxSeq  uint64
+	winUpdMask    uint64 // 64-slot sliding bitmap so OOO WindowUpdates never leak sendWindow
 	nextWinUpdSeq atomic.Uint64
 	writeDeadline time.Time
 	writeTimer    *time.Timer
@@ -1866,9 +1993,10 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 	}
 
 	if mode == stripeModeSmart {
-		// Smart overflow burst striping: stay on the warm carrier while unloaded (QueueLen <= 1),
-		// and spill 480 KB contiguous bursts onto RTT-matched fast siblings only when cur queues or degrades.
-		if st.burstFrames == 0 || st.burstFrames >= SmartBurstFrames || cur.Degraded() || cur.QueueLen() >= 2 {
+		// Smart overflow burst striping: stay 100% glued to the warm lowest-RTT carrier while QueueLen < 12
+		// (avoiding needless cross-carrier HoL reordering on normal downloads), and only spill 720 KB bursts
+		// onto strictly RTT/jitter/goodput-matched idle siblings under genuine sustained per-flow backpressure.
+		if st.burstFrames == 0 || st.burstFrames >= SmartBurstFrames || cur.Degraded() || cur.QueueLen() >= 12 {
 			next := st.sess.pickStripedCarrier(cur, true)
 			if next != nil {
 				if cur == nil || next.CarrierID() != cur.CarrierID() {
@@ -1882,8 +2010,9 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 		return cur
 	}
 
-	// Full striped mode: send 240 KB contiguous bursts per carrier across RTT-matched, non-degraded carriers.
-	if st.burstFrames >= StripedBurstFrames || cur.Degraded() || cur.QueueLen() >= 6 {
+	// Full striped mode (MPTCP BLEST / MinRTT): send 480 KB contiguous bursts per carrier across
+	// strictly RTT/jitter/goodput-matched carriers, switching early when QueueLen >= 6 or degraded.
+	if st.burstFrames == 0 || st.burstFrames >= StripedBurstFrames || cur.Degraded() || cur.QueueLen() >= 6 {
 		next := st.sess.pickStripedCarrier(cur, false)
 		if next != nil {
 			if cur == nil || next.CarrierID() != cur.CarrierID() {
@@ -1915,11 +2044,22 @@ func (st *Stream) addSendWindow(delta int64) {
 func (st *Stream) applyWindowUpdate(seq uint64, delta int64) {
 	st.winMu.Lock()
 	if seq > 0 {
-		if seq <= st.lastWinUpdSeq {
-			st.winMu.Unlock()
-			return // Deduplicate mirrored P10 WindowUpdate!
+		if seq > st.winUpdMaxSeq {
+			shift := seq - st.winUpdMaxSeq
+			if shift >= 64 {
+				st.winUpdMask = 1
+			} else {
+				st.winUpdMask = (st.winUpdMask << shift) | 1
+			}
+			st.winUpdMaxSeq = seq
+		} else {
+			diff := st.winUpdMaxSeq - seq
+			if diff >= 64 || (st.winUpdMask&(1<<diff)) != 0 {
+				st.winMu.Unlock()
+				return // Deduplicate mirrored P10 WindowUpdate without dropping genuine OOO updates!
+			}
+			st.winUpdMask |= (1 << diff)
 		}
-		st.lastWinUpdSeq = seq
 	}
 	st.sendWindow += delta
 	st.winCond.Broadcast()
