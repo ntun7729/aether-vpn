@@ -1,0 +1,137 @@
+package com.aether.vpn
+
+import aethermobile.Aethermobile
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.net.VpnService
+import android.os.Build
+import android.widget.RemoteViews
+
+class AetherWidgetProvider : AppWidgetProvider() {
+
+    companion object {
+        const val ACTION_WIDGET_TOGGLE = "com.aether.vpn.WIDGET_TOGGLE"
+
+        fun updateAllWidgets(
+            context: Context,
+            running: Boolean? = null,
+            connecting: Boolean = AetherVpnService.isConnecting,
+            speedLine: String? = null
+        ) {
+            try {
+                val mgr = AppWidgetManager.getInstance(context)
+                val ids = mgr.getAppWidgetIds(ComponentName(context, AetherWidgetProvider::class.java))
+                if (ids.isEmpty()) return
+                val isRun = running ?: try {
+                    Aethermobile.isRunning()
+                } catch (_: Throwable) {
+                    false
+                }
+                val cfg = ConfigStore.load(context)
+                val endpoint = try {
+                    java.net.URI(cfg.primaryUrl.trim()).host?.takeIf { it.isNotBlank() } ?: "No endpoint"
+                } catch (_: Exception) {
+                    cfg.primaryUrl.trim().ifBlank { "No endpoint" }
+                }
+
+                for (id in ids) {
+                    val views = RemoteViews(context.packageName, R.layout.widget_aether)
+                    val (statusText, statusColor, btnText) = when {
+                        connecting -> Triple("LINKING...", Color.parseColor("#FBBF24"), "CANCEL")
+                        isRun -> Triple("ENCRYPTED", Color.parseColor("#34D399"), "STOP")
+                        else -> Triple("DISCONNECTED", Color.parseColor("#A1A1AA"), "CONNECT")
+                    }
+                    views.setTextViewText(R.id.widget_status, statusText)
+                    views.setTextColor(R.id.widget_status, statusColor)
+                    views.setTextViewText(R.id.widget_endpoint, endpoint)
+                    views.setTextViewText(
+                        R.id.widget_speed,
+                        speedLine ?: if (isRun) AetherVpnService.liveTileSubtitle.ifBlank { "Multi-Path Active" } else "Tap to secure traffic"
+                    )
+                    views.setTextViewText(R.id.widget_toggle_btn, btnText)
+
+                    val toggleIntent = Intent(context, AetherWidgetProvider::class.java).apply {
+                        action = ACTION_WIDGET_TOGGLE
+                    }
+                    val togglePi = PendingIntent.getBroadcast(
+                        context,
+                        101,
+                        toggleIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    views.setOnClickPendingIntent(R.id.widget_toggle_btn, togglePi)
+
+                    val openIntent = Intent(context, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    }
+                    val openPi = PendingIntent.getActivity(
+                        context,
+                        102,
+                        openIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    views.setOnClickPendingIntent(R.id.widget_root, openPi)
+
+                    mgr.updateAppWidget(id, views)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        updateAllWidgets(context)
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        if (intent.action == ACTION_WIDGET_TOGGLE) {
+            val running = try {
+                Aethermobile.isRunning()
+            } catch (_: Throwable) {
+                false
+            }
+            val activeOrLinking = running || AetherVpnService.isConnecting
+            if (activeOrLinking) {
+                val stop = Intent(context, AetherVpnService::class.java).apply {
+                    action = AetherVpnService.ACTION_STOP
+                }
+                try {
+                    context.startService(stop)
+                } catch (_: Throwable) {
+                }
+                updateAllWidgets(context, running = false, connecting = false, speedLine = "Disconnecting...")
+            } else {
+                val cfg = ConfigStore.load(context)
+                val needsSetup = cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())
+                if (needsSetup || VpnService.prepare(context) != null) {
+                    val ui = Intent(context, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        context.startActivity(ui)
+                    } catch (_: Throwable) {
+                    }
+                    return
+                }
+                val start = Intent(context, AetherVpnService::class.java).apply {
+                    action = AetherVpnService.ACTION_START
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(start)
+                    } else {
+                        context.startService(start)
+                    }
+                } catch (_: Throwable) {
+                }
+                updateAllWidgets(context, running = false, connecting = true, speedLine = "Establishing PQ tunnel...")
+            }
+        }
+    }
+}

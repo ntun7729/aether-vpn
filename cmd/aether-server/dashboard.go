@@ -15,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "8.0.0"
+const serverVersion = "9.0.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -1874,6 +1874,118 @@ const dashboardHTML = `<!doctype html>
       max-inline-size: none;
     }
   }
+  /* ── v9.0.0 Quantum Aurora Mesh & Liquid-Glass Polish ─────────────────── */
+  body {
+    position: relative;
+    overflow-x: hidden;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: -20%;
+    z-index: -1;
+    pointer-events: none;
+    background:
+      radial-gradient(46% 36% at 24% 12%, rgba(16, 185, 129, 0.14), transparent 68%),
+      radial-gradient(40% 34% at 78% 18%, rgba(6, 182, 212, 0.10), transparent 65%),
+      radial-gradient(38% 30% at 50% 82%, rgba(139, 92, 246, 0.07), transparent 70%);
+    filter: blur(28px);
+    transform: translate3d(0, 0, 0);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    body::before {
+      animation: auroraDrift 22s ease-in-out infinite alternate;
+    }
+    @keyframes auroraDrift {
+      0%   { transform: translate3d(-2%, -1%, 0) scale(1); }
+      50%  { transform: translate3d(2%, 1.5%, 0) scale(1.04); }
+      100% { transform: translate3d(-1.5%, 2%, 0) scale(1.02); }
+    }
+    .orbit-spin-a { transform-origin: 44px 44px; animation: spin360 11s linear infinite; }
+    .orbit-spin-b { transform-origin: 44px 44px; animation: spin360 16s linear infinite reverse; }
+    .orbit-spin-c { transform-origin: 44px 44px; animation: spin360 22s linear infinite; }
+  }
+
+  .panel, .kpi-cell {
+    background: linear-gradient(180deg, rgba(20, 20, 25, 0.84), rgba(13, 13, 17, 0.78));
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 10px 30px rgba(0, 0, 0, 0.34);
+    transition: border-color 180ms ease, transform 200ms ease, box-shadow 200ms ease;
+  }
+
+  .panel:hover, .kpi-cell:hover {
+    border-color: rgba(52, 211, 153, 0.28);
+    box-shadow: inset 0 1px 0 rgba(52, 211, 153, 0.16), 0 14px 36px rgba(0, 0, 0, 0.42);
+  }
+
+  .quantum-ribbon {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 18px;
+    border-radius: var(--radius-lg, 14px);
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.10), rgba(14, 15, 20, 0.82) 55%, rgba(6, 182, 212, 0.08));
+    border: 1px solid rgba(52, 211, 153, 0.24);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 10px 28px rgba(0, 0, 0, 0.32);
+    flex-wrap: wrap;
+  }
+
+  .quantum-ribbon-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .quantum-orbit-svg {
+    width: 64px;
+    height: 64px;
+    flex-shrink: 0;
+  }
+
+  .quantum-ribbon-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+
+  .quantum-ribbon-sub {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-2);
+    margin-top: 3px;
+  }
+
+  .quantum-chips {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .q-chip {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.30);
+    color: var(--emerald-hi);
+    letter-spacing: 0.04em;
+  }
+
+  .q-chip.muted {
+    background: rgba(255, 255, 255, 0.04);
+    border-color: var(--border);
+    color: var(--text-2);
+  }
 </style>
 </head>
 <body>
@@ -1889,7 +2001,7 @@ const dashboardHTML = `<!doctype html>
         </svg>
       </div>
       <h1 class="brand-name">AetherVPN</h1>
-      <span class="pill pill-mono" id="verPill">v8.0.0</span>
+      <span class="pill pill-mono" id="verPill">v9.0.0</span>
       <span class="status-pill" id="statusPill" data-state="ok">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="statusText">OPERATIONAL</span>
@@ -1914,6 +2026,38 @@ const dashboardHTML = `<!doctype html>
 </header>
 
 <main class="shell">
+  <!-- v9.0.0 Live Quantum Orbital Telemetry Banner -->
+  <section class="quantum-ribbon" aria-label="Quantum multi-path status">
+    <div class="quantum-ribbon-left">
+      <svg class="quantum-orbit-svg" viewBox="0 0 88 88" fill="none" aria-hidden="true">
+        <circle cx="44" cy="44" r="38" stroke="rgba(52,211,153,0.16)" stroke-width="1"/>
+        <g class="orbit-spin-a">
+          <ellipse cx="44" cy="44" rx="34" ry="14" transform="rotate(-24 44 44)" stroke="rgba(52,211,153,0.52)" stroke-width="1.3"/>
+          <circle cx="75" cy="30" r="2.8" fill="#34d399"/>
+        </g>
+        <g class="orbit-spin-b">
+          <ellipse cx="44" cy="44" rx="34" ry="14" transform="rotate(34 44 44)" stroke="rgba(34,211,238,0.46)" stroke-width="1.3"/>
+          <circle cx="16" cy="25" r="2.5" fill="#22d3ee"/>
+        </g>
+        <g class="orbit-spin-c">
+          <ellipse cx="44" cy="44" rx="32" ry="13" transform="rotate(88 44 44)" stroke="rgba(167,139,250,0.42)" stroke-width="1.1"/>
+          <circle cx="44" cy="12" r="2.2" fill="#a78bfa"/>
+        </g>
+        <circle cx="44" cy="44" r="7" fill="rgba(16,185,129,0.22)" stroke="#34d399" stroke-width="1.5"/>
+        <circle cx="44" cy="44" r="3" fill="#fafafa"/>
+      </svg>
+      <div>
+        <div class="quantum-ribbon-title">Quantum Multi-Path Edge Mesh</div>
+        <div class="quantum-ribbon-sub" id="quantumMeshSub">Standby · Waiting for encrypted carriers</div>
+      </div>
+    </div>
+    <div class="quantum-chips">
+      <span class="q-chip" id="qChipPQ">ML-KEM READY</span>
+      <span class="q-chip muted" id="qChipV4">HKDF-v4</span>
+      <span class="q-chip muted" id="qChipCarriers">0 CARRIERS</span>
+    </div>
+  </section>
+
   <!-- Hero Telemetry Split -->
   <section class="hero-grid" aria-label="Live telemetry overview">
     <div class="panel">
@@ -3764,6 +3908,26 @@ const dashboardHTML = `<!doctype html>
       document.getElementById('kSessions').textContent = String(d.active_sessions);
       document.getElementById('kCarriers').textContent =
         d.active_carriers + ' carriers · ' + d.active_streams + ' TCP · ' + d.active_udp_flows + ' UDP';
+
+      // v9.0.0 Quantum Orbital Telemetry Banner
+      var qSub = document.getElementById('quantumMeshSub');
+      var qPQ = document.getElementById('qChipPQ');
+      var qV4 = document.getElementById('qChipV4');
+      var qCar = document.getElementById('qChipCarriers');
+      if (qSub && qPQ && qV4 && qCar) {
+        var sessList = d.sessions || [];
+        var has1024 = sessList.some(function(x) { return (x.pq_level || '').indexOf('1024') >= 0; });
+        var hasPQ = sessList.some(function(x) { return !!x.pq_active; });
+        var hasV4 = sessList.some(function(x) { return !!x.transcript_bound; });
+        qSub.textContent = d.active_sessions > 0
+          ? (d.active_sessions + ' live session(s) · ' + d.active_carriers + ' orbital carriers · ' + (d.live_down_mbps || 0).toFixed(2) + '↓ / ' + (d.live_up_mbps || 0).toFixed(2) + '↑ Mbps')
+          : ('Standby · Path ' + (sc.custom_path || '/ws/sync') + ' · Ready for ML-KEM-1024 + HKDF-v4');
+        qPQ.textContent = has1024 ? 'ML-KEM-1024 ✓' : (hasPQ ? 'ML-KEM-768 ✓' : ('PQ ' + (sc.pq_level || '768').toUpperCase()));
+        qV4.textContent = hasV4 ? 'HKDF-v4 BOUND ✓' : 'HKDF-v4 READY';
+        qV4.className = hasV4 ? 'q-chip' : 'q-chip muted';
+        qCar.textContent = d.active_carriers + ' CARRIERS';
+        qCar.className = d.active_carriers > 0 ? 'q-chip' : 'q-chip muted';
+      }
 
       document.getElementById('kTotal').textContent = fmtBytes(d.total_tx_bytes + d.total_rx_bytes);
       document.getElementById('kTotalSub').textContent =

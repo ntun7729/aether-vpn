@@ -481,6 +481,7 @@ class AetherVpnService : VpnService() {
             TileService.requestListeningState(this, ComponentName(this, AetherTileService::class.java))
         } catch (_: Exception) {
         }
+        AetherWidgetProvider.updateAllWidgets(this)
     }
 
     override fun onRevoke() {

@@ -10,6 +10,7 @@
 -keep class com.aether.vpn.AetherVpnService { *; }
 -keep class com.aether.vpn.AetherTileService { *; }
 -keep class com.aether.vpn.BootReceiver { *; }
+-keep class com.aether.vpn.AetherWidgetProvider { *; }
 
 # Preserve Kotlin metadata & annotations for Compose runtime
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod

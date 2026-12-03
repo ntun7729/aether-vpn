@@ -159,8 +159,10 @@ data class AetherConfig(
     val savedNodes: List<ServerNode> = emptyList(),
     val cfScanCidrs: String = "", // optional custom CIDRs for CF scanner (blank = all 14 official CF CIDRs)
     val cfScanCount: Int = 50,    // number of IPs to sample across CIDRs (10..500)
-    val accentTheme: String = "emerald", // emerald | cyan | amber | monochrome
-    val amoledBlack: Boolean = false
+    val accentTheme: String = "emerald", // emerald | cyan | amber | violet | crimson | titanium | dynamic | monochrome
+    val amoledBlack: Boolean = false,
+    val reducedMotion: Boolean = false,
+    val heroStyle: String = "dial" // dial | globe
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
         "fast" -> copy(
@@ -850,7 +852,9 @@ object ConfigStore {
             cfScanCidrs = p.getString("cf_scan_cidrs", "") ?: "",
             cfScanCount = p.getInt("cf_scan_count", 50).coerceIn(10, 500),
             accentTheme = p.getString("accent_theme", "emerald") ?: "emerald",
-            amoledBlack = p.getBoolean("amoled_black", false)
+            amoledBlack = p.getBoolean("amoled_black", false),
+            reducedMotion = p.getBoolean("reduced_motion", false),
+            heroStyle = p.getString("hero_style", "dial") ?: "dial"
         )
     }
 
@@ -916,6 +920,8 @@ object ConfigStore {
             .putInt("cf_scan_count", cfg.cfScanCount.coerceIn(10, 500))
             .putString("accent_theme", cfg.accentTheme)
             .putBoolean("amoled_black", cfg.amoledBlack)
+            .putBoolean("reduced_motion", cfg.reducedMotion)
+            .putString("hero_style", cfg.heroStyle)
             .apply()
     }
 }

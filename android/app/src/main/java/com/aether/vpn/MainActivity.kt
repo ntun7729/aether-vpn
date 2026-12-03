@@ -53,6 +53,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -93,6 +94,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -100,6 +102,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -125,6 +128,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
@@ -173,7 +177,12 @@ private data class AetherPalette(
     val dialCoreBottom: Color
 )
 
-private fun buildAetherPalette(accentKey: String, amoledBlack: Boolean): AetherPalette {
+private fun buildAetherPalette(
+    accentKey: String,
+    amoledBlack: Boolean,
+    dynamicPrimary: Color? = null,
+    dynamicSecondary: Color? = null
+): AetherPalette {
     val bg = if (amoledBlack) Color(0xFF000000) else Color(0xFF09090B)
     val card = if (amoledBlack) Color(0xFF08080B) else Color(0xFF111114)
     val elevated = if (amoledBlack) Color(0xFF121216) else Color(0xFF18181B)
@@ -200,6 +209,46 @@ private fun buildAetherPalette(accentKey: String, amoledBlack: Boolean): AetherP
             dialCoreTop = Color(0xFF261D0D),
             dialCoreBottom = Color(0xFF120E07)
         )
+        "violet" -> AetherPalette(
+            bg = bg, card = card, elevated = elevated, recessed = recessed,
+            border = border, specularTop = specularTop,
+            accent = Color(0xFF8B5CF6),
+            accentBright = Color(0xFFA78BFA),
+            onAccent = Color(0xFF140926),
+            dialCoreTop = Color(0xFF1E1433),
+            dialCoreBottom = Color(0xFF0E091A)
+        )
+        "crimson" -> AetherPalette(
+            bg = bg, card = card, elevated = elevated, recessed = recessed,
+            border = border, specularTop = specularTop,
+            accent = Color(0xFFE11D48),
+            accentBright = Color(0xFFFB7185),
+            onAccent = Color(0xFF1F050B),
+            dialCoreTop = Color(0xFF2B1018),
+            dialCoreBottom = Color(0xFF14070B)
+        )
+        "titanium" -> AetherPalette(
+            bg = bg, card = card, elevated = elevated, recessed = recessed,
+            border = border, specularTop = specularTop,
+            accent = Color(0xFF94A3B8),
+            accentBright = Color(0xFFE2E8F0),
+            onAccent = Color(0xFF0B111A),
+            dialCoreTop = Color(0xFF1D2430),
+            dialCoreBottom = Color(0xFF0D1117)
+        )
+        "dynamic" -> {
+            val acc = dynamicPrimary ?: Color(0xFF38BDF8)
+            val brt = dynamicSecondary ?: acc
+            AetherPalette(
+                bg = bg, card = card, elevated = elevated, recessed = recessed,
+                border = border, specularTop = specularTop,
+                accent = acc,
+                accentBright = brt,
+                onAccent = Color(0xFF080A0F),
+                dialCoreTop = acc.copy(alpha = 0.22f),
+                dialCoreBottom = bg
+            )
+        }
         "monochrome" -> AetherPalette(
             bg = bg, card = card, elevated = elevated, recessed = recessed,
             border = border, specularTop = specularTop,
@@ -402,10 +451,13 @@ private data class LiveTelemetry(
     val connectedSec: Long = 0,
     val activeTransport: String = "",
     val pqActive: Boolean = false,
+    val pqLevel: String = "",
+    val transcriptBound: Boolean = false,
     val echAccepted: Boolean = false,
     val fakeIpActive: Boolean = false,
     val fakeIpEntries: Int = 0,
-    val handshakeMs: Long = 0
+    val handshakeMs: Long = 0,
+    val carrierList: List<HomeCarrierPulse> = emptyList()
 )
 
 private data class InstalledAppItem(
@@ -703,11 +755,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "8.0.0"
+    val name = pi.versionName ?: "9.0.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "8.0.0" to 35L
+    "9.0.0" to 36L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -1048,6 +1100,27 @@ private fun AetherApp(
                     downHistory = downHistory.drop(1) + smoothDown.toFloat()
                     upHistory = upHistory.drop(1) + smoothUp.toFloat()
 
+                    val parsedCarriers = try {
+                        val cArr = j.optJSONArray("carriers")
+                        if (cArr != null) {
+                            List(cArr.length()) { ci ->
+                                val co = cArr.getJSONObject(ci)
+                                HomeCarrierPulse(
+                                    id = co.optLong("id"),
+                                    transport = co.optString("transport", "ws"),
+                                    rttMs = co.optLong("rtt_ms", 0L),
+                                    jitterMs = co.optLong("jitter_ms", 0L),
+                                    queueLen = co.optInt("queue_len", 0),
+                                    degraded = co.optBoolean("degraded", false),
+                                    txBytes = co.optLong("tx_bytes", 0L),
+                                    rxBytes = co.optLong("rx_bytes", 0L)
+                                )
+                            }
+                        } else emptyList()
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+
                     telemetry = LiveTelemetry(
                         running = true,
                         connecting = false,
@@ -1063,10 +1136,13 @@ private fun AetherApp(
                         connectedSec = ((nowMs - startElapsedMs) / 1000L).coerceAtLeast(0L),
                         activeTransport = j.optString("active_transport", ""),
                         pqActive = j.optBoolean("pq_active", false),
+                        pqLevel = j.optString("pq_level", ""),
+                        transcriptBound = j.optBoolean("transcript_bound", false),
                         echAccepted = j.optBoolean("ech_accepted", false),
                         fakeIpActive = j.optBoolean("fake_ip_active", false),
                         fakeIpEntries = j.optInt("fake_ip_entries", 0),
-                        handshakeMs = j.optLong("handshake_ms", 0L)
+                        handshakeMs = j.optLong("handshake_ms", 0L),
+                        carrierList = parsedCarriers
                     )
                 } catch (_: Throwable) {
                     telemetry = telemetry.copy(running = true, connecting = false)
@@ -1129,8 +1205,26 @@ private fun AetherApp(
         }
     }
 
-    val targetPalette = remember(cfg.accentTheme, cfg.amoledBlack) {
-        buildAetherPalette(cfg.accentTheme, cfg.amoledBlack)
+    val dynPrimary = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cfg.accentTheme.equals("dynamic", ignoreCase = true)) {
+        dynamicDarkColorScheme(context).primary
+    } else null
+    val dynSecondary = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cfg.accentTheme.equals("dynamic", ignoreCase = true)) {
+        dynamicDarkColorScheme(context).tertiary
+    } else null
+    val targetPalette = remember(cfg.accentTheme, cfg.amoledBlack, dynPrimary, dynSecondary) {
+        buildAetherPalette(cfg.accentTheme, cfg.amoledBlack, dynPrimary, dynSecondary)
+    }
+    val gyroTilt by rememberGyroParallax(enabled = !cfg.reducedMotion && tab == 0)
+    var shockwaveTrigger by remember { mutableIntStateOf(0) }
+    var wasRunningPrev by remember { mutableStateOf(false) }
+    LaunchedEffect(telemetry.running) {
+        if (telemetry.running && !wasRunningPrev) {
+            shockwaveTrigger++
+            triggerQuantumHaptic(context, connected = true)
+        } else if (!telemetry.running && wasRunningPrev) {
+            triggerQuantumHaptic(context, connected = false)
+        }
+        wasRunningPrev = telemetry.running
     }
     val animBg by animateColorAsState(targetPalette.bg, tween(320), label = "palBg")
     val animCard by animateColorAsState(targetPalette.card, tween(320), label = "palCard")
@@ -1223,16 +1317,6 @@ private fun AetherApp(
         }
     }
 
-    val ambientGlowColor by animateColorAsState(
-        targetValue = when {
-            telemetry.running -> livePalette.accent.copy(alpha = if (tab == 0) 0.17f else 0.08f)
-            telemetry.connecting -> SignalAmber.copy(alpha = if (tab == 0) 0.16f else 0.07f)
-            else -> TextDim.copy(alpha = if (tab == 0) 0.09f else 0.04f)
-        },
-        animationSpec = tween(durationMillis = 550),
-        label = "ambientGlow"
-    )
-
     CompositionLocalProvider(LocalAetherPalette provides livePalette) {
         MaterialTheme(colorScheme = dynamicScheme) {
             Scaffold(
@@ -1245,24 +1329,27 @@ private fun AetherApp(
                         .padding(innerPad)
                         .background(BgCarbon)
                 ) {
-                    // Ambient radial aura + precision telemetry dot matrix behind the hero dial / header
+                    // U4: Live GPU AGSL Aurora / Plasma Mesh Shader + Precision Telemetry Dot Matrix
+                    AetherAuroraBackdrop(
+                        running = telemetry.running,
+                        connecting = telemetry.connecting,
+                        accent = livePalette.accent,
+                        accentBright = livePalette.accentBright,
+                        throughputMbps = telemetry.downMbps + telemetry.upMbps,
+                        tilt = gyroTilt,
+                        reducedMotion = cfg.reducedMotion,
+                        isHomeTab = tab == 0
+                    )
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(380.dp)
                             .align(Alignment.TopCenter)
                     ) {
-                        drawRect(
-                            brush = Brush.radialGradient(
-                                colors = listOf(ambientGlowColor, Color.Transparent),
-                                center = Offset(size.width * 0.5f, size.height * 0.42f),
-                                radius = size.width * 0.82f
-                            )
-                        )
                         if (tab == 0) {
                             val step = 22.dp.toPx()
-                            val cx = size.width * 0.5f
-                            val cy = size.height * 0.44f
+                            val cx = size.width * 0.5f + gyroTilt.x * 14.dp.toPx()
+                            val cy = size.height * 0.44f + gyroTilt.y * 10.dp.toPx()
                             val maxR = size.width * 0.52f
                             val dotR = 1.dp.toPx()
                             var y = step
@@ -1275,7 +1362,7 @@ private fun AetherApp(
                                     if (dist < maxR) {
                                         val fade = (1f - (dist / maxR)).coerceIn(0f, 1f)
                                         drawCircle(
-                                            color = Color.White.copy(alpha = fade * fade * 0.075f),
+                                            color = Color.White.copy(alpha = fade * fade * 0.08f),
                                             radius = dotR,
                                             center = Offset(x, y)
                                         )
@@ -1346,10 +1433,92 @@ private fun AetherApp(
                                             downHistory = downHistory,
                                             upHistory = upHistory,
                                             peakMbps = peakMbps,
+                                            gyroTilt = gyroTilt,
+                                            shockwaveTrigger = shockwaveTrigger,
                                             errorText = errorText,
                                             onDismissError = {
                                                 AetherVpnService.lastError = null
                                                 errorText = null
+                                            },
+                                            onSwitchHeroStyle = { style ->
+                                                val updated = cfg.copy(heroStyle = style)
+                                                cfg = updated
+                                                onSave(updated)
+                                            },
+                                            onCycleNode = { delta ->
+                                                val nodes = cfg.savedNodes
+                                                if (nodes.size >= 2) {
+                                                    val curIdx = nodes.indexOfFirst { it.url.trim().equals(cfg.primaryUrl.trim(), ignoreCase = true) }.coerceAtLeast(0)
+                                                    val nextIdx = (curIdx + delta + nodes.size) % nodes.size
+                                                    val nextNode = nodes[nextIdx]
+                                                    val updated = cfg.copy(
+                                                        primaryUrl = nextNode.url,
+                                                        fallbackUrl = if (cfg.primaryUrl.isNotBlank() && !cfg.primaryUrl.equals(nextNode.url, ignoreCase = true)) cfg.primaryUrl else cfg.fallbackUrl
+                                                    )
+                                                    cfg = updated
+                                                    onSave(updated)
+                                                    Toast.makeText(context, "Switched node → ${nextNode.name}", Toast.LENGTH_SHORT).show()
+                                                    if (telemetry.running) {
+                                                        reconnectTunnel(updated)
+                                                    }
+                                                }
+                                            },
+                                            onQuickRaceFastest = { onDone ->
+                                                val nodes = cfg.savedNodes
+                                                if (nodes.size < 2) {
+                                                    Toast.makeText(context, "Add 2+ saved nodes to race", Toast.LENGTH_SHORT).show()
+                                                    onDone()
+                                                } else {
+                                                    scope.launch {
+                                                        val bestPair = withContext(Dispatchers.IO) {
+                                                            val req = JSONArray()
+                                                            nodes.forEach { n ->
+                                                                val useIp = if (!n.url.contains("railway.app", true) && !n.url.contains("onrender.com", true)) {
+                                                                    n.cfCleanIp.ifBlank { cfg.cfCleanIp }.trim()
+                                                                } else ""
+                                                                req.put(JSONObject().apply {
+                                                                    put("name", n.name)
+                                                                    put("url", n.url)
+                                                                    if (useIp.isNotBlank()) put("resolve_ip", useIp)
+                                                                    val sni = n.sniHost.ifBlank { cfg.sniHost }
+                                                                    if (sni.isNotBlank()) put("sni_host", sni)
+                                                                })
+                                                            }
+                                                            val raw = try { Aethermobile.probeEndpoints(req.toString()) } catch (_: Throwable) { "[]" }
+                                                            var bestNode: ServerNode? = null
+                                                            var bestMs = Long.MAX_VALUE
+                                                            try {
+                                                                val arr = JSONArray(raw)
+                                                                for (i in 0 until arr.length()) {
+                                                                    val o = arr.optJSONObject(i) ?: continue
+                                                                    val idx = o.optInt("index", i)
+                                                                    val ms = o.optLong("rtt_ms", -1L)
+                                                                    if (o.optBoolean("ok", false) && ms >= 0L && ms < bestMs && idx in nodes.indices) {
+                                                                        bestMs = ms
+                                                                        bestNode = nodes[idx]
+                                                                    }
+                                                                }
+                                                            } catch (_: Throwable) {}
+                                                            bestNode?.let { it to bestMs }
+                                                        }
+                                                        if (bestPair != null) {
+                                                            val (best, ms) = bestPair
+                                                            val changed = !best.url.trim().equals(cfg.primaryUrl.trim(), ignoreCase = true)
+                                                            val updated = if (changed) cfg.copy(primaryUrl = best.url, fallbackUrl = cfg.primaryUrl) else cfg
+                                                            cfg = updated
+                                                            onSave(updated)
+                                                            Toast.makeText(context, "Fastest: ${best.name} (${ms}ms)", Toast.LENGTH_SHORT).show()
+                                                            if (changed && telemetry.running) reconnectTunnel(updated)
+                                                        } else {
+                                                            Toast.makeText(context, "No reachable nodes during race", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                        onDone()
+                                                    }
+                                                }
+                                            },
+                                            onOpenDiagnostics = {
+                                                tab = 1
+                                                menuSubPage = MenuRoute.DIAGNOSTICS
                                             },
                                             onToggle = {
                                                 if (telemetry.running || telemetry.connecting) {
@@ -1653,22 +1822,28 @@ private fun AetherApp(
                         }
                     }
 
-                    // 2-Tab Frosted Floating Pill Bottom Dock: Tunnel | Menu
-                    FloatingNavDock(
-                        selectedTab = tab,
-                        onSelect = { target ->
-                            if (target == 1 && tab == 1 && menuSubPage != null) {
-                                menuSubPage = null
-                            } else {
-                                tab = target
-                            }
-                        },
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(horizontal = 24.dp)
-                            .padding(bottom = 12.dp)
-                    )
+                    // U14: Floating Liquid-Glass Pill Bottom Dock with Morphing Capsule & Live Status Dot
+                    Box(modifier = Modifier.align(Alignment.BottomCenter)) {
+                        AetherFloatingDock(
+                            selectedTab = tab,
+                            running = telemetry.running,
+                            connecting = telemetry.connecting,
+                            cardColor = livePalette.card,
+                            borderColor = livePalette.border,
+                            accent = livePalette.accent,
+                            accentBright = livePalette.accentBright,
+                            textDim = TextDim,
+                            onSelectTab = { target ->
+                                if (target == 1 && tab == 1 && menuSubPage != null) {
+                                    menuSubPage = null
+                                } else {
+                                    tab = target
+                                }
+                            },
+                            homeIcon = { col -> TunnelTabIcon(color = col, modifier = Modifier.size(18.dp)) },
+                            menuIcon = { col -> MenuHubIcon(color = col, modifier = Modifier.size(18.dp)) }
+                        )
+                    }
                 }
             }
         }
@@ -1946,10 +2121,21 @@ private fun TunnelTab(
     downHistory: List<Float>,
     upHistory: List<Float>,
     peakMbps: Double,
+    gyroTilt: GyroTilt,
+    shockwaveTrigger: Int,
     errorText: String?,
     onDismissError: () -> Unit,
+    onSwitchHeroStyle: (String) -> Unit,
+    onCycleNode: (Int) -> Unit,
+    onQuickRaceFastest: (onDone: () -> Unit) -> Unit,
+    onOpenDiagnostics: () -> Unit,
     onToggle: () -> Unit
 ) {
+    val palette = LocalAetherPalette.current
+    val haptic = LocalHapticFeedback.current
+    var quickRacing by remember { mutableStateOf(false) }
+    var swipeAccum by remember { mutableFloatStateOf(0f) }
+
     val titleColor by animateColorAsState(
         targetValue = when {
             telemetry.running -> SignalEmeraldBright
@@ -1965,14 +2151,116 @@ private fun TunnelTab(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Machined 200dp Hero Power Dial
-        MachinedPowerDial(
-            running = telemetry.running,
-            connecting = telemetry.connecting,
-            onToggle = onToggle
-        )
+        // Hero Mode Switcher (Quantum Dial | 3D Globe) + 1-Tap Fastest Race Radar (U1 + U9)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(SurfaceCard.copy(alpha = 0.85f))
+                    .border(1.dp, BorderHairline, RoundedCornerShape(999.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf("dial" to "QUANTUM DIAL", "globe" to "3D GLOBE").forEach { (key, label) ->
+                    val sel = cfg.heroStyle.equals(key, ignoreCase = true)
+                    Text(
+                        text = label,
+                        fontSize = 8.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp,
+                        color = if (sel) OnEmeraldDark else TextSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (sel) SignalEmeraldBright else Color.Transparent)
+                            .clickable { onSwitchHeroStyle(key) }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
 
-        // Status Headline + Active Cipher / Transport Telemetry Chip
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (quickRacing) SignalEmerald.copy(alpha = 0.22f) else SurfaceCard.copy(alpha = 0.85f))
+                    .border(1.dp, if (quickRacing) SignalEmeraldBright else BorderHairline, RoundedCornerShape(999.dp))
+                    .clickable(enabled = !quickRacing) {
+                        quickRacing = true
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onQuickRaceFastest { quickRacing = false }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                PulseIcon(color = SignalEmeraldBright, modifier = Modifier.size(11.dp))
+                Text(
+                    text = if (quickRacing) "RACING..." else "RACE FASTEST",
+                    fontSize = 8.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                    color = SignalEmeraldBright
+                )
+            }
+        }
+
+        // U1 + U2 + U3 + U8: Gyroscope-Tilted 3D Hero Stage (Orbital Quantum Dial OR Interactive 3D Globe + Shockwave)
+        Box(
+            modifier = Modifier
+                .size(248.dp)
+                .tilt3D(gyroTilt, maxDegrees = if (cfg.reducedMotion) 0f else 6f),
+            contentAlignment = Alignment.Center
+        ) {
+            ConnectShockwaveOverlay(
+                triggerKey = shockwaveTrigger,
+                accent = palette.accent,
+                accentBright = palette.accentBright,
+                reducedMotion = cfg.reducedMotion
+            )
+            AnimatedContent(
+                targetState = cfg.heroStyle.equals("globe", ignoreCase = true),
+                transitionSpec = { fadeIn(tween(280)) togetherWith fadeOut(tween(220)) },
+                label = "heroModeSwitch"
+            ) { isGlobe ->
+                if (isGlobe) {
+                    HolographicGlobe3D(
+                        running = telemetry.running,
+                        connecting = telemetry.connecting,
+                        endpointLabel = if (telemetry.running) telemetry.endpoint else cfg.primaryUrl,
+                        throughputMbps = telemetry.downMbps + telemetry.upMbps,
+                        accent = palette.accent,
+                        accentBright = palette.accentBright,
+                        reducedMotion = cfg.reducedMotion,
+                        onTapToggle = onToggle
+                    )
+                } else {
+                    Box(modifier = Modifier.size(244.dp), contentAlignment = Alignment.Center) {
+                        CarrierOrbitalRingsOverlay(
+                            running = telemetry.running,
+                            connecting = telemetry.connecting,
+                            carrierCount = if (telemetry.running) telemetry.carriers.coerceAtLeast(1) else cfg.carriers,
+                            carriers = telemetry.carrierList,
+                            throughputMbps = telemetry.downMbps + telemetry.upMbps,
+                            accent = palette.accent,
+                            accentBright = palette.accentBright,
+                            reducedMotion = cfg.reducedMotion
+                        )
+                        MachinedPowerDial(
+                            running = telemetry.running,
+                            connecting = telemetry.connecting,
+                            onToggle = onToggle
+                        )
+                    }
+                }
+            }
+        }
+
+        // Status Headline + U9 Swipe-to-Switch Active Node Telemetry Pill
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -1991,8 +2279,26 @@ private fun TunnelTab(
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
-                    .background(SurfaceCard)
-                    .border(1.dp, BorderHairline, RoundedCornerShape(999.dp))
+                    .background(SurfaceCard.copy(alpha = 0.88f))
+                    .border(1.dp, if (telemetry.running) SignalEmerald.copy(alpha = 0.35f) else BorderHairline, RoundedCornerShape(999.dp))
+                    .pointerInput(cfg.savedNodes.size, cfg.primaryUrl) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { swipeAccum = 0f },
+                            onDragEnd = {
+                                if (swipeAccum > 60f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onCycleNode(-1)
+                                } else if (swipeAccum < -60f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onCycleNode(1)
+                                }
+                                swipeAccum = 0f
+                            },
+                            onHorizontalDrag = { _, dragAmount ->
+                                swipeAccum += dragAmount
+                            }
+                        )
+                    }
                     .padding(horizontal = 12.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -2009,14 +2315,15 @@ private fun TunnelTab(
                             }
                         )
                 )
+                val swipeHint = if (cfg.savedNodes.size >= 2) " ⇄" else ""
                 Text(
                     text = when {
                         telemetry.running -> {
                             val liveTr = telemetry.activeTransport.ifBlank { cfg.transport }
-                            "${telemetry.endpoint} · ${transportLabel(liveTr)} · ${fmtDuration(telemetry.connectedSec)}"
+                            "${telemetry.endpoint} · ${transportLabel(liveTr)} · ${fmtDuration(telemetry.connectedSec)}$swipeHint"
                         }
-                        telemetry.connecting -> "Dialing ${transportLabel(cfg.transport)} (${telemetry.carriers}/${cfg.carriers} carriers) · tap dial to cancel"
-                        else -> "${protocolProfileLabel(cfg.protocolProfile)} · ${shortCipherName(cfg.cipher)} · ${transportLabel(cfg.transport)} · uTLS ${fingerprintLabel(cfg.fingerprint)}"
+                        telemetry.connecting -> "Dialing ${transportLabel(cfg.transport)} (${telemetry.carriers}/${cfg.carriers} carriers) · tap to cancel"
+                        else -> "${extractHost(cfg.primaryUrl).ifBlank { "No node" }} · ${shortCipherName(cfg.cipher)} · ${transportLabel(cfg.transport)}$swipeHint"
                     },
                     fontSize = 10.5.sp,
                     fontFamily = FontFamily.Monospace,
@@ -2026,36 +2333,42 @@ private fun TunnelTab(
                 )
             }
 
-            // Live v6.0 Cryptographic & Speed Engine Telemetry Strip (PQ ML-KEM-768, TLS 1.3 ECH, FakeIP 0ms)
+            // Live Cryptographic & Speed Engine Telemetry Badges (ML-KEM-1024/768, Transcript-v4, ECH, FakeIP)
             if (telemetry.running) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val pqBadge = when {
+                        telemetry.pqLevel.contains("1024", ignoreCase = true) -> "ML-KEM-1024 ✓"
+                        telemetry.pqActive -> "ML-KEM-768 ✓"
+                        else -> "X25519"
+                    }
                     val badges = buildList {
-                        add(if (telemetry.pqActive) "PQ: ML-KEM-768 ✓" else "X25519")
+                        add(pqBadge)
+                        if (telemetry.transcriptBound) add("HKDF-v4")
                         if (telemetry.echAccepted) add("ECH ✓")
-                        if (telemetry.fakeIpActive) add("FakeIP 0ms (${telemetry.fakeIpEntries})")
-                        if (telemetry.handshakeMs > 0) add("${telemetry.handshakeMs}ms HS")
+                        if (telemetry.fakeIpActive) add("FakeIP (${telemetry.fakeIpEntries})")
+                        if (telemetry.rttMs > 0) add("${telemetry.rttMs}ms")
                     }
                     badges.forEach { badge ->
                         Text(
                             text = badge,
-                            fontSize = 9.sp,
+                            fontSize = 8.5.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             color = SignalEmeraldBright,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(SignalEmerald.copy(alpha = 0.12f))
+                                .background(SignalEmerald.copy(alpha = 0.13f))
                                 .border(1.dp, SignalEmerald.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
                         )
                     }
                 }
             }
 
-            // Animated Linking Shimmer Progress Bar (#7)
+            // Animated Linking Shimmer Progress Bar
             AnimatedVisibility(
                 visible = telemetry.connecting && !telemetry.running,
                 enter = fadeIn(tween(180)),
@@ -2098,22 +2411,64 @@ private fun TunnelTab(
             }
         }
 
-        // Dual-Series Live 30-Second Throughput Sparkline Card
-        ThroughputSparklineCard(
-            telemetry = telemetry,
-            downSamples = downHistory,
-            upSamples = upHistory,
-            peakMbps = peakMbps
+        // U10: Interactive Dual-Stream Scrubbing Throughput Chart with Odometer Digits & Peak Markers
+        InteractiveThroughputChart(
+            running = telemetry.running,
+            downHistory = downHistory,
+            upHistory = upHistory,
+            liveDownMbps = telemetry.downMbps,
+            liveUpMbps = telemetry.upMbps,
+            cardColor = palette.card,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            accent = palette.accent,
+            accentBright = palette.accentBright,
+            textPrimary = TextPrimary,
+            textDim = TextDim,
+            tilt = gyroTilt,
+            reducedMotion = cfg.reducedMotion
         )
 
-        // Compact Carrier Health Matrix Bar with live traffic activity pulse
-        CarrierMatrixBar(
-            activeCarriers = telemetry.carriers,
-            targetCarriers = cfg.carriers,
-            streams = telemetry.streams,
-            failovers = telemetry.failovers,
+        // U11: Real-Time Per-Carrier Live Health Equalizer Strip (Tap to open Diagnostics)
+        CarrierHealthStrip(
             running = telemetry.running,
-            flowing = telemetry.running && (telemetry.downMbps + telemetry.upMbps) > 0.05
+            carriers = telemetry.carrierList,
+            fallbackCount = if (telemetry.running) telemetry.carriers else cfg.carriers,
+            cardColor = palette.card,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            accent = palette.accent,
+            accentBright = palette.accentBright,
+            textPrimary = TextPrimary,
+            textDim = TextDim,
+            reducedMotion = cfg.reducedMotion,
+            onClickOpenDiag = onOpenDiagnostics
+        )
+
+        // U6: Quantum Shield & Encryption Flow Pipeline Visualizer
+        val pqShort = when {
+            telemetry.pqLevel.contains("1024", true) || cfg.pqLevel.equals("1024", true) -> "KEM-1024"
+            cfg.pqEnabled -> "KEM-768"
+            else -> "X25519"
+        }
+        QuantumPipelineCard(
+            running = telemetry.running,
+            pqLabel = pqShort,
+            echActive = telemetry.echAccepted || cfg.echEnabled,
+            recordSplit = cfg.recordSplit || cfg.fragmentMode.equals("record", true),
+            wireMask = cfg.wireMask,
+            cipherShort = shortCipherName(cfg.cipher).take(8),
+            activeCarriers = if (telemetry.running) telemetry.carriers else cfg.carriers,
+            exitLabel = extractHost(if (telemetry.running) telemetry.endpoint else cfg.primaryUrl).ifBlank { "EXIT" },
+            cardColor = palette.card,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            accent = palette.accent,
+            accentBright = palette.accentBright,
+            textPrimary = TextPrimary,
+            textDim = TextDim,
+            tilt = gyroTilt,
+            reducedMotion = cfg.reducedMotion
         )
     }
 }
@@ -3013,7 +3368,11 @@ private fun MenuHubTab(
 private fun accentLabel(key: String): String = when (key.lowercase(Locale.US)) {
     "cyan" -> "Arctic Cyan"
     "amber" -> "Obsidian Gold"
-    "monochrome" -> "Titanium"
+    "violet" -> "Quantum Violet"
+    "crimson" -> "Crimson Stealth"
+    "titanium" -> "Titanium Silver"
+    "dynamic" -> "Material You"
+    "monochrome" -> "Monochrome"
     else -> "Emerald"
 }
 
@@ -6287,13 +6646,17 @@ private fun AccessKeySubScreen(
         Triple("emerald", "Emerald", Color(0xFF10B981)),
         Triple("cyan", "Cyan", Color(0xFF06B6D4)),
         Triple("amber", "Gold", Color(0xFFF59E0B)),
-        Triple("monochrome", "Titanium", Color(0xFFE4E4E7))
+        Triple("violet", "Violet", Color(0xFF8B5CF6)),
+        Triple("crimson", "Crimson", Color(0xFFE11D48)),
+        Triple("titanium", "Titanium", Color(0xFF94A3B8)),
+        Triple("dynamic", "Wallpaper", Color(0xFF38BDF8)),
+        Triple("monochrome", "Mono", Color(0xFFE4E4E7))
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        // #4 & #6: Accent Theme Picker + Pure AMOLED Black Mode
+        // U13: Expanded Pro Themes + Material You + Hero Visual Style + Reduced Motion
         SectionCard(
-            title = "APPEARANCE & SURFACE",
+            title = "APPEARANCE, 3D HERO & MOTION",
             trailing = {
                 Text(
                     text = accentLabel(cfg.accentTheme),
@@ -6304,52 +6667,74 @@ private fun AccessKeySubScreen(
                 )
             }
         ) {
+            themeSwatches.chunked(4).forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    row.forEach { (key, label, swatchColor) ->
+                        val sel = cfg.accentTheme.equals(key, ignoreCase = true)
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (sel) swatchColor.copy(alpha = 0.14f) else SurfaceRecessed)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (sel) swatchColor else BorderHairline,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .tactileClickable(pressedScale = 0.95f) {
+                                    onUpdateAppearance(cfg.copy(accentTheme = key))
+                                }
+                                .padding(vertical = 9.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(swatchColor.copy(alpha = 0.25f))
+                                    .border(1.5.dp, swatchColor, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(swatchColor)
+                                )
+                            }
+                            Text(
+                                text = label,
+                                fontSize = 9.5.sp,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                color = if (sel) TextPrimary else TextSecondary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                themeSwatches.forEach { (key, label, swatchColor) ->
-                    val sel = cfg.accentTheme.equals(key, ignoreCase = true)
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (sel) swatchColor.copy(alpha = 0.14f) else SurfaceRecessed)
-                            .border(
-                                width = 1.dp,
-                                color = if (sel) swatchColor else BorderHairline,
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                            .tactileClickable(pressedScale = 0.95f) {
-                                onUpdateAppearance(cfg.copy(accentTheme = key))
-                            }
-                            .padding(vertical = 10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clip(CircleShape)
-                                .background(swatchColor.copy(alpha = 0.25f))
-                                .border(1.5.dp, swatchColor, CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(swatchColor)
-                            )
-                        }
-                        Text(
-                            text = label,
-                            fontSize = 10.sp,
-                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                            color = if (sel) TextPrimary else TextSecondary,
-                            maxLines = 1
-                        )
-                    }
+                listOf(
+                    Triple("dial", "Quantum Dial", "3D Carrier Orbits"),
+                    Triple("globe", "3D Globe", "Interactive Sphere")
+                ).forEach { (key, title, sub) ->
+                    SegmentedChipWithSub(
+                        label = title,
+                        sublabel = sub,
+                        selected = cfg.heroStyle.equals(key, ignoreCase = true),
+                        onClick = { onUpdateAppearance(cfg.copy(heroStyle = key)) },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
 
@@ -6361,6 +6746,17 @@ private fun AccessKeySubScreen(
                 checked = cfg.amoledBlack,
                 onCheckedChange = { enabled ->
                     onUpdateAppearance(cfg.copy(amoledBlack = enabled))
+                }
+            )
+
+            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
+
+            SwitchSettingRow(
+                title = "Reduced Motion / Battery Saver",
+                subtitle = "Disable GPU aurora shader, gyroscope 3D tilt, orbital motion & rolling digits",
+                checked = cfg.reducedMotion,
+                onCheckedChange = { enabled ->
+                    onUpdateAppearance(cfg.copy(reducedMotion = enabled))
                 }
             )
         }
