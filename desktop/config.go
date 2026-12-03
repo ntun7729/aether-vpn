@@ -13,7 +13,7 @@ import (
 	"github.com/aether-vpn/aether/core/carrier"
 )
 
-const desktopVersion = "7.1.0"
+const desktopVersion = "7.2.0"
 
 // defaultPSK can be optionally injected at local build time via -ldflags "-X main.defaultPSK=..." (never committed to git).
 var defaultPSK = ""

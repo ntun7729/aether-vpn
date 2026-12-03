@@ -203,6 +203,7 @@ type UDPCache struct {
 	entries map[string]udpDNSEntry
 	ttl     time.Duration
 	lastGC  time.Time
+	gen     uint64
 }
 
 func NewUDPCache(ttl time.Duration) *UDPCache {
@@ -320,9 +321,27 @@ func (u *UDPCache) Get(query []byte) ([]byte, bool) {
 	return out, true
 }
 
+// Gen returns the current cache generation (incremented on every Flush).
+func (u *UDPCache) Gen() uint64 {
+	u.mu.RLock()
+	g := u.gen
+	u.mu.RUnlock()
+	return g
+}
+
 // Put stores a raw DNS wire response under the query's key.
 // Verifies Transaction ID match, QR=1 (response), NOERROR (RCODE=0), and non-truncated (TC=0).
 func (u *UDPCache) Put(query, resp []byte) {
+	u.putLocked(0, false, query, resp)
+}
+
+// PutIfGen stores a raw DNS wire response only if the cache generation still matches expectedGen,
+// preventing in-flight queries from an old upstream from re-polluting the cache after Flush().
+func (u *UDPCache) PutIfGen(expectedGen uint64, query, resp []byte) {
+	u.putLocked(expectedGen, true, query, resp)
+}
+
+func (u *UDPCache) putLocked(expectedGen uint64, checkGen bool, query, resp []byte) {
 	if len(query) < 12 || len(resp) < 12 {
 		return
 	}
@@ -341,6 +360,10 @@ func (u *UDPCache) Put(query, resp []byte) {
 	copy(buf, resp)
 	now := time.Now()
 	u.mu.Lock()
+	if checkGen && u.gen != expectedGen {
+		u.mu.Unlock()
+		return
+	}
 	if len(u.entries) >= 4096 && now.Sub(u.lastGC) >= 5*time.Second {
 		for k, v := range u.entries {
 			if now.After(v.expiresAt) {
@@ -374,6 +397,7 @@ func (c *Cache) Flush() {
 // Flush clears all cached UDP DNS responses.
 func (u *UDPCache) Flush() {
 	u.mu.Lock()
+	u.gen++
 	u.entries = make(map[string]udpDNSEntry, 256)
 	u.mu.Unlock()
 }

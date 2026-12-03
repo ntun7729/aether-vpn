@@ -621,7 +621,7 @@ func (c *MediaCarrier) uplinkWorker() {
 				_ = c.Close()
 				return
 			}
-			c.degraded.Store(time.Since(t0) > 1200*time.Millisecond)
+			c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
 			c.notifyWritten(job.payloadBytes)
 		}
 	}
@@ -827,6 +827,7 @@ type MediaServerCarrier struct {
 	bulkCh     chan []byte
 	inbound    *orderedInbound
 	onWritten  atomic.Value // func(int)
+	degraded   atomic.Bool
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
@@ -1005,11 +1006,13 @@ func (c *MediaServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 			}
 		}
 	flushMedia:
+		tWrite := time.Now()
 		if _, err := w.Write(outBuf.Bytes()); err != nil {
 			_ = c.Close()
 			return
 		}
 		flusher.Flush()
+		c.degraded.Store(time.Since(tWrite) > 300*time.Millisecond)
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
 			fn(payloadBytes)
 		}
@@ -1019,7 +1022,7 @@ func (c *MediaServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 func (c *MediaServerCarrier) CarrierID() uint64     { return c.id }
 func (c *MediaServerCarrier) GetEndpoint() Endpoint { return c.endpoint }
 func (c *MediaServerCarrier) IsClosed() bool        { return c.closed.Load() }
-func (c *MediaServerCarrier) Degraded() bool        { return false }
+func (c *MediaServerCarrier) Degraded() bool        { return c.degraded.Load() }
 func (c *MediaServerCarrier) QueueLen() int         { return len(c.bulkCh) }
 
 func (c *MediaServerCarrier) SetOnWritten(fn func(int)) {

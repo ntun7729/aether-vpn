@@ -3,6 +3,8 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/mlkem"
 	"crypto/rand"
@@ -10,15 +12,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/curve25519"
-	"golang.org/x/crypto/hkdf"
 )
 
 const (
@@ -91,17 +90,15 @@ type KeyPair struct {
 	Public  [KeySize]byte
 }
 
-// GenerateKeyPair creates a fresh ephemeral X25519 key pair.
+// GenerateKeyPair creates a fresh ephemeral X25519 key pair using Go stdlib crypto/ecdh.
 func GenerateKeyPair() (*KeyPair, error) {
-	kp := &KeyPair{}
-	if _, err := io.ReadFull(rand.Reader, kp.Private[:]); err != nil {
-		return nil, err
-	}
-	pub, err := curve25519.X25519(kp.Private[:], curve25519.Basepoint)
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	copy(kp.Public[:], pub)
+	kp := &KeyPair{}
+	copy(kp.Private[:], priv.Bytes())
+	copy(kp.Public[:], priv.PublicKey().Bytes())
 	return kp, nil
 }
 
@@ -236,7 +233,15 @@ func DeriveSessionCipherWithID(psk []byte, localPriv, remotePub [KeySize]byte, s
 // DeriveSessionCipherPQ derives session keys via X25519 + optional Post-Quantum ML-KEM-768 hybrid secret + HKDF-SHA256.
 // When len(pqShared) == 0, it is 100% wire-compatible with classical X25519 peers.
 func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqShared []byte, sessionID [16]byte, isServer bool, cipherID byte) (*SessionCipher, error) {
-	shared, err := curve25519.X25519(localPriv[:], remotePub[:])
+	privKey, err := ecdh.X25519().NewPrivateKey(localPriv[:])
+	if err != nil {
+		return nil, err
+	}
+	pubKey, err := ecdh.X25519().NewPublicKey(remotePub[:])
+	if err != nil {
+		return nil, err
+	}
+	shared, err := privKey.ECDH(pubKey)
 	if err != nil {
 		return nil, err
 	}
@@ -250,26 +255,25 @@ func DeriveSessionCipherPQ(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 	ikm = append(ikm, psk...)
 	defer clear(ikm)
 
-	var info []byte
+	var info string
 	if len(pqShared) > 0 {
 		if cipherID != CipherXChaCha20 {
-			info = []byte(fmt.Sprintf("aether-vpn-v2-pq-mlkem768-keys-%d", cipherID))
+			info = fmt.Sprintf("aether-vpn-v2-pq-mlkem768-keys-%d", cipherID)
 		} else {
-			info = []byte("aether-vpn-v2-pq-mlkem768-keys")
+			info = "aether-vpn-v2-pq-mlkem768-keys"
 		}
 	} else {
-		info = []byte("aether-vpn-v1-session-keys")
+		info = "aether-vpn-v1-session-keys"
 		if cipherID != CipherXChaCha20 {
-			info = []byte(fmt.Sprintf("aether-vpn-v1-session-keys-%d", cipherID))
+			info = fmt.Sprintf("aether-vpn-v1-session-keys-%d", cipherID)
 		}
 	}
 
-	reader := hkdf.New(sha256.New, ikm, sessionID[:], info)
-	material := make([]byte, KeySize*2+16*2)
-	defer clear(material)
-	if _, err := io.ReadFull(reader, material); err != nil {
+	material, err := hkdf.Key(sha256.New, ikm, sessionID[:], info, KeySize*2+16*2)
+	if err != nil {
 		return nil, err
 	}
+	defer clear(material)
 
 	c2sKey := material[0:KeySize]
 	s2cKey := material[KeySize : KeySize*2]
@@ -340,12 +344,11 @@ func buildAEADForID(cipherID byte, key []byte) (cipher.AEAD, error) {
 }
 
 func deriveNextKeyMaterial(curKey [KeySize]byte, salt []byte) (newKey [KeySize]byte, newSalt [16]byte, err error) {
-	reader := hkdf.New(sha256.New, curKey[:], salt, []byte("aether-rekey-v2"))
-	var mat [KeySize + 16]byte
-	defer clear(mat[:])
-	if _, err = io.ReadFull(reader, mat[:]); err != nil {
+	mat, err := hkdf.Key(sha256.New, curKey[:], salt, "aether-rekey-v2", KeySize+16)
+	if err != nil {
 		return
 	}
+	defer clear(mat)
 	copy(newKey[:], mat[:KeySize])
 	copy(newSalt[:], mat[KeySize:])
 	return

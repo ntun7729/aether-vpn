@@ -1,6 +1,6 @@
 name = "novv-sync"
 main = "src/index.js"
-compatibility_date = "2026-01-01"
+compatibility_date = "2026-11-01"
 workers_dev = false
 
 routes = [

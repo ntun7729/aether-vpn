@@ -63,3 +63,21 @@ func TestUDPCacheRejectsPoisoningAndRewritesTXID(t *testing.T) {
 		t.Fatalf("expected rewritten TXID 0xABCD, got 0x%04X", binary.BigEndian.Uint16(got[0:2]))
 	}
 }
+
+func TestUDPCacheGenGuardPreventsStaleRepollution(t *testing.T) {
+	c := NewUDPCache(30 * time.Second)
+	q := makeTestDNSQuery(0x4242, "stale")
+	genBefore := c.Gen()
+	c.Flush()
+	if c.Gen() == genBefore {
+		t.Fatal("Flush did not increment UDPCache generation")
+	}
+	c.PutIfGen(genBefore, q, makeTestDNSResp(0x4242, 0, false))
+	if _, ok := c.Get(q); ok {
+		t.Fatal("stale in-flight DNS response re-polluted flushed cache")
+	}
+	c.PutIfGen(c.Gen(), q, makeTestDNSResp(0x4242, 0, false))
+	if _, ok := c.Get(q); !ok {
+		t.Fatal("current-generation DNS response was not cached")
+	}
+}

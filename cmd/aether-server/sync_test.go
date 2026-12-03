@@ -270,7 +270,7 @@ func TestV71ServerFixesStripedModeTrimmedPSKCustomDNSAndUDPAdblock(t *testing.T)
 	}
 	_ = json.NewDecoder(goodAdmin.Body).Decode(&statsBody)
 	goodAdmin.Body.Close()
-	if statsBody.Version != "7.1.0" || !strings.HasSuffix(statsBody.WSURL, "/api/v2/events") {
+	if statsBody.Version != "7.2.0" || !strings.HasSuffix(statsBody.WSURL, "/api/v2/events") {
 		t.Fatalf("unexpected statsBody: %+v", statsBody)
 	}
 

@@ -624,7 +624,7 @@ func (c *H3Carrier) uplinkWorker() {
 				_ = c.Close()
 				return
 			}
-			c.degraded.Store(time.Since(t0) > 1500*time.Millisecond)
+			c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
 			c.notifyWritten(job.payloadBytes)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -36,7 +37,7 @@ const (
 
 	MaxClockSkew = 120 * time.Second
 
-	defaultUserAgent = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36"
+	defaultUserAgent = "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Mobile Safari/537.36"
 )
 
 var (
@@ -121,27 +122,25 @@ func applyStealthHeaders(h http.Header, ep Endpoint) {
 	}
 	if profile == "random" || profile == "randomized" {
 		opts := []string{"chrome", "firefox", "safari", "ios", "api_sdk"}
-		var rb [1]byte
-		_, _ = rand.Read(rb[:])
-		profile = opts[int(rb[0])%len(opts)]
+		profile = opts[mathrand.IntN(len(opts))]
 	}
 	switch profile {
 	case "firefox":
-		h.Set("User-Agent", "Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0")
+		h.Set("User-Agent", "Mozilla/5.0 (Android 16; Mobile; rv:146.0) Gecko/146.0 Firefox/146.0")
 		h.Set("Accept-Language", "en-US,en;q=0.5")
 	case "safari":
-		h.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15")
+		h.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15")
 		h.Set("Accept-Language", "en-US,en;q=0.9")
 	case "ios":
-		h.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1")
+		h.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1")
 		h.Set("Accept-Language", "en-US,en;q=0.9")
 	case "api_sdk":
-		h.Set("User-Agent", "OpenAI/JS 4.89.0")
+		h.Set("User-Agent", "OpenAI/JS 5.12.0")
 		h.Set("Accept-Language", "en-US")
 	default: // chrome
 		h.Set("User-Agent", defaultUserAgent)
 		h.Set("Accept-Language", "en-US,en;q=0.9")
-		h.Set("Sec-Ch-Ua", `"Chromium";v="135", "Not-A.Brand";v="8", "Google Chrome";v="135"`)
+		h.Set("Sec-Ch-Ua", `"Chromium";v="144", "Not-A.Brand";v="8", "Google Chrome";v="144"`)
 		h.Set("Sec-Ch-Ua-Mobile", "?1")
 		h.Set("Sec-Ch-Ua-Platform", `"Android"`)
 	}
@@ -189,11 +188,7 @@ func randomPadLen(minLen, maxLen int) int {
 	if maxLen <= minLen {
 		return minLen
 	}
-	var b [1]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return minLen
-	}
-	return minLen + int(b[0])%(maxLen-minLen+1)
+	return minLen + mathrand.IntN(maxLen-minLen+1)
 }
 
 // EncodeClientHello serializes and authenticates a variable-length ClientHello with optional
@@ -368,18 +363,19 @@ func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello
 // Carrier wraps a WebSocket connection with an async priority writer queue (zero bufferbloat)
 // and a 5-second Pong timeout for fast wake-from-sleep recovery.
 type Carrier struct {
-	ID        uint64
-	Endpoint  Endpoint
-	conn      *websocket.Conn
-	highCh    chan []byte
-	bulkCh    chan []byte
-	pongCh    chan struct{}
-	onWritten atomic.Value // func(int)
-	gotFirst  atomic.Bool
-	degraded  atomic.Bool
-	closed    atomic.Bool
-	closeOne  sync.Once
-	closeCh   chan struct{}
+	ID             uint64
+	Endpoint       Endpoint
+	conn           *websocket.Conn
+	highCh         chan []byte
+	bulkCh         chan []byte
+	pongCh         chan struct{}
+	onWritten      atomic.Value // func(int)
+	gotFirst       atomic.Bool
+	degraded       atomic.Bool
+	closed         atomic.Bool
+	closeOne       sync.Once
+	closeCh        chan struct{}
+	lastReadDeadNs atomic.Int64
 }
 
 var nextCarrierID atomic.Uint64
@@ -439,7 +435,7 @@ func (c *Carrier) writerLoop() {
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
 			fn(len(data))
 		}
-		c.degraded.Store(time.Since(t0) > 800*time.Millisecond)
+		c.degraded.Store(time.Since(t0) > 300*time.Millisecond)
 		return true
 	}
 
@@ -500,9 +496,7 @@ func dialUTLSWithDelay(ctx context.Context, rawConn net.Conn, serverName, finger
 			utls.HelloSafari_Auto,
 			utls.HelloIOS_Auto,
 		}
-		var rb [1]byte
-		_, _ = rand.Read(rb[:])
-		helloID = pool[int(rb[0])%len(pool)]
+		helloID = pool[mathrand.IntN(len(pool))]
 	default:
 		helloID = utls.HelloChrome_Auto
 	}
@@ -760,18 +754,28 @@ func (c *Carrier) WritePacketPriority(data []byte, high bool) error {
 
 // ReadPacket reads the next binary WebSocket message.
 func (c *Carrier) ReadPacket() ([]byte, error) {
-	timeout := 90 * time.Second
+	now := time.Now()
 	if !c.gotFirst.Load() {
-		timeout = 12 * time.Second
+		_ = c.conn.SetReadDeadline(now.Add(12 * time.Second))
+		c.lastReadDeadNs.Store(0)
+	} else {
+		nowNs := now.UnixNano()
+		if nowNs-c.lastReadDeadNs.Load() >= int64(time.Second) {
+			_ = c.conn.SetReadDeadline(now.Add(90 * time.Second))
+			c.lastReadDeadNs.Store(nowNs)
+		}
 	}
-	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
 	for {
 		mt, data, err := c.conn.ReadMessage()
 		if err != nil {
 			return nil, err
 		}
 		if mt == websocket.BinaryMessage {
-			c.gotFirst.Store(true)
+			if !c.gotFirst.Swap(true) {
+				t := time.Now()
+				_ = c.conn.SetReadDeadline(t.Add(90 * time.Second))
+				c.lastReadDeadNs.Store(t.UnixNano())
+			}
 			return data, nil
 		}
 	}

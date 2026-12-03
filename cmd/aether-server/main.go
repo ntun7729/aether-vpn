@@ -1647,6 +1647,7 @@ func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.A
 		_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, cached)
 		return
 	}
+	cacheGen := s.udpDNSCache.Gen()
 
 	// Singleflight deduplication keyed by normalized question bytes (everything after 2-byte TxID)
 	var sfKey string
@@ -1727,7 +1728,7 @@ func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.A
 	select {
 	case resp := <-resCh:
 		qcancel()
-		s.udpDNSCache.Put(query, resp)
+		s.udpDNSCache.PutIfGen(cacheGen, query, resp)
 		if sfKey != "" {
 			s.dnsInflightMu.Lock()
 			if call, ok := s.dnsInflight[sfKey]; ok {

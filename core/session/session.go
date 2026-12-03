@@ -28,6 +28,18 @@ const (
 	MaxConcurrentStreams  = 512       // Hard cap on active streams per session (prevents resource exhaustion)
 	ReorderStallTimeout   = 15 * time.Second
 	CarrierDeadTimeout    = 25 * time.Second // Max time without any RX after Ping before declaring carrier zombie
+
+	// Smart/Striped multi-carrier scheduling thresholds:
+	// - Small streams (<= 512 KB: TLS handshakes, API JSON, web/manhua images) stay 100% pinned.
+	// - Bulk transfers use contiguous bursts (240-480 KB) across RTT-matched, non-degraded carriers
+	//   so a slow/jittery carrier can never HoL-block fast carriers down to 3-5 Mbps.
+	SmartStripeThreshold = 512 * 1024 // 512 KB real byte threshold before smart striping activates
+	SmartBurstFrames     = 8          // 480 KB contiguous burst per carrier in smart overflow mode
+	StripedBurstFrames   = 4          // 240 KB contiguous burst per carrier in full striped mode
+
+	stripeModePinned  int32 = 0
+	stripeModeStriped int32 = 1
+	stripeModeSmart   int32 = 2
 )
 
 // CopyBufPool provides reusable 64 KB buffers for io.CopyBuffer across server, desktop, & mobile.
@@ -187,6 +199,8 @@ type Session struct {
 	retiredCarriers map[uint64]struct{}
 	carrierLastRx   map[uint64]int64 // UnixNano of last received packet per carrier
 	carrierPingSent map[uint64]int64 // UnixNano of unacknowledged Ping per carrier
+	carrierRTTNs    map[uint64]int64 // Per-carrier EWMA RTT in nanoseconds (for RTT-gated striping)
+	serverProbeOnce sync.Once
 	pickIdx         atomic.Uint64
 	carrierWait     chan struct{} // closed & replaced on attach to broadcast to all waiters
 
@@ -239,6 +253,7 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		retiredCarriers: make(map[uint64]struct{}),
 		carrierLastRx:   make(map[uint64]int64),
 		carrierPingSent: make(map[uint64]int64),
+		carrierRTTNs:    make(map[uint64]int64),
 		carrierWait:     make(chan struct{}),
 		streams:         make(map[uint32]*Stream),
 		connByID:        make(map[uint32]*ConnRecord, 80),
@@ -353,17 +368,27 @@ func (s *Session) RecentConns() []ConnRecord {
 
 // SetStripedMode controls single-stream multi-carrier striping live:
 //   - "pinned":  each stream stays pinned to 1 carrier (lowest latency for manhua/web)
-//   - "smart":   small requests/images (seq <= 4) stay pinned; large streams (>240 KB) bond ALL carriers!
-//   - "striped": every stream bonds ALL parallel carriers via ordered reassembly
+//   - "smart":   small requests/images (<= 512 KB) stay pinned; bulk streams stay on their hot carrier
+//                and spill contiguous 480 KB bursts onto RTT-matched sibling carriers only when queuing
+//   - "striped": every stream bonds RTT-matched, non-degraded parallel carriers in 240 KB bursts
 func (s *Session) SetStripedMode(mode string) {
+	var code int32
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "smart", "auto":
 		s.stripedMode.Store("smart")
+		code = stripeModeSmart
 	case "striped", "always", "on":
 		s.stripedMode.Store("striped")
+		code = stripeModeStriped
 	default:
 		s.stripedMode.Store("pinned")
+		code = stripeModePinned
 	}
+	s.streamMu.RLock()
+	for _, st := range s.streams {
+		st.mode.Store(code)
+	}
+	s.streamMu.RUnlock()
 }
 
 func (s *Session) getStripedMode() string {
@@ -546,6 +571,7 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 		return
 	}
 	s.carriers = append(s.carriers, c)
+	carrierCount := len(s.carriers)
 	s.carrierLastRx[c.CarrierID()] = time.Now().UnixNano()
 	if ep.Name != "" {
 		s.endpoint.Store(ep.Name)
@@ -558,6 +584,11 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 	close(waitCh)
 
 	go s.readLoop(c, onDetach)
+	if s.IsServer && carrierCount > 1 {
+		s.serverProbeOnce.Do(func() {
+			go s.serverCarrierProbeLoop()
+		})
+	}
 }
 
 // DrainOldCarriers immediately stops scheduling new writes on carriers with ID < minKeepID,
@@ -650,6 +681,7 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 	_, retired := s.retiredCarriers[cid]
 	delete(s.carrierLastRx, cid)
 	delete(s.carrierPingSent, cid)
+	delete(s.carrierRTTNs, cid)
 	var fallback carrier.Conn
 	if len(s.carriers) > 0 {
 		fallback = s.carriers[0]
@@ -674,7 +706,7 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 		if isPinned {
 			if fallback != nil {
 				st.pinned = fallback
-			} else if !st.striped {
+			} else if st.mode.Load() == stripeModePinned {
 				dead = append(dead, st)
 			}
 		}
@@ -686,7 +718,70 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 	}
 }
 
-// pickHealthyCarrier selects the least-loaded, healthy, non-degraded carrier (tie-broken round-robin).
+func (s *Session) recordCarrierRTT(cid uint64, rttNs int64) {
+	if rttNs <= 0 || rttNs >= int64(60*time.Second) {
+		return
+	}
+	s.carrierMu.Lock()
+	if _, exists := s.carrierLastRx[cid]; exists {
+		prev := s.carrierRTTNs[cid]
+		if prev <= 0 {
+			s.carrierRTTNs[cid] = rttNs
+		} else {
+			// Smooth EWMA (alpha = 0.25) resists single jitter spikes while reacting quickly to path shifts.
+			s.carrierRTTNs[cid] = (prev*3 + rttNs) / 4
+		}
+	}
+	s.carrierMu.Unlock()
+}
+
+// serverCarrierProbeLoop measures per-carrier RTT from the server side whenever >= 2 carriers are attached,
+// so server->client smart/striped downloads never schedule frames onto a high-RTT laggard carrier.
+func (s *Session) serverCarrierProbeLoop() {
+	initTimer := time.NewTimer(250 * time.Millisecond)
+	select {
+	case <-initTimer.C:
+	case <-s.ctx.Done():
+		initTimer.Stop()
+		return
+	}
+	s.probeCarriersRTT()
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			s.probeCarriersRTT()
+		}
+	}
+}
+
+func (s *Session) probeCarriersRTT() {
+	if s.closed.Load() {
+		return
+	}
+	s.carrierMu.RLock()
+	if len(s.carriers) < 2 {
+		s.carrierMu.RUnlock()
+		return
+	}
+	targets := append([]carrier.Conn(nil), s.carriers...)
+	s.carrierMu.RUnlock()
+
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(time.Now().UnixNano()))
+	f := &proto.Frame{Type: proto.FramePing, Payload: buf[:]}
+	for _, c := range targets {
+		if !c.IsClosed() {
+			_ = s.sendOnCarrier(c, f, 0, true)
+		}
+	}
+}
+
+// pickHealthyCarrier selects the least-loaded, lowest-RTT, non-degraded carrier (tie-broken round-robin).
 func (s *Session) pickHealthyCarrier() carrier.Conn {
 	s.carrierMu.RLock()
 	defer s.carrierMu.RUnlock()
@@ -696,15 +791,105 @@ func (s *Session) pickHealthyCarrier() carrier.Conn {
 	}
 	start := s.pickIdx.Add(1) % uint64(n)
 	var best carrier.Conn
-	bestScore := int(1 << 30)
+	bestScore := int64(1 << 60)
 	for offset := 0; offset < n; offset++ {
 		c := s.carriers[(start+uint64(offset))%uint64(n)]
 		if c.IsClosed() {
 			continue
 		}
-		score := c.QueueLen()
+		score := int64(c.QueueLen()) * 100
+		if rttNs := s.carrierRTTNs[c.CarrierID()]; rttNs > 0 {
+			score += (rttNs / int64(time.Millisecond)) / 10
+		}
 		if c.Degraded() {
-			score += 1000
+			score += 100000
+		}
+		if score < bestScore {
+			bestScore = score
+			best = c
+		}
+	}
+	if best != nil {
+		return best
+	}
+	return s.carriers[start]
+}
+
+// pickStripedCarrier selects a fast, RTT-matched, non-degraded carrier for multi-carrier striping.
+//   - Any carrier with RTT > bestRTT + max(bestRTT/3, 25ms) or Degraded()==true is excluded so a single
+//     slow/jittery carrier can never HoL-block the stream and collapse throughput to 3-5 Mbps.
+//   - In smart mode, if cur is alive, fast-RTT-eligible, non-degraded, and NOT backpressured (QueueLen <= 1),
+//     it stays glued to cur for full-CWND single-TCP efficiency and only spills onto siblings when cur queues.
+func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn {
+	s.carrierMu.RLock()
+	defer s.carrierMu.RUnlock()
+	n := len(s.carriers)
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		return s.carriers[0]
+	}
+
+	var bestRTT int64
+	for _, c := range s.carriers {
+		if c.IsClosed() || c.Degraded() {
+			continue
+		}
+		if r := s.carrierRTTNs[c.CarrierID()]; r > 0 && (bestRTT == 0 || r < bestRTT) {
+			bestRTT = r
+		}
+	}
+	rttLimit := int64(0)
+	if bestRTT > 0 {
+		slack := bestRTT / 3
+		if slack < int64(25*time.Millisecond) {
+			slack = int64(25 * time.Millisecond)
+		}
+		rttLimit = bestRTT + slack
+	}
+
+	isFast := func(c carrier.Conn) bool {
+		if c == nil || c.IsClosed() || c.Degraded() {
+			return false
+		}
+		if rttLimit > 0 {
+			if r := s.carrierRTTNs[c.CarrierID()]; r > rttLimit {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Smart mode stickiness: when cur is healthy, fast-RTT, and not queuing (QueueLen <= 1),
+	// keep feeding the warm full-CWND carrier instead of causing needless cross-carrier reordering.
+	if smart && cur != nil {
+		if _, retired := s.retiredCarriers[cur.CarrierID()]; !retired && isFast(cur) && cur.QueueLen() <= 1 {
+			return cur
+		}
+	}
+
+	start := s.pickIdx.Add(1) % uint64(n)
+	var best carrier.Conn
+	bestScore := int64(1 << 60)
+	for offset := 0; offset < n; offset++ {
+		c := s.carriers[(start+uint64(offset))%uint64(n)]
+		if c.IsClosed() {
+			continue
+		}
+		// In striped burst rotation, avoid picking cur again when another fast carrier is equally unloaded.
+		score := int64(c.QueueLen()) * 100
+		if !isFast(c) {
+			score += 50000
+		}
+		if c.Degraded() {
+			score += 100000
+		}
+		if r := s.carrierRTTNs[c.CarrierID()]; r > 0 {
+			score += (r / int64(time.Millisecond)) / 10
+		}
+		if !smart && cur != nil && c.CarrierID() == cur.CarrierID() {
+			score += 25 // mild tie-breaker to rotate across equally fast idle siblings in striped mode
 		}
 		if score < bestScore {
 			bestScore = score
@@ -831,9 +1016,12 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 	case proto.FramePong:
 		if len(f.Payload) == 8 {
 			sentNs := int64(binary.BigEndian.Uint64(f.Payload))
-			rtt := time.Since(time.Unix(0, sentNs)).Milliseconds()
-			if rtt >= 0 && rtt < 60000 {
-				s.rttMs.Store(rtt)
+			rttDur := time.Since(time.Unix(0, sentNs))
+			if rttDur >= 0 && rttDur < 60*time.Second {
+				s.rttMs.Store(rttDur.Milliseconds())
+				if src != nil {
+					s.recordCarrierRTT(src.CarrierID(), rttDur.Nanoseconds())
+				}
 			}
 		}
 
@@ -859,8 +1047,14 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 			_ = s.sendOnCarrier(src, &proto.Frame{Type: proto.FrameStreamRst, StreamID: f.StreamID}, 0, true)
 			return
 		}
-		if f.Seq == 2 {
+		switch f.Seq {
+		case 1:
+			st.mode.Store(stripeModeStriped)
+		case 2:
 			st.smartStriped = true
+			st.mode.Store(stripeModeSmart)
+		default:
+			st.mode.Store(stripeModePinned)
 		}
 		s.recordConnOpen(f.StreamID, addr.Host, addr.Port, src.GetEndpoint().Transport)
 		go func() {
@@ -1095,6 +1289,7 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 	}
 	st := s.registerStream(id, c, striped)
 	st.smartStriped = smart
+	st.mode.Store(int32(openSeq))
 	s.recordConnOpen(id, host, port, c.GetEndpoint().Transport)
 
 	err := s.sendOnCarrier(c, &proto.Frame{
@@ -1228,14 +1423,17 @@ type Stream struct {
 	sess         *Session
 	striped      bool
 	smartStriped bool
+	mode         atomic.Int32 // stripeModePinned | stripeModeStriped | stripeModeSmart
 
 	pinMu  sync.RWMutex
 	pinned carrier.Conn
 
-	// TX serialization & monotonic per-stream sequence numbers for ordered striping
-	writeMu     sync.Mutex
-	nextSendSeq uint64
-	sentBulk    bool
+	// TX serialization, burst affinity, & monotonic per-stream sequence numbers for ordered striping
+	writeMu       sync.Mutex
+	nextSendSeq   uint64
+	sentBulk      bool
+	activeCarrier carrier.Conn
+	burstFrames   int
 
 	// RX ordered reassembly + ringBuffer
 	readMu         sync.Mutex
@@ -1274,6 +1472,9 @@ func newStream(sess *Session, id uint32, pinned carrier.Conn, striped bool) *Str
 		nextRecvSeq: 1,
 		sendWindow:  sess.getInitialWindow(),
 	}
+	if striped {
+		st.mode.Store(stripeModeStriped)
+	}
 	st.readCond = sync.NewCond(&st.readMu)
 	st.winCond = sync.NewCond(&st.winMu)
 	return st
@@ -1287,6 +1488,58 @@ func (st *Stream) getPinnedOrHealthy() carrier.Conn {
 		return c
 	}
 	return st.sess.pickHealthyCarrier()
+}
+
+// selectCarrierForWrite must be called with st.writeMu held.
+func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
+	mode := st.mode.Load()
+	if mode == stripeModePinned || (!st.sess.IsServer && seq == 1) {
+		return st.getPinnedOrHealthy()
+	}
+	if mode == stripeModeSmart && st.txBytes.Load() < SmartStripeThreshold {
+		c := st.getPinnedOrHealthy()
+		st.activeCarrier = c
+		st.burstFrames = 0
+		return c
+	}
+
+	cur := st.activeCarrier
+	if cur == nil || cur.IsClosed() || st.sess.IsCarrierRetired(cur.CarrierID()) {
+		cur = st.getPinnedOrHealthy()
+		st.activeCarrier = cur
+		st.burstFrames = 0
+	}
+
+	if mode == stripeModeSmart {
+		// Smart overflow burst striping: stay on the warm carrier while unloaded (QueueLen <= 1),
+		// and spill 480 KB contiguous bursts onto RTT-matched fast siblings only when cur queues or degrades.
+		if st.burstFrames == 0 || st.burstFrames >= SmartBurstFrames || cur.Degraded() || cur.QueueLen() >= 2 {
+			next := st.sess.pickStripedCarrier(cur, true)
+			if next != nil {
+				if cur == nil || next.CarrierID() != cur.CarrierID() {
+					st.activeCarrier = next
+					st.burstFrames = 0
+				}
+				cur = next
+			}
+		}
+		st.burstFrames++
+		return cur
+	}
+
+	// Full striped mode: send 240 KB contiguous bursts per carrier across RTT-matched, non-degraded carriers.
+	if st.burstFrames >= StripedBurstFrames || cur.Degraded() || cur.QueueLen() >= 6 {
+		next := st.sess.pickStripedCarrier(cur, false)
+		if next != nil {
+			if cur == nil || next.CarrierID() != cur.CarrierID() {
+				st.activeCarrier = next
+				st.burstFrames = 0
+			}
+			cur = next
+		}
+	}
+	st.burstFrames++
+	return cur
 }
 
 func (st *Stream) repinIfMatch(deadID uint64, replacement carrier.Conn) {
@@ -1550,14 +1803,13 @@ func (st *Stream) Write(p []byte) (int, error) {
 		st.nextSendSeq++
 		seq := st.nextSendSeq
 
-		// Pinned streams, smart-striped initial chunks (seq <= 4 for fast manhua/web tiles),
-		// and client's first Seq==1 chunk stay on st.pinned. Bulk chunks stripe across ALL healthy carriers!
-		var c carrier.Conn
-		if !st.striped || (st.smartStriped && seq <= 4) || (!st.sess.IsServer && seq == 1) {
-			c = st.getPinnedOrHealthy()
-		} else {
-			c = st.sess.pickHealthyCarrier()
-		}
+		// Select carrier based on live stream mode:
+		// - Pinned mode, client seq==1 (must follow FrameStreamOpen on pinned), or smart mode <= 512 KB
+		//   stay 100% pinned to avoid any cross-carrier reordering on small web/API/image requests.
+		// - Smart mode (> 512 KB): stays glued to the hot full-CWND carrier while unloaded (QueueLen <= 1)
+		//   and spills 480 KB contiguous bursts onto RTT-matched fast siblings only under backpressure.
+		// - Striped mode: bonds RTT-matched non-degraded carriers in 240 KB contiguous bursts.
+		c := st.selectCarrierForWrite(seq)
 
 		pad := st.sess.getMaxPad()
 		if len(chunk) >= 1024 {

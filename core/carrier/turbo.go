@@ -114,7 +114,7 @@ var (
 		},
 		FrameMode:       FrameGRPC5,
 		AllowH1Fallback: true,
-		DefaultUA:       "grpc-go/1.71.0",
+		DefaultUA:       "grpc-go/1.80.0",
 	}
 	ProfileRPC = TurboProfile{
 		Name:        "rpc",
@@ -1028,7 +1028,7 @@ func (c *TurboCarrier) uplinkWorker() {
 				_ = c.Close()
 				return
 			}
-			c.degraded.Store(time.Since(t0) > 1500*time.Millisecond)
+			c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
 			c.notifyWritten(job.payloadBytes)
 		}
 	}
@@ -1124,6 +1124,7 @@ type TurboServerCarrier struct {
 	bulkCh     chan []byte
 	inbound    *orderedInbound
 	onWritten  atomic.Value // func(int)
+	degraded   atomic.Bool
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
@@ -1312,11 +1313,13 @@ func (c *TurboServerCarrier) serveSmoothDownlink(ctx context.Context, w http.Res
 			}
 		}
 	flushNow:
+		tWrite := time.Now()
 		if _, err := w.Write(buf.Bytes()); err != nil {
 			_ = c.Close()
 			return
 		}
 		flusher.Flush()
+		c.degraded.Store(time.Since(tWrite) > 300*time.Millisecond)
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
 			fn(payloadBytes)
 		}
@@ -1358,7 +1361,7 @@ func (c *TurboServerCarrier) FeedPostBodyContext(ctx context.Context, r io.Reade
 func (c *TurboServerCarrier) CarrierID() uint64     { return c.id }
 func (c *TurboServerCarrier) GetEndpoint() Endpoint { return c.endpoint }
 func (c *TurboServerCarrier) IsClosed() bool        { return c.closed.Load() }
-func (c *TurboServerCarrier) Degraded() bool        { return false }
+func (c *TurboServerCarrier) Degraded() bool        { return c.degraded.Load() }
 func (c *TurboServerCarrier) QueueLen() int         { return len(c.bulkCh) }
 
 func (c *TurboServerCarrier) SetOnWritten(fn func(int)) {

@@ -1,7 +1,7 @@
 package carrier
 
 import (
-	"crypto/rand"
+	mathrand "math/rand/v2"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -55,10 +55,7 @@ func randBetween(lo, hi int) int {
 	if hi <= lo {
 		return lo
 	}
-	var b [2]byte
-	_, _ = rand.Read(b[:])
-	v := int(b[0])<<8 | int(b[1])
-	return lo + (v % (hi - lo + 1))
+	return lo + mathrand.IntN(hi-lo+1)
 }
 
 func (f *fragConn) Write(p []byte) (int, error) {

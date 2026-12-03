@@ -414,7 +414,7 @@ func (c *BurstCarrier) downlinkWorker(alwaysOn bool) {
 		}
 
 		sNum := c.pollSeq.Add(1)
-		pctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		pctx, cancel := context.WithTimeout(c.runCtx, 15*time.Second)
 
 		var req *http.Request
 		var err error
@@ -457,17 +457,7 @@ func (c *BurstCarrier) downlinkWorker(alwaysOn bool) {
 		req.Header.Set("Accept", c.profile.Accept)
 		req.Header.Set("Cache-Control", "no-store")
 
-		stopCancel := make(chan struct{})
-		go func() {
-			select {
-			case <-c.closeCh:
-				cancel()
-			case <-stopCancel:
-			}
-		}()
-
 		resp, err := c.tr.RoundTrip(req)
-		close(stopCancel)
 		if err != nil {
 			cancel()
 			if !c.closed.Load() {
@@ -733,7 +723,7 @@ func (c *BurstCarrier) uplinkWorker() {
 				_ = c.Close()
 				return
 			}
-			c.degraded.Store(time.Since(t0) > 1500*time.Millisecond)
+			c.degraded.Store(time.Since(t0) > 700*time.Millisecond)
 			c.notifyWritten(job.payloadBytes)
 		}
 	}
@@ -818,6 +808,7 @@ type BurstServerCarrier struct {
 	inbound    *orderedInbound
 	onWritten  atomic.Value // func(int)
 	lastActive atomic.Int64
+	degraded   atomic.Bool
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
@@ -1007,7 +998,9 @@ func (c *BurstServerCarrier) WriteDownlinkBurst(ctx context.Context, w http.Resp
 		w.WriteHeader(http.StatusOK)
 	}
 
+	tWrite := time.Now()
 	if _, err := w.Write(batch.wire); err == nil {
+		c.degraded.Store(time.Since(tWrite) > 400*time.Millisecond)
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
 			fn(batch.payloadBytes)
 		}
@@ -1019,7 +1012,7 @@ func (c *BurstServerCarrier) WriteDownlinkBurst(ctx context.Context, w http.Resp
 func (c *BurstServerCarrier) CarrierID() uint64     { return c.id }
 func (c *BurstServerCarrier) GetEndpoint() Endpoint { return c.endpoint }
 func (c *BurstServerCarrier) IsClosed() bool        { return c.closed.Load() }
-func (c *BurstServerCarrier) Degraded() bool        { return false }
+func (c *BurstServerCarrier) Degraded() bool        { return c.degraded.Load() }
 func (c *BurstServerCarrier) QueueLen() int         { return len(c.bulkCh) }
 
 func (c *BurstServerCarrier) SetOnWritten(fn func(int)) {
