@@ -548,6 +548,8 @@ data class AetherConfig(
                 savedNodes
             }
 
+            val curPathNorm = customPath.trim().trimEnd('/').ifBlank { "/ws/sync" }
+            val nextPathNorm = nextPath.trim().trimEnd('/').ifBlank { "/ws/sync" }
             val needsReconnect = nextCipher != cipher ||
                 nextTransport != transport ||
                 nextMediaProfile != mediaProfile ||
@@ -563,7 +565,7 @@ data class AetherConfig(
                 nextUa != uaProfile ||
                 nextRef != customReferer ||
                 nextAlpn != alpnMode ||
-                nextPath != customPath ||
+                nextPathNorm != curPathNorm ||
                 nextSni != sniHost ||
                 nextHostHeader != hostHeader ||
                 nextRotatePaths != rotatePaths ||

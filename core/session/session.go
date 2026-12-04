@@ -1194,6 +1194,12 @@ func (s *Session) pickHealthyCarrier() carrier.Conn {
 		if rttNs := s.carrierRTTNs[c.CarrierID()]; rttNs > 0 {
 			score += (rttNs / int64(time.Millisecond)) / 10
 		}
+		// Gently prefer full-duplex streaming carriers (h3/quic/h2/ws) over chunked HTTP pairs
+		// when equally healthy & unloaded on heterogeneous PHANTOM swarms.
+		tr := strings.ToLower(c.GetEndpoint().Transport)
+		if tr == "media" || tr == "xhttp" || tr == "range" || tr == "pulse" || tr == "doh" {
+			score += 25
+		}
 		if c.Degraded() {
 			score += 100000
 		}
@@ -1292,28 +1298,46 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		return true
 	}
 
-	// Smart mode stickiness: stay 100% glued to cur whenever cur is eligible (zero cross-carrier HoL reordering!),
-	// spilling ONLY if cur reaches deep saturation (QueueLen >= 14) while a strictly eligible idle sibling exists.
+	// Smart mode stickiness: stay glued to cur when cur is eligible AND competitive with the fastest
+	// carrier (avoiding getting trapped on a slower heterogeneous carrier like media/xhttp when ws/h2/h3 is faster!).
 	if smart && isEligible(cur) {
-		if cur.QueueLen() < 14 {
+		curCid := cur.CarrierID()
+		curBaseRTT := s.carrierBaseRTTNs[curCid]
+		if curBaseRTT <= 0 {
+			curBaseRTT = s.carrierRTTNs[curCid]
+		}
+		curIsCompetitive := bestBaseRTT <= 0 || curBaseRTT <= 0 || curBaseRTT <= bestBaseRTT+int64(25*time.Millisecond)
+		if cur.QueueLen() < 8 && curIsCompetitive {
 			return cur
 		}
 		var bestIdle carrier.Conn
 		bestIdleETA := int64(1 << 60)
 		for _, c := range s.carriers {
-			if c.CarrierID() == cur.CarrierID() || !isEligible(c) || c.QueueLen() > 1 {
+			if c.CarrierID() == curCid || !isEligible(c) || c.QueueLen() > 2 {
 				continue
 			}
 			cid := c.CarrierID()
 			eta := s.carrierRTTNs[cid] / int64(time.Millisecond)
-			eta += int64(c.QueueLen()) * 15
+			if eta <= 0 {
+				eta = s.carrierBaseRTTNs[cid] / int64(time.Millisecond)
+			}
+			eta += int64(c.QueueLen()) * 12
+			// Prefer low-overhead full-duplex carriers (h3/quic/h2/ws) over chunked HTTP pairs when spilling
+			tr := strings.ToLower(c.GetEndpoint().Transport)
+			if tr == "media" || tr == "xhttp" || tr == "range" || tr == "pulse" || tr == "doh" {
+				eta += 35
+			}
 			if eta < bestIdleETA {
 				bestIdleETA = eta
 				bestIdle = c
 			}
 		}
 		if bestIdle != nil {
-			return bestIdle
+			// Only spill off cur if bestIdle is actually competitive or cur is heavily queued (>= 8)
+			curETA := s.carrierRTTNs[curCid]/int64(time.Millisecond) + int64(cur.QueueLen())*12
+			if !curIsCompetitive || cur.QueueLen() >= 8 && bestIdleETA <= curETA+20 {
+				return bestIdle
+			}
 		}
 		return cur
 	}
@@ -2223,9 +2247,9 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 	}
 
 	if mode == stripeModeSmart {
-		// Smart mode: stay 100% glued to the warm lowest-baseRTT carrier (zero cross-carrier HoL reordering!),
-		// only spilling onto an idle fast sibling under deep saturation (QueueLen >= 14) or carrier degradation.
-		if st.burstFrames == 0 || st.burstFrames >= SmartBurstFrames || cur.Degraded() || cur.QueueLen() >= 14 {
+		// Smart mode: stay glued to the fastest low-queue carrier, spilling smoothly at QueueLen >= 8
+		// or switching back if a faster heterogeneous sibling becomes available.
+		if st.burstFrames == 0 || st.burstFrames >= SmartBurstFrames || cur.Degraded() || cur.QueueLen() >= 8 {
 			next := st.sess.pickStripedCarrier(cur, true)
 			if next != nil {
 				if cur == nil || next.CarrierID() != cur.CarrierID() {

@@ -770,11 +770,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "11.0.0"
+    val name = pi.versionName ?: "11.1.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "11.0.0" to 42L
+    "11.1.0" to 43L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -997,21 +997,17 @@ private fun AetherApp(
                             false
                         }
                     }
-                    // When reconnecting (tearing down the tunnel right away) OR when offline, confirm via HTTPS /cfg
-                    // so serverUpdatedAt is authoritative and FrameConfigSync can never be dropped in flight!
-                    if (shouldReconnect || !pushed) {
-                        val ts = postConfigOverHttps(stamped, includeFallback = includeFallback)
-                        if (ts != null) {
-                            serverUpdatedAt = ts
-                            true
-                        } else {
-                            if (pushed && shouldReconnect) {
-                                delay(260L)
-                            }
-                            pushed
-                        }
-                    } else {
+                    // Always confirm via HTTPS /cfg so serverUpdatedAt is authoritative on BOTH live and reconnect updates
+                    // (prevents clock-skew sync races or stale server overrides after reconnect!).
+                    val ts = postConfigOverHttps(stamped, includeFallback = includeFallback)
+                    if (ts != null) {
+                        serverUpdatedAt = ts
                         true
+                    } else {
+                        if (pushed && shouldReconnect) {
+                            delay(260L)
+                        }
+                        pushed
                     }
                 }
             } else {
@@ -1226,6 +1222,8 @@ private fun AetherApp(
                             if (!merged.sameEffectiveSettings(current)) {
                                 cfg = merged
                                 onSave(merged)
+                                dnsPullGen++
+                                floatingSave = null
                                 Toast.makeText(context, "Synced settings from Railway", Toast.LENGTH_SHORT).show()
                                 if (needsReconnect) {
                                     reconnectTunnel(merged)
@@ -1268,7 +1266,8 @@ private fun AetherApp(
     val targetPalette = remember(cfg.accentTheme, cfg.amoledBlack, dynPrimary, dynSecondary) {
         buildAetherPalette(cfg.accentTheme, cfg.amoledBlack, dynPrimary, dynSecondary)
     }
-    val gyroTilt by rememberGyroParallax(enabled = !cfg.reducedMotion && activeTab == CockpitTab.COCKPIT)
+    // Calm-first default: keep UI completely still with zero gyroscope tilt (prevents motion sickness!)
+    val gyroTilt = remember { GyroTilt(0f, 0f) }
     var shockwaveTrigger by remember { mutableIntStateOf(0) }
     var wasRunningPrev by remember { mutableStateOf(false) }
     LaunchedEffect(telemetry.running) {
@@ -1444,49 +1443,25 @@ private fun AetherApp(
                         .padding(innerPad)
                         .background(BgCarbon)
                 ) {
-                    // U4: Live GPU AGSL Aurora / Plasma Mesh Shader + Precision Telemetry Dot Matrix
-                    AetherAuroraBackdrop(
-                        running = telemetry.running,
-                        connecting = telemetry.connecting,
-                        accent = livePalette.accent,
-                        accentBright = livePalette.accentBright,
-                        throughputMbps = telemetry.downMbps + telemetry.upMbps,
-                        tilt = gyroTilt,
-                        reducedMotion = cfg.reducedMotion,
-                        isHomeTab = activeTab == CockpitTab.COCKPIT
-                    )
+                    // Calm, completely static obsidian top glow (zero swirling plasma shader or moving dots!)
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(380.dp)
+                            .height(340.dp)
                             .align(Alignment.TopCenter)
                     ) {
-                        if (activeTab == CockpitTab.COCKPIT) {
-                            val step = 22.dp.toPx()
-                            val cx = size.width * 0.5f + gyroTilt.x * 14.dp.toPx()
-                            val cy = size.height * 0.44f + gyroTilt.y * 10.dp.toPx()
-                            val maxR = size.width * 0.52f
-                            val dotR = 1.dp.toPx()
-                            var y = step
-                            while (y < size.height * 0.92f) {
-                                var x = step
-                                while (x < size.width) {
-                                    val dx = x - cx
-                                    val dy = y - cy
-                                    val dist = kotlin.math.sqrt(dx * dx + dy * dy)
-                                    if (dist < maxR) {
-                                        val fade = (1f - (dist / maxR)).coerceIn(0f, 1f)
-                                        drawCircle(
-                                            color = Color.White.copy(alpha = fade * fade * 0.08f),
-                                            radius = dotR,
-                                            center = Offset(x, y)
-                                        )
-                                    }
-                                    x += step
-                                }
-                                y += step
-                            }
+                        val glowColor = when {
+                            telemetry.running -> livePalette.accent.copy(alpha = 0.14f)
+                            telemetry.connecting -> SignalAmber.copy(alpha = 0.10f)
+                            else -> livePalette.accent.copy(alpha = 0.05f)
                         }
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                colors = listOf(glowColor, Color.Transparent),
+                                center = Offset(size.width * 0.5f, 0f),
+                                radius = size.width * 0.92f
+                            )
+                        )
                     }
 
                     val updateTagAvailable = when (val st = updateState) {
@@ -1973,8 +1948,16 @@ private fun AetherApp(
                                                             }
                                                         },
                                                         onUpdateAppearance = { updated ->
+                                                            val autoSyncChanged = updated.autoSync != cfg.autoSync
                                                             cfg = updated
                                                             onSave(updated)
+                                                            if (autoSyncChanged && telemetry.running) {
+                                                                scope.launch(Dispatchers.IO) {
+                                                                    try {
+                                                                        Aethermobile.pushConfigJSON("{\"auto_sync\":${updated.autoSync}}")
+                                                                    } catch (_: Throwable) {}
+                                                                }
+                                                            }
                                                         }
                                                     )
                                                 }
@@ -2445,7 +2428,7 @@ private fun TunnelTab(
             }
         }
 
-        // Gyroscope-Tilted 3D Hero Stage (Quantum Dial | 3D Globe | PHANTOM Swarm Radar)
+        // Calm Hero Stage: Connect Ring (default — zero spinning!) | Globe | Static Swarm Map
         val heroMode = when (cfg.heroStyle.lowercase(Locale.US)) {
             "globe" -> "globe"
             "radar" -> "radar"
@@ -2457,20 +2440,12 @@ private fun TunnelTab(
             else -> "X25519"
         }
         Box(
-            modifier = Modifier
-                .size(248.dp)
-                .tilt3D(gyroTilt, maxDegrees = if (cfg.reducedMotion) 0f else 6f),
+            modifier = Modifier.size(228.dp),
             contentAlignment = Alignment.Center
         ) {
-            ConnectShockwaveOverlay(
-                triggerKey = shockwaveTrigger,
-                accent = palette.accent,
-                accentBright = palette.accentBright,
-                reducedMotion = cfg.reducedMotion
-            )
             AnimatedContent(
                 targetState = heroMode,
-                transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(200)) },
+                transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(160)) },
                 label = "heroModeSwitch"
             ) { mode ->
                 when (mode) {
@@ -2481,7 +2456,7 @@ private fun TunnelTab(
                         throughputMbps = telemetry.downMbps + telemetry.upMbps,
                         accent = palette.accent,
                         accentBright = palette.accentBright,
-                        reducedMotion = cfg.reducedMotion,
+                        reducedMotion = true,
                         onTapToggle = onToggle
                     )
                     "radar" -> SwarmRadarHero(
@@ -2494,20 +2469,10 @@ private fun TunnelTab(
                         throughputMbps = telemetry.downMbps + telemetry.upMbps,
                         accent = palette.accent,
                         accentBright = palette.accentBright,
-                        reducedMotion = cfg.reducedMotion,
+                        reducedMotion = true,
                         onTapToggle = onToggle
                     )
-                    else -> Box(modifier = Modifier.size(244.dp), contentAlignment = Alignment.Center) {
-                        CarrierOrbitalRingsOverlay(
-                            running = telemetry.running,
-                            connecting = telemetry.connecting,
-                            carrierCount = if (telemetry.running) telemetry.carriers.coerceAtLeast(1) else cfg.carriers,
-                            carriers = telemetry.carrierList,
-                            throughputMbps = telemetry.downMbps + telemetry.upMbps,
-                            accent = palette.accent,
-                            accentBright = palette.accentBright,
-                            reducedMotion = cfg.reducedMotion
-                        )
+                    else -> Box(modifier = Modifier.size(216.dp), contentAlignment = Alignment.Center) {
                         MachinedPowerDial(
                             running = telemetry.running,
                             connecting = telemetry.connecting,
@@ -2671,7 +2636,7 @@ private fun TunnelTab(
             }
         }
 
-        // U10: Interactive Dual-Stream Scrubbing Throughput Chart with Odometer Digits & Peak Markers
+        // Calm, uncluttered Live Throughput Chart (no rolling jitter, no 3D tilt)
         InteractiveThroughputChart(
             running = telemetry.running,
             downHistory = downHistory,
@@ -2685,32 +2650,15 @@ private fun TunnelTab(
             accentBright = palette.accentBright,
             textPrimary = TextPrimary,
             textDim = TextDim,
-            tilt = gyroTilt,
-            reducedMotion = cfg.reducedMotion
+            tilt = GyroTilt(0f, 0f),
+            reducedMotion = true
         )
 
-        // U11: Real-Time Per-Carrier Live Health Equalizer Strip (Tap to open Diagnostics)
-        CarrierHealthStrip(
-            running = telemetry.running,
-            carriers = telemetry.carrierList,
-            fallbackCount = if (telemetry.running) telemetry.carriers else cfg.carriers,
-            cardColor = palette.card,
-            recessedColor = palette.recessed,
-            borderColor = palette.border,
-            accent = palette.accent,
-            accentBright = palette.accentBright,
-            textPrimary = TextPrimary,
-            textDim = TextDim,
-            reducedMotion = cfg.reducedMotion,
-            onClickOpenDiag = onOpenDiagnostics
-        )
-
-        // PHANTOM v5 Live Protocol Telemetry & Per-Carrier Swarm Bars
-        if (telemetry.running && telemetry.protocolVersion >= 5) {
+        // Single Calm Live Connection Summary & Per-Carrier Swarm Card (zero redundant clutter!)
+        if (telemetry.running) {
             ObsidianGlassCard(
-                title = "PHANTOM v${telemetry.protocolVersion} LIVE TELEMETRY",
-                highlightAccent = true,
-                liveModeBadge = true,
+                title = if (telemetry.protocolVersion >= 5) "PHANTOM v${telemetry.protocolVersion} · ${telemetry.carriers} Carriers" else "Active Tunnel · ${telemetry.carriers} Carriers",
+                highlightAccent = false,
                 cardColor = palette.card,
                 elevatedColor = palette.elevated,
                 borderColor = palette.border,
@@ -2718,16 +2666,41 @@ private fun TunnelTab(
                 accent = palette.accent,
                 accentBright = palette.accentBright,
                 trailing = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (telemetry.zeroRttUsed) {
-                            Text("0-RTT", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = SignalEmeraldBright)
-                        }
-                        Text("R#${telemetry.ratchetEpoch}", fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextPrimary)
-                        Text("FEC ${telemetry.fecRecovered}", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = if (telemetry.fecRecovered > 0) SignalEmeraldBright else TextDim)
-                        Text("SACK ${telemetry.sackRetransmits}", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = if (telemetry.sackRetransmits > 0) SignalAmber else TextDim)
-                    }
+                    Text(
+                        text = if (telemetry.rttMs > 0) "${telemetry.rttMs} ms" else "Live",
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accentBright,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             ) {
+                if (telemetry.protocolVersion >= 5) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (telemetry.zeroRttUsed) "0-RTT Resumed" else "PQ Double-Ratchet",
+                            fontSize = 11.5.sp,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "R#${telemetry.ratchetEpoch} · FEC ${telemetry.fecRecovered} · SACK ${telemetry.sackRetransmits}",
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextDim,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
                 LiveCarrierTelemetryBars(
                     carriers = telemetry.carrierList,
                     accentBright = palette.accentBright,
@@ -2736,32 +2709,6 @@ private fun TunnelTab(
                 )
             }
         }
-
-        // U6: Quantum Shield & Encryption Flow Pipeline Visualizer
-        val pqShort = when {
-            telemetry.pqLevel.contains("1024", true) || cfg.pqLevel.equals("1024", true) -> "KEM-1024"
-            cfg.pqEnabled -> "KEM-768"
-            else -> "X25519"
-        }
-        QuantumPipelineCard(
-            running = telemetry.running,
-            pqLabel = pqShort,
-            echActive = telemetry.echAccepted || cfg.echEnabled,
-            recordSplit = cfg.recordSplit || cfg.fragmentMode.equals("record", true),
-            wireMask = cfg.wireMask,
-            cipherShort = shortCipherName(cfg.cipher).take(8),
-            activeCarriers = if (telemetry.running) telemetry.carriers else cfg.carriers,
-            exitLabel = extractHost(if (telemetry.running) telemetry.endpoint else cfg.primaryUrl).ifBlank { "EXIT" },
-            cardColor = palette.card,
-            recessedColor = palette.recessed,
-            borderColor = palette.border,
-            accent = palette.accent,
-            accentBright = palette.accentBright,
-            textPrimary = TextPrimary,
-            textDim = TextDim,
-            tilt = gyroTilt,
-            reducedMotion = cfg.reducedMotion
-        )
     }
 }
 
@@ -5767,8 +5714,11 @@ private fun BentoOptionTile(
                     fontSize = 8.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.6.sp,
-                    color = if (selected) SignalEmeraldBright else TextDim
+                    letterSpacing = 0.5.sp,
+                    color = if (selected) SignalEmeraldBright else TextDim,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Box(
@@ -5896,9 +5846,11 @@ private fun SelectableChip(
         Text(
             text = label,
             fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             color = if (selected) SignalEmeraldBright else TextSecondary,
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -5928,18 +5880,20 @@ private fun SegmentedChipWithSub(
         Text(
             text = label,
             fontSize = 11.5.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             color = if (selected) SignalEmeraldBright else TextPrimary,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
         Text(
             text = sublabel,
-            fontSize = 9.sp,
+            fontSize = 9.5.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
             color = if (selected) SignalEmeraldBright.copy(alpha = 0.9f) else TextDim,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
     }

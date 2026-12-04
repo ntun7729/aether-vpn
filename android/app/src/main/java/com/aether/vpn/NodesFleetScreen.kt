@@ -468,36 +468,42 @@ fun NodesFleetScreen(
                                 ) {
                                     Text(
                                         text = node.name.ifBlank { fleetHostLabel(node.url) },
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         color = Color(0xFFF4F4F5),
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (isPrimary) {
                                         Text(
                                             text = "PRIMARY",
-                                            fontSize = 8.sp,
+                                            fontSize = 8.5.sp,
                                             fontFamily = FontFamily.Monospace,
                                             fontWeight = FontWeight.Bold,
                                             color = onAccent,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(999.dp))
                                                 .background(accentBright)
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
                                         )
                                     } else if (isFallback) {
                                         Text(
                                             text = "FALLBACK",
-                                            fontSize = 8.sp,
+                                            fontSize = 8.5.sp,
                                             fontFamily = FontFamily.Monospace,
                                             fontWeight = FontWeight.Bold,
                                             color = Color(0xFFFBBF24),
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(999.dp))
                                                 .background(Color(0xFFF59E0B).copy(alpha = 0.18f))
                                                 .border(1.dp, Color(0xFFFBBF24).copy(alpha = 0.4f), RoundedCornerShape(999.dp))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
                                         )
                                     }
                                 }
@@ -993,11 +999,12 @@ private fun FleetActionPill(
     ) {
         Text(
             text = label,
-            fontSize = 10.5.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
             color = if (!enabled) Color(0xFF52525B) else if (highlighted) accentBright else Color(0xFFE4E4E7),
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -1022,11 +1029,12 @@ private fun FleetMiniChip(
     ) {
         Text(
             text = label,
-            fontSize = 9.5.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+            fontSize = 10.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
             color = if (active) accentBright else Color(0xFFA1A1AA),
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
