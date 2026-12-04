@@ -350,7 +350,7 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 	s.lastAsymRatchetAt.Store(time.Now().UnixNano())
 	s.endpoint.Store("")
 	s.activeTransport.Store("")
-	if cipher != nil && cipher.IsV5() {
+	if s.useV5Wire() {
 		go s.v5MaintenanceLoop()
 	}
 	s.echOuterSNI.Store("")
@@ -948,7 +948,7 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 
 	// PHANTOM v5 zero-drop carrier failover: immediately fast-replay any unacked reliable frames
 	// that were in flight on the dead carrier onto a surviving carrier in <1ms!
-	if s.Cipher != nil && s.Cipher.IsV5() && fallback != nil {
+	if s.useV5Wire() && fallback != nil {
 		s.replayDeadCarrierFrames(cid)
 	}
 
@@ -1408,7 +1408,7 @@ func (s *Session) sendOnCarrier(c carrier.Conn, f *proto.Frame, pad int, highPri
 	if s.closed.Load() {
 		return ErrSessionClosed
 	}
-	if s.Cipher != nil && s.Cipher.IsV5() {
+	if s.useV5Wire() {
 		return s.sendOnCarrierV5(c, f, pad, highPriority)
 	}
 	if c == nil || c.IsClosed() {
@@ -1483,7 +1483,7 @@ func (s *Session) readLoop(c carrier.Conn, onDetach func(carrier.Conn, error)) {
 		s.carrierMu.RUnlock()
 
 		// Zero-allocation in-place decryption + zero-copy frame decode!
-		if s.Cipher != nil && s.Cipher.IsV5() {
+		if s.useV5Wire() {
 			flags, plain, oerr := s.Cipher.OpenV5InPlace(wire)
 			if oerr != nil {
 				if errors.Is(oerr, acrypto.ErrReplayDetected) {

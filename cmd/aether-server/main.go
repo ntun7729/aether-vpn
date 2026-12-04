@@ -753,7 +753,13 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.fingerprint = "chrome"
 			s.paddingMode = "off"
 			s.fragmentMode = "off"
+			s.recordSplit = false
+			s.wireMask = false
+			s.morphMode = "off"
+			s.fecMode = "off"
+			s.totpPaths = false
 			s.windowProfile = "max"
+			s.stripedMode = "pinned"
 			s.carriers = 4
 		case "ghost":
 			s.protocolProfile = "ghost"
@@ -762,7 +768,13 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.fingerprint = "randomized"
 			s.paddingMode = "stealth"
 			s.fragmentMode = "strict"
+			s.recordSplit = true
+			s.wireMask = true
+			s.morphMode = "https"
+			s.fecMode = "auto"
+			s.totpPaths = false
 			s.windowProfile = "balanced"
+			s.stripedMode = "pinned"
 			s.carriers = 4
 		case "mux":
 			s.protocolProfile = "mux"
@@ -771,7 +783,13 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.fingerprint = "chrome"
 			s.paddingMode = "balanced"
 			s.fragmentMode = "off"
+			s.recordSplit = false
+			s.wireMask = false
+			s.morphMode = "off"
+			s.fecMode = "auto"
+			s.totpPaths = false
 			s.windowProfile = "max"
+			s.stripedMode = "pinned"
 			s.carriers = 4
 		case "custom":
 			s.protocolProfile = "custom"

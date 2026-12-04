@@ -2443,6 +2443,27 @@ const dashboardHTML = `<!doctype html>
                 </span>
                 <input type="checkbox" role="switch" id="chkRedundantCtrl" class="toggle-switch">
               </label>
+              <label class="switch-row" for="chkTotpPaths">
+                <span class="switch-copy">
+                  <span class="switch-title">HMAC-TOTP Rotating Paths (v5)</span>
+                  <span class="switch-desc">Rotate CDN/API tunnel URLs deterministically every 5 minutes</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkTotpPaths" class="toggle-switch">
+              </label>
+              <label class="switch-row" for="chkZeroRtt">
+                <span class="switch-copy">
+                  <span class="switch-title">0-RTT Resumption Tickets (v5)</span>
+                  <span class="switch-desc">Resume sessions on flight #1 with single-use encrypted tickets</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkZeroRtt" class="toggle-switch" checked>
+              </label>
+              <label class="switch-row" for="chkAsymmetricSwarm">
+                <span class="switch-copy">
+                  <span class="switch-title">Asymmetric Swarm UL&#8800;DL (v5)</span>
+                  <span class="switch-desc">Split upload and download across separate carriers in PHANTOM mode</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkAsymmetricSwarm" class="toggle-switch" checked>
+              </label>
             </div>
           </div>
 
@@ -3387,6 +3408,18 @@ const dashboardHTML = `<!doctype html>
     if (rcChk && typeof sc.redundant_ctrl === 'boolean') {
       rcChk.checked = sc.redundant_ctrl;
     }
+    var totpChk = document.getElementById('chkTotpPaths');
+    if (totpChk && typeof sc.totp_paths === 'boolean') {
+      totpChk.checked = sc.totp_paths;
+    }
+    var zrChk = document.getElementById('chkZeroRtt');
+    if (zrChk && typeof sc.zero_rtt === 'boolean') {
+      zrChk.checked = sc.zero_rtt;
+    }
+    var asymChk = document.getElementById('chkAsymmetricSwarm');
+    if (asymChk && typeof sc.asymmetric_swarm === 'boolean') {
+      asymChk.checked = sc.asymmetric_swarm;
+    }
     var aaaaChk = document.getElementById('chkFilterAaaa');
     if (aaaaChk && typeof sc.filter_aaaa === 'boolean') {
       aaaaChk.checked = sc.filter_aaaa;
@@ -3488,9 +3521,12 @@ const dashboardHTML = `<!doctype html>
     var wireMask = typeof sc.wire_mask === 'boolean' ? sc.wire_mask : Boolean(wmChk && wmChk.checked);
     var morphMode = sc.morph_mode || getCheckedVal('morph_mode', 'off');
     var fecMode = sc.fec_mode || getCheckedVal('fec_mode', 'auto');
-    var totpPaths = typeof sc.totp_paths === 'boolean' ? sc.totp_paths : (transport === 'phantom');
-    var zeroRtt = typeof sc.zero_rtt === 'boolean' ? sc.zero_rtt : true;
-    var asymmetricSwarm = typeof sc.asymmetric_swarm === 'boolean' ? sc.asymmetric_swarm : true;
+    var totpChkEl = document.getElementById('chkTotpPaths');
+    var totpPaths = typeof sc.totp_paths === 'boolean' ? sc.totp_paths : Boolean(totpChkEl && totpChkEl.checked);
+    var zrChkEl = document.getElementById('chkZeroRtt');
+    var zeroRtt = typeof sc.zero_rtt === 'boolean' ? sc.zero_rtt : (zrChkEl ? Boolean(zrChkEl.checked) : true);
+    var asymChkEl = document.getElementById('chkAsymmetricSwarm');
+    var asymmetricSwarm = typeof sc.asymmetric_swarm === 'boolean' ? sc.asymmetric_swarm : (asymChkEl ? Boolean(asymChkEl.checked) : true);
     var rcChk = document.getElementById('chkRedundantCtrl');
     var redundantCtrl = typeof sc.redundant_ctrl === 'boolean' ? sc.redundant_ctrl : Boolean(rcChk && rcChk.checked);
     var fakeIpChk = document.getElementById('chkFakeIp');
@@ -3885,9 +3921,12 @@ const dashboardHTML = `<!doctype html>
     tb.innerHTML = sessions.map(function (s) {
       var sid = escHtml(s.id);
       var trLabel = escHtml(s.transport || 'ws');
+      var verTag = (s.protocol_version >= 5)
+        ? (' v5' + (s.zero_rtt_used ? ' 0RTT' : '') + (s.ratchet_epoch > 0 ? (' R#' + s.ratchet_epoch) : ''))
+        : (s.transcript_bound ? ' v4' : '');
       var pqBadge = s.pq_active
-        ? '<span class="rtt-pill good">' + escHtml(s.pq_level === 'mlkem1024' ? 'ML-KEM-1024' : 'ML-KEM-768') + (s.transcript_bound ? ' v4' : '') + '</span>'
-        : '<span class="rtt-pill">X25519</span>';
+        ? '<span class="rtt-pill good">' + escHtml((s.pq_level === 'mlkem1024' ? 'ML-KEM-1024' : 'ML-KEM-768') + verTag) + '</span>'
+        : '<span class="rtt-pill">' + escHtml('X25519' + verTag) + '</span>';
       var carrierTitle = '';
       if (Array.isArray(s.carrier_details) && s.carrier_details.length > 0) {
         carrierTitle = s.carrier_details.map(function (c) {
@@ -4004,13 +4043,14 @@ const dashboardHTML = `<!doctype html>
         var sessList = d.sessions || [];
         var has1024 = sessList.some(function(x) { return (x.pq_level || '').indexOf('1024') >= 0; });
         var hasPQ = sessList.some(function(x) { return !!x.pq_active; });
+        var hasV5 = sessList.some(function(x) { return (x.protocol_version || 0) >= 5; });
         var hasV4 = sessList.some(function(x) { return !!x.transcript_bound; });
         qSub.textContent = d.active_sessions > 0
           ? (d.active_sessions + ' live session(s) · ' + d.active_carriers + ' orbital carriers · ' + (d.live_down_mbps || 0).toFixed(2) + '↓ / ' + (d.live_up_mbps || 0).toFixed(2) + '↑ Mbps')
-          : ('Standby · Path ' + (sc.custom_path || '/ws/sync') + ' · Ready for ML-KEM-1024 + HKDF-v4');
+          : ('Standby · Path ' + (sc.custom_path || '/ws/sync') + ' · Ready for PHANTOM v5 + ML-KEM-1024');
         qPQ.textContent = has1024 ? 'ML-KEM-1024 ✓' : (hasPQ ? 'ML-KEM-768 ✓' : ('PQ ' + (sc.pq_level || '768').toUpperCase()));
-        qV4.textContent = hasV4 ? 'HKDF-v4 BOUND ✓' : 'HKDF-v4 READY';
-        qV4.className = hasV4 ? 'q-chip' : 'q-chip muted';
+        qV4.textContent = hasV5 ? 'PHANTOM v5 ✓' : (hasV4 ? 'HKDF-v4 BOUND ✓' : 'PHANTOM v5 READY');
+        qV4.className = (hasV5 || hasV4) ? 'q-chip' : 'q-chip muted';
         qCar.textContent = d.active_carriers + ' CARRIERS';
         qCar.className = d.active_carriers > 0 ? 'q-chip' : 'q-chip muted';
       }
@@ -4319,6 +4359,18 @@ const dashboardHTML = `<!doctype html>
 
   document.getElementById('chkRedundantCtrl').addEventListener('change', function (ev) {
     setSyncField('redundant_ctrl', ev.target.checked, 'Redundant Express Lane (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkTotpPaths').addEventListener('change', function (ev) {
+    setSyncField('totp_paths', ev.target.checked, 'HMAC-TOTP Paths (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkZeroRtt').addEventListener('change', function (ev) {
+    setSyncField('zero_rtt', ev.target.checked, '0-RTT Resumption Tickets (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  document.getElementById('chkAsymmetricSwarm').addEventListener('change', function (ev) {
+    setSyncField('asymmetric_swarm', ev.target.checked, 'Asymmetric Swarm UL≠DL (' + (ev.target.checked ? 'On' : 'Off') + ')');
   });
 
   document.getElementById('chkFilterAaaa').addEventListener('change', function (ev) {

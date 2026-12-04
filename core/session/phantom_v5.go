@@ -28,6 +28,12 @@ type pendingPQRatchet struct {
 	createdAt time.Time
 }
 
+// useV5Wire returns true when this session uses encrypted PHANTOM v5 wire framing
+// (CipherNone / Aether-Fast intentionally stays on zero-overhead v1 pass-through framing).
+func (s *Session) useV5Wire() bool {
+	return s.Cipher != nil && s.Cipher.IsV5() && s.Cipher.CipherID != acrypto.CipherNone
+}
+
 // SetFECMode sets the adaptive XOR-FEC mode ("auto" | "off" | "always") live.
 func (s *Session) SetFECMode(mode string) {
 	if s.fecEnc != nil {
@@ -480,7 +486,7 @@ func (s *Session) retransmitEntries(entries []*sentReliableEntry) {
 
 // SendCoalescedFrame enqueues a tiny reliable frame into the 2ms FrameBundle coalescer (v5 only).
 func (s *Session) flushCoalescedBundle(bundle []byte, _ int) {
-	if s.closed.Load() || s.Cipher == nil || !s.Cipher.IsV5() {
+	if s.closed.Load() || !s.useV5Wire() {
 		return
 	}
 	c := s.pickHealthyCarrier()

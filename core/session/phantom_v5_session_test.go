@@ -376,3 +376,55 @@ func TestV5CrossCarrierSkewZeroSpuriousRetransmits(t *testing.T) {
 		t.Fatalf("expected only blackholed carrier frame #2 to time out, got %+v", expired)
 	}
 }
+
+func TestV5CipherNoneAetherFastRoundTrip(t *testing.T) {
+	cliKP, _ := acrypto.GenerateKeyPair()
+	srvKP, _ := acrypto.GenerateKeyPair()
+	var sid [16]byte
+	_, _ = rand.Read(sid[:])
+	th := sha256.Sum256([]byte("session-v5-fast-none"))
+	psk := []byte("phantom-v5-fast-none-psk")
+
+	cliC, err := acrypto.DeriveSessionCipherV5(psk, cliKP.Private, srvKP.Public, nil, "", th[:], sid, false, acrypto.CipherNone)
+	if err != nil {
+		t.Fatalf("DeriveSessionCipherV5 cli: %v", err)
+	}
+	srvC, err := acrypto.DeriveSessionCipherV5(psk, srvKP.Private, cliKP.Public, nil, "", th[:], sid, true, acrypto.CipherNone)
+	if err != nil {
+		t.Fatalf("DeriveSessionCipherV5 srv: %v", err)
+	}
+
+	cli := New(sid, cliC, false, nil, nil)
+	srv := New(sid, srvC, true, func(ctx context.Context, st *Stream, addr proto.Address) error {
+		defer st.Close()
+		_, _ = io.Copy(st, st)
+		return nil
+	}, nil)
+	defer cli.Close()
+	defer srv.Close()
+
+	c1, s1 := newPipeCarrierPair(301, 401, "ws")
+	cli.AttachCarrier(c1, nil)
+	srv.AttachCarrier(s1, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := cli.OpenStream(ctx, "fast.example.com", 443)
+	if err != nil {
+		t.Fatalf("OpenStream (CipherNone): %v", err)
+	}
+	defer st.Close()
+
+	msg := bytes.Repeat([]byte("AetherFast-v10!"), 1024)
+	go func() {
+		_, _ = st.Write(msg)
+		_ = st.CloseWrite()
+	}()
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(st, got); err != nil {
+		t.Fatalf("ReadFull (CipherNone): %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatal("CipherNone round-trip payload mismatch")
+	}
+}

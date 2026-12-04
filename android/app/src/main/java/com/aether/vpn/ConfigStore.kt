@@ -196,7 +196,13 @@ data class AetherConfig(
             fingerprint = "chrome",
             paddingMode = "off",
             fragmentMode = "off",
+            recordSplit = false,
+            wireMask = false,
+            morphMode = "off",
+            fecMode = "off",
+            totpPaths = false,
             windowProfile = "max",
+            stripedMode = "pinned",
             carriers = 4
         )
         "ghost" -> copy(
@@ -206,7 +212,13 @@ data class AetherConfig(
             fingerprint = "randomized",
             paddingMode = "stealth",
             fragmentMode = "strict",
+            recordSplit = true,
+            wireMask = true,
+            morphMode = "https",
+            fecMode = "auto",
+            totpPaths = false,
             windowProfile = "balanced",
+            stripedMode = "pinned",
             carriers = 4
         )
         "mux" -> copy(
@@ -216,7 +228,13 @@ data class AetherConfig(
             fingerprint = "chrome",
             paddingMode = "balanced",
             fragmentMode = "off",
+            recordSplit = false,
+            wireMask = false,
+            morphMode = "off",
+            fecMode = "auto",
+            totpPaths = false,
             windowProfile = "max",
+            stripedMode = "pinned",
             carriers = 4
         )
         else -> copy(protocolProfile = "custom")
@@ -658,6 +676,10 @@ data class AetherConfig(
             put("wire_mask", wireMask)
             put("morph_mode", morphMode)
             put("redundant_ctrl", redundantCtrl)
+            put("fec_mode", fecMode)
+            put("totp_paths", totpPaths)
+            put("zero_rtt", zeroRtt)
+            put("asymmetric_swarm", asymmetricSwarm)
             put("fake_ip", fakeIp)
             put("filter_aaaa", filterAaaa)
             put("block_dot", blockDot)
