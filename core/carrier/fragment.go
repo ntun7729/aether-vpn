@@ -39,6 +39,7 @@ func wrapTLSFragmentWithOptions(conn net.Conn, mode string, delayMs int, recordS
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "balanced", "fast":
 		minSz, maxSz, minMs, maxMs = 40, 80, 1, 3
+		recordSplit = true
 	case "strict", "stealth", "aggressive":
 		minSz, maxSz, minMs, maxMs = 10, 30, 2, 6
 		recordSplit = true

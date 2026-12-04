@@ -760,11 +760,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "12.0.0"
+    val name = pi.versionName ?: "12.1.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "12.0.0" to 46L
+    "12.1.0" to 47L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -3683,7 +3683,6 @@ private fun ProtocolSubScreen(
     var idlePower by remember(cfg.idlePower, pullGen) { mutableStateOf(cfg.idlePower) }
     var redundantCtrl by remember(cfg.redundantCtrl, pullGen) { mutableStateOf(cfg.redundantCtrl) }
     var selectedFecMode by remember(cfg.fecMode, pullGen) { mutableStateOf(cfg.fecMode.ifBlank { "auto" }) }
-    var totpPaths by remember(cfg.totpPaths, pullGen) { mutableStateOf(cfg.totpPaths) }
     var zeroRtt by remember(cfg.zeroRtt, pullGen) { mutableStateOf(cfg.zeroRtt) }
     var asymmetricSwarm by remember(cfg.asymmetricSwarm, pullGen) { mutableStateOf(cfg.asymmetricSwarm) }
 
@@ -3693,7 +3692,6 @@ private fun ProtocolSubScreen(
         overridePing: Int = selectedPingSec,
         overrideRedundant: Boolean = redundantCtrl,
         overrideFec: String = selectedFecMode,
-        overrideTotp: Boolean = totpPaths,
         overrideZeroRtt: Boolean = zeroRtt,
         overrideAsym: Boolean = asymmetricSwarm
     ): AetherConfig {
@@ -3708,7 +3706,6 @@ private fun ProtocolSubScreen(
             idlePower = idlePower,
             redundantCtrl = overrideRedundant,
             fecMode = overrideFec,
-            totpPaths = overrideTotp,
             zeroRtt = overrideZeroRtt,
             asymmetricSwarm = overrideAsym
         )
@@ -3725,14 +3722,13 @@ private fun ProtocolSubScreen(
         idlePower != cfg.idlePower ||
         redundantCtrl != cfg.redundantCtrl ||
         !selectedFecMode.equals(cfg.fecMode.ifBlank { "auto" }, ignoreCase = true) ||
-        totpPaths != cfg.totpPaths ||
         zeroRtt != cfg.zeroRtt ||
         asymmetricSwarm != cfg.asymmetricSwarm
 
     LaunchedEffect(
         isDirty, selectedTransport, selectedMediaProfile, selectedCarriers, selectedWindow,
         selectedStriped, selectedConnRotate, selectedPingSec, idlePower, redundantCtrl,
-        selectedFecMode, totpPaths, zeroRtt, asymmetricSwarm, cfg
+        selectedFecMode, zeroRtt, asymmetricSwarm, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
@@ -4023,7 +4019,7 @@ private fun ProtocolSubScreen(
             }
         ) {
             Text(
-                text = "Proactively rotates long-lived carrier sockets (WS, Media, gRPC, H3, QUIC, XHTTP, H2, RPC, WS-H2, Asset, Hybrid) with zero stream drops to defeat stateful DPI & proxy idle caps.",
+                text = "Proactively rotates long-lived sockets (PHANTOM, WS, H3, XHTTP, Media, Range) with zero stream drops to defeat stateful DPI & proxy idle caps.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = TextSecondary
@@ -4105,7 +4101,7 @@ private fun ProtocolSubScreen(
             }
         }
 
-        SectionCard(title = "PHANTOM v5 ENGINE, FEC & POWER") {
+        SectionCard(title = "PHANTOM ENGINE, FEC & POWER") {
             val fecOptions = listOf(
                 Triple("auto", "FEC Auto", "0% clean"),
                 Triple("always", "FEC On", "Cross-path"),
@@ -4145,15 +4141,8 @@ private fun ProtocolSubScreen(
             )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
-                title = "HMAC-TOTP 5-Min Rotating Paths",
-                subtitle = "Deterministically rotate CDN/API endpoint URLs every 5 minutes using PSK",
-                checked = totpPaths,
-                onCheckedChange = { totpPaths = it }
-            )
-            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
-            SwitchSettingRow(
                 title = "Asymmetric Split-Path Swarm (UL ≠ DL)",
-                subtitle = "Separate upload and download onto different carriers in PHANTOM mode to break ML flow correlation",
+                subtitle = "Separate upload and download onto different lanes in PHANTOM mode to break ML flow correlation",
                 checked = asymmetricSwarm,
                 onCheckedChange = {
                     asymmetricSwarm = it
@@ -4208,57 +4197,123 @@ private fun EncryptionSubScreen(
             }
         )
     }
-    var recordSplit by remember(cfg.recordSplit, pullGen) { mutableStateOf(cfg.recordSplit) }
-    var wireMask by remember(cfg.wireMask, pullGen) { mutableStateOf(cfg.wireMask) }
-    var selectedMorph by remember(cfg.morphMode, pullGen) { mutableStateOf(cfg.morphMode.ifBlank { "off" }) }
+    var selectedRekeyMin by remember(cfg.rekeyIntervalMin, pullGen) { mutableIntStateOf(cfg.rekeyIntervalMin) }
+
+    // Unified Browser Persona (locks uTLS JA4 + HTTP JA4H together unless explicitly overridden in Advanced)
+    var selectedFingerprint by remember(cfg.fingerprint, pullGen) { mutableStateOf(cfg.fingerprint.ifBlank { "chrome" }) }
+    var selectedUa by remember(cfg.uaProfile, pullGen) { mutableStateOf(cfg.uaProfile.ifBlank { "auto" }) }
+
+    // Unified TLS Handshake Shield (combines SNI Record Split + TCP Fragmentation cleanly)
+    val initialTlsShield = remember(cfg.fragmentMode, cfg.recordSplit, pullGen) {
+        val fm = cfg.fragmentMode.trim().lowercase(Locale.US)
+        when {
+            fm in listOf("strict", "balanced", "record") -> fm
+            cfg.recordSplit -> "record"
+            else -> "off"
+        }
+    }
+    var selectedFragment by remember(initialTlsShield, pullGen) { mutableStateOf(initialTlsShield) }
+    var selectedFragDelay by remember(cfg.fragDelayMs, pullGen) { mutableIntStateOf(if (cfg.fragDelayMs in listOf(0, 5, 20)) cfg.fragDelayMs else 0) }
     var echEnabled by remember(cfg.echEnabled, pullGen) { mutableStateOf(cfg.echEnabled) }
     var echDomainDraft by remember(cfg.echDomain, pullGen) { mutableStateOf(cfg.echDomain.ifBlank { "auto" }) }
     var probingEch by remember { mutableStateOf(false) }
     var echProbeHint by remember { mutableStateOf<String?>(null) }
-    var selectedFingerprint by remember(cfg.fingerprint, pullGen) { mutableStateOf(cfg.fingerprint.ifBlank { "chrome" }) }
-    var selectedPadding by remember(cfg.paddingMode, pullGen) { mutableStateOf(cfg.paddingMode.ifBlank { "balanced" }) }
-    var selectedFragment by remember(cfg.fragmentMode, pullGen) { mutableStateOf(cfg.fragmentMode.ifBlank { "off" }) }
-    var selectedFragDelay by remember(cfg.fragDelayMs, pullGen) { mutableIntStateOf(if (cfg.fragDelayMs in listOf(0, 5, 20)) cfg.fragDelayMs else 0) }
-    var selectedUa by remember(cfg.uaProfile, pullGen) { mutableStateOf(cfg.uaProfile.ifBlank { "auto" }) }
-    var customRefererDraft by remember(cfg.customReferer, pullGen) { mutableStateOf(cfg.customReferer) }
-    var selectedAlpn by remember(cfg.alpnMode, pullGen) { mutableStateOf(cfg.alpnMode.ifBlank { "auto" }) }
-    var selectedRekeyMin by remember(cfg.rekeyIntervalMin, pullGen) { mutableIntStateOf(cfg.rekeyIntervalMin) }
+
+    // Unified Traffic Shaping (combines Padding + Morphing + Automatic WireMask) + Live Chaff
+    val initialShape = remember(cfg.paddingMode, cfg.morphMode, pullGen) {
+        val mm = cfg.morphMode.trim().lowercase(Locale.US)
+        val pm = cfg.paddingMode.trim().lowercase(Locale.US)
+        when {
+            mm == "phantom" || pm == "stealth" -> "phantom"
+            mm == "https" || mm == "video" -> "https"
+            pm == "off" && (mm.isBlank() || mm == "off") -> "off"
+            else -> "balanced"
+        }
+    }
+    var selectedShape by remember(initialShape, pullGen) { mutableStateOf(initialShape) }
     var selectedChaff by remember(cfg.chaffMode, pullGen) { mutableStateOf(cfg.chaffMode.ifBlank { "off" }) }
-    var rotatePaths by remember(cfg.rotatePaths, pullGen) { mutableStateOf(cfg.rotatePaths) }
+
+    // Unified Endpoint Camouflage (Fixed | Rotate 9 Paths | TOTP 5m Crypto)
+    val initialPathMode = remember(cfg.totpPaths, cfg.rotatePaths, pullGen) {
+        when {
+            cfg.totpPaths -> "totp"
+            cfg.rotatePaths -> "rotate"
+            else -> "fixed"
+        }
+    }
+    var selectedPathMode by remember(initialPathMode, pullGen) { mutableStateOf(initialPathMode) }
     var customPathDraft by remember(cfg.customPath, pullGen) { mutableStateOf(normalizedPath(cfg.customPath)) }
+
+    // Collapsible Advanced Overrides (collapsed by default unless user configured custom overrides)
     var sniHostDraft by remember(cfg.sniHost, pullGen) { mutableStateOf(cfg.sniHost) }
     var hostHeaderDraft by remember(cfg.hostHeader, pullGen) { mutableStateOf(cfg.hostHeader) }
+    var customRefererDraft by remember(cfg.customReferer, pullGen) { mutableStateOf(cfg.customReferer) }
+    var selectedAlpn by remember(cfg.alpnMode, pullGen) { mutableStateOf(cfg.alpnMode.ifBlank { "auto" }) }
+    val hasAdvancedOverrides = sniHostDraft.isNotBlank() ||
+        hostHeaderDraft.isNotBlank() ||
+        customRefererDraft.isNotBlank() ||
+        !selectedAlpn.equals("auto", ignoreCase = true) ||
+        !selectedUa.equals("auto", ignoreCase = true)
+    var showAdvanced by remember(pullGen) { mutableStateOf(hasAdvancedOverrides) }
+
+    fun shapeToFields(shape: String): Triple<String, String, Boolean> = when (shape) {
+        "off" -> Triple("off", "off", false)
+        "https" -> Triple("balanced", "https", true)
+        "phantom" -> Triple("stealth", "phantom", true)
+        else -> Triple("balanced", "off", true)
+    }
 
     fun buildEncryptionConfig(
+        overrideCipher: String = selectedCipher,
+        overridePq: String = selectedPqLevel,
+        overrideRekey: Int = selectedRekeyMin,
+        overrideFp: String = selectedFingerprint,
+        overrideUa: String = selectedUa,
+        overrideFrag: String = selectedFragment,
+        overrideFragDelay: Int = selectedFragDelay,
+        overrideEch: Boolean = echEnabled,
+        overrideShape: String = selectedShape,
         overrideChaff: String = selectedChaff,
-        overrideMorph: String = selectedMorph,
-        overrideRekey: Int = selectedRekeyMin
+        overridePathMode: String = selectedPathMode
     ): AetherConfig {
-        val effPqEnabled = !selectedPqLevel.equals("off", ignoreCase = true)
+        val effPqEnabled = !overridePq.equals("off", ignoreCase = true)
+        val effRecordSplit = !overrideFrag.equals("off", ignoreCase = true)
+        val effDelay = if (overrideFrag == "balanced" || overrideFrag == "strict") overrideFragDelay else 0
+        val (effPad, effMorph, effWireMask) = shapeToFields(overrideShape)
+        val effTotp = overridePathMode == "totp"
+        val effRotate = overridePathMode == "rotate"
         val next = cfg.copy(
-            cipher = selectedCipher,
+            cipher = overrideCipher,
             pqEnabled = effPqEnabled,
-            pqLevel = selectedPqLevel,
-            recordSplit = recordSplit,
-            wireMask = wireMask,
-            morphMode = overrideMorph,
-            echEnabled = echEnabled,
+            pqLevel = overridePq,
+            recordSplit = effRecordSplit,
+            wireMask = effWireMask,
+            morphMode = effMorph,
+            echEnabled = overrideEch,
             echDomain = echDomainDraft.trim().ifBlank { "auto" },
-            fingerprint = selectedFingerprint,
-            paddingMode = selectedPadding,
-            fragmentMode = selectedFragment,
-            fragDelayMs = selectedFragDelay,
-            uaProfile = selectedUa,
+            fingerprint = overrideFp,
+            paddingMode = effPad,
+            fragmentMode = overrideFrag,
+            fragDelayMs = effDelay,
+            uaProfile = overrideUa,
             customReferer = customRefererDraft.trim(),
             alpnMode = selectedAlpn,
             rekeyIntervalMin = overrideRekey,
             chaffMode = overrideChaff,
-            rotatePaths = rotatePaths,
+            rotatePaths = effRotate,
+            totpPaths = effTotp,
             customPath = normalizedPath(customPathDraft),
             sniHost = sniHostDraft.trim(),
             hostHeader = hostHeaderDraft.trim()
         )
         return next.copy(protocolProfile = inferProtocolProfile(next))
+    }
+
+    val activeArmorPreset = when {
+        selectedFragment == "off" && !echEnabled && selectedShape == "off" && selectedChaff == "off" && selectedPathMode == "fixed" -> "fast"
+        selectedFragment == "record" && !echEnabled && selectedShape == "balanced" && selectedChaff == "off" && selectedPathMode == "totp" && selectedPqLevel == "768" -> "balanced"
+        selectedFragment == "strict" && echEnabled && selectedShape == "phantom" && selectedChaff == "light" && selectedPathMode == "totp" && selectedPqLevel == "1024" -> "max"
+        else -> "custom"
     }
 
     val initialPqLevel = when {
@@ -4268,29 +4323,26 @@ private fun EncryptionSubScreen(
     }
     val isDirty = !selectedCipher.equals(cfg.cipher.ifBlank { "xchacha20-poly1305" }, ignoreCase = true) ||
         !selectedPqLevel.equals(initialPqLevel, ignoreCase = true) ||
-        recordSplit != cfg.recordSplit ||
-        wireMask != cfg.wireMask ||
-        !selectedMorph.equals(cfg.morphMode.ifBlank { "off" }, ignoreCase = true) ||
+        selectedRekeyMin != cfg.rekeyIntervalMin ||
+        !selectedFingerprint.equals(cfg.fingerprint.ifBlank { "chrome" }, ignoreCase = true) ||
+        !selectedUa.equals(cfg.uaProfile.ifBlank { "auto" }, ignoreCase = true) ||
+        selectedFragment != initialTlsShield ||
+        (if (selectedFragment == "balanced" || selectedFragment == "strict") selectedFragDelay else 0) != cfg.fragDelayMs ||
         echEnabled != cfg.echEnabled ||
         !echDomainDraft.trim().ifBlank { "auto" }.equals(cfg.echDomain.ifBlank { "auto" }, ignoreCase = true) ||
-        !selectedFingerprint.equals(cfg.fingerprint.ifBlank { "chrome" }, ignoreCase = true) ||
-        !selectedPadding.equals(cfg.paddingMode.ifBlank { "balanced" }, ignoreCase = true) ||
-        !selectedFragment.equals(cfg.fragmentMode.ifBlank { "off" }, ignoreCase = true) ||
-        selectedFragDelay != cfg.fragDelayMs ||
-        !selectedUa.equals(cfg.uaProfile.ifBlank { "auto" }, ignoreCase = true) ||
-        customRefererDraft.trim() != cfg.customReferer.trim() ||
-        !selectedAlpn.equals(cfg.alpnMode.ifBlank { "auto" }, ignoreCase = true) ||
-        selectedRekeyMin != cfg.rekeyIntervalMin ||
+        selectedShape != initialShape ||
         !selectedChaff.equals(cfg.chaffMode.ifBlank { "off" }, ignoreCase = true) ||
-        rotatePaths != cfg.rotatePaths ||
+        selectedPathMode != initialPathMode ||
         normalizedPath(customPathDraft) != normalizedPath(cfg.customPath) ||
         sniHostDraft.trim() != cfg.sniHost.trim() ||
-        hostHeaderDraft.trim() != cfg.hostHeader.trim()
+        hostHeaderDraft.trim() != cfg.hostHeader.trim() ||
+        customRefererDraft.trim() != cfg.customReferer.trim() ||
+        !selectedAlpn.equals(cfg.alpnMode.ifBlank { "auto" }, ignoreCase = true)
 
     LaunchedEffect(
-        isDirty, selectedCipher, selectedPqLevel, recordSplit, wireMask, selectedMorph, echEnabled, echDomainDraft, selectedFingerprint, selectedPadding,
-        selectedFragment, selectedFragDelay, selectedUa, customRefererDraft, selectedAlpn, selectedRekeyMin,
-        selectedChaff, rotatePaths, customPathDraft, sniHostDraft, hostHeaderDraft, cfg
+        isDirty, selectedCipher, selectedPqLevel, selectedRekeyMin, selectedFingerprint, selectedUa,
+        selectedFragment, selectedFragDelay, echEnabled, echDomainDraft, selectedShape, selectedChaff,
+        selectedPathMode, customPathDraft, sniHostDraft, hostHeaderDraft, customRefererDraft, selectedAlpn, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
@@ -4302,12 +4354,6 @@ private fun EncryptionSubScreen(
     }
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
-    val echDomainPresets = listOf(
-        listOf("auto" to "Auto", "cloudflare-ech.com" to "cf-ech.com", "crypto.cloudflare.com" to "crypto.cf"),
-        listOf("steamdb.info" to "steamdb.info", "pcpartpicker.com" to "pcpartpicker", "comick.io" to "comick.io"),
-        listOf("research.cloudflare.com" to "research.cf", "ifconfig.co" to "ifconfig.co", "sub.to" to "sub.to")
-    )
-
     data class CipherBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val ciphers = listOf(
         CipherBento("xchacha20-poly1305", "XChaCha20", "DEFAULT", "Balanced ARM64 AEAD"),
@@ -4317,11 +4363,19 @@ private fun EncryptionSubScreen(
         CipherBento("none", "TLS-Only (VLESS)", "MAX-SPD", "Zero double-encrypt over uTLS 1.3")
     )
 
-    val fragments = listOf(
-        Triple("off", "Off", "Standard"),
-        Triple("balanced", "Balanced", "40–80B"),
-        Triple("strict", "Strict", "10–30B"),
-        Triple("record", "SNI Split", "TLS Rec")
+    val pqLevels = listOf(
+        Triple("768", "ML-KEM-768", "FIPS 203 L3"),
+        Triple("1024", "ML-KEM-1024", "Max L5 PQ"),
+        Triple("off", "Off", "X25519 Only")
+    )
+
+    val rekeyOptions = listOf(-1 to "Off", 2 to "2m", 5 to "5m", 10 to "10m", 30 to "30m")
+
+    val tlsShields = listOf(
+        Triple("off", "Off", "Standard TLS"),
+        Triple("record", "SNI Split", "0ms Rec Split"),
+        Triple("balanced", "Balanced", "Split + 40-80B"),
+        Triple("strict", "Strict", "Split + 10-30B")
     )
 
     val fragDelays = listOf(
@@ -4330,12 +4384,16 @@ private fun EncryptionSubScreen(
         Triple(20, "20 ms", "Stateful DPI")
     )
 
-    val rekeyOptions = listOf(
-        -1 to "Off",
-        2 to "2m",
-        5 to "5m",
-        10 to "10m",
-        30 to "30m"
+    val echDomainPresets = listOf(
+        listOf("auto" to "Auto", "cloudflare-ech.com" to "cf-ech.com", "crypto.cloudflare.com" to "crypto.cf"),
+        listOf("steamdb.info" to "steamdb.info", "research.cloudflare.com" to "research.cf", "ifconfig.co" to "ifconfig.co")
+    )
+
+    val packetShapes = listOf(
+        Triple("off", "Off", "Raw MTU"),
+        Triple("balanced", "Balanced", "AnyTLS + Mask"),
+        Triple("https", "HTTPS", "Web burst"),
+        Triple("phantom", "PHANTOM", "Markov+Stealth")
     )
 
     val chaffModes = listOf(
@@ -4344,30 +4402,124 @@ private fun EncryptionSubScreen(
         Triple("heavy", "Heavy", "0.35–1.2s decoy")
     )
 
-    val morphModes = listOf(
-        Triple("off", "Off", "Raw frames"),
-        Triple("https", "HTTPS", "512–1380B"),
-        Triple("video", "Video", "1280B/MTU"),
-        Triple("phantom", "PHANTOM", "Markov+TLS")
-    )
-
-    val pqLevels = listOf(
-        Triple("768", "ML-KEM-768", "FIPS 203 L3"),
-        Triple("1024", "ML-KEM-1024", "Max L5 PQ"),
-        Triple("off", "Off", "X25519 Only")
+    val pathModes = listOf(
+        Triple("fixed", "Fixed", "Single path"),
+        Triple("rotate", "Rotate", "9 HTTPS paths"),
+        Triple("totp", "TOTP 5m", "HMAC crypto")
     )
 
     val pathPresetsRow1 = listOf("/ws/sync", "/api/v2/events", "/cdn/assets/sync")
     val pathPresetsRow2 = listOf("/v1/telemetry/batch", "/v1/chat/stream", "/graphql")
-    val pathPresetsRow3 = listOf("/v2/sync/delta", "/api/v1/rum", "/player/heartbeat")
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        // 1. 1-TAP STEALTH ARMOR PRESETS
         SectionCard(
-            title = "CIPHER SUITE",
+            title = "STEALTH ARMOR (1-TAP)",
             trailing = {
                 Text(
-                    text = shortCipherName(selectedCipher),
-                    fontSize = 10.5.sp,
+                    text = when (activeArmorPreset) {
+                        "fast" -> "FAST"
+                        "balanced" -> "BALANCED"
+                        "max" -> "MAX STEALTH"
+                        else -> "CUSTOM"
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = SignalEmeraldBright
+                )
+            }
+        ) {
+            Text(
+                text = "Applies matched TLS shield, JA4+JA4H browser lock, traffic shaping, and rotating paths in one tap with zero conflicting knobs.",
+                fontSize = 10.5.sp,
+                lineHeight = 14.5.sp,
+                color = TextSecondary
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    Triple("fast", "Fast", "0ms overhead"),
+                    Triple("balanced", "Balanced", "SNI+TOTP+AnyTLS"),
+                    Triple("max", "Max Stealth", "ECH+Strict+PQ5")
+                ).forEach { (presetKey, label, sub) ->
+                    SegmentedChipWithSub(
+                        label = label,
+                        sublabel = sub,
+                        selected = activeArmorPreset == presetKey,
+                        onClick = {
+                            when (presetKey) {
+                                "fast" -> {
+                                    selectedPqLevel = "768"
+                                    selectedRekeyMin = 10
+                                    selectedFingerprint = "chrome"
+                                    selectedUa = "auto"
+                                    selectedFragment = "off"
+                                    selectedFragDelay = 0
+                                    echEnabled = false
+                                    selectedShape = "off"
+                                    selectedChaff = "off"
+                                    selectedPathMode = "fixed"
+                                    onApplyAndSync(buildEncryptionConfig(
+                                        overridePq = "768", overrideRekey = 10, overrideFp = "chrome",
+                                        overrideUa = "auto", overrideFrag = "off", overrideFragDelay = 0,
+                                        overrideEch = false, overrideShape = "off", overrideChaff = "off",
+                                        overridePathMode = "fixed"
+                                    ))
+                                }
+                                "balanced" -> {
+                                    selectedPqLevel = "768"
+                                    selectedRekeyMin = 10
+                                    selectedFingerprint = "chrome"
+                                    selectedUa = "auto"
+                                    selectedFragment = "record"
+                                    selectedFragDelay = 0
+                                    echEnabled = false
+                                    selectedShape = "balanced"
+                                    selectedChaff = "off"
+                                    selectedPathMode = "totp"
+                                    onApplyAndSync(buildEncryptionConfig(
+                                        overridePq = "768", overrideRekey = 10, overrideFp = "chrome",
+                                        overrideUa = "auto", overrideFrag = "record", overrideFragDelay = 0,
+                                        overrideEch = false, overrideShape = "balanced", overrideChaff = "off",
+                                        overridePathMode = "totp"
+                                    ))
+                                }
+                                "max" -> {
+                                    selectedPqLevel = "1024"
+                                    selectedRekeyMin = 5
+                                    selectedFingerprint = "randomized"
+                                    selectedUa = "auto"
+                                    selectedFragment = "strict"
+                                    selectedFragDelay = 5
+                                    echEnabled = true
+                                    selectedShape = "phantom"
+                                    selectedChaff = "light"
+                                    selectedPathMode = "totp"
+                                    onApplyAndSync(buildEncryptionConfig(
+                                        overridePq = "1024", overrideRekey = 5, overrideFp = "randomized",
+                                        overrideUa = "auto", overrideFrag = "strict", overrideFragDelay = 5,
+                                        overrideEch = true, overrideShape = "phantom", overrideChaff = "light",
+                                        overridePathMode = "totp"
+                                    ))
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // 2. CRYPTOGRAPHY & POST-QUANTUM (Cipher + ML-KEM + Live DH Rekey)
+        SectionCard(
+            title = "CRYPTOGRAPHY & QUANTUM",
+            trailing = {
+                Text(
+                    text = "${shortCipherName(selectedCipher)} · ${rekeyLabel(selectedRekeyMin)}",
+                    fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
                     color = SignalEmeraldBright
@@ -4400,27 +4552,29 @@ private fun EncryptionSubScreen(
                 onClick = { selectedCipher = vless.key },
                 modifier = Modifier.fillMaxWidth()
             )
-        }
 
-        // Post-Quantum Hybrid Key Exchange (NIST FIPS 203 ML-KEM-768 / ML-KEM-1024 + X25519 + Transcript-v4)
-        SectionCard(
-            title = "POST-QUANTUM HYBRID HANDSHAKE",
-            trailing = {
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "POST-QUANTUM KEY EXCHANGE (NIST FIPS 203)",
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.7.sp,
+                    color = TextDim
+                )
                 Text(
                     text = pqLevelLabel(selectedPqLevel, !selectedPqLevel.equals("off", ignoreCase = true)),
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     color = if (!selectedPqLevel.equals("off", ignoreCase = true)) SignalEmeraldBright else TextDim
                 )
             }
-        ) {
-            Text(
-                text = "Combines NIST FIPS 203 ML-KEM-768 or ML-KEM-1024 with X25519 + SHA-256 Transcript-Bound HKDF v4 & blinded unlinkable SessionIDs.",
-                fontSize = 10.5.sp,
-                lineHeight = 14.5.sp,
-                color = TextSecondary
-            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -4435,27 +4589,29 @@ private fun EncryptionSubScreen(
                     )
                 }
             }
-        }
 
-        // Live AEAD Key Rotation (FrameRekey)
-        SectionCard(
-            title = "LIVE AEAD KEY ROTATION",
-            trailing = {
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "LIVE FORWARD-SECRET REKEY (NO DROP)",
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.7.sp,
+                    color = TextDim
+                )
                 Text(
                     text = "${rekeyLabel(selectedRekeyMin)} · LIVE",
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
                     color = SignalEmeraldBright
                 )
             }
-        ) {
-            Text(
-                text = "Rotates XChaCha20/AES-GCM session keys via encrypted FrameRekey without dropping active streams.",
-                fontSize = 10.5.sp,
-                lineHeight = 14.5.sp,
-                color = TextSecondary
-            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -4474,116 +4630,25 @@ private fun EncryptionSubScreen(
             }
         }
 
-        // Genuine TLS 1.3 Encrypted Client Hello (ECH) with Third-Party Public Domains
+        // 3. BROWSER PERSONA & TLS SHIELD (Unified JA4+JA4H Lock + TLS Shield + Collapsible ECH)
         SectionCard(
-            title = "TLS 1.3 ECH (ENCRYPTED CLIENT HELLO)",
+            title = "BROWSER PERSONA & TLS SHIELD",
             trailing = {
                 Text(
-                    text = if (echEnabled) "ECH ACTIVE" else "OFF",
+                    text = if (echEnabled) "ECH · ${fingerprintLabel(selectedFingerprint)}" else "${fingerprintLabel(selectedFingerprint)} · ${fragmentLabel(selectedFragment)}",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    color = if (echEnabled) SignalEmeraldBright else TextDim
-                )
-            }
-        ) {
-            SwitchSettingRow(
-                title = "Enable TLS 1.3 ECH",
-                subtitle = "Encrypts your real SNI inside HPKE using a third-party public ECH domain (Cloudflare Edge + Clean IPs; auto-falls back on non-ECH servers)",
-                checked = echEnabled,
-                onCheckedChange = { echEnabled = it }
-            )
-
-            Text(
-                text = "PUBLIC THIRD-PARTY ECH DOMAIN (NEVER QUERIES OUR DOMAIN)",
-                fontSize = 9.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.7.sp,
-                color = TextDim
-            )
-
-            echDomainPresets.forEach { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    row.forEach { (dom, label) ->
-                        SelectableChip(
-                            label = label,
-                            selected = echDomainDraft.trim().equals(dom, ignoreCase = true),
-                            onClick = { echDomainDraft = dom },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-
-            AetherTextField(
-                value = echDomainDraft,
-                onValueChange = { echDomainDraft = it },
-                label = "Custom Public ECH Domain",
-                placeholder = "auto or any ECH-enabled domain (e.g. steamdb.info)"
-            )
-
-            OutlinedButton(
-                enabled = !probingEch,
-                onClick = {
-                    probingEch = true
-                    val target = echDomainDraft.trim().ifBlank { "auto" }
-                    echProbeHint = "Fetching live DNS HTTPS ECH record from $target..."
-                    scope.launch {
-                        val raw = withContext(Dispatchers.IO) {
-                            try {
-                                Aethermobile.probeECHDomain(target)
-                            } catch (t: Throwable) {
-                                "{\"ok\":false,\"error\":\"${t.message}\"}"
-                            }
-                        }
-                        echProbeHint = try {
-                            val j = JSONObject(raw)
-                            if (j.optBoolean("ok", false)) {
-                                "OK · ${j.optString("domain")} → outer SNI ${j.optString("public_name")} (${j.optInt("bytes")} B · ${j.optLong("rtt_ms")} ms)"
-                            } else {
-                                "Failed: ${j.optString("error", "no ECH HTTPS record")}"
-                            }
-                        } catch (_: Exception) {
-                            "Failed to parse ECH probe response"
-                        }
-                        probingEch = false
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp),
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.45f)),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = SignalEmerald.copy(alpha = 0.10f),
-                    contentColor = SignalEmeraldBright
-                )
-            ) {
-                PulseIcon(color = SignalEmeraldBright, modifier = Modifier.size(14.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = if (probingEch) "Verifying ECH DNS..." else "Test ECH Domain Live",
-                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = SignalEmeraldBright
                 )
             }
-
-            if (!echProbeHint.isNullOrBlank()) {
-                Text(
-                    text = echProbeHint!!,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = if (echProbeHint!!.startsWith("OK")) SignalEmeraldBright else TextSecondary
-                )
-            }
-        }
-
-        SectionCard(title = "uTLS BROWSER FINGERPRINT") {
+        ) {
+            Text(
+                text = "Locks uTLS ClientHello (JA4) and HTTP headers (JA4H) to the exact same real browser per connection — zero fingerprint mismatch.",
+                fontSize = 10.5.sp,
+                lineHeight = 14.5.sp,
+                color = TextSecondary
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -4601,7 +4666,7 @@ private fun EncryptionSubScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                listOf("ios" to "iOS", "randomized" to "Random").forEach { (key, label) ->
+                listOf("ios" to "iOS", "randomized" to "Random (Locked)").forEach { (key, label) ->
                     SelectableChip(
                         label = label,
                         selected = selectedFingerprint.equals(key, ignoreCase = true),
@@ -4610,130 +4675,25 @@ private fun EncryptionSubScreen(
                     )
                 }
             }
-        }
 
-        // Browser-Matched HTTP Persona (UA + Sec-CH-UA headers)
-        SectionCard(
-            title = "HTTP PERSONA (USER-AGENT)",
-            trailing = {
-                Text(
-                    text = uaProfileLabel(selectedUa),
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
-                )
-            }
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                listOf("auto" to "Auto", "chrome" to "Chrome", "firefox" to "Firefox", "safari" to "Safari").forEach { (key, label) ->
-                    SelectableChip(
-                        label = label,
-                        selected = selectedUa.equals(key, ignoreCase = true),
-                        onClick = { selectedUa = key },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                listOf("ios" to "iOS", "api_sdk" to "API SDK", "random" to "Random").forEach { (key, label) ->
-                    SelectableChip(
-                        label = label,
-                        selected = selectedUa.equals(key, ignoreCase = true),
-                        onClick = { selectedUa = key },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-
-        // TLS ALPN Mode Override (Auto / HTTP/1.1 / Force H2 / Force H3)
-        SectionCard(
-            title = "TLS ALPN NEGOTIATION",
-            trailing = {
-                Text(
-                    text = alpnModeLabel(selectedAlpn),
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
-                )
-            }
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Text(
+                text = "TLS CLIENTHELLO SHIELD (SNI RECORD SPLIT + TCP FRAG)",
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.7.sp,
+                color = TextDim
+            )
+            tlsShields.chunked(2).forEach { pair ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(
-                        Triple("auto", "Auto", "Fast H1.1 / Default"),
-                        Triple("http/1.1", "HTTP/1.1", "No H2 Drop")
-                    ).forEach { (key, label, sub) ->
+                    pair.forEach { (key, label, sub) ->
                         SegmentedChipWithSub(
                             label = label,
                             sublabel = sub,
-                            selected = selectedAlpn.equals(key, ignoreCase = true),
-                            onClick = { selectedAlpn = key },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(
-                        Triple("h2", "Force H2", "HTTP/2 Dual-Conn"),
-                        Triple("h3", "Force H3", "UDP/443 QUIC")
-                    ).forEach { (key, label, sub) ->
-                        SegmentedChipWithSub(
-                            label = label,
-                            sublabel = sub,
-                            selected = selectedAlpn.equals(key, ignoreCase = true),
-                            onClick = { selectedAlpn = key },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        }
-
-        SectionCard(title = "ANTI-DPI PADDING") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(
-                    "balanced" to "Balanced",
-                    "stealth" to "Stealth",
-                    "off" to "Off"
-                ).forEach { (key, label) ->
-                    SelectableChip(
-                        label = label,
-                        selected = selectedPadding.equals(key, ignoreCase = true),
-                        onClick = { selectedPadding = key },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-
-        SectionCard(title = "TLS CLIENTHELLO FRAGMENTATION & WIRE STEALTH") {
-            fragments.chunked(2).forEach { pair ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    pair.forEach { (key, label, range) ->
-                        SegmentedChipWithSub(
-                            label = label,
-                            sublabel = range,
                             selected = selectedFragment.equals(key, ignoreCase = true),
                             onClick = { selectedFragment = key },
                             modifier = Modifier.weight(1f)
@@ -4741,85 +4701,120 @@ private fun EncryptionSubScreen(
                     }
                 }
             }
-            Text(
-                text = "INTER-FRAGMENT JITTER DELAY",
-                fontSize = 9.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.8.sp,
-                color = TextDim
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                fragDelays.forEach { (ms, label, sub) ->
-                    SegmentedChipWithSub(
-                        label = label,
-                        sublabel = sub,
-                        selected = selectedFragDelay == ms,
-                        onClick = { selectedFragDelay = ms },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
-            SwitchSettingRow(
-                title = "SNI-Targeted TLS Record Splitting",
-                subtitle = "Always split TLS ClientHello into 3 RFC records right across the SNI hostname to defeat DPI even without TCP fragmentation",
-                checked = recordSplit,
-                onCheckedChange = { recordSplit = it }
-            )
-            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
-            SwitchSettingRow(
-                title = "PSK ChaCha20 Wire Masking (Turbo)",
-                subtitle = "Mask Turbo frame length headers on XHTTP/H2/gRPC/RPC/Media/Range with a PSK-derived stream so headers look like high-entropy noise",
-                checked = wireMask,
-                onCheckedChange = { wireMask = it }
-            )
-        }
-
-        // Statistical Traffic Morphing (Live No-Restart)
-        SectionCard(
-            title = "STATISTICAL TRAFFIC MORPHING",
-            trailing = {
+            if (selectedFragment == "balanced" || selectedFragment == "strict") {
                 Text(
-                    text = "${morphModeLabel(selectedMorph)} · LIVE",
-                    fontSize = 9.5.sp,
+                    text = "INTER-FRAGMENT JITTER DELAY",
+                    fontSize = 9.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
+                    letterSpacing = 0.7.sp,
+                    color = TextDim
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    fragDelays.forEach { (ms, label, sub) ->
+                        SegmentedChipWithSub(
+                            label = label,
+                            sublabel = sub,
+                            selected = selectedFragDelay == ms,
+                            onClick = { selectedFragDelay = ms },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
             }
-        ) {
-            Text(
-                text = "Shapes packet-size distribution to mimic real HTTPS browsing or 4K video streaming against ML/statistical traffic classifiers.",
-                fontSize = 10.5.sp,
-                lineHeight = 14.5.sp,
-                color = TextSecondary
+
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "TLS 1.3 ECH (Encrypted SNI)",
+                subtitle = "Encrypts your real SNI inside HPKE via a third-party public ECH domain (Cloudflare Edge; auto-falls back if unsupported)",
+                checked = echEnabled,
+                onCheckedChange = { echEnabled = it }
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                morphModes.forEach { (key, label, sub) ->
-                    SegmentedChipWithSub(
-                        label = label,
-                        sublabel = sub,
-                        selected = selectedMorph.equals(key, ignoreCase = true),
-                        onClick = {
-                            selectedMorph = key
-                            onApplyAndSync(buildEncryptionConfig(overrideMorph = key))
-                        },
-                        modifier = Modifier.weight(1f)
+            if (echEnabled) {
+                echDomainPresets.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        row.forEach { (dom, label) ->
+                            SelectableChip(
+                                label = label,
+                                selected = echDomainDraft.trim().equals(dom, ignoreCase = true),
+                                onClick = { echDomainDraft = dom },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+                AetherTextField(
+                    value = echDomainDraft,
+                    onValueChange = { echDomainDraft = it },
+                    label = "Custom Public ECH Domain",
+                    placeholder = "auto or any ECH-enabled domain (e.g. steamdb.info)"
+                )
+                OutlinedButton(
+                    enabled = !probingEch,
+                    onClick = {
+                        probingEch = true
+                        val target = echDomainDraft.trim().ifBlank { "auto" }
+                        echProbeHint = "Fetching live DNS HTTPS ECH record from $target..."
+                        scope.launch {
+                            val raw = withContext(Dispatchers.IO) {
+                                try {
+                                    Aethermobile.probeECHDomain(target)
+                                } catch (t: Throwable) {
+                                    "{\"ok\":false,\"error\":\"${t.message}\"}"
+                                }
+                            }
+                            echProbeHint = try {
+                                val j = JSONObject(raw)
+                                if (j.optBoolean("ok", false)) {
+                                    "OK · ${j.optString("domain")} → outer SNI ${j.optString("public_name")} (${j.optInt("bytes")} B · ${j.optLong("rtt_ms")} ms)"
+                                } else {
+                                    "Failed: ${j.optString("error", "no ECH HTTPS record")}"
+                                }
+                            } catch (_: Exception) {
+                                "Failed to parse ECH probe response"
+                            }
+                            probingEch = false
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.45f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SignalEmerald.copy(alpha = 0.10f),
+                        contentColor = SignalEmeraldBright
+                    )
+                ) {
+                    PulseIcon(color = SignalEmeraldBright, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (probingEch) "Verifying ECH DNS..." else "Test ECH Domain Live",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SignalEmeraldBright
+                    )
+                }
+                if (!echProbeHint.isNullOrBlank()) {
+                    Text(
+                        text = echProbeHint!!,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (echProbeHint!!.startsWith("OK")) SignalEmeraldBright else TextSecondary
                     )
                 }
             }
         }
 
-        // Feature #3: Traffic Shaping / Chaff Mode (Live No-Restart)
+        // 4. TRAFFIC SHAPING & CHAFF (Unified Padding + Morphing + WireMask + Live Chaff)
         SectionCard(
-            title = "TRAFFIC SHAPING / CHAFF MODE",
+            title = "TRAFFIC SHAPING & CHAFF",
             trailing = {
                 Text(
                     text = "LIVE · NO RESTART",
@@ -4830,6 +4825,41 @@ private fun EncryptionSubScreen(
                 )
             }
         ) {
+            Text(
+                text = "Combines AnyTLS opening-packet splitting, ChaCha20 wire masking, and statistical packet-size shaping against ML DPI classifiers.",
+                fontSize = 10.5.sp,
+                lineHeight = 14.5.sp,
+                color = TextSecondary
+            )
+            packetShapes.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { (key, label, sub) ->
+                        SegmentedChipWithSub(
+                            label = label,
+                            sublabel = sub,
+                            selected = selectedShape.equals(key, ignoreCase = true),
+                            onClick = {
+                                selectedShape = key
+                                onApplyAndSync(buildEncryptionConfig(overrideShape = key))
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Text(
+                text = "COVER TRAFFIC (DECOY CHAFF)",
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.7.sp,
+                color = TextDim
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -4849,81 +4879,197 @@ private fun EncryptionSubScreen(
             }
         }
 
-        // Feature #3: 9 Polymorphic Camouflage Path Presets + Rotating Paths per Carrier (incl. gRPC & H3)
-        SectionCard(title = "CAMOUFLAGE PATH & ROTATION") {
-            SwitchSettingRow(
-                title = "Rotate Path per Carrier",
-                subtitle = "Cycle 9 polymorphic HTTPS paths across parallel carriers (works across all 14 Aether transports & Hybrid)",
-                checked = rotatePaths,
-                onCheckedChange = { rotatePaths = it }
-            )
+        // 5. ENDPOINT CAMOUFLAGE (Fixed | Rotate 9 Paths | TOTP 5m Crypto)
+        SectionCard(
+            title = "ENDPOINT CAMOUFLAGE",
+            trailing = {
+                Text(
+                    text = when (selectedPathMode) {
+                        "totp" -> "TOTP 5M"
+                        "rotate" -> "ROTATE 9×"
+                        else -> normalizedPath(customPathDraft)
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SignalEmeraldBright
+                )
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                pathModes.forEach { (key, label, sub) ->
+                    SegmentedChipWithSub(
+                        label = label,
+                        sublabel = sub,
+                        selected = selectedPathMode == key,
+                        onClick = { selectedPathMode = key },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            if (selectedPathMode == "totp") {
+                Text(
+                    text = "Deterministically rotates CDN/API tunnel URLs every 5 minutes using HMAC-SHA256(PSK, timeSlot). Works across PHANTOM (/p) and all protocols.",
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.5.sp,
+                    color = TextSecondary
+                )
+            } else if (selectedPathMode == "rotate") {
+                Text(
+                    text = "Cycles 9 realistic HTTPS/GraphQL paths across parallel lanes so no two sockets share the same URL.",
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.5.sp,
+                    color = TextSecondary
+                )
+            } else {
+                listOf(pathPresetsRow1, pathPresetsRow2).forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        row.forEach { preset ->
+                            val sel = normalizedPath(customPathDraft).equals(preset, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (sel) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (sel) SignalEmerald else BorderHairline,
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { customPathDraft = preset }
+                                    .padding(horizontal = 6.dp, vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = preset,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (sel) SignalEmeraldBright else TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+                AetherTextField(
+                    value = customPathDraft,
+                    onValueChange = { customPathDraft = it },
+                    label = "Custom Endpoint Path",
+                    placeholder = "/ws/sync"
+                )
+            }
+        }
 
-            listOf(pathPresetsRow1, pathPresetsRow2, pathPresetsRow3).forEach { row ->
+        // 6. COLLAPSIBLE ADVANCED OVERRIDES (SNI, Host, Referer, ALPN, Manual UA)
+        SectionCard(
+            title = "ADVANCED HEADERS & ALPN",
+            trailing = {
+                Text(
+                    text = if (showAdvanced) "HIDE ▴" else if (hasAdvancedOverrides) "ACTIVE ▾" else "SHOW ▾",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = if (hasAdvancedOverrides || showAdvanced) SignalEmeraldBright else TextDim,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { showAdvanced = !showAdvanced }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        ) {
+            if (!showAdvanced) {
+                Text(
+                    text = "Optional domain fronting (Custom SNI, HTTP Host, Referer), manual TLS ALPN override, or decoupled User-Agent.",
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.5.sp,
+                    color = TextSecondary,
+                    modifier = Modifier.clickable { showAdvanced = true }
+                )
+            } else {
+                AetherTextField(
+                    value = sniHostDraft,
+                    onValueChange = { sniHostDraft = it },
+                    label = "Custom TLS SNI (Optional)",
+                    placeholder = "Leave blank for automatic URL host"
+                )
+                AetherTextField(
+                    value = hostHeaderDraft,
+                    onValueChange = { hostHeaderDraft = it },
+                    label = "Custom HTTP Host Header (Optional)",
+                    placeholder = "Leave blank for automatic URL host"
+                )
+                AetherTextField(
+                    value = customRefererDraft,
+                    onValueChange = { customRefererDraft = it },
+                    label = "Custom Referer / Origin (Optional)",
+                    placeholder = "e.g. https://cdn.cloudflare.com/"
+                )
+                HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+                Text(
+                    text = "TLS ALPN OVERRIDE (${alpnModeLabel(selectedAlpn).uppercase(Locale.US)})",
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.7.sp,
+                    color = TextDim
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
-                    row.forEach { preset ->
-                        val sel = !rotatePaths && normalizedPath(customPathDraft).equals(preset, ignoreCase = true)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (sel) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (sel) SignalEmerald else BorderHairline,
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                                .clickable {
-                                    rotatePaths = false
-                                    customPathDraft = preset
-                                }
-                                .padding(horizontal = 6.dp, vertical = 9.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = preset,
-                                fontSize = 9.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                                color = if (sel) SignalEmeraldBright else TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                    listOf("auto" to "Auto", "http/1.1" to "HTTP/1.1", "h2" to "H2", "h3" to "H3 QUIC").forEach { (key, label) ->
+                        SelectableChip(
+                            label = label,
+                            selected = selectedAlpn.equals(key, ignoreCase = true),
+                            onClick = { selectedAlpn = key },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+                Text(
+                    text = "HTTP USER-AGENT OVERRIDE (${if (selectedUa == "auto") "LOCKED TO TLS" else uaProfileLabel(selectedUa).uppercase(Locale.US)})",
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.7.sp,
+                    color = TextDim
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    listOf("auto" to "TLS Lock", "chrome" to "Chrome", "firefox" to "Firefox").forEach { (key, label) ->
+                        SelectableChip(
+                            label = label,
+                            selected = selectedUa.equals(key, ignoreCase = true),
+                            onClick = { selectedUa = key },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    listOf("safari" to "Safari", "ios" to "iOS", "api_sdk" to "API SDK").forEach { (key, label) ->
+                        SelectableChip(
+                            label = label,
+                            selected = selectedUa.equals(key, ignoreCase = true),
+                            onClick = { selectedUa = key },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
-
-            AetherTextField(
-                value = customPathDraft,
-                onValueChange = { customPathDraft = it },
-                label = "Custom Endpoint Path",
-                placeholder = "/ws/sync"
-            )
-        }
-
-        // Feature #3 + v5.3: Custom TLS SNI, HTTP Host & Referer/Origin Headers
-        SectionCard(title = "CUSTOM SNI, HOST & REFERER") {
-            AetherTextField(
-                value = sniHostDraft,
-                onValueChange = { sniHostDraft = it },
-                label = "Custom TLS SNI (Optional)",
-                placeholder = "Leave blank for automatic URL host"
-            )
-            AetherTextField(
-                value = hostHeaderDraft,
-                onValueChange = { hostHeaderDraft = it },
-                label = "Custom HTTP Host Header (Optional)",
-                placeholder = "Leave blank for automatic URL host"
-            )
-            AetherTextField(
-                value = customRefererDraft,
-                onValueChange = { customRefererDraft = it },
-                label = "Custom Referer / Origin (Optional)",
-                placeholder = "e.g. https://cdn.cloudflare.com/"
-            )
         }
 
         PrimaryActionButton(

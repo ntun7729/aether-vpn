@@ -122,50 +122,61 @@ func effectiveALPN(ep Endpoint, defaultALPN []string) []string {
 	}
 }
 
-// applyStealthHeaders aligns User-Agent, Sec-Ch-Ua, Accept-Language, and optional Referer/Origin
-// with the chosen HTTP persona (or automatically matches the active uTLS browser fingerprint).
+// applyStealthHeaders aligns User-Agent, Sec-Ch-Ua, Accept-Language, Sec-Fetch-*, and optional Referer/Origin
+// with the chosen HTTP persona (strictly locked to the concrete uTLS browser fingerprint via ResolveEndpointPersona).
 func applyStealthHeaders(h http.Header, ep Endpoint) {
+	ep = ResolveEndpointPersona(ep)
 	profile := strings.ToLower(strings.TrimSpace(ep.UAProfile))
 	if profile == "" || profile == "auto" {
-		profile = strings.ToLower(strings.TrimSpace(ep.Fingerprint))
-	}
-	if profile == "random" || profile == "randomized" {
-		opts := []string{"chrome", "firefox", "safari", "ios", "api_sdk"}
-		profile = opts[mathrand.IntN(len(opts))]
+		profile = ep.Fingerprint
 	}
 	switch profile {
 	case "firefox":
 		h.Set("User-Agent", "Mozilla/5.0 (Android 16; Mobile; rv:146.0) Gecko/146.0 Firefox/146.0")
 		h.Set("Accept-Language", "en-US,en;q=0.5")
+		h.Del("Sec-Ch-Ua")
+		h.Del("Sec-Ch-Ua-Mobile")
+		h.Del("Sec-Ch-Ua-Platform")
+		if h.Get("Sec-Fetch-Site") == "" {
+			h.Set("Sec-Fetch-Site", "same-origin")
+		}
 	case "safari":
 		h.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15")
 		h.Set("Accept-Language", "en-US,en;q=0.9")
+		h.Del("Sec-Ch-Ua")
+		h.Del("Sec-Ch-Ua-Mobile")
+		h.Del("Sec-Ch-Ua-Platform")
+		h.Del("Priority")
+		if h.Get("Sec-Fetch-Site") == "" {
+			h.Set("Sec-Fetch-Site", "same-origin")
+		}
 	case "ios":
 		h.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1")
 		h.Set("Accept-Language", "en-US,en;q=0.9")
+		h.Del("Sec-Ch-Ua")
+		h.Del("Sec-Ch-Ua-Mobile")
+		h.Del("Sec-Ch-Ua-Platform")
+		h.Del("Priority")
+		if h.Get("Sec-Fetch-Site") == "" {
+			h.Set("Sec-Fetch-Site", "same-origin")
+		}
 	case "api_sdk":
 		h.Set("User-Agent", "OpenAI/JS 5.12.0")
 		h.Set("Accept-Language", "en-US")
+		h.Del("Sec-Ch-Ua")
+		h.Del("Sec-Ch-Ua-Mobile")
+		h.Del("Sec-Ch-Ua-Platform")
 	default: // chrome
 		h.Set("User-Agent", defaultUserAgent)
 		h.Set("Accept-Language", "en-US,en;q=0.9")
 		h.Set("Sec-Ch-Ua", `"Chromium";v="144", "Not-A.Brand";v="8", "Google Chrome";v="144"`)
 		h.Set("Sec-Ch-Ua-Mobile", "?1")
 		h.Set("Sec-Ch-Ua-Platform", `"Android"`)
-	}
-	// Polymorphic browser headers: vary Sec-Fetch & synthetic benign telemetry cookie per carrier
-	// without breaking WebSocket upgrade or custom caller headers.
-	if profile != "api_sdk" {
 		if h.Get("Sec-Fetch-Site") == "" {
 			h.Set("Sec-Fetch-Site", "same-origin")
 		}
 		if h.Get("Priority") == "" {
 			h.Set("Priority", "u=1, i")
-		}
-		if h.Get("Cookie") == "" {
-			var ck [6]byte
-			_, _ = rand.Read(ck[:])
-			h.Set("Cookie", fmt.Sprintf("_v=%x; _tz=0", ck[:]))
 		}
 	}
 	if ref := strings.TrimSpace(ep.CustomReferer); ref != "" {
@@ -835,6 +846,7 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 
 // DialWS connects a WebSocket carrier using uTLS ClientHello fingerprint + optional TLS fragmentation + TCP_NODELAY.
 func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, error) {
+	ep = ResolveEndpointPersona(ep)
 	ep.Transport = "ws"
 	dialURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	u, err := url.Parse(dialURL)

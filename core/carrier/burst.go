@@ -261,6 +261,7 @@ func decodeBurstPkts(r io.Reader, mode BurstMode, expectRespPrefix bool) (uint64
 
 // DialBurst dials a stateless multi-burst HTTP/2 carrier (Range, DoH, or Pulse v2).
 func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof BurstProfile) (*BurstCarrier, error) {
+	ep = ResolveEndpointPersona(ep)
 	ep.Transport = prof.Name
 	rawURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	rawURL = strings.Replace(rawURL, "wss://", "https://", 1)

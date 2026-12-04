@@ -550,6 +550,7 @@ func applyTurboHeaders(h http.Header, ep Endpoint, prof TurboProfile, isPost boo
 
 // DialTurbo dials a Turbo-Duplex carrier for the given profile (H2, gRPC, XHTTP, RPC, WS-H2, or Asset).
 func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof TurboProfile) (*TurboCarrier, error) {
+	ep = ResolveEndpointPersona(ep)
 	ep.Transport = prof.Name
 	baseNoQuery, u, err := resolveTurboURL(ep, prof)
 	if err != nil {

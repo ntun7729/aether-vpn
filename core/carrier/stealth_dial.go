@@ -2,6 +2,7 @@ package carrier
 
 import (
 	"context"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -36,6 +37,29 @@ func NormalizeTransport(name string) string {
 	default:
 		return "auto"
 	}
+}
+
+// ResolveEndpointPersona resolves randomized browser fingerprints ONCE per connection dial and locks
+// the HTTP User-Agent / Sec-CH-UA persona to the exact same concrete browser (chrome | firefox | safari | ios)
+// whenever UAProfile is blank, "auto", or "random". Eliminates JA4 (TLS) vs JA4H (HTTP) DPI mismatch leaks!
+func ResolveEndpointPersona(ep Endpoint) Endpoint {
+	fp := strings.ToLower(strings.TrimSpace(ep.Fingerprint))
+	switch fp {
+	case "", "chrome":
+		ep.Fingerprint = "chrome"
+	case "firefox", "safari", "ios":
+		ep.Fingerprint = fp
+	case "randomized", "random":
+		pool := []string{"chrome", "firefox", "safari", "ios"}
+		ep.Fingerprint = pool[mathrand.IntN(len(pool))]
+	default:
+		ep.Fingerprint = "chrome"
+	}
+	ua := strings.ToLower(strings.TrimSpace(ep.UAProfile))
+	if ua == "" || ua == "auto" || ua == "random" || ua == "randomized" {
+		ep.UAProfile = ep.Fingerprint
+	}
+	return ep
 }
 
 // ResolveEndpointURL applies an optional custom camouflage path to rawURL.

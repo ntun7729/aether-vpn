@@ -15,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "12.0.0"
+const serverVersion = "12.1.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -2237,7 +2237,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-6">
             <legend class="field-label">Aether Protocol Profile (1-Tap)</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Aether protocol profile">
-              <label class="seg-pill"><input type="radio" name="protocol_profile" value="phantom" data-label="PHANTOM v5">PHANTOM v5</label>
+              <label class="seg-pill"><input type="radio" name="protocol_profile" value="phantom" data-label="PHANTOM">PHANTOM</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="mux" data-label="Aether-Mux" checked>Aether-Mux</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="fast" data-label="Aether-Fast">Aether-Fast</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="ghost" data-label="Aether-Ghost">Aether-Ghost</label>
@@ -2276,13 +2276,13 @@ const dashboardHTML = `<!doctype html>
           </fieldset>
 
           <fieldset class="sync-col-2">
-            <legend class="field-label">uTLS Fingerprint</legend>
+            <legend class="field-label">Browser Persona (JA4+JA4H Lock)</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="uTLS fingerprint">
               <label class="seg-pill"><input type="radio" name="fingerprint" value="chrome" data-label="Chrome" checked>Chrome</label>
               <label class="seg-pill"><input type="radio" name="fingerprint" value="firefox" data-label="Firefox">Firefox</label>
               <label class="seg-pill"><input type="radio" name="fingerprint" value="safari" data-label="Safari">Safari</label>
               <label class="seg-pill"><input type="radio" name="fingerprint" value="ios" data-label="iOS">iOS</label>
-              <label class="seg-pill"><input type="radio" name="fingerprint" value="randomized" data-label="Random">Random</label>
+              <label class="seg-pill"><input type="radio" name="fingerprint" value="randomized" data-label="Random Locked">Random</label>
             </div>
           </fieldset>
 
@@ -2310,12 +2310,12 @@ const dashboardHTML = `<!doctype html>
           </fieldset>
 
           <fieldset class="sync-col-2">
-            <legend class="field-label">TLS Fragmentation &amp; Delay</legend>
+            <legend class="field-label">TLS Handshake Shield &amp; Jitter</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="TLS fragmentation">
               <label class="seg-pill"><input type="radio" name="fragment_mode" value="off" data-label="Off" checked>Off</label>
-              <label class="seg-pill"><input type="radio" name="fragment_mode" value="balanced" data-label="Balanced 40–80B">Balanced</label>
-              <label class="seg-pill"><input type="radio" name="fragment_mode" value="record" data-label="SNI Record Split">SNI Split</label>
-              <label class="seg-pill"><input type="radio" name="fragment_mode" value="strict" data-label="Strict + Split">Strict</label>
+              <label class="seg-pill"><input type="radio" name="fragment_mode" value="record" data-label="SNI Split">SNI Split</label>
+              <label class="seg-pill"><input type="radio" name="fragment_mode" value="balanced" data-label="Balanced Split+40-80B">Balanced</label>
+              <label class="seg-pill"><input type="radio" name="fragment_mode" value="strict" data-label="Strict Split+10-30B">Strict</label>
             </div>
             <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="TLS fragment delay">
               <label class="seg-pill mono"><input type="radio" name="frag_delay_ms" value="0" data-label="0ms" checked>0ms</label>
@@ -2507,22 +2507,22 @@ const dashboardHTML = `<!doctype html>
               </label>
               <label class="switch-row" for="chkTotpPaths">
                 <span class="switch-copy">
-                  <span class="switch-title">HMAC-TOTP Rotating Paths (v5)</span>
+                  <span class="switch-title">HMAC-TOTP Rotating Paths (5m)</span>
                   <span class="switch-desc">Rotate CDN/API tunnel URLs deterministically every 5 minutes</span>
                 </span>
                 <input type="checkbox" role="switch" id="chkTotpPaths" class="toggle-switch">
               </label>
               <label class="switch-row" for="chkZeroRtt">
                 <span class="switch-copy">
-                  <span class="switch-title">0-RTT Resumption Tickets (v5)</span>
+                  <span class="switch-title">0-RTT Resumption Tickets</span>
                   <span class="switch-desc">Resume sessions on flight #1 with single-use encrypted tickets</span>
                 </span>
                 <input type="checkbox" role="switch" id="chkZeroRtt" class="toggle-switch" checked>
               </label>
               <label class="switch-row" for="chkAsymmetricSwarm">
                 <span class="switch-copy">
-                  <span class="switch-title">Asymmetric Swarm UL&#8800;DL (v5)</span>
-                  <span class="switch-desc">Split upload and download across separate carriers in PHANTOM mode</span>
+                  <span class="switch-title">Asymmetric Swarm (UL&#8800;DL)</span>
+                  <span class="switch-desc">Split upload and download across separate lanes in PHANTOM mode</span>
                 </span>
                 <input type="checkbox" role="switch" id="chkAsymmetricSwarm" class="toggle-switch" checked>
               </label>

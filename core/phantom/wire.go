@@ -145,6 +145,7 @@ func (l *binaryLane) Close() error {
 
 // DialBinaryLane establishes a full-duplex PHANTOM binary lane over uTLS/ECH/TLS-Fragmentation.
 func DialBinaryLane(ctx context.Context, ep carrier.Endpoint, timeout time.Duration) (RawLane, error) {
+	ep = carrier.ResolveEndpointPersona(ep)
 	dialURL, err := buildPhantomURL(ep, true)
 	if err != nil {
 		return nil, err
@@ -312,6 +313,7 @@ func (l *h3ClientLane) Close() error {
 
 // DialH3Lane opens a genuine UDP-443 HTTP/3 QUIC split-stream PHANTOM lane (ideal for Cloudflare Edge).
 func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout time.Duration) (RawLane, error) {
+	ep = carrier.ResolveEndpointPersona(ep)
 	baseURL, err := buildPhantomURL(ep, false)
 	if err != nil {
 		return nil, err

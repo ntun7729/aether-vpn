@@ -206,6 +206,7 @@ func (c *MediaCarrier) trackBody(rc io.ReadCloser) {
 
 // DialMedia opens an Aether-Media 4x-DL / 6x-UL binary video/RTC-camouflaged HTTP/2 carrier.
 func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaCarrier, error) {
+	ep = ResolveEndpointPersona(ep)
 	ep.Transport = "media"
 	spec := GetMediaProfileSpec(ep.MediaProfile)
 

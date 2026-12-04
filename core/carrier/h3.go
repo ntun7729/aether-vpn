@@ -139,6 +139,7 @@ func DialQUICMulti(ctx context.Context, ep Endpoint, timeout time.Duration) (Con
 }
 
 func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suffix string, mobileTurbo bool) (Conn, error) {
+	ep = ResolveEndpointPersona(ep)
 	if mobileTurbo {
 		ep.Transport = "quic"
 	} else {
