@@ -53,8 +53,12 @@ function orderOriginsByHealth(origins) {
   return healthy.concat(cooling);
 }
 
+const TOTP_ROUTE_RE =
+  /^\/(?:v3\/cdn\/[0-9a-f]{12}\/chunk|api\/v2\/metrics\/[0-9a-f]{12}|assets\/js\/[0-9a-f]{12}\.mjs|static\/media\/[0-9a-f]{12}\.m4s)(?:\/(?:h2|h3|quic|xhttp|grpc|rpc|wsh2|asset|media|range|pulse|doh|cfg))?$/;
+
 function isAllowedRoute(pathname, env) {
-  if (pathname === "/aether.v1.SyncService/Tunnel") return true;
+  if (pathname === "/aether.v1.SyncService/Tunnel" || pathname === "/telemetry.v2.EventIngest/Stream") return true;
+  if (TOTP_ROUTE_RE.test(pathname)) return true;
   const prefixes = [...DEFAULT_PREFIXES];
   if (env && env.SYNC_ROUTE) {
     for (const raw of String(env.SYNC_ROUTE).split(",")) {
@@ -81,7 +85,9 @@ export default {
     const isTurbo = allowed && isGetOrPost && TURBO_SUFFIXES.some((sfx) => url.pathname.endsWith(sfx));
     const isPostBurst =
       allowed && request.method === "POST" && POST_BURST_SUFFIXES.some((sfx) => url.pathname.endsWith(sfx));
-    const isGrpcDefault = url.pathname === "/aether.v1.SyncService/Tunnel" && isGetOrPost;
+    const isGrpcDefault =
+      (url.pathname === "/aether.v1.SyncService/Tunnel" || url.pathname === "/telemetry.v2.EventIngest/Stream") &&
+      isGetOrPost;
 
     if ((allowed && isRealtime) || isTurbo || isPostBurst || isGrpcDefault) {
       const rawOrigins = (env.ORIGIN_POOL || "")
@@ -180,8 +186,9 @@ export default {
             originCooldownUntil.delete(originBase);
             return resp;
           }
-          // Return client/origin responses (<500) directly without retrying healthy origins on 4xx (e.g. 410 Gone)
-          if (!isRealtime && resp.status < 500) {
+          // Return non-5xx origin responses directly (including Railway's 200 OK Honey-Trap decoy on bad TOTP WS probes)
+          // without marking healthy origins down or creating a probing oracle!
+          if (resp.status < 500) {
             originCooldownUntil.delete(originBase);
             return resp;
           }

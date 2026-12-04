@@ -457,6 +457,11 @@ private data class LiveTelemetry(
     val fakeIpActive: Boolean = false,
     val fakeIpEntries: Int = 0,
     val handshakeMs: Long = 0,
+    val protocolVersion: Int = 1,
+    val ratchetEpoch: Int = 0,
+    val zeroRttUsed: Boolean = false,
+    val fecRecovered: Long = 0,
+    val sackRetransmits: Long = 0,
     val carrierList: List<HomeCarrierPulse> = emptyList()
 )
 
@@ -501,6 +506,7 @@ private fun extractHost(url: String): String {
 }
 
 private fun transportLabel(transport: String): String = when (transport.lowercase(Locale.US)) {
+    "phantom" -> "PHANTOM v5"
     "ws" -> "WebSocket"
     "media", "video", "stream" -> "Media"
     "range", "sse" -> "Range 206"
@@ -587,6 +593,7 @@ private fun paddingLabel(mode: String): String = when (mode.lowercase(Locale.US)
 }
 
 private fun protocolProfileLabel(profile: String): String = when (profile.lowercase(Locale.US)) {
+    "phantom" -> "PHANTOM v5"
     "fast" -> "Aether-Fast"
     "ghost" -> "Aether-Ghost"
     "custom" -> "Custom"
@@ -607,6 +614,7 @@ private fun pqLevelLabel(level: String, pqEnabled: Boolean): String = when {
 }
 
 private fun morphModeLabel(mode: String): String = when (mode.lowercase(Locale.US)) {
+    "phantom" -> "PHANTOM Markov"
     "https" -> "HTTPS"
     "video" -> "Video"
     else -> "Off"
@@ -639,6 +647,12 @@ private fun normalizedPath(path: String): String {
 }
 
 private fun inferProtocolProfile(c: AetherConfig): String = when {
+    c.cipher.equals("xchacha20-poly1305", ignoreCase = true) &&
+        c.transport.equals("phantom", ignoreCase = true) &&
+        c.pqLevel.equals("1024", ignoreCase = true) &&
+        c.morphMode.equals("phantom", ignoreCase = true) &&
+        c.totpPaths &&
+        c.carriers == 4 -> "phantom"
     c.cipher.equals("none", ignoreCase = true) &&
         c.transport.equals("ws", ignoreCase = true) &&
         c.paddingMode.equals("off", ignoreCase = true) &&
@@ -755,11 +769,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "9.0.4"
+    val name = pi.versionName ?: "10.0.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "9.0.4" to 40L
+    "10.0.0" to 41L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -1163,6 +1177,11 @@ private fun AetherApp(
                         fakeIpActive = j.optBoolean("fake_ip_active", false),
                         fakeIpEntries = j.optInt("fake_ip_entries", 0),
                         handshakeMs = j.optLong("handshake_ms", 0L),
+                        protocolVersion = j.optInt("protocol_version", 1),
+                        ratchetEpoch = j.optInt("ratchet_epoch", 0),
+                        zeroRttUsed = j.optBoolean("zero_rtt_used", false),
+                        fecRecovered = j.optLong("fec_recovered", 0L),
+                        sackRetransmits = j.optLong("sack_retransmits", 0L),
                         carrierList = parsedCarriers
                     )
                 } catch (_: Throwable) {
@@ -2467,6 +2486,65 @@ private fun TunnelTab(
             reducedMotion = cfg.reducedMotion,
             onClickOpenDiag = onOpenDiagnostics
         )
+
+        // PHANTOM v5 Live Protocol Telemetry Strip (shown when active session negotiated v5)
+        if (telemetry.running && telemetry.protocolVersion >= 5) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.card)
+                    .border(1.dp, palette.accent.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "PHANTOM v${telemetry.protocolVersion}",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.accentBright
+                    )
+                    if (telemetry.zeroRttUsed) {
+                        Text(
+                            text = "0-RTT",
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = SignalEmeraldBright
+                        )
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "R#${telemetry.ratchetEpoch}",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextSecondary
+                    )
+                    Text(
+                        text = "FEC ${telemetry.fecRecovered}",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (telemetry.fecRecovered > 0) SignalEmeraldBright else TextDim
+                    )
+                    Text(
+                        text = "SACK ${telemetry.sackRetransmits}",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (telemetry.sackRetransmits > 0) SignalAmber else TextDim
+                    )
+                }
+            }
+        }
 
         // U6: Quantum Shield & Encryption Flow Pipeline Visualizer
         val pqShort = when {
@@ -4786,12 +4864,20 @@ private fun ProtocolSubScreen(
     var selectedPingSec by remember(cfg.pingIntervalSec, pullGen) { mutableIntStateOf(if (cfg.pingIntervalSec in listOf(10, 15, 30, 60)) cfg.pingIntervalSec else 15) }
     var idlePower by remember(cfg.idlePower, pullGen) { mutableStateOf(cfg.idlePower) }
     var redundantCtrl by remember(cfg.redundantCtrl, pullGen) { mutableStateOf(cfg.redundantCtrl) }
+    var selectedFecMode by remember(cfg.fecMode, pullGen) { mutableStateOf(cfg.fecMode.ifBlank { "auto" }) }
+    var totpPaths by remember(cfg.totpPaths, pullGen) { mutableStateOf(cfg.totpPaths) }
+    var zeroRtt by remember(cfg.zeroRtt, pullGen) { mutableStateOf(cfg.zeroRtt) }
+    var asymmetricSwarm by remember(cfg.asymmetricSwarm, pullGen) { mutableStateOf(cfg.asymmetricSwarm) }
 
     fun buildProtocolConfig(
         overrideStriped: String = selectedStriped,
         overrideRotate: Int = selectedConnRotate,
         overridePing: Int = selectedPingSec,
-        overrideRedundant: Boolean = redundantCtrl
+        overrideRedundant: Boolean = redundantCtrl,
+        overrideFec: String = selectedFecMode,
+        overrideTotp: Boolean = totpPaths,
+        overrideZeroRtt: Boolean = zeroRtt,
+        overrideAsym: Boolean = asymmetricSwarm
     ): AetherConfig {
         val next = cfg.copy(
             transport = selectedTransport,
@@ -4802,7 +4888,11 @@ private fun ProtocolSubScreen(
             connRotateSec = overrideRotate,
             pingIntervalSec = overridePing,
             idlePower = idlePower,
-            redundantCtrl = overrideRedundant
+            redundantCtrl = overrideRedundant,
+            fecMode = overrideFec,
+            totpPaths = overrideTotp,
+            zeroRtt = overrideZeroRtt,
+            asymmetricSwarm = overrideAsym
         )
         return next.copy(protocolProfile = inferProtocolProfile(next))
     }
@@ -4815,11 +4905,16 @@ private fun ProtocolSubScreen(
         selectedConnRotate != cfg.connRotateSec ||
         selectedPingSec != cfg.pingIntervalSec ||
         idlePower != cfg.idlePower ||
-        redundantCtrl != cfg.redundantCtrl
+        redundantCtrl != cfg.redundantCtrl ||
+        !selectedFecMode.equals(cfg.fecMode.ifBlank { "auto" }, ignoreCase = true) ||
+        totpPaths != cfg.totpPaths ||
+        zeroRtt != cfg.zeroRtt ||
+        asymmetricSwarm != cfg.asymmetricSwarm
 
     LaunchedEffect(
         isDirty, selectedTransport, selectedMediaProfile, selectedCarriers, selectedWindow,
-        selectedStriped, selectedConnRotate, selectedPingSec, idlePower, redundantCtrl, cfg
+        selectedStriped, selectedConnRotate, selectedPingSec, idlePower, redundantCtrl,
+        selectedFecMode, totpPaths, zeroRtt, asymmetricSwarm, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
@@ -4832,6 +4927,7 @@ private fun ProtocolSubScreen(
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     val protocolModes = listOf(
+        Triple("phantom", "PHANTOM v5 (Flagship)", "9-Pillar PQ Double-Ratchet · 0-RTT · SACK · XOR-FEC · Asymmetric Swarm · TOTP Paths"),
         Triple("mux", "Aether-Mux", "Default X25519 + AEAD multi-path (Auto · Chrome · Balanced)"),
         Triple("fast", "Aether-Fast", "Max speed, zero double-encrypt (TLS-Only · WS · Off pad · 60KB/8MB)"),
         Triple("ghost", "Aether-Ghost", "Heavy anti-DPI stealth (XHTTP · Random uTLS · Strict TLS Frag · Stealth pad)")
@@ -4839,6 +4935,7 @@ private fun ProtocolSubScreen(
 
     data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
+        TransportBento("phantom", "PHANTOM v5", "FLAGSHIP", "H3+WS+Media+XHTTP · SACK · FEC · Bandit"),
         TransportBento("auto", "AUTO", "SMART", "WS → Media → Range → H3 → XHTTP → H2 → gRPC → RPC → DoH"),
         TransportBento("ws", "WebSocket", "FASTEST", "0-alloc pool · Railway & CF"),
         TransportBento("media", "Aether-Media", "VIDEO-CDN", "4×DL/6×UL fMP4·WebM·RTC"),
@@ -5194,7 +5291,62 @@ private fun ProtocolSubScreen(
             }
         }
 
-        SectionCard(title = "POWER, FEC & CARRIER SCALING") {
+        SectionCard(title = "PHANTOM v5 ENGINE, FEC & POWER") {
+            val fecOptions = listOf(
+                Triple("auto", "FEC Auto", "0% clean"),
+                Triple("always", "FEC On", "Cross-path"),
+                Triple("off", "FEC Off", "Disabled")
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Adaptive Cross-Carrier XOR-FEC (0-RTT Loss Recovery)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = TextPrimary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    fecOptions.forEach { (key, label, sub) ->
+                        SegmentedChipWithSub(
+                            label = label,
+                            sublabel = sub,
+                            selected = selectedFecMode.equals(key, ignoreCase = true),
+                            onClick = {
+                                selectedFecMode = key
+                                onApplyAndSync(buildProtocolConfig(overrideFec = key))
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "0-RTT Encrypted Resumption Tickets",
+                subtitle = "Resume sessions & roaming with encrypted single-use tickets on flight #1",
+                checked = zeroRtt,
+                onCheckedChange = { zeroRtt = it }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "HMAC-TOTP 5-Min Rotating Paths",
+                subtitle = "Deterministically rotate CDN/API endpoint URLs every 5 minutes using PSK",
+                checked = totpPaths,
+                onCheckedChange = { totpPaths = it }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "Asymmetric Split-Path Swarm (UL ≠ DL)",
+                subtitle = "Separate upload and download onto different carriers in PHANTOM mode to break ML flow correlation",
+                checked = asymmetricSwarm,
+                onCheckedChange = {
+                    asymmetricSwarm = it
+                    onApplyAndSync(buildProtocolConfig(overrideAsym = it))
+                }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "Redundant Express Lane (Live)",
                 subtitle = "Mirror stream opens, window updates & small DNS packets across 2 fast carriers with receiver dedup to eliminate cellular tail spikes",
@@ -5381,7 +5533,8 @@ private fun EncryptionSubScreen(
     val morphModes = listOf(
         Triple("off", "Off", "Raw frames"),
         Triple("https", "HTTPS", "512–1380B"),
-        Triple("video", "Video", "1280B/MTU")
+        Triple("video", "Video", "1280B/MTU"),
+        Triple("phantom", "PHANTOM", "Markov+TLS")
     )
 
     val pqLevels = listOf(

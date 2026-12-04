@@ -269,7 +269,7 @@ class AetherVpnService : VpnService() {
                 ?.takeIf { it.isNotBlank() }
                 ?: cfg.transport
             val effMtu = when (primaryNodeTr.lowercase(Locale.US)) {
-                "h3", "quic", "hybrid" -> 1360
+                "phantom", "h3", "quic", "hybrid" -> 1360
                 else -> 1420
             }
 

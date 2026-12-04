@@ -45,6 +45,10 @@ type Config struct {
 	PQLevel           string             `json:"pq_level,omitempty"`
 	MorphMode         string             `json:"morph_mode,omitempty"`
 	RedundantCtrl     bool               `json:"redundant_ctrl,omitempty"`
+	FECMode           string             `json:"fec_mode,omitempty"`
+	TOTPPaths         bool               `json:"totp_paths,omitempty"`
+	ZeroRTT           *bool              `json:"zero_rtt,omitempty"`
+	AsymmetricSwarm   *bool              `json:"asymmetric_swarm,omitempty"`
 	IdlePower         bool               `json:"idle_power"`
 	Endpoints         []carrier.Endpoint `json:"endpoints"`
 }
@@ -391,8 +395,12 @@ func main() {
 	pqLevel := flag.String("pq-level", "768", "Post-Quantum ML-KEM level: 768, 1024, or off")
 	recordSplit := flag.Bool("record-split", false, "Split TLS ClientHello record across the SNI hostname")
 	wireMask := flag.Bool("wire-mask", false, "Enable PSK-derived ChaCha20 outer frame wire masking")
-	morphMode := flag.String("morph", "off", "Traffic morphing profile: off, https, or video")
+	morphMode := flag.String("morph", "off", "Traffic morphing profile: off, https, video, or phantom")
 	redundantCtrl := flag.Bool("redundant-ctrl", false, "Mirror critical control/DNS frames across 2 fast carriers")
+	fecMode := flag.String("fec", "auto", "Adaptive cross-carrier XOR-FEC mode: auto, off, or always")
+	totpPaths := flag.Bool("totp-paths", false, "Enable HMAC-TOTP 5-min rotating camouflage paths")
+	zeroRTT := flag.Bool("zero-rtt", true, "Enable PHANTOM v5 0-RTT encrypted resumption tickets")
+	asymmetricSwarm := flag.Bool("asymmetric-swarm", true, "Split UL/DL across separate carriers in phantom transport")
 	idlePower := flag.Bool("idle-power", false, "Auto-scale carriers down to 1 when idle >60s")
 	psk := flag.String("psk", "", "Pre-shared secret key")
 	carriers := flag.Int("carriers", 4, "Number of parallel carriers (1..8)")
@@ -441,6 +449,10 @@ func main() {
 			PQLevel:           *pqLevel,
 			MorphMode:         *morphMode,
 			RedundantCtrl:     *redundantCtrl,
+			FECMode:           *fecMode,
+			TOTPPaths:         *totpPaths,
+			ZeroRTT:           zeroRTT,
+			AsymmetricSwarm:   asymmetricSwarm,
 			IdlePower:         *idlePower,
 		}
 		if *serverURL != "" {
@@ -500,6 +512,18 @@ func main() {
 	}
 	if !cfg.RedundantCtrl && *redundantCtrl {
 		cfg.RedundantCtrl = true
+	}
+	if cfg.FECMode == "" {
+		cfg.FECMode = *fecMode
+	}
+	if !cfg.TOTPPaths && *totpPaths {
+		cfg.TOTPPaths = true
+	}
+	if cfg.ZeroRTT == nil {
+		cfg.ZeroRTT = zeroRTT
+	}
+	if cfg.AsymmetricSwarm == nil {
+		cfg.AsymmetricSwarm = asymmetricSwarm
 	}
 	if !cfg.IdlePower && *idlePower {
 		cfg.IdlePower = true
@@ -631,6 +655,10 @@ func main() {
 		PQLevel:           cfg.PQLevel,
 		MorphMode:         cfg.MorphMode,
 		RedundantCtrl:     cfg.RedundantCtrl,
+		FECMode:           cfg.FECMode,
+		TOTPPaths:         cfg.TOTPPaths,
+		ZeroRTT:           cfg.ZeroRTT,
+		AsymmetricSwarm:   cfg.AsymmetricSwarm,
 		IdlePower:         cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
 			var sc struct {
@@ -639,6 +667,8 @@ func main() {
 				StripedMode       string `json:"striped_mode"`
 				MorphMode         string `json:"morph_mode"`
 				RedundantCtrl     *bool  `json:"redundant_ctrl"`
+				FECMode           string `json:"fec_mode"`
+				AsymmetricSwarm   *bool  `json:"asymmetric_swarm"`
 				ChaffMode         string `json:"chaff_mode"`
 				DNSPreset         string `json:"dns_preset"`
 				Cipher            string `json:"cipher"`
@@ -664,6 +694,12 @@ func main() {
 					}
 					if sc.RedundantCtrl != nil {
 						mgr.SetRedundantCtrl(*sc.RedundantCtrl)
+					}
+					if sc.FECMode != "" {
+						mgr.SetFECMode(sc.FECMode)
+					}
+					if sc.AsymmetricSwarm != nil {
+						mgr.SetAsymmetricSwarm(*sc.AsymmetricSwarm)
 					}
 					if sc.ChaffMode != "" {
 						mgr.SetChaffMode(sc.ChaffMode)
@@ -766,6 +802,10 @@ func parseAetherURI(rawURI string) (Config, error) {
 		WireMask          bool               `json:"wire_mask"`
 		MorphMode         string             `json:"morph_mode"`
 		RedundantCtrl     bool               `json:"redundant_ctrl"`
+		FECMode           string             `json:"fec_mode"`
+		TOTPPaths         bool               `json:"totp_paths"`
+		ZeroRTT           *bool              `json:"zero_rtt"`
+		AsymmetricSwarm   *bool              `json:"asymmetric_swarm"`
 		UAProfile         string             `json:"ua_profile"`
 		CustomReferer     string             `json:"custom_referer"`
 		ALPNMode          string             `json:"alpn_mode"`
@@ -806,6 +846,10 @@ func parseAetherURI(rawURI string) (Config, error) {
 		PQLevel:           obj.PQLevel,
 		MorphMode:         obj.MorphMode,
 		RedundantCtrl:     obj.RedundantCtrl,
+		FECMode:           obj.FECMode,
+		TOTPPaths:         obj.TOTPPaths,
+		ZeroRTT:           obj.ZeroRTT,
+		AsymmetricSwarm:   obj.AsymmetricSwarm,
 		IdlePower:         obj.IdlePower,
 	}
 	if cfg.Carriers <= 0 {

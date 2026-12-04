@@ -7,7 +7,8 @@ import (
 )
 
 const (
-	GRPCPath          = "/aether.v1.SyncService/Tunnel"
+	GRPCPath          = "/aether.v1.SyncService/Tunnel"    // Legacy v1-v9 route (still accepted by server)
+	GRPCStealthPath   = "/telemetry.v2.EventIngest/Stream" // Neutral v10 stealth gRPC route (zero "aether" string!)
 	MaxGRPCPacketSize = MaxTurboPacketSize
 )
 

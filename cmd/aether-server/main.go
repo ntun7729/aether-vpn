@@ -99,8 +99,12 @@ type SyncConfig struct {
 	FragDelayMs       int      `json:"frag_delay_ms"`   // 0 | 5 | 20
 	RecordSplit       bool     `json:"record_split"`    // SNI-targeted TLS ClientHello record splitting
 	WireMask          bool     `json:"wire_mask"`       // PSK-derived ChaCha20 outer frame masking
-	MorphMode         string   `json:"morph_mode"`      // off | https | video
+	MorphMode         string   `json:"morph_mode"`      // off | https | video | phantom
 	RedundantCtrl     bool     `json:"redundant_ctrl"`  // Mirror tiny control/DNS frames across 2 fast carriers
+	FECMode           string   `json:"fec_mode"`        // auto | off | always
+	TOTPPaths         bool     `json:"totp_paths"`      // HMAC-TOTP 5-min rotating camouflage paths
+	ZeroRTT           bool     `json:"zero_rtt"`        // PHANTOM v5 0-RTT encrypted resumption tickets
+	AsymmetricSwarm   bool     `json:"asymmetric_swarm"` // Split UL/DL across separate swarm carriers
 	UAProfile         string   `json:"ua_profile"`      // auto | chrome | firefox | safari | ios | api_sdk | random
 	CustomReferer     string   `json:"custom_referer"`  // optional custom Referer / Origin
 	ALPNMode          string   `json:"alpn_mode"`       // auto | h2 | http/1.1 | h3
@@ -170,6 +174,10 @@ type SyncPatch struct {
 	WireMask          *bool     `json:"wire_mask"`
 	MorphMode         string    `json:"morph_mode"`
 	RedundantCtrl     *bool     `json:"redundant_ctrl"`
+	FECMode           string    `json:"fec_mode"`
+	TOTPPaths         *bool     `json:"totp_paths"`
+	ZeroRTT           *bool     `json:"zero_rtt"`
+	AsymmetricSwarm   *bool     `json:"asymmetric_swarm"`
 	UAProfile         string  `json:"ua_profile"`
 	CustomReferer     *string `json:"custom_referer"`
 	ALPNMode          string  `json:"alpn_mode"`
@@ -239,6 +247,10 @@ type Server struct {
 	wireMask          bool
 	morphMode         string
 	redundantCtrl     bool
+	fecMode           string
+	totpPaths         bool
+	zeroRTT           bool
+	asymmetricSwarm   bool
 	uaProfile         string
 	customReferer     string
 	alpnMode          string
@@ -273,8 +285,9 @@ type Server struct {
 	xhttpMu     sync.Mutex
 	turboMap    map[string]*carrier.TurboServerCarrier
 	mediaMap    map[string]*carrier.MediaServerCarrier
-	burstMap    map[string]*carrier.BurstServerCarrier
-	replayGuard *carrier.ReplayGuard
+	burstMap     map[string]*carrier.BurstServerCarrier
+	replayGuard  *carrier.ReplayGuard
+	ticketReplay *acrypto.TicketReplayGuard
 
 	// Bounded DNS forwarder concurrency + singleflight deduplication
 	dnsSem        chan struct{}
@@ -420,6 +433,10 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		wireMask:          false,
 		morphMode:         "off",
 		redundantCtrl:     false,
+		fecMode:           "auto",
+		totpPaths:         false,
+		zeroRTT:           true,
+		asymmetricSwarm:   true,
 		uaProfile:         "auto",
 		alpnMode:          "auto",
 		quicMode:          "full",
@@ -448,9 +465,10 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		},
 		turboMap:    make(map[string]*carrier.TurboServerCarrier),
 		mediaMap:    make(map[string]*carrier.MediaServerCarrier),
-		burstMap:    make(map[string]*carrier.BurstServerCarrier),
-		replayGuard: carrier.NewReplayGuard(carrier.MaxClockSkew * 2),
-		sessions:    make(map[[16]byte]*serverSession),
+		burstMap:     make(map[string]*carrier.BurstServerCarrier),
+		replayGuard:  carrier.NewReplayGuard(carrier.MaxClockSkew * 2),
+		ticketReplay: acrypto.NewTicketReplayGuard(),
+		sessions:     make(map[[16]byte]*serverSession),
 	}
 	go s.gcLoop()
 	go s.rateLoop()
@@ -589,6 +607,10 @@ func (s *Server) getSyncConfig() SyncConfig {
 		WireMask:          s.wireMask,
 		MorphMode:         s.morphMode,
 		RedundantCtrl:     s.redundantCtrl,
+		FECMode:           s.fecMode,
+		TOTPPaths:         s.totpPaths,
+		ZeroRTT:           s.zeroRTT,
+		AsymmetricSwarm:   s.asymmetricSwarm,
 		UAProfile:         s.uaProfile,
 		CustomReferer:     s.customReferer,
 		ALPNMode:          s.alpnMode,
@@ -634,6 +656,8 @@ func (s *Server) broadcastSyncConfig(excludeID [16]byte, hasExclude bool) {
 		ss.sess.SetStripedMode(cfg.StripedMode)
 		ss.sess.SetMorphMode(cfg.MorphMode)
 		ss.sess.SetRedundantCtrl(cfg.RedundantCtrl)
+		ss.sess.SetFECMode(cfg.FECMode)
+		ss.sess.SetAsymmetricSwarm(cfg.AsymmetricSwarm)
 		if hasExclude && id == excludeID {
 			continue
 		}
@@ -703,6 +727,25 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	// Apply 1-tap Aether Protocol Profile presets first (individual fields below can still override)
 	if patch.ProtocolProfile != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.ProtocolProfile)) {
+		case "phantom":
+			s.protocolProfile = "phantom"
+			s.cipherName = "xchacha20-poly1305"
+			s.transport = "phantom"
+			s.pqEnabled = true
+			s.pqLevel = "1024"
+			s.fingerprint = "randomized"
+			s.paddingMode = "balanced"
+			s.fragmentMode = "record"
+			s.recordSplit = true
+			s.wireMask = true
+			s.morphMode = "phantom"
+			s.fecMode = "auto"
+			s.totpPaths = true
+			s.zeroRTT = true
+			s.asymmetricSwarm = true
+			s.windowProfile = "max"
+			s.stripedMode = "smart"
+			s.carriers = 4
 		case "fast":
 			s.protocolProfile = "fast"
 			s.cipherName = "none"
@@ -813,7 +856,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			tr = "range" // Legacy SSE transparently upgraded to Aether-Range
 		}
 		switch tr {
-		case "auto", "ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh", "hybrid":
+		case "auto", "phantom", "ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh", "hybrid":
 			s.transport = tr
 		}
 	}
@@ -882,12 +925,27 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	if patch.MorphMode != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.MorphMode)) {
-		case "off", "https", "video":
+		case "off", "https", "video", "phantom":
 			s.morphMode = strings.ToLower(strings.TrimSpace(patch.MorphMode))
 		}
 	}
 	if patch.RedundantCtrl != nil {
 		s.redundantCtrl = *patch.RedundantCtrl
+	}
+	if patch.FECMode != "" {
+		switch strings.ToLower(strings.TrimSpace(patch.FECMode)) {
+		case "auto", "off", "always":
+			s.fecMode = strings.ToLower(strings.TrimSpace(patch.FECMode))
+		}
+	}
+	if patch.TOTPPaths != nil {
+		s.totpPaths = *patch.TOTPPaths
+	}
+	if patch.ZeroRTT != nil {
+		s.zeroRTT = *patch.ZeroRTT
+	}
+	if patch.AsymmetricSwarm != nil {
+		s.asymmetricSwarm = *patch.AsymmetricSwarm
 	}
 	if patch.UAProfile != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.UAProfile)) {
@@ -1017,6 +1075,8 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	// Always recompute effective protocol_profile after applying any field overrides
 	switch {
+	case s.cipherName == "xchacha20-poly1305" && s.transport == "phantom" && s.pqLevel == "1024" && s.morphMode == "phantom" && s.totpPaths && s.carriers == 4:
+		s.protocolProfile = "phantom"
 	case s.cipherName == "none" && s.transport == "ws" && s.paddingMode == "off" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
 		s.protocolProfile = "fast"
 	case s.cipherName == "xchacha20-poly1305" && s.transport == "xhttp" && s.fingerprint == "randomized" && s.paddingMode == "stealth" && s.fragmentMode == "strict" && s.windowProfile == "balanced" && s.carriers == 4:
@@ -1039,8 +1099,11 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 }
 
 func (s *Server) matchTunnelRoute(reqPath string) string {
-	if reqPath == carrier.GRPCPath {
+	if reqPath == carrier.GRPCPath || reqPath == carrier.GRPCStealthPath {
 		return "grpc"
+	}
+	if totpRoute := carrier.MatchTOTPPath(s.psk, reqPath, time.Now()); totpRoute != "" {
+		return totpRoute
 	}
 	s.cfgMu.RLock()
 	cp := s.customPath
@@ -1095,6 +1158,8 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 }
 
 func (s *Server) serveDecoy(w http.ResponseWriter, r *http.Request) {
+	// Pillar 7B Honey-Trap: subtle timing jitter (8-35ms) masks pre-upgrade auth/TOTP rejects from active probers
+	time.Sleep(time.Duration(8+mathrand.IntN(28)) * time.Millisecond)
 	s.cfgMu.RLock()
 	dp := s.decoyProxy
 	s.cfgMu.RUnlock()
@@ -1429,6 +1494,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		profile := r.URL.Query().Get("p")
+		if profile == "" {
+			profile = r.URL.Query().Get("fmt")
+		}
 		spec := carrier.GetMediaProfileSpec(profile)
 		mc := carrier.NewMediaServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr, Transport: "media"}, profile)
 		s.xhttpMu.Lock()
@@ -1523,7 +1591,7 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 
 		if !ok {
 			_ = c.WritePacket(carrier.EncodeServerHello(carrier.ServerHello{
-				Version: proto.Version,
+				Version: ch.Version,
 				Status:  carrier.StatusUnknownSession,
 			}, ch.SessionID, s.psk))
 			_ = c.Close()
@@ -1531,7 +1599,7 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 		}
 
 		if err := c.WritePacket(carrier.EncodeServerHello(carrier.ServerHello{
-			Version: proto.Version,
+			Version: ch.Version,
 			Status:  carrier.StatusOK,
 		}, ch.SessionID, s.psk)); err != nil {
 			_ = c.Close()
@@ -1575,21 +1643,35 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 		pqLevel = "mlkem768"
 	}
 
+	earlyAccepted := false
+	if ch.Version == proto.VersionV5 && ch.Mode == carrier.ModeZeroRTT && len(ch.Ticket) > 0 {
+		now := time.Now()
+		if td, terr := acrypto.OpenTicket(s.psk, ch.Ticket, now); terr == nil && s.ticketReplay != nil && s.ticketReplay.CheckAndBurn(td.TicketID, now) {
+			earlyAccepted = true
+		}
+	}
+
 	shBytes := carrier.EncodeServerHello(carrier.ServerHello{
-		Version:      proto.Version,
-		Status:       carrier.StatusOK,
-		PubKey:       kp.Public,
-		PQCiphertext: pqCT,
-		TranscriptV4: ch.TranscriptV4,
+		Version:       ch.Version,
+		Status:        carrier.StatusOK,
+		PubKey:        kp.Public,
+		PQCiphertext:  pqCT,
+		TranscriptV4:  ch.TranscriptV4 || ch.Version == proto.VersionV5,
+		EarlyAccepted: earlyAccepted,
 	}, ch.SessionID, s.psk)
 
 	var transcriptHash []byte
-	if ch.TranscriptV4 {
+	if ch.TranscriptV4 || ch.Version == proto.VersionV5 {
 		th := acrypto.ComputeTranscriptHash(helloBytes, shBytes)
 		transcriptHash = th[:]
 	}
 
-	cipher, err := acrypto.DeriveSessionCipherV4(s.psk, kp.Private, ch.PubKey, pqShared, pqLevel, transcriptHash, ch.SessionID, true, ch.CipherID)
+	var cipher *acrypto.SessionCipher
+	if ch.Version == proto.VersionV5 {
+		cipher, err = acrypto.DeriveSessionCipherV5(s.psk, kp.Private, ch.PubKey, pqShared, pqLevel, transcriptHash, ch.SessionID, true, ch.CipherID)
+	} else {
+		cipher, err = acrypto.DeriveSessionCipherV4(s.psk, kp.Private, ch.PubKey, pqShared, pqLevel, transcriptHash, ch.SessionID, true, ch.CipherID)
+	}
 	if err != nil {
 		_ = c.Close()
 		return
@@ -1631,6 +1713,17 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 	sess.SetStripedMode(curCfg.StripedMode)
 	sess.SetMorphMode(curCfg.MorphMode)
 	sess.SetRedundantCtrl(curCfg.RedundantCtrl)
+	sess.SetFECMode(curCfg.FECMode)
+	sess.SetAsymmetricSwarm(curCfg.AsymmetricSwarm)
+	sess.SetZeroRTTUsed(earlyAccepted)
+	if cipher.IsV5() && curCfg.ZeroRTT {
+		if blob, _, terr := acrypto.SealTicket(s.psk, cipher.MasterSecret(), ch.CipherID, pqLevel); terr == nil {
+			go func(b []byte) {
+				time.Sleep(50 * time.Millisecond)
+				_ = sess.SendTicket(b)
+			}(blob)
+		}
+	}
 	sess.SetConfigSyncHandler(func(payload []byte) {
 		var patch SyncPatch
 		if err := json.Unmarshal(payload, &patch); err == nil {

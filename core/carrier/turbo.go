@@ -121,7 +121,7 @@ var (
 	ProfileGRPC = TurboProfile{
 		Name:            "grpc",
 		PathSuffix:      "/grpc",
-		DefaultPath:     GRPCPath,
+		DefaultPath:     GRPCStealthPath,
 		ContentType:     "application/grpc",
 		Accept:          "application/grpc",
 		ExtraHeaders: map[string]string{
@@ -151,7 +151,7 @@ var (
 		ContentType: "application/octet-stream",
 		Accept:      "*/*",
 		ExtraHeaders: map[string]string{
-			"Sec-WebSocket-Protocol": "aether.v2",
+			"Sec-WebSocket-Protocol": "sync.v2",
 			"Sec-Fetch-Dest":         "empty",
 			"Sec-Fetch-Mode":         "cors",
 		},

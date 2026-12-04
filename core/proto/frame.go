@@ -11,7 +11,8 @@ import (
 
 // Protocol version and frame types.
 const (
-	Version byte = 1
+	Version   byte = 1
+	VersionV5 byte = 5 // Aether v5 "PHANTOM": encrypted headers, 0-RTT tickets, PQ Double-Ratchet, SACK, FEC, WFQ
 
 	FrameStreamOpen    byte = 0x01 // Client -> Server: open TCP stream (Payload = target addr)
 	FrameStreamOpenAck byte = 0x02 // Server -> Client: open result (Payload[0] = 0 ok, else err msg)
@@ -21,11 +22,17 @@ const (
 	FrameUDPPacket     byte = 0x06 // Bidirectional: full-cone UDP datagram (StreamID = UDP flow ID)
 	FramePing          byte = 0x07 // Bidirectional: RTT probe
 	FramePong          byte = 0x08 // Bidirectional: RTT probe response
-	FrameSessionAck    byte = 0x09 // Bidirectional: cumulative/selective frame sequence ACK for zero-drop failover
+	FrameSessionAck    byte = 0x09 // Bidirectional: cumulative + 128-bit selective ACK + rxRate feedback
 	FrameWindowUpdate  byte = 0x0A // Bidirectional: per-stream receive window credit (Payload = uint32 delta)
 	FrameConfigSync    byte = 0x0B // Bidirectional: live encrypted JSON configuration sync (Server <-> Client)
 	FrameRekey         byte = 0x0C // Bidirectional: zero-drop forward-secret AEAD key rotation (Payload = 32-byte salt)
 	FrameChaff         byte = 0x0D // Bidirectional: anti-DPI traffic shaping decoy frame (silently discarded by receiver)
+	FrameTicket        byte = 0x0E // Server -> Client: encrypted 0-RTT resumption ticket blob
+	FrameRatchetInit   byte = 0x0F // Client -> Server: ephemeral X25519 + ML-KEM asymmetric PQ ratchet initiation
+	FrameRatchetAck    byte = 0x10 // Server -> Client: ephemeral X25519 + ML-KEM ciphertext ratchet response
+	FrameFECParity     byte = 0x11 // Bidirectional: adaptive cross-carrier XOR-FEC parity frame
+	FramePathHint      byte = 0x12 // Client -> Server: asymmetric split-path downlink carrier preference hints
+	FrameRatchetCommit byte = 0x13 // Bidirectional: 3-step atomic PQ ratchet generation commit marker
 )
 
 // Address types for StreamOpen and UDPPacket.
@@ -141,6 +148,49 @@ func DecodeFrame(data []byte) (*Frame, error) {
 	copy(payload, f.Payload)
 	f.Payload = payload
 	return &f, nil
+}
+
+// EncodeBundle packs multiple pre-encoded frames into a single length-prefixed FrameBundle:
+// [uint16(len1)][frame1][uint16(len2)][frame2]...
+func EncodeBundle(frames [][]byte) ([]byte, error) {
+	total := 0
+	for _, fr := range frames {
+		if len(fr) == 0 || len(fr) > MaxPayloadSize {
+			return nil, ErrFrameTooLarge
+		}
+		total += 2 + len(fr)
+	}
+	out := make([]byte, total)
+	off := 0
+	for _, fr := range frames {
+		binary.BigEndian.PutUint16(out[off:off+2], uint16(len(fr)))
+		off += 2
+		copy(out[off:], fr)
+		off += len(fr)
+	}
+	return out, nil
+}
+
+// DecodeBundle unpacks a FrameBundle into individual zero-copy frame slices.
+func DecodeBundle(bundle []byte) ([][]byte, error) {
+	var out [][]byte
+	off := 0
+	for off < len(bundle) {
+		if off+2 > len(bundle) {
+			return nil, ErrTruncatedFrame
+		}
+		n := int(binary.BigEndian.Uint16(bundle[off : off+2]))
+		off += 2
+		if n == 0 || off+n > len(bundle) {
+			return nil, ErrTruncatedFrame
+		}
+		out = append(out, bundle[off:off+n])
+		off += n
+	}
+	if len(out) == 0 {
+		return nil, ErrTruncatedFrame
+	}
+	return out, nil
 }
 
 // Address represents a network destination (domain, IPv4, or IPv6 + port).

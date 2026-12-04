@@ -123,8 +123,12 @@ data class AetherConfig(
     val fragDelayMs: Int = 0, // 0 | 5 | 20
     val recordSplit: Boolean = false, // SNI-targeted TLS ClientHello record splitting
     val wireMask: Boolean = false, // PSK-derived ChaCha20 outer frame masking
-    val morphMode: String = "off", // off | https | video
+    val morphMode: String = "off", // off | https | video | phantom
     val redundantCtrl: Boolean = false, // Mirror tiny control/DNS frames across 2 fast carriers
+    val fecMode: String = "auto", // auto | off | always (PHANTOM v5 adaptive cross-carrier XOR-FEC)
+    val totpPaths: Boolean = false, // HMAC-TOTP 5-min rotating camouflage paths
+    val zeroRtt: Boolean = true, // PHANTOM v5 0-RTT encrypted resumption tickets
+    val asymmetricSwarm: Boolean = true, // Split UL/DL across separate swarm carriers in phantom transport
     val uaProfile: String = "auto", // auto | chrome | firefox | safari | ios | api_sdk | random
     val customReferer: String = "",
     val alpnMode: String = "auto", // auto | http/1.1 | h2 | h3
@@ -165,6 +169,26 @@ data class AetherConfig(
     val heroStyle: String = "dial" // dial | globe
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
+        "phantom" -> copy(
+            protocolProfile = "phantom",
+            cipher = "xchacha20-poly1305",
+            transport = "phantom",
+            pqEnabled = true,
+            pqLevel = "1024",
+            fingerprint = "randomized",
+            paddingMode = "balanced",
+            fragmentMode = "record",
+            recordSplit = true,
+            wireMask = true,
+            morphMode = "phantom",
+            fecMode = "auto",
+            totpPaths = true,
+            zeroRtt = true,
+            asymmetricSwarm = true,
+            windowProfile = "max",
+            stripedMode = "smart",
+            carriers = 4
+        )
         "fast" -> copy(
             protocolProfile = "fast",
             cipher = "none",
@@ -278,6 +302,10 @@ data class AetherConfig(
             put("striped_mode", stripedMode.trim().ifBlank { "pinned" })
             put("morph_mode", morphMode.trim().ifBlank { "off" })
             put("redundant_ctrl", redundantCtrl)
+            put("fec_mode", fecMode.trim().ifBlank { "auto" })
+            put("totp_paths", totpPaths)
+            put("zero_rtt", zeroRtt)
+            put("asymmetric_swarm", asymmetricSwarm)
             put("quic_mode", quicMode.trim().ifBlank { "full" })
             put("chaff_mode", chaffMode.trim().ifBlank { "off" })
             put("rotate_paths", rotatePaths)
@@ -322,6 +350,10 @@ data class AetherConfig(
         put("wire_mask", wireMask)
         put("morph_mode", morphMode.ifBlank { "off" })
         put("redundant_ctrl", redundantCtrl)
+        put("fec_mode", fecMode.ifBlank { "auto" })
+        put("totp_paths", totpPaths)
+        put("zero_rtt", zeroRtt)
+        put("asymmetric_swarm", asymmetricSwarm)
         put("ua_profile", uaProfile.ifBlank { "auto" })
         put("custom_referer", customReferer.trim())
         put("alpn_mode", alpnMode.ifBlank { "auto" })
@@ -367,6 +399,10 @@ data class AetherConfig(
             wireMask == other.wireMask &&
             morphMode == other.morphMode &&
             redundantCtrl == other.redundantCtrl &&
+            fecMode == other.fecMode &&
+            totpPaths == other.totpPaths &&
+            zeroRtt == other.zeroRtt &&
+            asymmetricSwarm == other.asymmetricSwarm &&
             uaProfile == other.uaProfile &&
             customReferer == other.customReferer &&
             alpnMode == other.alpnMode &&
@@ -425,6 +461,10 @@ data class AetherConfig(
             val nextWireMask = if (j.has("wire_mask")) j.optBoolean("wire_mask", wireMask) else wireMask
             val nextMorphMode = if (j.has("morph_mode")) j.optString("morph_mode", morphMode).ifBlank { "off" } else morphMode
             val nextRedundantCtrl = if (j.has("redundant_ctrl")) j.optBoolean("redundant_ctrl", redundantCtrl) else redundantCtrl
+            val nextFecMode = if (j.has("fec_mode")) j.optString("fec_mode", fecMode).ifBlank { "auto" } else fecMode
+            val nextTotpPaths = if (j.has("totp_paths")) j.optBoolean("totp_paths", totpPaths) else totpPaths
+            val nextZeroRtt = if (j.has("zero_rtt")) j.optBoolean("zero_rtt", zeroRtt) else zeroRtt
+            val nextAsymmetricSwarm = if (j.has("asymmetric_swarm")) j.optBoolean("asymmetric_swarm", asymmetricSwarm) else asymmetricSwarm
             val nextUa = j.optString("ua_profile", uaProfile).ifBlank { uaProfile }
             val nextRef = if (j.has("custom_referer")) j.optString("custom_referer", customReferer).trim() else customReferer
             val nextAlpn = j.optString("alpn_mode", alpnMode).ifBlank { alpnMode }
@@ -509,6 +549,8 @@ data class AetherConfig(
                 nextSni != sniHost ||
                 nextHostHeader != hostHeader ||
                 nextRotatePaths != rotatePaths ||
+                nextTotpPaths != totpPaths ||
+                nextZeroRtt != zeroRtt ||
                 nextDialTimeout != dialTimeoutSec ||
                 nextCarriers != carriers ||
                 nextFallback != fallbackUrl
@@ -531,6 +573,10 @@ data class AetherConfig(
                 wireMask = nextWireMask,
                 morphMode = nextMorphMode,
                 redundantCtrl = nextRedundantCtrl,
+                fecMode = nextFecMode,
+                totpPaths = nextTotpPaths,
+                zeroRtt = nextZeroRtt,
+                asymmetricSwarm = nextAsymmetricSwarm,
                 uaProfile = nextUa,
                 customReferer = nextRef,
                 alpnMode = nextAlpn,
@@ -777,6 +823,10 @@ data class AetherConfig(
                     wireMask = if (j.has("wire_mask")) j.optBoolean("wire_mask", current.wireMask) else current.wireMask,
                     morphMode = if (j.has("morph_mode")) j.optString("morph_mode", current.morphMode).trim().ifBlank { "off" } else current.morphMode,
                     redundantCtrl = if (j.has("redundant_ctrl")) j.optBoolean("redundant_ctrl", current.redundantCtrl) else current.redundantCtrl,
+                    fecMode = if (j.has("fec_mode")) j.optString("fec_mode", current.fecMode).trim().ifBlank { "auto" } else current.fecMode,
+                    totpPaths = if (j.has("totp_paths")) j.optBoolean("totp_paths", current.totpPaths) else current.totpPaths,
+                    zeroRtt = if (j.has("zero_rtt")) j.optBoolean("zero_rtt", current.zeroRtt) else current.zeroRtt,
+                    asymmetricSwarm = if (j.has("asymmetric_swarm")) j.optBoolean("asymmetric_swarm", current.asymmetricSwarm) else current.asymmetricSwarm,
                     fakeIp = if (j.has("fake_ip")) j.optBoolean("fake_ip", current.fakeIp) else current.fakeIp,
                     filterAaaa = if (j.has("filter_aaaa")) j.optBoolean("filter_aaaa", current.filterAaaa) else current.filterAaaa,
                     blockDot = if (j.has("block_dot")) j.optBoolean("block_dot", current.blockDot) else current.blockDot,
@@ -852,6 +902,10 @@ object ConfigStore {
             wireMask = p.getBoolean("wire_mask", false),
             morphMode = p.getString("morph_mode", "off") ?: "off",
             redundantCtrl = p.getBoolean("redundant_ctrl", false),
+            fecMode = p.getString("fec_mode", "auto") ?: "auto",
+            totpPaths = p.getBoolean("totp_paths", false),
+            zeroRtt = p.getBoolean("zero_rtt", true),
+            asymmetricSwarm = p.getBoolean("asymmetric_swarm", true),
             uaProfile = p.getString("ua_profile", "auto") ?: "auto",
             customReferer = p.getString("custom_referer", "") ?: "",
             alpnMode = p.getString("alpn_mode", "auto") ?: "auto",
@@ -919,6 +973,10 @@ object ConfigStore {
             .putBoolean("wire_mask", cfg.wireMask)
             .putString("morph_mode", cfg.morphMode)
             .putBoolean("redundant_ctrl", cfg.redundantCtrl)
+            .putString("fec_mode", cfg.fecMode)
+            .putBoolean("totp_paths", cfg.totpPaths)
+            .putBoolean("zero_rtt", cfg.zeroRtt)
+            .putBoolean("asymmetric_swarm", cfg.asymmetricSwarm)
             .putString("ua_profile", cfg.uaProfile)
             .putString("custom_referer", cfg.customReferer)
             .putString("alpn_mode", cfg.alpnMode)

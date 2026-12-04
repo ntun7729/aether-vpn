@@ -68,6 +68,10 @@ type MobileConfig struct {
 	StripedMode       string             `json:"striped_mode"`
 	MorphMode         string             `json:"morph_mode,omitempty"`
 	RedundantCtrl     bool               `json:"redundant_ctrl"`
+	FECMode           string             `json:"fec_mode,omitempty"`
+	TOTPPaths         bool               `json:"totp_paths"`
+	ZeroRTT           *bool              `json:"zero_rtt,omitempty"`
+	AsymmetricSwarm   *bool              `json:"asymmetric_swarm,omitempty"`
 	QUICMode          string             `json:"quic_mode"`
 	ChaffMode         string             `json:"chaff_mode"`
 	RotatePaths       bool               `json:"rotate_paths"`
@@ -196,6 +200,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		StripedMode:       cfg.StripedMode,
 		MorphMode:         cfg.MorphMode,
 		RedundantCtrl:     cfg.RedundantCtrl,
+		FECMode:           cfg.FECMode,
+		TOTPPaths:         cfg.TOTPPaths,
+		ZeroRTT:           cfg.ZeroRTT,
+		AsymmetricSwarm:   cfg.AsymmetricSwarm,
 		ChaffMode:         cfg.ChaffMode,
 		RotatePaths:       cfg.RotatePaths,
 		ConnRotateSec:     cfg.ConnRotateSec,
@@ -706,6 +714,8 @@ func PushConfigJSON(configJSON string) error {
 		StripedMode       string `json:"striped_mode"`
 		MorphMode         string `json:"morph_mode"`
 		RedundantCtrl     *bool  `json:"redundant_ctrl"`
+		FECMode           string `json:"fec_mode"`
+		AsymmetricSwarm   *bool  `json:"asymmetric_swarm"`
 		ChaffMode         string `json:"chaff_mode"`
 		QUICMode          string `json:"quic_mode"`
 		DNSPreset         string `json:"dns_preset"`
@@ -735,6 +745,12 @@ func PushConfigJSON(configJSON string) error {
 		}
 		if p.RedundantCtrl != nil {
 			inst.mgr.SetRedundantCtrl(*p.RedundantCtrl)
+		}
+		if p.FECMode != "" {
+			inst.mgr.SetFECMode(p.FECMode)
+		}
+		if p.AsymmetricSwarm != nil {
+			inst.mgr.SetAsymmetricSwarm(*p.AsymmetricSwarm)
 		}
 		if p.ChaffMode != "" {
 			inst.mgr.SetChaffMode(p.ChaffMode)
@@ -784,6 +800,8 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 		StripedMode       string `json:"striped_mode"`
 		MorphMode         string `json:"morph_mode"`
 		RedundantCtrl     *bool  `json:"redundant_ctrl"`
+		FECMode           string `json:"fec_mode"`
+		AsymmetricSwarm   *bool  `json:"asymmetric_swarm"`
 		ChaffMode         string `json:"chaff_mode"`
 		QUICMode          string `json:"quic_mode"`
 		DNSPreset         string `json:"dns_preset"`
@@ -831,6 +849,12 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 		}
 		if p.RedundantCtrl != nil {
 			m.SetRedundantCtrl(*p.RedundantCtrl)
+		}
+		if p.FECMode != "" {
+			m.SetFECMode(p.FECMode)
+		}
+		if p.AsymmetricSwarm != nil {
+			m.SetAsymmetricSwarm(*p.AsymmetricSwarm)
 		}
 		if p.ChaffMode != "" {
 			m.SetChaffMode(p.ChaffMode)

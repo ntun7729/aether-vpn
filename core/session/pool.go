@@ -32,8 +32,10 @@ var rotatePathsList = []string{
 }
 
 var (
-	hybridTCPTransports  = []string{"ws", "media", "range", "rpc"}
-	hybridQUICTransports = []string{"ws", "h3", "media", "range"}
+	hybridTCPTransports   = []string{"ws", "media", "range", "rpc"}
+	hybridQUICTransports  = []string{"ws", "h3", "media", "range"}
+	phantomTCPTransports  = []string{"h2", "ws", "media", "xhttp"}
+	phantomQUICTransports = []string{"h3", "ws", "media", "xhttp"}
 )
 
 // ClientConfig configures the multi-endpoint Aether client manager.
@@ -45,8 +47,12 @@ type ClientConfig struct {
 	PaddingMode       string             `json:"padding_mode"`         // balanced (default) | stealth | off
 	WindowProfile     string             `json:"window_profile"`       // max (default) | balanced | gaming
 	StripedMode       string             `json:"striped_mode"`         // pinned (default) | smart | striped
-	MorphMode         string             `json:"morph_mode,omitempty"` // off (default) | https | video
+	MorphMode         string             `json:"morph_mode,omitempty"` // off (default) | https | video | phantom
 	RedundantCtrl     bool               `json:"redundant_ctrl"`       // Mirror tiny control/DNS frames across 2 fast carriers
+	FECMode           string             `json:"fec_mode,omitempty"`   // auto (default) | off | always
+	TOTPPaths         bool               `json:"totp_paths"`           // HMAC-TOTP 5-min rotating camouflage paths
+	ZeroRTT           *bool              `json:"zero_rtt,omitempty"`   // Enable v5 0-RTT encrypted resumption tickets (default true)
+	AsymmetricSwarm   *bool              `json:"asymmetric_swarm,omitempty"` // Split UL/DL across separate swarm carriers (default true in phantom)
 	ChaffMode         string             `json:"chaff_mode"`           // off (default) | light | heavy
 	RotatePaths       bool               `json:"rotate_paths"`         // Rotate camouflage endpoint path per carrier
 	ConnRotateSec     int                `json:"conn_rotate_sec"`      // 0=auto (75s for SSE only), -1=off, >0=rotate ALL protocols every N sec
@@ -106,6 +112,11 @@ type ClientManager struct {
 	roaming           atomic.Bool
 	recoveringPrimary atomic.Bool
 
+	// PHANTOM v5 state: 0-RTT encrypted ticket cache & automatic v10->v9 rolling-upgrade downgrade cache
+	ticketMu     sync.Mutex
+	cachedTicket []byte
+	v5Downgraded map[string]bool
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed atomic.Bool
@@ -152,7 +163,7 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 		wantQUIC := func(e carrier.Endpoint) bool {
 			tr := strings.ToLower(strings.TrimSpace(e.Transport))
 			al := strings.ToLower(strings.TrimSpace(e.ALPNMode))
-			return tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
+			return tr == "phantom" || tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
 		}
 		isTCPOnly := func(e carrier.Endpoint) bool {
 			low := strings.ToLower(e.URL)
@@ -168,12 +179,13 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cm := &ClientManager{
-		cfg:         cfg,
-		psk:         []byte(cfg.PSK),
-		onUDP:       onUDP,
-		chaffWakeCh: make(chan struct{}, 1),
-		ctx:         ctx,
-		cancel:      cancel,
+		cfg:          cfg,
+		psk:          []byte(cfg.PSK),
+		onUDP:        onUDP,
+		chaffWakeCh:  make(chan struct{}, 1),
+		v5Downgraded: make(map[string]bool),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 	cm.lastActivity.Store(time.Now().Unix())
 	cm.idlePower.Store(cfg.IdlePower)
@@ -260,6 +272,29 @@ func (m *ClientManager) SetRedundantCtrl(enabled bool) {
 	}
 }
 
+// SetFECMode updates adaptive cross-carrier XOR-FEC mode live ("auto" | "off" | "always").
+func (m *ClientManager) SetFECMode(mode string) {
+	m.mu.Lock()
+	m.cfg.FECMode = mode
+	s := m.sess
+	m.mu.Unlock()
+	if s != nil {
+		s.SetFECMode(mode)
+	}
+}
+
+// SetAsymmetricSwarm toggles Pillar 5 asymmetric UL/DL split-path bias live.
+func (m *ClientManager) SetAsymmetricSwarm(enabled bool) {
+	m.mu.Lock()
+	b := enabled
+	m.cfg.AsymmetricSwarm = &b
+	s := m.sess
+	m.mu.Unlock()
+	if s != nil {
+		s.SetAsymmetricSwarm(enabled)
+	}
+}
+
 // SetConnRotateSec updates seamless connection rotation interval live (0=SSE-only 75s, -1=off, >0=all protocols).
 func (m *ClientManager) SetConnRotateSec(sec int) {
 	m.connRotateSec.Store(int64(sec))
@@ -290,16 +325,43 @@ func (m *ClientManager) SetAutoReturnPrimary(enabled bool) {
 }
 
 func (m *ClientManager) endpointForDial(ep carrier.Endpoint) carrier.Endpoint {
-	if strings.EqualFold(strings.TrimSpace(ep.Transport), "hybrid") {
+	trLow := strings.ToLower(strings.TrimSpace(ep.Transport))
+	lowURL := strings.ToLower(ep.URL)
+	isTCPOnly := strings.Contains(lowURL, "railway.app") || strings.Contains(lowURL, "onrender.com") || strings.HasPrefix(lowURL, "ws://") || strings.HasPrefix(lowURL, "http://")
+
+	switch trLow {
+	case "phantom":
+		pool := phantomQUICTransports
+		if isTCPOnly {
+			pool = phantomTCPTransports
+		}
+		seq := m.hybridSeq.Add(1)
+		// Initial carrier slots cover all 4 heterogeneous transports; later rotations use PathBrain bandit!
+		if seq <= uint64(len(pool)) {
+			ep.Transport = pool[int(seq-1)%len(pool)]
+		} else {
+			m.mu.RLock()
+			s := m.sess
+			m.mu.RUnlock()
+			if s != nil && s.PathBrain() != nil {
+				ep.Transport = s.PathBrain().PickBestTransport(pool)
+			} else {
+				ep.Transport = pool[int(seq-1)%len(pool)]
+			}
+		}
+	case "hybrid":
 		pool := hybridQUICTransports
-		lowURL := strings.ToLower(ep.URL)
-		if strings.Contains(lowURL, "railway.app") || strings.Contains(lowURL, "onrender.com") || strings.HasPrefix(lowURL, "ws://") || strings.HasPrefix(lowURL, "http://") {
+		if isTCPOnly {
 			pool = hybridTCPTransports
 		}
 		idx := int(m.hybridSeq.Add(1)-1) % len(pool)
 		ep.Transport = pool[idx]
 	}
-	if m.cfg.RotatePaths {
+
+	if m.cfg.TOTPPaths || trLow == "phantom" {
+		slot := int(m.pathSeq.Add(1)-1) % carrier.TOTPSlotCount
+		ep.CustomPath = carrier.TOTPPathForSlot(m.psk, time.Now(), slot)
+	} else if m.cfg.RotatePaths {
 		idx := int(m.pathSeq.Add(1)-1) % len(rotatePathsList)
 		ep.CustomPath = rotatePathsList[idx]
 	}
@@ -572,11 +634,36 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 }
 
 func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint) (*Session, error) {
+	m.ticketMu.Lock()
+	useLegacy := m.v5Downgraded[ep.URL]
+	m.ticketMu.Unlock()
+
+	if !useLegacy {
+		s, err := m.dialNewSessionVersion(ctx, ep, proto.VersionV5)
+		if err == nil {
+			return s, nil
+		}
+		// Rolling-upgrade auto-downgrade: if a v9 server rejected VersionV5, retry seamlessly with Version=1!
+		if ctx.Err() == nil && !m.closed.Load() {
+			if s1, err1 := m.dialNewSessionVersion(ctx, ep, proto.Version); err1 == nil {
+				m.ticketMu.Lock()
+				m.v5Downgraded[ep.URL] = true
+				m.ticketMu.Unlock()
+				return s1, nil
+			}
+		}
+		return nil, err
+	}
+	return m.dialNewSessionVersion(ctx, ep, proto.Version)
+}
+
+func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.Endpoint, protoVer byte) (*Session, error) {
 	t0 := time.Now()
 	hsCtx, hsCancel := context.WithTimeout(ctx, m.cfg.DialTimeout)
 	defer hsCancel()
 
-	c, err := carrier.Dial(hsCtx, m.endpointForDial(ep), m.cfg.DialTimeout)
+	dialEp := m.endpointForDial(ep)
+	c, err := carrier.Dial(hsCtx, dialEp, m.cfg.DialTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -608,14 +695,29 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 
 	cipherID := acrypto.ParseCipher(m.cfg.Cipher)
 	sessID := NewSessionID()
+	mode := carrier.ModeNewSession
+	var ticket []byte
+	zeroRTTAllowed := m.cfg.ZeroRTT == nil || *m.cfg.ZeroRTT
+	if protoVer == proto.VersionV5 && zeroRTTAllowed {
+		m.ticketMu.Lock()
+		if len(m.cachedTicket) > 0 {
+			ticket = m.cachedTicket
+			m.cachedTicket = nil // single-use ticket consumed
+			mode = carrier.ModeZeroRTT
+		}
+		m.ticketMu.Unlock()
+	}
+
 	hello := carrier.EncodeClientHello(carrier.ClientHello{
-		Version:      proto.Version,
-		Mode:         carrier.ModeNewSession,
+		Version:      protoVer,
+		Mode:         mode,
 		CipherID:     cipherID,
 		SessionID:    sessID,
 		PubKey:       kp.Public,
 		Timestamp:    time.Now().Unix(),
 		PQEncapKey:   pqEncapKey,
+		Ticket:       ticket,
+		BlindedSID:   protoVer == proto.VersionV5,
 		TranscriptV4: true,
 	}, m.psk)
 
@@ -626,7 +728,6 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	}
 	respBytes, err := c.ReadPacket()
 	if !stopWatch() {
-		// Handshake deadline expired and AfterFunc closed c
 		_ = c.Close()
 		if err == nil {
 			err = hsCtx.Err()
@@ -667,12 +768,17 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	}
 
 	var transcriptHash []byte
-	if sh.TranscriptV4 {
+	if sh.TranscriptV4 || sh.Version == proto.VersionV5 {
 		th := acrypto.ComputeTranscriptHash(hello, respBytes)
 		transcriptHash = th[:]
 	}
 
-	cipher, err := acrypto.DeriveSessionCipherV4(m.psk, kp.Private, sh.PubKey, pqShared, activePQLevel, transcriptHash, sessID, false, cipherID)
+	var cipher *acrypto.SessionCipher
+	if sh.Version == proto.VersionV5 {
+		cipher, err = acrypto.DeriveSessionCipherV5(m.psk, kp.Private, sh.PubKey, pqShared, activePQLevel, transcriptHash, sessID, false, cipherID)
+	} else {
+		cipher, err = acrypto.DeriveSessionCipherV4(m.psk, kp.Private, sh.PubKey, pqShared, activePQLevel, transcriptHash, sessID, false, cipherID)
+	}
 	if err != nil {
 		_ = c.Close()
 		return nil, err
@@ -684,6 +790,8 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	stripeMode := m.cfg.StripedMode
 	morphMode := m.cfg.MorphMode
 	redCtrl := m.cfg.RedundantCtrl
+	fecMode := m.cfg.FECMode
+	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
 	m.mu.RUnlock()
 
 	s := New(sessID, cipher, false, nil, m.onUDP)
@@ -693,8 +801,26 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 	s.SetStripedMode(stripeMode)
 	s.SetMorphMode(morphMode)
 	s.SetRedundantCtrl(redCtrl)
+	s.SetFECMode(fecMode)
+	s.SetAsymmetricSwarm(asym && strings.EqualFold(strings.TrimSpace(ep.Transport), "phantom"))
+	s.SetZeroRTTUsed(sh.EarlyAccepted)
+	s.SetTicketHandler(func(blob []byte) {
+		m.ticketMu.Lock()
+		m.cachedTicket = append([]byte(nil), blob...)
+		m.ticketMu.Unlock()
+	})
 	if m.cfg.OnConfigSync != nil {
 		s.SetConfigSyncHandler(m.cfg.OnConfigSync)
+	}
+	if strings.EqualFold(strings.TrimSpace(ep.Transport), "phantom") && asym {
+		role := RoleBoth
+		switch dialEp.Transport {
+		case "h3", "media", "h2":
+			role = RoleDL
+		case "ws", "xhttp":
+			role = RoleUL
+		}
+		s.PathBrain().AssignRole(c.CarrierID(), role)
 	}
 	s.AttachCarrier(c, m.onCarrierDetach(s, ep))
 	return s, nil
@@ -715,7 +841,8 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 	defer cancel()
 
-	c, err := carrier.Dial(ctx, m.endpointForDial(ep), m.cfg.DialTimeout)
+	dialEp := m.endpointForDial(ep)
+	c, err := carrier.Dial(ctx, dialEp, m.cfg.DialTimeout)
 	if err != nil {
 		return 0, err
 	}
@@ -726,8 +853,12 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 	var attachNonce [32]byte
 	_, _ = rand.Read(attachNonce[:])
 
+	attachVer := proto.Version
+	if s.Cipher != nil && s.Cipher.IsV5() {
+		attachVer = proto.VersionV5
+	}
 	hello := carrier.EncodeClientHello(carrier.ClientHello{
-		Version:    proto.Version,
+		Version:    attachVer,
 		Mode:       carrier.ModeAttachCarrier,
 		SessionID:  s.ID,
 		PubKey:     attachNonce,
@@ -766,7 +897,28 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 		return 0, fmt.Errorf("attach rejected (status=%d)", sh.Status)
 	}
 
+	if s.asymmetricSwarm.Load() && s.PathBrain() != nil {
+		role := RoleBoth
+		switch dialEp.Transport {
+		case "h3", "media", "h2":
+			role = RoleDL
+		case "ws", "xhttp":
+			role = RoleUL
+		}
+		s.PathBrain().AssignRole(c.CarrierID(), role)
+	}
 	s.AttachCarrier(c, m.onCarrierDetach(s, ep))
+	if s.asymmetricSwarm.Load() && s.Cipher != nil && s.Cipher.IsV5() {
+		var dlIDs []uint64
+		for _, cs := range s.Stats().Carriers {
+			if cs.Role == RoleDL {
+				dlIDs = append(dlIDs, cs.ID)
+			}
+		}
+		if len(dlIDs) > 0 {
+			go func() { _ = s.SendPathHint(dlIDs) }()
+		}
+	}
 	log.Printf("[aether] carrier #%d attached to %s (active=%d/%d)", c.CarrierID(), ep.Name, s.ActiveCarriers(), m.cfg.Carriers)
 	return c.CarrierID(), nil
 }

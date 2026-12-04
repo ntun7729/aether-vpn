@@ -153,7 +153,7 @@ func splitClientHelloRecords(raw []byte) [][]byte {
 			return nil
 		}
 	}
-	cut2 := mid + 6
+	cut2 := mid + randBetween(3, 12)
 	if cut2 >= len(hs)-8 {
 		cut2 = len(hs)
 	}

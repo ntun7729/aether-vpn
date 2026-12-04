@@ -71,17 +71,19 @@ type ConnRecord struct {
 	StartedAt int64  `json:"started_at"`
 }
 
-// CarrierStat captures live per-carrier RTT, jitter, congestion, and byte telemetry.
+// CarrierStat captures live per-carrier RTT, jitter, congestion, role, bandit score, and byte telemetry.
 type CarrierStat struct {
-	ID        uint64 `json:"id"`
-	Transport string `json:"transport"`
-	Endpoint  string `json:"endpoint"`
-	RTTMs     int64  `json:"rtt_ms"`
-	JitterMs  int64  `json:"jitter_ms"`
-	QueueLen  int    `json:"queue_len"`
-	Degraded  bool   `json:"degraded"`
-	TxBytes   uint64 `json:"tx_bytes"`
-	RxBytes   uint64 `json:"rx_bytes"`
+	ID        uint64  `json:"id"`
+	Transport string  `json:"transport"`
+	Endpoint  string  `json:"endpoint"`
+	RTTMs     int64   `json:"rtt_ms"`
+	JitterMs  int64   `json:"jitter_ms"`
+	QueueLen  int     `json:"queue_len"`
+	Degraded  bool    `json:"degraded"`
+	TxBytes   uint64  `json:"tx_bytes"`
+	RxBytes   uint64  `json:"rx_bytes"`
+	Role      string  `json:"role,omitempty"`
+	PathScore float64 `json:"path_score,omitempty"`
 }
 
 // Stats holds live session telemetry.
@@ -104,6 +106,12 @@ type Stats struct {
 	ECHAccepted     bool          `json:"ech_accepted"`
 	ECHOuterSNI     string        `json:"ech_outer_sni,omitempty"`
 	HandshakeMs     int64         `json:"handshake_ms"`
+	ProtocolVersion byte          `json:"protocol_version"`
+	RatchetEpoch    uint64        `json:"ratchet_epoch"`
+	ZeroRTTUsed     bool          `json:"zero_rtt_used"`
+	FECRecovered    uint64        `json:"fec_recovered"`
+	SACKRetransmits uint64        `json:"sack_retransmits"`
+	WFQActive       bool          `json:"wfq_active"`
 	Carriers        []CarrierStat `json:"carriers,omitempty"`
 }
 
@@ -229,10 +237,29 @@ type Session struct {
 	carrierTxBytes  map[uint64]*atomic.Uint64
 	carrierRxBytes  map[uint64]*atomic.Uint64
 	carrierRateBps  map[uint64]*atomic.Int64 // Per-carrier live EWMA write-drain throughput (bytes/sec)
+	carrierPacer    map[uint64]*carrierPacer // Per-carrier BBR-inspired delivery-rate pacer (Pillar 4B)
 	carrierPongWait map[uint64]chan time.Duration // Make-Before-Break PingCarrier probe waiters
 	serverProbeOnce sync.Once
 	pickIdx         atomic.Uint64
 	carrierWait     chan struct{} // closed & replaced on attach to broadcast to all waiters
+
+	// PHANTOM v5 engines (SACK retransmit, adaptive XOR-FEC, Markov shaper, coalescer, PathBrain, PQ Double-Ratchet)
+	retransRing          *retransmitRing
+	rxReliable           *reliableRxState
+	nextRelSeq           atomic.Uint64
+	fecEnc               *fecEncoder
+	fecDec               *fecDecoder
+	shaper               *markovShaper
+	coalescer            *bundleCoalescer
+	pathBrain            *PathBrain
+	zeroRTTUsed          atomic.Bool
+	asymmetricSwarm      atomic.Bool
+	onTicket             atomic.Value // func([]byte)
+	pqRatchetMu          sync.Mutex
+	pendingRatchet       map[uint32]pendingPQRatchet
+	nextRatchetID        atomic.Uint32
+	lastAsymRatchetBytes atomic.Uint64
+	lastAsymRatchetAt    atomic.Int64
 
 	// Redundant UDP deduplication ring (P10)
 	udpDedupMu    sync.Mutex
@@ -302,7 +329,15 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		carrierTxBytes:  make(map[uint64]*atomic.Uint64),
 		carrierRxBytes:  make(map[uint64]*atomic.Uint64),
 		carrierRateBps:  make(map[uint64]*atomic.Int64),
+		carrierPacer:    make(map[uint64]*carrierPacer),
 		carrierPongWait: make(map[uint64]chan time.Duration),
+		retransRing:     newRetransmitRing(),
+		rxReliable:      newReliableRxState(),
+		fecEnc:          newFECEncoder("auto"),
+		fecDec:          newFECDecoder(),
+		shaper:          newMarkovShaper(),
+		pathBrain:       newPathBrain(),
+		pendingRatchet:  make(map[uint32]pendingPQRatchet, 2),
 		udpDedupSet:     make(map[uint64]struct{}, 256),
 		carrierWait:     make(chan struct{}),
 		streams:         make(map[uint32]*Stream),
@@ -311,8 +346,13 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		ctx:             ctx,
 		cancel:          cancel,
 	}
+	s.coalescer = newBundleCoalescer(s.flushCoalescedBundle)
+	s.lastAsymRatchetAt.Store(time.Now().UnixNano())
 	s.endpoint.Store("")
 	s.activeTransport.Store("")
+	if cipher != nil && cipher.IsV5() {
+		go s.v5MaintenanceLoop()
+	}
 	s.echOuterSNI.Store("")
 	s.maxPad.Store(DefaultMaxPad)
 	s.chunkSize.Store(StreamChunkSize)
@@ -454,9 +494,11 @@ func (s *Session) getStripedMode() string {
 	return "pinned"
 }
 
-// SetMorphMode configures statistical traffic-analysis resistance ("off" | "https" | "video") live.
+// SetMorphMode configures statistical traffic-analysis resistance ("off" | "https" | "video" | "phantom") live.
 func (s *Session) SetMorphMode(mode string) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "phantom", "markov":
+		s.morphMode.Store("phantom")
 	case "https", "web":
 		s.morphMode.Store("https")
 	case "video", "hls", "stream":
@@ -541,6 +583,11 @@ func (s *Session) getChunkSize() int {
 // morphPadBytes returns statistical padding length for traffic-morphing modes (bounded by proto.MaxPaddingSize).
 func (s *Session) morphPadBytes(payloadLen int) int {
 	switch s.getMorphMode() {
+	case "phantom":
+		if s.shaper != nil {
+			return s.shaper.TargetPadBytes(payloadLen)
+		}
+		return mathrand.IntN(32)
 	case "https":
 		if payloadLen >= 1400 {
 			return mathrand.IntN(32)
@@ -768,6 +815,7 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 	s.carrierTxBytes[cid] = txCtr
 	s.carrierRxBytes[cid] = rxCtr
 	s.carrierRateBps[cid] = rateCtr
+	s.carrierPacer[cid] = newCarrierPacer()
 	if ep.Name != "" {
 		s.endpoint.Store(ep.Name)
 	} else if ep.URL != "" {
@@ -883,6 +931,7 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 	delete(s.carrierTxBytes, cid)
 	delete(s.carrierRxBytes, cid)
 	delete(s.carrierRateBps, cid)
+	delete(s.carrierPacer, cid)
 	if ch, ok := s.carrierPongWait[cid]; ok {
 		delete(s.carrierPongWait, cid)
 		close(ch)
@@ -892,7 +941,16 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 		fallback = s.carriers[0]
 	}
 	s.carrierMu.Unlock()
+	if s.pathBrain != nil {
+		s.pathBrain.RemoveCarrier(cid)
+	}
 	_ = c.Close()
+
+	// PHANTOM v5 zero-drop carrier failover: immediately fast-replay any unacked reliable frames
+	// that were in flight on the dead carrier onto a surviving carrier in <1ms!
+	if s.Cipher != nil && s.Cipher.IsV5() && fallback != nil {
+		s.replayDeadCarrierFrames(cid)
+	}
 
 	// If carrier was intentionally retired (scale-down / rotation / roaming), active streams
 	// were already repinned to surviving carriers — do not reset them!
@@ -1345,9 +1403,13 @@ func (s *Session) pickCarrierForFlow(flowID uint32) carrier.Conn {
 }
 
 // sendOnCarrier performs zero-alloc pooled Frame encode + in-place AEAD seal.
+// On PHANTOM v5 sessions, delegates to sendOnCarrierV5 (encrypted headers, SACK ring, XOR-FEC, BDP pacing).
 func (s *Session) sendOnCarrier(c carrier.Conn, f *proto.Frame, pad int, highPriority bool) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
+	}
+	if s.Cipher != nil && s.Cipher.IsV5() {
+		return s.sendOnCarrierV5(c, f, pad, highPriority)
 	}
 	if c == nil || c.IsClosed() {
 		return ErrNoCarriers
@@ -1421,6 +1483,23 @@ func (s *Session) readLoop(c carrier.Conn, onDetach func(carrier.Conn, error)) {
 		s.carrierMu.RUnlock()
 
 		// Zero-allocation in-place decryption + zero-copy frame decode!
+		if s.Cipher != nil && s.Cipher.IsV5() {
+			flags, plain, oerr := s.Cipher.OpenV5InPlace(wire)
+			if oerr != nil {
+				if errors.Is(oerr, acrypto.ErrReplayDetected) {
+					s.replays.Add(1)
+				}
+				exitErr = oerr
+				return
+			}
+			s.markCarrierRx(cid)
+			if herr := s.handleV5Payload(c, flags, plain, len(wire)); herr != nil {
+				exitErr = herr
+				return
+			}
+			continue
+		}
+
 		plain, err := s.Cipher.OpenInPlace(wire)
 		if err != nil {
 			if errors.Is(err, acrypto.ErrReplayDetected) {
@@ -1568,6 +1647,50 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 
 	case proto.FrameChaff:
 		// Anti-DPI traffic shaping decoy frame: authenticate & discard silently!
+
+	case proto.FrameSessionAck:
+		if s.retransRing != nil {
+			if cumAck, sackLo, sackHi, rxBps, ok := decodeSACKPayload(f.Payload); ok {
+				if fastRetrans := s.retransRing.ProcessSACK(cumAck, sackLo, sackHi, rxBps); len(fastRetrans) > 0 {
+					go s.retransmitEntries(fastRetrans)
+				}
+			}
+		}
+
+	case proto.FrameFECParity:
+		if s.fecDec != nil {
+			if recFlags, recPayload, ok := s.fecDec.RecordParity(f.Payload); ok {
+				_ = s.dispatchV5Inner(src, recFlags, recPayload, len(recPayload))
+			}
+		}
+
+	case proto.FrameTicket:
+		if !s.IsServer && len(f.Payload) > 0 {
+			if fn, ok := s.onTicket.Load().(func([]byte)); ok && fn != nil {
+				cp := append([]byte(nil), f.Payload...)
+				go fn(cp)
+			}
+		}
+
+	case proto.FrameRatchetInit:
+		cp := append([]byte(nil), f.Payload...)
+		go s.handleRatchetInit(src, cp)
+
+	case proto.FrameRatchetAck:
+		cp := append([]byte(nil), f.Payload...)
+		go s.handleRatchetAck(cp)
+
+	case proto.FrameRatchetCommit:
+		s.handleRatchetCommit(f.Payload)
+
+	case proto.FramePathHint:
+		if s.IsServer && s.pathBrain != nil && len(f.Payload) >= 8 && len(f.Payload)%8 == 0 {
+			ids := make([]uint64, len(f.Payload)/8)
+			for i := range ids {
+				ids[i] = binary.BigEndian.Uint64(f.Payload[i*8 : (i+1)*8])
+			}
+			s.pathBrain.SetPreferredDLCarriers(ids)
+		}
 	}
 }
 
@@ -1883,11 +2006,17 @@ func (s *Session) Stats() Stats {
 	pqActive := false
 	pqLevel := ""
 	transcriptBound := false
+	protoVer := byte(1)
+	var ratchetEpoch uint64
 	if s.Cipher != nil {
 		cipherName = acrypto.CipherName(s.Cipher.CipherID)
 		pqActive = s.Cipher.PQActive
 		pqLevel = s.Cipher.PQLevel
 		transcriptBound = s.Cipher.TranscriptBound
+		if s.Cipher.IsV5() {
+			protoVer = acrypto.ProtocolVersionV5
+			ratchetEpoch = s.Cipher.RatchetCount()
+		}
 	}
 	s.carrierMu.RLock()
 	carrierStats := make([]CarrierStat, 0, len(s.carriers))
@@ -1901,6 +2030,12 @@ func (s *Session) Stats() Stats {
 		if ctr := s.carrierRxBytes[cid]; ctr != nil {
 			cRx = ctr.Load()
 		}
+		role := RoleBoth
+		score := 1.0
+		if s.pathBrain != nil {
+			role = s.pathBrain.Role(cid)
+			score = s.pathBrain.CarrierScore(cid)
+		}
 		carrierStats = append(carrierStats, CarrierStat{
 			ID:        cid,
 			Transport: cep.Transport,
@@ -1911,9 +2046,19 @@ func (s *Session) Stats() Stats {
 			Degraded:  c.Degraded(),
 			TxBytes:   cTx,
 			RxBytes:   cRx,
+			Role:      role,
+			PathScore: score,
 		})
 	}
 	s.carrierMu.RUnlock()
+
+	var fecRec, sackRet uint64
+	if s.fecDec != nil {
+		fecRec = s.fecDec.RecoveredCount()
+	}
+	if s.retransRing != nil {
+		sackRet = s.retransRing.retransmits.Load()
+	}
 
 	return Stats{
 		SessionID:       fmt.Sprintf("%x", s.ID[:6]),
@@ -1934,6 +2079,12 @@ func (s *Session) Stats() Stats {
 		ECHAccepted:     s.echAccepted.Load(),
 		ECHOuterSNI:     echOuter,
 		HandshakeMs:     s.handshakeMs.Load(),
+		ProtocolVersion: protoVer,
+		RatchetEpoch:    ratchetEpoch,
+		ZeroRTTUsed:     s.zeroRTTUsed.Load(),
+		FECRecovered:    fecRec,
+		SACKRetransmits: sackRet,
+		WFQActive:       protoVer == acrypto.ProtocolVersionV5,
 		Carriers:        carrierStats,
 	}
 }
@@ -1944,6 +2095,12 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.cancel()
+	if s.coalescer != nil {
+		s.coalescer.Close()
+	}
+	if s.retransRing != nil {
+		s.retransRing.Close()
+	}
 
 	s.carrierMu.Lock()
 	carriers := s.carriers
@@ -2370,11 +2527,29 @@ func (st *Stream) Write(p []byte) (int, error) {
 	defer st.writeMu.Unlock()
 
 	total := 0
-	chunkLimit := st.sess.getChunkSize()
+	isPhantomMorph := st.sess.getMorphMode() == "phantom"
+	isV5 := st.sess.Cipher != nil && st.sess.Cipher.IsV5()
 	for len(p) > 0 {
+		chunkLimit := st.sess.getChunkSize()
+		curTx := st.txBytes.Load()
+		if isPhantomMorph && st.sess.shaper != nil {
+			chunkLimit = st.sess.shaper.TargetChunkSize(curTx, chunkLimit)
+		}
+		// When adaptive XOR-FEC is active (lossy link), cap chunks at 32 KB so parity frames stay < 65535B
+		if isV5 && st.sess.fecEnc != nil && st.sess.retransRing != nil {
+			if st.sess.fecEnc.ActiveK(st.sess.retransRing.LossRate(), st.sess.jitterMs.Load()) >= 2 && chunkLimit > FECMaxPayloadSize {
+				chunkLimit = FECMaxPayloadSize
+			}
+		}
 		chunk := p
 		if len(chunk) > chunkLimit {
 			chunk = p[:chunkLimit]
+		}
+		// Pillar 6B: Split inner TLS ClientHello records on stream open to erase TLS-in-TLS fingerprints!
+		if isPhantomMorph && st.nextSendSeq == 0 {
+			if splitAt, ok := DetectInnerTLSClientHelloSplit(1, chunk); ok && splitAt < len(chunk) {
+				chunk = chunk[:splitAt]
+			}
 		}
 
 		st.winMu.Lock()
@@ -2399,18 +2574,13 @@ func (st *Stream) Write(p []byte) (int, error) {
 		st.nextSendSeq++
 		seq := st.nextSendSeq
 
-		// Select carrier based on live stream mode:
-		// - Pinned mode, client seq==1 (must follow FrameStreamOpen on pinned), or smart mode <= 512 KB
-		//   stay 100% pinned to avoid any cross-carrier reordering on small web/API/image requests.
-		// - Smart mode (> 512 KB): stays glued to the hot full-CWND carrier while unloaded (QueueLen <= 1)
-		//   and spills 480 KB contiguous bursts onto RTT-matched fast siblings only under backpressure.
-		// - Striped mode: bonds RTT-matched non-degraded carriers in 240 KB contiguous bursts.
+		// Select carrier based on live stream mode + asymmetric split-path role hint
 		c := st.selectCarrierForWrite(seq)
 
 		pad := st.sess.morphPadBytes(len(chunk))
-		// Express Lane: send initial TLS handshakes, HTTP/2 settings & small GET/image headers (seq <= 4 && <= 8 KB)
-		// on highCh so concurrent image bursts never stall behind bulk downloads, while keeping FIFO once bulk starts.
-		highPrio := !st.sentBulk && seq <= 4 && len(chunk) <= 8192
+		// 4-Tier WFQ Express Lane: first 32 KB of every stream (TLS handshakes, HTTP/2 headers, API JSON, images)
+		// rides Tier 1 highPriority so concurrent downloads NEVER lag interactive browsing!
+		highPrio := !st.sentBulk && (curTx < FastStartByteBudget || (seq <= 4 && len(chunk) <= 8192))
 		if !highPrio {
 			st.sentBulk = true
 		}

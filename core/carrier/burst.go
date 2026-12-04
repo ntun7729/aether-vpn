@@ -76,8 +76,32 @@ var (
 	}
 )
 
-// 28-byte RFC 1035 DNS query/response prefix (12-byte DNS header + "cdn.edgeapi.net" TXT question)
-// used by Aether-DoH so every POST request and response passes strict DNS-message header inspection.
+// Dynamic RFC 1035 DNS query/response prefix generator (randomized 16-bit TxID + rotating realistic QNAMEs)
+// so Aether-DoH has zero static byte fingerprint, while remaining 100% backward-compatible with legacy clients.
+var dohQNames = [][]byte{
+	{0x03, 'c', 'd', 'n', 0x07, 'e', 'd', 'g', 'e', 'a', 'p', 'i', 0x03, 'n', 'e', 't', 0x00},
+	{0x07, 'm', 'e', 't', 'r', 'i', 'c', 's', 0x09, 'c', 'l', 'o', 'u', 'd', 's', 'y', 'n', 'c', 0x02, 'i', 'o', 0x00},
+	{0x03, 'a', 'p', 'i', 0x08, 'a', 's', 's', 'e', 't', 'c', 'd', 'n', 0x03, 'o', 'r', 'g', 0x00},
+	{0x04, 'e', 'd', 'g', 'e', 0x09, 't', 'e', 'l', 'e', 'm', 'e', 't', 'r', 'y', 0x03, 'c', 'o', 'm', 0x00},
+}
+
+func buildDoHPrefix(isResp bool) []byte {
+	var rnd [3]byte
+	_, _ = rand.Read(rnd[:])
+	qn := dohQNames[int(rnd[2])%len(dohQNames)]
+	out := make([]byte, 12+len(qn)+4)
+	out[0], out[1] = rnd[0], rnd[1] // Fresh randomized 16-bit DNS Transaction ID per POST
+	if isResp {
+		copy(out[2:12], []byte{0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01})
+	} else {
+		copy(out[2:12], []byte{0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01})
+	}
+	copy(out[12:], qn)
+	copy(out[12+len(qn):], []byte{0x00, 0x10, 0x00, 0x01}) // QTYPE=TXT, QCLASS=IN
+	return out
+}
+
+// Legacy static slices retained for any external test references; runtime uses buildDoHPrefix().
 var (
 	dohQueryPrefix = []byte{
 		0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
@@ -170,17 +194,33 @@ func encodeBurstPkt(buf *bytes.Buffer, pkt []byte) {
 func decodeBurstPkts(r io.Reader, mode BurstMode, expectRespPrefix bool) (uint64, [][]byte, error) {
 	br := bufio.NewReaderSize(io.LimitReader(r, MaxBurstBodyBytes), 64*1024)
 	if mode == BurstDoH {
-		prefixLen := len(dohQueryPrefix)
-		if expectRespPrefix {
-			prefixLen = len(dohRespPrefix)
-		}
-		pre := make([]byte, prefixLen)
-		n, err := io.ReadFull(br, pre)
+		// Dynamically parse any valid RFC 1035 DNS header (12B header + variable QNAME labels + 4B QTYPE/QCLASS)
+		// Supports BOTH legacy cdn.edgeapi.net clients AND v10 randomized QNAME/TxID clients!
+		var hdr [12]byte
+		n, err := io.ReadFull(br, hdr[:])
 		if err == io.EOF && n == 0 {
 			return 0, nil, nil
 		}
 		if err != nil {
 			return 0, nil, err
+		}
+		for labels := 0; labels < 64; labels++ {
+			lb, lerr := br.ReadByte()
+			if lerr != nil {
+				return 0, nil, lerr
+			}
+			if lb == 0 {
+				break
+			}
+			if lb > 63 {
+				return 0, nil, errors.New("aether/burst: invalid DNS QNAME label")
+			}
+			if _, serr := br.Discard(int(lb)); serr != nil {
+				return 0, nil, serr
+			}
+		}
+		if _, serr := br.Discard(4); serr != nil { // QTYPE + QCLASS
+			return 0, nil, serr
 		}
 	}
 
@@ -321,8 +361,11 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 
 	// Lightweight init handshake to register session & reject decoy HTML immediately
 	var initBody io.Reader
+	var initLen int64
 	if prof.Mode == BurstDoH {
-		initBody = bytes.NewReader(dohQueryPrefix)
+		pre := buildDoHPrefix(false)
+		initBody = bytes.NewReader(pre)
+		initLen = int64(len(pre))
 	}
 	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"&m=init", initBody)
 	if err != nil {
@@ -333,7 +376,7 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 	initReq.Header.Set("Content-Type", prof.ContentType)
 	initReq.Header.Set("Accept", prof.Accept)
 	if prof.Mode == BurstDoH {
-		initReq.ContentLength = int64(len(dohQueryPrefix))
+		initReq.ContentLength = initLen
 	}
 
 	resp, err := tr.RoundTrip(initReq)
@@ -420,10 +463,13 @@ func (c *BurstCarrier) downlinkWorker(alwaysOn bool) {
 		var req *http.Request
 		var err error
 		if c.profile.Mode == BurstRange {
-			// Authentic CDN Range-Download request: GET /range?id=...&m=d&s=... with Range: bytes=...
-			start := (c.rangeOff.Add(262144) - 262144) % (512 * 1024 * 1024)
-			end := start + 262143
-			reqURL := fmt.Sprintf("%s&m=d&s=%d&c=%d", c.baseURL, sNum, start/262144)
+			// Authentic CDN Range-Download request with jittered 64KB..256KB window size (no static 256KB signature!)
+			var rb [1]byte
+			_, _ = rand.Read(rb[:])
+			winSize := uint64(64*1024 + (int(rb[0])%4)*64*1024)
+			start := (c.rangeOff.Add(winSize) - winSize) % (512 * 1024 * 1024)
+			end := start + winSize - 1
+			reqURL := fmt.Sprintf("%s&m=d&s=%d&c=%d", c.baseURL, sNum, start/65536)
 			req, err = http.NewRequestWithContext(pctx, http.MethodGet, reqURL, nil)
 			if err == nil {
 				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
@@ -433,18 +479,17 @@ func (c *BurstCarrier) downlinkWorker(alwaysOn bool) {
 		} else {
 			reqURL := fmt.Sprintf("%s&m=d&s=%d", c.baseURL, sNum)
 			var body io.Reader
+			var bodyLen int64
 			if c.profile.Mode == BurstDoH {
-				// Randomize 2-byte DNS Transaction ID per query
-				qCopy := make([]byte, len(dohQueryPrefix))
-				copy(qCopy, dohQueryPrefix)
-				binary.BigEndian.PutUint16(qCopy[0:2], uint16(sNum))
+				qCopy := buildDoHPrefix(false)
 				body = bytes.NewReader(qCopy)
+				bodyLen = int64(len(qCopy))
 			}
 			req, err = http.NewRequestWithContext(pctx, http.MethodPost, reqURL, body)
 			if err == nil {
 				req.Header.Set("Content-Type", c.profile.ContentType)
 				if c.profile.Mode == BurstDoH {
-					req.ContentLength = int64(len(dohQueryPrefix))
+					req.ContentLength = bodyLen
 				}
 			}
 		}
@@ -581,7 +626,7 @@ func (c *BurstCarrier) batcherLoop() {
 	for {
 		buf := acquireBuf()
 		if c.profile.Mode == BurstDoH {
-			buf.Write(dohQueryPrefix)
+			buf.Write(buildDoHPrefix(false))
 		}
 		payloadBytes := 0
 		pktCount := 0
@@ -857,7 +902,7 @@ func (c *BurstServerCarrier) downlinkBatcherLoop() {
 	for {
 		buf := acquireBuf()
 		if c.profile.Mode == BurstDoH {
-			buf.Write(dohRespPrefix)
+			buf.Write(buildDoHPrefix(true))
 		}
 		// Reserve 8-byte batch sequence placeholder (filled right before dispatching)
 		seqPos := buf.Len()

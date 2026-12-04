@@ -25,15 +25,18 @@ import (
 const (
 	ModeNewSession    byte = 0x00
 	ModeAttachCarrier byte = 0x01
-	FlagBlindedSID    byte = 0x02 // Set in ClientHello.Mode low nibble when SessionID is PSK-blinded (unlinkable carriers)
-	FlagTranscriptV4  byte = 0x04 // Set in ClientHello.Mode low nibble to request v4 transcript-bound HKDF
-	FlagPQHybrid      byte = 0x08 // Set in ClientHello.Mode low nibble when ML-KEM-768 (1184B) or ML-KEM-1024 (1568B) key is attached
+	ModeZeroRTT       byte = 0x02 // PHANTOM v5 only (uses bits 0..1 in v5 mode byte, zero collision with v1!)
+	FlagBlindedSID    byte = 0x02 // v1: bit 1; v5: bit 2 (V5FlagBlindedSID)
+	FlagTranscriptV4  byte = 0x04 // v1: bit 2
+	FlagPQHybrid      byte = 0x08 // v1 & v5: bit 3 (ML-KEM-768/1024 attached)
+	V5FlagBlindedSID  byte = 0x04 // v5: bit 2 when Version == proto.VersionV5
 
-	StatusOK              byte = 0x00
-	StatusUnknownSession  byte = 0x01
-	StatusAuthFailed      byte = 0x02
-	ServerFlagTranscriptV4 byte = 0x40 // Echoed in ServerHello.Status bit 6 when server uses v4 transcript-bound HKDF
-	ServerFlagPQHybrid    byte = 0x80 // Set in ServerHello.Status high bit when ML-KEM-768 (1088B) or ML-KEM-1024 (1568B) ciphertext is attached
+	StatusOK               byte = 0x00
+	StatusUnknownSession   byte = 0x01
+	StatusAuthFailed       byte = 0x02
+	ServerFlagEarlyAccept  byte = 0x20 // v5: ServerHello.Status bit 5 when 0-RTT early data was accepted
+	ServerFlagTranscriptV4 byte = 0x40 // Echoed in ServerHello.Status bit 6 when server uses v4/v5 transcript-bound HKDF
+	ServerFlagPQHybrid     byte = 0x80 // Set in ServerHello.Status high bit when ML-KEM-768/1024 ciphertext is attached
 
 	ClientHelloSize = 1 + 1 + 16 + 32 + 8 + 32 // 90 bytes
 	ServerHelloSize = 1 + 1 + 32 + 32          // 66 bytes
@@ -196,15 +199,16 @@ func resolveEndpointURL(rawURL, customPath string) string {
 // ClientHello is the first binary message sent on a newly established carrier.
 type ClientHello struct {
 	Version      byte
-	Mode         byte // ModeNewSession (0) or ModeAttachCarrier (1)
+	Mode         byte // ModeNewSession (0), ModeAttachCarrier (1), or ModeZeroRTT (2, v5 only)
 	CipherID     byte // High nibble of wire Mode byte: 0=XChaCha20, 1=AES256GCM, 2=AES128GCM, 3=ChaCha20, 4=None
 	SessionID    [16]byte
 	PubKey       [acrypto.KeySize]byte
 	Timestamp    int64
 	AuthTag      [acrypto.AuthSize]byte // Verified HMAC-SHA256 tag (used by server ReplayGuard)
 	PQEncapKey   []byte                 // Optional 1184B (ML-KEM-768) or 1568B (ML-KEM-1024) encapsulation key
+	Ticket       []byte                 // Optional v5 0-RTT encrypted resumption ticket (ModeZeroRTT)
 	BlindedSID   bool                   // Mask SessionID on the wire so parallel carriers are unlinkable
-	TranscriptV4 bool                   // Request v4 full-transcript SHA-256 HKDF key binding
+	TranscriptV4 bool                   // Request v4/v5 full-transcript SHA-256 HKDF key binding
 }
 
 func randomPadLen(minLen, maxLen int) int {
@@ -214,26 +218,44 @@ func randomPadLen(minLen, maxLen int) int {
 	return minLen + mathrand.IntN(maxLen-minLen+1)
 }
 
-// EncodeClientHello serializes and authenticates a variable-length ClientHello with optional
-// Post-Quantum Hybrid ML-KEM-768/1024, blinded SessionID, and v4 transcript binding.
+// EncodeClientHello serializes and authenticates a variable-length ClientHello supporting
+// v1..v4 AND PHANTOM v5 (clean bit layout + optional 0-RTT Ticket + ML-KEM-768/1024 + blinded SID).
 func EncodeClientHello(h ClientHello, psk []byte) []byte {
 	hasPQ := len(h.PQEncapKey) == acrypto.MLKEM768EncapKeySize || len(h.PQEncapKey) == acrypto.MLKEM1024EncapKeySize
+	isV5 := h.Version == proto.VersionV5
+	hasTicket := isV5 && h.Mode == ModeZeroRTT && len(h.Ticket) > 0 && len(h.Ticket) <= acrypto.TicketBlobMaxSize
+
 	padLen := randomPadLen(38, 255)
 	total := ClientHelloSize + 1 + padLen
 	if hasPQ {
 		total += len(h.PQEncapKey)
 	}
+	if hasTicket {
+		total += 2 + len(h.Ticket)
+	}
 	buf := make([]byte, total)
 	buf[0] = h.Version
-	modeWire := h.Mode & 0x01
-	if h.BlindedSID {
-		modeWire |= FlagBlindedSID
-	}
-	if h.TranscriptV4 {
-		modeWire |= FlagTranscriptV4
-	}
-	if hasPQ {
-		modeWire |= FlagPQHybrid
+
+	var modeWire byte
+	if isV5 {
+		modeWire = h.Mode & 0x03
+		if h.BlindedSID {
+			modeWire |= V5FlagBlindedSID
+		}
+		if hasPQ {
+			modeWire |= FlagPQHybrid
+		}
+	} else {
+		modeWire = h.Mode & 0x01
+		if h.BlindedSID {
+			modeWire |= FlagBlindedSID
+		}
+		if h.TranscriptV4 {
+			modeWire |= FlagTranscriptV4
+		}
+		if hasPQ {
+			modeWire |= FlagPQHybrid
+		}
 	}
 	buf[1] = (h.CipherID << 4) | modeWire
 	copy(buf[18:50], h.PubKey[:])
@@ -243,8 +265,18 @@ func EncodeClientHello(h ClientHello, psk []byte) []byte {
 		wireSID = acrypto.MaskSessionID(psk, h.SessionID, buf[50:58], buf[18:50])
 	}
 	copy(buf[2:18], wireSID[:])
+
 	var tag [acrypto.AuthSize]byte
-	if hasPQ {
+	if isV5 {
+		parts := [][]byte{[]byte("aether-ch-v5"), buf[:58]}
+		if hasPQ {
+			parts = append(parts, h.PQEncapKey)
+		}
+		if hasTicket {
+			parts = append(parts, h.Ticket)
+		}
+		tag = acrypto.ComputeAuthTag(psk, parts...)
+	} else if hasPQ {
 		tag = acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), buf[:58], h.PQEncapKey)
 	} else {
 		tag = acrypto.ComputeAuthTag(psk, []byte("aether-ch-v1"), buf[:58])
@@ -252,21 +284,99 @@ func EncodeClientHello(h ClientHello, psk []byte) []byte {
 	copy(buf[58:90], tag[:])
 	buf[ClientHelloSize] = byte(padLen)
 	_, _ = rand.Read(buf[ClientHelloSize+1 : ClientHelloSize+1+padLen])
+	off := ClientHelloSize + 1 + padLen
 	if hasPQ {
-		copy(buf[ClientHelloSize+1+padLen:], h.PQEncapKey)
+		copy(buf[off:], h.PQEncapKey)
+		off += len(h.PQEncapKey)
+	}
+	if hasTicket {
+		binary.BigEndian.PutUint16(buf[off:off+2], uint16(len(h.Ticket)))
+		copy(buf[off+2:], h.Ticket)
 	}
 	return buf
 }
 
-// DecodeClientHello verifies PSK HMAC and timestamp window for legacy 90B, v2 padded, v3 ML-KEM-768,
-// and v4 ML-KEM-1024 / blinded-SessionID / transcript-bound ClientHello messages.
+// DecodeClientHello verifies PSK HMAC and timestamp window for v1..v4 AND PHANTOM v5 ClientHello messages.
 func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 	if len(data) < ClientHelloSize {
 		return ClientHello{}, ErrHandshakeFail
 	}
+	ver := data[0]
+	if ver != proto.Version && ver != proto.VersionV5 {
+		return ClientHello{}, fmt.Errorf("%w: unsupported version %d", ErrHandshakeFail, ver)
+	}
+	isV5 := ver == proto.VersionV5
 	hasPQ := (data[1] & FlagPQHybrid) != 0
-	var pqKey []byte
-	if hasPQ {
+	modeBits := data[1] & 0x01
+	if isV5 {
+		modeBits = data[1] & 0x03
+	}
+	hasTicket := isV5 && modeBits == ModeZeroRTT
+
+	var pqKey, ticket []byte
+	if isV5 {
+		if len(data) <= ClientHelloSize {
+			return ClientHello{}, ErrHandshakeFail
+		}
+		padLen := int(data[ClientHelloSize])
+		off := ClientHelloSize + 1 + padLen
+		if off > len(data) {
+			return ClientHello{}, ErrHandshakeFail
+		}
+		rem := len(data) - off
+		if hasPQ {
+			var pqLen int
+			switch {
+			case !hasTicket && (rem == acrypto.MLKEM768EncapKeySize || rem == acrypto.MLKEM1024EncapKeySize):
+				pqLen = rem
+			case hasTicket && rem > acrypto.MLKEM1024EncapKeySize+2:
+				tLen := int(binary.BigEndian.Uint16(data[off+acrypto.MLKEM1024EncapKeySize : off+acrypto.MLKEM1024EncapKeySize+2]))
+				if off+acrypto.MLKEM1024EncapKeySize+2+tLen == len(data) {
+					pqLen = acrypto.MLKEM1024EncapKeySize
+				} else {
+					tLen768 := int(binary.BigEndian.Uint16(data[off+acrypto.MLKEM768EncapKeySize : off+acrypto.MLKEM768EncapKeySize+2]))
+					if off+acrypto.MLKEM768EncapKeySize+2+tLen768 == len(data) {
+						pqLen = acrypto.MLKEM768EncapKeySize
+					}
+				}
+			case hasTicket && rem > acrypto.MLKEM768EncapKeySize+2:
+				tLen768 := int(binary.BigEndian.Uint16(data[off+acrypto.MLKEM768EncapKeySize : off+acrypto.MLKEM768EncapKeySize+2]))
+				if off+acrypto.MLKEM768EncapKeySize+2+tLen768 == len(data) {
+					pqLen = acrypto.MLKEM768EncapKeySize
+				}
+			}
+			if pqLen == 0 {
+				return ClientHello{}, ErrHandshakeFail
+			}
+			pqKey = append([]byte(nil), data[off:off+pqLen]...)
+			off += pqLen
+		}
+		if hasTicket {
+			if off+2 > len(data) {
+				return ClientHello{}, ErrHandshakeFail
+			}
+			tLen := int(binary.BigEndian.Uint16(data[off : off+2]))
+			if tLen == 0 || tLen > acrypto.TicketBlobMaxSize || off+2+tLen != len(data) {
+				return ClientHello{}, ErrHandshakeFail
+			}
+			ticket = append([]byte(nil), data[off+2:off+2+tLen]...)
+			off += 2 + tLen
+		}
+		if off != len(data) {
+			return ClientHello{}, ErrHandshakeFail
+		}
+		parts := [][]byte{[]byte("aether-ch-v5"), data[:58]}
+		if len(pqKey) > 0 {
+			parts = append(parts, pqKey)
+		}
+		if len(ticket) > 0 {
+			parts = append(parts, ticket)
+		}
+		expected := acrypto.ComputeAuthTag(psk, parts...)
+		if !acrypto.VerifyAuthTag(expected[:], data[58:90]) {
+			return ClientHello{}, acrypto.ErrAuthFailed
+		}
+	} else if hasPQ {
 		if len(data) <= ClientHelloSize {
 			return ClientHello{}, ErrHandshakeFail
 		}
@@ -291,9 +401,7 @@ func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 			return ClientHello{}, acrypto.ErrAuthFailed
 		}
 	}
-	if data[0] != proto.Version {
-		return ClientHello{}, fmt.Errorf("%w: unsupported version %d", ErrHandshakeFail, data[0])
-	}
+
 	ts := int64(binary.BigEndian.Uint64(data[50:58]))
 	now := time.Now().Unix()
 	maxSkewSec := int64(MaxClockSkew / time.Second)
@@ -301,10 +409,15 @@ func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 		return ClientHello{}, fmt.Errorf("%w: timestamp skew too large", ErrHandshakeFail)
 	}
 	var h ClientHello
-	h.Version = data[0]
-	h.Mode = data[1] & 0x01
-	h.BlindedSID = (data[1] & FlagBlindedSID) != 0
-	h.TranscriptV4 = (data[1] & FlagTranscriptV4) != 0
+	h.Version = ver
+	h.Mode = modeBits
+	if isV5 {
+		h.BlindedSID = (data[1] & V5FlagBlindedSID) != 0
+		h.TranscriptV4 = true
+	} else {
+		h.BlindedSID = (data[1] & FlagBlindedSID) != 0
+		h.TranscriptV4 = (data[1] & FlagTranscriptV4) != 0
+	}
 	h.CipherID = (data[1] >> 4) & 0x0F
 	copy(h.SessionID[:], data[2:18])
 	copy(h.PubKey[:], data[18:50])
@@ -314,16 +427,18 @@ func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 	h.Timestamp = ts
 	copy(h.AuthTag[:], data[58:90])
 	h.PQEncapKey = pqKey
+	h.Ticket = ticket
 	return h, nil
 }
 
 // ServerHello is the first binary message sent by the server in response to ClientHello.
 type ServerHello struct {
-	Version      byte
-	Status       byte
-	PubKey       [acrypto.KeySize]byte
-	PQCiphertext []byte // Optional 1088B (ML-KEM-768) or 1568B (ML-KEM-1024) ciphertext
-	TranscriptV4 bool   // True when server binds SHA-256(ClientHello||ServerHello) into HKDF
+	Version       byte
+	Status        byte
+	PubKey        [acrypto.KeySize]byte
+	PQCiphertext  []byte // Optional 1088B (ML-KEM-768) or 1568B (ML-KEM-1024) ciphertext
+	TranscriptV4  bool   // True when server binds SHA-256(ClientHello||ServerHello) into HKDF
+	EarlyAccepted bool   // True when server accepted 0-RTT early data on a v5 ModeZeroRTT handshake
 }
 
 // EncodeServerHello serializes and authenticates a variable-length ServerHello with optional ML-KEM-768/1024 ciphertext.
@@ -336,7 +451,10 @@ func EncodeServerHello(h ServerHello, sessionID [16]byte, psk []byte) []byte {
 	}
 	buf := make([]byte, total)
 	buf[0] = h.Version
-	statusWire := h.Status & 0x3F
+	statusWire := h.Status & 0x1F
+	if h.EarlyAccepted {
+		statusWire |= ServerFlagEarlyAccept
+	}
 	if h.TranscriptV4 {
 		statusWire |= ServerFlagTranscriptV4
 	}
@@ -360,7 +478,7 @@ func EncodeServerHello(h ServerHello, sessionID [16]byte, psk []byte) []byte {
 	return buf
 }
 
-// DecodeServerHello verifies PSK HMAC for legacy 66B, v2 padded, v3 ML-KEM-768, and v4 ML-KEM-1024/transcript ServerHello.
+// DecodeServerHello verifies PSK HMAC for legacy 66B, v2..v4, and PHANTOM v5 ServerHello.
 func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello, error) {
 	if len(data) < ServerHelloSize {
 		return ServerHello{}, ErrHandshakeFail
@@ -392,12 +510,13 @@ func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello
 			return ServerHello{}, acrypto.ErrAuthFailed
 		}
 	}
-	if data[0] != proto.Version {
+	if data[0] != proto.Version && data[0] != proto.VersionV5 {
 		return ServerHello{}, fmt.Errorf("%w: unsupported server version %d", ErrHandshakeFail, data[0])
 	}
 	var h ServerHello
 	h.Version = data[0]
-	h.Status = data[1] & 0x3F
+	h.Status = data[1] & 0x1F
+	h.EarlyAccepted = (data[1] & ServerFlagEarlyAccept) != 0
 	h.TranscriptV4 = (data[1] & ServerFlagTranscriptV4) != 0
 	copy(h.PubKey[:], data[2:34])
 	h.PQCiphertext = pqCT
@@ -596,7 +715,7 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 	trMode := strings.ToLower(strings.TrimSpace(ep.Transport))
 	alpnMode := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
 	// When user explicitly forces ALPN=h3 on any HTTP transport, upgrade directly to genuine UDP/443 HTTP/3 QUIC!
-	if (alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3") && trMode != "ws" && trMode != "" && trMode != "auto" && trMode != "h3" && trMode != "quic" && trMode != "quic_multi" {
+	if (alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3") && trMode != "ws" && trMode != "" && trMode != "auto" && trMode != "phantom" && trMode != "h3" && trMode != "quic" && trMode != "quic_multi" {
 		return DialH3(ctx, ep, timeout)
 	}
 	switch trMode {

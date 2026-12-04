@@ -75,11 +75,11 @@ var (
 // NormalizeMediaProfile returns a canonical media camouflage profile name.
 func NormalizeMediaProfile(profile string) string {
 	switch strings.ToLower(strings.TrimSpace(profile)) {
-	case "google_video", "youtube", "googlevideo":
+	case "2", "google_video", "youtube", "googlevideo":
 		return "google_video"
-	case "video_call", "zoom", "meet", "rtc", "webrtc":
+	case "3", "video_call", "zoom", "meet", "rtc", "webrtc":
 		return "video_call"
-	case "live_stream", "live", "hls", "twitch":
+	case "4", "live_stream", "live", "hls", "twitch":
 		return "live_stream"
 	default:
 		return "cdn_video"
@@ -87,13 +87,14 @@ func NormalizeMediaProfile(profile string) string {
 }
 
 // GetMediaProfileSpec returns the binary container spec and HTTP headers for a media camouflage persona.
+// Uses neutral numeric fmt/itag query parameters (zero profile-name strings leaked on the wire).
 func GetMediaProfileSpec(profile string) MediaProfileSpec {
 	switch NormalizeMediaProfile(profile) {
 	case "google_video":
 		return MediaProfileSpec{
 			Key:         "google_video",
 			ContentType: "video/mp4",
-			QueryExtra:  "&itag=248&source=youtube&mime=video%2Fmp4&clen=16777216&p=google_video",
+			QueryExtra:  "&itag=248&mime=video%2Fmp4&clen=16777216&fmt=2",
 			SecFetch:    "video",
 			Preamble:    mp4DashPreamble,
 			BoxTag:      [4]byte{'m', 'd', 'a', 't'},
@@ -103,7 +104,7 @@ func GetMediaProfileSpec(profile string) MediaProfileSpec {
 		return MediaProfileSpec{
 			Key:         "video_call",
 			ContentType: "video/webm",
-			QueryExtra:  "&codec=vp9&rtc=1&fmt=webm&p=video_call",
+			QueryExtra:  "&codec=vp9&rtc=1&fmt=3",
 			SecFetch:    "empty",
 			Preamble:    webmPreamble,
 			BoxTag:      [4]byte{0x1F, 0x43, 0xB6, 0x75}, // Matroska Cluster ID
@@ -113,7 +114,7 @@ func GetMediaProfileSpec(profile string) MediaProfileSpec {
 		return MediaProfileSpec{
 			Key:         "live_stream",
 			ContentType: "video/mp2t",
-			QueryExtra:  "&live=1&fmt=ts&p=live_stream",
+			QueryExtra:  "&live=1&fmt=4",
 			SecFetch:    "video",
 			Preamble:    mpegTSPreamble,
 			BoxTag:      [4]byte{0x47, 0x1F, 0xFF, 0x10}, // MPEG-TS sync header tag
@@ -123,7 +124,7 @@ func GetMediaProfileSpec(profile string) MediaProfileSpec {
 		return MediaProfileSpec{
 			Key:         "cdn_video",
 			ContentType: "video/mp4",
-			QueryExtra:  "&itag=137&mime=video%2Fmp4&p=cdn_video",
+			QueryExtra:  "&itag=137&mime=video%2Fmp4&fmt=1",
 			SecFetch:    "video",
 			Preamble:    mp4IsomPreamble,
 			BoxTag:      [4]byte{'m', 'd', 'a', 't'},

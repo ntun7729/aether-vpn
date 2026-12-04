@@ -15,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "9.0.4"
+const serverVersion = "10.0.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -116,6 +116,11 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		RxBytes         uint64                `json:"rx_bytes"`
 		RTTMs           int64                 `json:"rtt_ms"`
 		JitterMs        int64                 `json:"jitter_ms"`
+		ProtocolVersion byte                  `json:"protocol_version"`
+		RatchetEpoch    uint64                `json:"ratchet_epoch"`
+		ZeroRTTUsed     bool                  `json:"zero_rtt_used"`
+		FECRecovered    uint64                `json:"fec_recovered"`
+		SACKRetransmits uint64                `json:"sack_retransmits"`
 		AgeSec          int64                 `json:"age_sec"`
 		createdAt       time.Time
 	}
@@ -158,6 +163,11 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			RxBytes:         st.RxBytes,
 			RTTMs:           st.RTTMs,
 			JitterMs:        st.JitterMs,
+			ProtocolVersion: st.ProtocolVersion,
+			RatchetEpoch:    st.RatchetEpoch,
+			ZeroRTTUsed:     st.ZeroRTTUsed,
+			FECRecovered:    st.FECRecovered,
+			SACKRetransmits: st.SACKRetransmits,
 			AgeSec:          int64(now.Sub(ss.createdAt).Seconds()),
 			createdAt:       ss.createdAt,
 		})
@@ -252,6 +262,10 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"wire_mask":           sc.WireMask,
 			"morph_mode":          sc.MorphMode,
 			"redundant_ctrl":      sc.RedundantCtrl,
+			"fec_mode":            sc.FECMode,
+			"totp_paths":          sc.TOTPPaths,
+			"zero_rtt":            sc.ZeroRTT,
+			"asymmetric_swarm":    sc.AsymmetricSwarm,
 			"ua_profile":          sc.UAProfile,
 			"custom_referer":      sc.CustomReferer,
 			"alpn_mode":           sc.ALPNMode,
@@ -2008,7 +2022,7 @@ const dashboardHTML = `<!doctype html>
         </svg>
       </div>
       <h1 class="brand-name">AetherVPN</h1>
-      <span class="pill pill-mono" id="verPill">v9.0.4</span>
+      <span class="pill pill-mono" id="verPill">v10.0.0</span>
       <span class="status-pill" id="statusPill" data-state="ok">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="statusText">OPERATIONAL</span>
@@ -2152,6 +2166,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-6">
             <legend class="field-label">Aether Protocol Profile (1-Tap)</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Aether protocol profile">
+              <label class="seg-pill"><input type="radio" name="protocol_profile" value="phantom" data-label="PHANTOM v5">PHANTOM v5</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="mux" data-label="Aether-Mux" checked>Aether-Mux</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="fast" data-label="Aether-Fast">Aether-Fast</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="ghost" data-label="Aether-Ghost">Aether-Ghost</label>
@@ -2173,6 +2188,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-3">
             <legend class="field-label">Transport Mode</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Transport mode">
+              <label class="seg-pill"><input type="radio" name="transport" value="phantom" data-label="PHANTOM v5 Swarm">PHANTOM v5</label>
               <label class="seg-pill"><input type="radio" name="transport" value="auto" data-label="Auto" checked>Auto</label>
               <label class="seg-pill"><input type="radio" name="transport" value="ws" data-label="WebSocket">WebSocket</label>
               <label class="seg-pill"><input type="radio" name="transport" value="media" data-label="Media Video/Call">Media</label>
@@ -2281,6 +2297,12 @@ const dashboardHTML = `<!doctype html>
               <label class="seg-pill"><input type="radio" name="morph_mode" value="off" data-label="Off" checked>Morph Off</label>
               <label class="seg-pill"><input type="radio" name="morph_mode" value="https" data-label="HTTPS">HTTPS</label>
               <label class="seg-pill"><input type="radio" name="morph_mode" value="video" data-label="Video">Video</label>
+              <label class="seg-pill"><input type="radio" name="morph_mode" value="phantom" data-label="PHANTOM Markov">PHANTOM</label>
+            </div>
+            <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="Adaptive XOR-FEC mode">
+              <label class="seg-pill"><input type="radio" name="fec_mode" value="auto" data-label="FEC Auto" checked>FEC Auto</label>
+              <label class="seg-pill"><input type="radio" name="fec_mode" value="always" data-label="FEC Always">FEC On</label>
+              <label class="seg-pill"><input type="radio" name="fec_mode" value="off" data-label="FEC Off">FEC Off</label>
             </div>
           </fieldset>
 
@@ -3337,6 +3359,7 @@ const dashboardHTML = `<!doctype html>
     if (sc.striped_mode) setRadioGroup('striped_mode', sc.striped_mode);
     if (sc.pq_level) setRadioGroup('pq_level', sc.pq_level);
     if (sc.morph_mode) setRadioGroup('morph_mode', sc.morph_mode);
+    if (sc.fec_mode) setRadioGroup('fec_mode', sc.fec_mode);
     if (sc.chaff_mode) setRadioGroup('chaff_mode', sc.chaff_mode);
     if (typeof sc.conn_rotate_sec === 'number') setRadioGroup('conn_rotate_sec', sc.conn_rotate_sec <= 0 ? 0 : sc.conn_rotate_sec);
     if (typeof sc.ping_interval_sec === 'number') setRadioGroup('ping_interval_sec', sc.ping_interval_sec);
@@ -3464,6 +3487,10 @@ const dashboardHTML = `<!doctype html>
     var wmChk = document.getElementById('chkWireMask');
     var wireMask = typeof sc.wire_mask === 'boolean' ? sc.wire_mask : Boolean(wmChk && wmChk.checked);
     var morphMode = sc.morph_mode || getCheckedVal('morph_mode', 'off');
+    var fecMode = sc.fec_mode || getCheckedVal('fec_mode', 'auto');
+    var totpPaths = typeof sc.totp_paths === 'boolean' ? sc.totp_paths : (transport === 'phantom');
+    var zeroRtt = typeof sc.zero_rtt === 'boolean' ? sc.zero_rtt : true;
+    var asymmetricSwarm = typeof sc.asymmetric_swarm === 'boolean' ? sc.asymmetric_swarm : true;
     var rcChk = document.getElementById('chkRedundantCtrl');
     var redundantCtrl = typeof sc.redundant_ctrl === 'boolean' ? sc.redundant_ctrl : Boolean(rcChk && rcChk.checked);
     var fakeIpChk = document.getElementById('chkFakeIp');
@@ -3559,6 +3586,10 @@ const dashboardHTML = `<!doctype html>
       wire_mask: wireMask,
       morph_mode: morphMode,
       redundant_ctrl: redundantCtrl,
+      fec_mode: fecMode,
+      totp_paths: totpPaths,
+      zero_rtt: zeroRtt,
+      asymmetric_swarm: asymmetricSwarm,
       ua_profile: uaProfile,
       alpn_mode: alpnMode,
       quic_mode: quicMode,
@@ -4088,6 +4119,10 @@ const dashboardHTML = `<!doctype html>
           sc.wire_mask ? '1' : '0',
           sc.morph_mode || '',
           sc.redundant_ctrl ? '1' : '0',
+          sc.fec_mode || '',
+          sc.totp_paths ? '1' : '0',
+          sc.zero_rtt ? '1' : '0',
+          sc.asymmetric_swarm ? '1' : '0',
           sc.ua_profile || '',
           sc.custom_referer || '',
           sc.alpn_mode || '',
@@ -4244,6 +4279,7 @@ const dashboardHTML = `<!doctype html>
     { name: 'striped_mode', title: 'Stream Striping' },
     { name: 'pq_level', title: 'Post-Quantum Level' },
     { name: 'morph_mode', title: 'Traffic Morphing' },
+    { name: 'fec_mode', title: 'Adaptive XOR-FEC' },
     { name: 'chaff_mode', title: 'Chaff Mode' },
     { name: 'conn_rotate_sec', title: 'Conn Auto-Rotate' },
     { name: 'ping_interval_sec', title: 'Keepalive Ping' },

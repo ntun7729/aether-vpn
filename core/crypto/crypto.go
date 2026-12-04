@@ -249,38 +249,70 @@ func (rf *replayFilter) checkAndMark(seq uint64) bool {
 }
 
 type prevRecvKey struct {
-	aead  cipher.AEAD
-	salt  [16]byte
-	until time.Time
+	aead     cipher.AEAD
+	salt     [16]byte
+	until    time.Time
+	pqGen    uint32
+	symEpoch uint32
 }
 
-const maxPrevRecvKeys = 4
+type stagedPQKey struct {
+	chainKey [KeySize]byte
+	aead     cipher.AEAD
+	salt     [16]byte
+	stagedAt time.Time
+}
+
+const maxPrevRecvKeys = 6
 
 // SessionCipher provides bidirectional AEAD (XChaCha20-Poly1305, AES-256-GCM, AES-128-GCM,
 // ChaCha20-Poly1305, or VLESS-style TLS-only passthrough) with monotonic counters mixed with
-// per-direction salts, RFC 6479 packet anti-replay, and zero-drop forward-secret key rotation.
+// per-direction salts, RFC 6479 packet anti-replay, zero-drop forward-secret key rotation,
+// and PHANTOM v5 QUIC-style encrypted headers + continuous PQ Double-Ratchet.
 type SessionCipher struct {
+	ProtocolVersion byte   // 1 = v1..v4 legacy, 5 = PHANTOM v5
 	CipherID        byte
 	PQActive        bool   // True when keys were derived with Post-Quantum Hybrid X25519 + ML-KEM-768/1024
 	PQLevel         string // "", "mlkem768", "mlkem1024"
 	TranscriptBound bool   // True when full SHA-256(ClientHello||ServerHello) transcript was bound into HKDF
 	nonceSize       int
 	tagSize         int
+	isServer        bool
 
-	sendMu   sync.RWMutex
-	sendKey  [KeySize]byte
-	sendAEAD cipher.AEAD
-	sendSalt [16]byte
-	sendSeq  atomic.Uint64
+	// Session-constant PHANTOM v5 keys (masterSecret for 0-RTT tickets, hpKeys for O(1) RFC 9001 header protection)
+	masterSecret [KeySize]byte
+	sendHPKey    [KeySize]byte
+	recvHPKey    [KeySize]byte
+
+	sendMu         sync.RWMutex
+	sendKey        [KeySize]byte
+	sendChainKey   [KeySize]byte
+	sendAEAD       cipher.AEAD
+	sendSalt       [16]byte
+	sendPQGen      uint32
+	sendSymEpoch   uint32
+	sendEpochBytes uint64
+	sendEpochStart time.Time
+	stagedSendPQ   map[uint32]stagedPQKey
+	sendSeq        atomic.Uint64
 
 	recvMu        sync.RWMutex
 	recvKey       [KeySize]byte
+	recvChainKey  [KeySize]byte
 	recvAEAD      cipher.AEAD
 	recvSalt      [16]byte
-	recvPrev      []prevRecvKey // Up to 4 recent epochs retained for 12s during multi-carrier rekey overlap
+	recvPQGen     uint32
+	recvSymEpoch  uint32
+	stagedRecvPQ  map[uint32]stagedPQKey
+	recvPrev      []prevRecvKey // Up to 6 recent epochs retained for 12s during multi-carrier ratchet overlap
 	seenRekeySalt map[[32]byte]struct{}
 	rekeyCount    atomic.Uint64
+	ratchetCount  atomic.Uint64
 	replay        replayFilter
+
+	// Tunable symmetric ratchet thresholds (defaults: 16 MiB / 90s; overridable in tests)
+	symRatchetBytes uint64
+	symRatchetAge   time.Duration
 }
 
 // DeriveSessionCipher derives XChaCha20-Poly1305 session keys (default / backward compatible).
@@ -384,10 +416,12 @@ func DeriveSessionCipherV4(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 	}
 
 	sc := &SessionCipher{
+		ProtocolVersion: 1,
 		CipherID:        cipherID,
 		PQActive:        len(pqShared) > 0,
 		PQLevel:         normPQLvl,
 		TranscriptBound: len(transcriptHash) == 32,
+		isServer:        isServer,
 		seenRekeySalt:   make(map[[32]byte]struct{}, 8),
 	}
 	copy(sc.sendKey[:], sendKey)
