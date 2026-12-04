@@ -163,10 +163,10 @@ data class AetherConfig(
     val savedNodes: List<ServerNode> = emptyList(),
     val cfScanCidrs: String = "", // optional custom CIDRs for CF scanner (blank = all 14 official CF CIDRs)
     val cfScanCount: Int = 50,    // number of IPs to sample across CIDRs (10..500)
-    val accentTheme: String = "violet", // violet | emerald | ocean | slate | dynamic
+    val accentTheme: String = "emerald", // emerald | cyan | amber | violet | crimson | titanium | dynamic | monochrome
     val amoledBlack: Boolean = false,
-    val reducedMotion: Boolean = true,
-    val heroStyle: String = "dial" // legacy field retained for config compatibility
+    val reducedMotion: Boolean = false,
+    val heroStyle: String = "dial" // dial | globe
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
         "phantom" -> copy(
@@ -901,21 +901,6 @@ object ConfigStore {
         val cleanIp = p.getString("cf_clean_ip", "") ?: ""
         val rawNodes = if (p.contains("saved_nodes_json")) p.getString("saved_nodes_json", "[]") else null
         val savedNodes = decodeSavedNodes(rawNodes, primary, fallback, cleanIp)
-        val savedAccent = p.getString("accent_theme", null)
-        val migratedAccent = if (!p.getBoolean("ui_v112_calm_migrated", false)) {
-            val nextAccent = if (savedAccent == null || savedAccent.equals("emerald", ignoreCase = true)) {
-                "violet"
-            } else {
-                savedAccent
-            }
-            p.edit()
-                .putString("accent_theme", nextAccent)
-                .putBoolean("ui_v112_calm_migrated", true)
-                .apply()
-            nextAccent
-        } else {
-            savedAccent ?: "violet"
-        }
         return AetherConfig(
             psk = p.getString("psk", "") ?: "",
             primaryUrl = primary,
@@ -979,9 +964,9 @@ object ConfigStore {
             savedNodes = savedNodes,
             cfScanCidrs = p.getString("cf_scan_cidrs", "") ?: "",
             cfScanCount = p.getInt("cf_scan_count", 50).coerceIn(10, 500),
-            accentTheme = migratedAccent,
+            accentTheme = p.getString("accent_theme", "emerald") ?: "emerald",
             amoledBlack = p.getBoolean("amoled_black", false),
-            reducedMotion = p.getBoolean("reduced_motion", true),
+            reducedMotion = p.getBoolean("reduced_motion", false),
             heroStyle = p.getString("hero_style", "dial") ?: "dial"
         )
     }
