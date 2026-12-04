@@ -17,6 +17,7 @@ import (
 
 	"github.com/aether-vpn/aether/core/carrier"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
+	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
 )
 
@@ -2147,10 +2148,12 @@ func (s *Session) Close() error {
 	return nil
 }
 
-// Stream implements net.Conn with ordered multi-carrier striping and zero-thrash ringBuffer.
+// Stream implements net.Conn with ordered multi-carrier striping and zero-thrash ringBuffer,
+// or transparently wraps a standalone PHANTOM stream when connected via core/phantom.
 type Stream struct {
 	ID           uint32
 	sess         *Session
+	phantomSt    *phantom.Stream
 	striped      bool
 	smartStriped bool
 	mode         atomic.Int32 // stripeModePinned | stripeModeStriped | stripeModeSmart
@@ -2507,7 +2510,16 @@ func (st *Stream) deliverReset() {
 	st.winMu.Unlock()
 }
 
+// WrapPhantomStream wraps a standalone core/phantom Stream into a *session.Stream
+// with zero extra buffering so all callers (mobile, client, desktop) work transparently.
+func WrapPhantomStream(ps *phantom.Stream) *Stream {
+	return &Stream{phantomSt: ps}
+}
+
 func (st *Stream) Read(p []byte) (int, error) {
+	if st.phantomSt != nil {
+		return st.phantomSt.Read(p)
+	}
 	st.readMu.Lock()
 	for st.rb.len() == 0 && !st.readEOF && !st.readReset.Load() {
 		if !st.readDeadline.IsZero() && !time.Now().Before(st.readDeadline) {
@@ -2544,6 +2556,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 }
 
 func (st *Stream) Write(p []byte) (int, error) {
+	if st.phantomSt != nil {
+		return st.phantomSt.Write(p)
+	}
 	if st.closed.Load() || st.writeClosed.Load() {
 		return 0, net.ErrClosed
 	}
@@ -2569,10 +2584,17 @@ func (st *Stream) Write(p []byte) (int, error) {
 		if len(chunk) > chunkLimit {
 			chunk = p[:chunkLimit]
 		}
-		// Pillar 6B: Split inner TLS ClientHello records on stream open to erase TLS-in-TLS fingerprints!
-		if isPhantomMorph && st.nextSendSeq == 0 {
-			if splitAt, ok := DetectInnerTLSClientHelloSplit(1, chunk); ok && splitAt < len(chunk) {
-				chunk = chunk[:splitAt]
+		// Universal AnyTLS opening-packet TLS-in-TLS anti-DPI splitting across ALL protocols (WS/H3/XHTTP/Media/Range)
+		// whenever padding or morphing is active — breaks ClientHello length fingerprints with 0% bulk slowdown!
+		if st.nextSendSeq < 4 && (st.sess.maxPad.Load() > 0 || st.sess.getMorphMode() != "off") {
+			if st.nextSendSeq == 0 {
+				if splitAt, ok := DetectInnerTLSClientHelloSplit(1, chunk); ok && splitAt < len(chunk) {
+					chunk = chunk[:splitAt]
+				} else if len(chunk) > 260 && len(chunk) <= 4096 {
+					chunk = chunk[:140+mathrand.IntN(140)]
+				}
+			} else if len(chunk) > 320 && len(chunk) <= 2048 {
+				chunk = chunk[:160+mathrand.IntN(160)]
 			}
 		}
 
@@ -2625,6 +2647,9 @@ func (st *Stream) Write(p []byte) (int, error) {
 }
 
 func (st *Stream) CloseWrite() error {
+	if st.phantomSt != nil {
+		return st.phantomSt.CloseWrite()
+	}
 	if st.writeClosed.Swap(true) {
 		return nil
 	}
@@ -2645,6 +2670,9 @@ func (st *Stream) CloseWrite() error {
 }
 
 func (st *Stream) Close() error {
+	if st.phantomSt != nil {
+		return st.phantomSt.Close()
+	}
 	if st.closed.Swap(true) {
 		return nil
 	}
@@ -2685,15 +2713,32 @@ func (st *Stream) Close() error {
 	return nil
 }
 
-func (st *Stream) LocalAddr() net.Addr  { return dummyAddr("aether-local") }
-func (st *Stream) RemoteAddr() net.Addr { return dummyAddr("aether-remote") }
+func (st *Stream) LocalAddr() net.Addr {
+	if st.phantomSt != nil {
+		return st.phantomSt.LocalAddr()
+	}
+	return dummyAddr("aether-local")
+}
+
+func (st *Stream) RemoteAddr() net.Addr {
+	if st.phantomSt != nil {
+		return st.phantomSt.RemoteAddr()
+	}
+	return dummyAddr("aether-remote")
+}
 
 func (st *Stream) SetDeadline(t time.Time) error {
+	if st.phantomSt != nil {
+		return st.phantomSt.SetDeadline(t)
+	}
 	_ = st.SetReadDeadline(t)
 	return st.SetWriteDeadline(t)
 }
 
 func (st *Stream) SetReadDeadline(t time.Time) error {
+	if st.phantomSt != nil {
+		return st.phantomSt.SetReadDeadline(t)
+	}
 	st.readMu.Lock()
 	st.readDeadline = t
 	if st.readTimer != nil {
@@ -2717,6 +2762,9 @@ func (st *Stream) SetReadDeadline(t time.Time) error {
 }
 
 func (st *Stream) SetWriteDeadline(t time.Time) error {
+	if st.phantomSt != nil {
+		return st.phantomSt.SetWriteDeadline(t)
+	}
 	st.winMu.Lock()
 	st.writeDeadline = t
 	if st.writeTimer != nil {

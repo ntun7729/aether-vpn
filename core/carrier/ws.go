@@ -815,21 +815,17 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 			return nil, lastErr
 		}
 
-		// Wave 1: Top 4 flagship transports (staggered 200ms).
-		// When ALPN explicitly requests HTTP/3 or QUIC, prioritize QUIC/H3 first so TCP WS doesn't preempt them.
-		wave1 := []string{"ws", "media", "range", "h3"}
+		// Wave 1: Top upgraded non-PHANTOM transports (staggered 180ms).
+		// When ALPN explicitly requests HTTP/3 or QUIC, prioritize H3 first so TCP WS doesn't preempt it.
+		wave1 := []string{"ws", "h3", "xhttp"}
 		if alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3" || alpnMode == "quic" {
-			wave1 = []string{"quic", "h3", "ws", "media"}
+			wave1 = []string{"h3", "ws", "xhttp"}
 		}
-		if c, err := raceWave(wave1, 200*time.Millisecond); err == nil {
+		if c, err := raceWave(wave1, 180*time.Millisecond); err == nil {
 			return c, nil
 		}
-		// Wave 2: Enterprise H2/RPC transports (staggered 200ms)
-		if c, err := raceWave([]string{"xhttp", "h2", "grpc", "rpc"}, 200*time.Millisecond); err == nil {
-			return c, nil
-		}
-		// Wave 3: Deep camouflage & emergency transports
-		c, err := raceWave([]string{"wsh2", "asset", "pulse", "doh"}, 200*time.Millisecond)
+		// Wave 2: Deep video CDN & stateless 206 byte-range camouflage
+		c, err := raceWave([]string{"media", "range"}, 180*time.Millisecond)
 		if err == nil {
 			return c, nil
 		}

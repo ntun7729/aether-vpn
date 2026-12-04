@@ -506,21 +506,12 @@ private fun extractHost(url: String): String {
 }
 
 private fun transportLabel(transport: String): String = when (transport.lowercase(Locale.US)) {
-    "phantom" -> "PHANTOM v5"
+    "phantom", "hybrid" -> "PHANTOM"
     "ws" -> "WebSocket"
+    "h3", "http3", "http/3", "quic", "quic_multi" -> "H3 QUIC"
+    "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "XHTTP"
     "media", "video", "stream" -> "Media"
-    "range", "sse" -> "Range 206"
-    "h3" -> "H3 QUIC"
-    "quic", "quic_multi" -> "QUIC Multi"
-    "xhttp" -> "XHTTP"
-    "grpc" -> "gRPC"
-    "h2" -> "HTTP/2"
-    "rpc" -> "RPC Proto"
-    "wsh2", "ws_h2" -> "WS-H2"
-    "asset" -> "Asset WebP"
-    "pulse" -> "Pulse"
-    "doh" -> "DoH"
-    "hybrid" -> "Hybrid"
+    "range", "sse", "pulse", "doh" -> "Range 206"
     else -> "AUTO"
 }
 
@@ -593,7 +584,7 @@ private fun paddingLabel(mode: String): String = when (mode.lowercase(Locale.US)
 }
 
 private fun protocolProfileLabel(profile: String): String = when (profile.lowercase(Locale.US)) {
-    "phantom" -> "PHANTOM v5"
+    "phantom" -> "PHANTOM"
     "fast" -> "Aether-Fast"
     "ghost" -> "Aether-Ghost"
     "custom" -> "Custom"
@@ -769,11 +760,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "11.3.0"
+    val name = pi.versionName ?: "12.0.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "11.3.0" to 45L
+    "12.0.0" to 46L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -3754,30 +3745,21 @@ private fun ProtocolSubScreen(
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     val protocolModes = listOf(
-        Triple("phantom", "PHANTOM v5 (Flagship)", "9-Pillar PQ Double-Ratchet · 0-RTT · SACK · XOR-FEC · Asymmetric Swarm · TOTP Paths"),
-        Triple("mux", "Aether-Mux", "Default X25519 + AEAD multi-path (Auto · Chrome · Balanced)"),
-        Triple("fast", "Aether-Fast", "Max speed, zero double-encrypt (TLS-Only · WS · Off pad · 60KB/8MB)"),
+        Triple("phantom", "PHANTOM (Standalone)", "Zero-Magic Cells · Noise ML-KEM-1024 · 0-RTT · AnyTLS · Dual-Plane /p · TOTP"),
+        Triple("mux", "Aether-Mux", "Smart Auto Cascade (PHANTOM → WS → H3 → XHTTP · Chrome · Balanced)"),
+        Triple("fast", "Aether-Fast", "Max speed, zero double-encrypt (TLS-Only · WS · Off pad · 60KB/16MB)"),
         Triple("ghost", "Aether-Ghost", "Heavy anti-DPI stealth (XHTTP · Random uTLS · Strict TLS Frag · Stealth pad)")
     )
 
     data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
-        TransportBento("phantom", "PHANTOM v5", "FLAGSHIP", "H3+WS+Media+XHTTP · SACK · FEC · Bandit"),
-        TransportBento("auto", "AUTO", "SMART", "WS → Media → Range → H3 → XHTTP → H2 → gRPC → RPC → DoH"),
-        TransportBento("ws", "WebSocket", "FASTEST", "0-alloc pool · Railway & CF"),
-        TransportBento("media", "Aether-Media", "VIDEO-CDN", "4×DL/6×UL fMP4·WebM·RTC"),
-        TransportBento("range", "Aether-Range", "206-CDN", "Stateless 206 Range bursts"),
-        TransportBento("h3", "H3 / QUIC", "UDP-443", "4×/6× QUIC + 0-RTT + ECH"),
-        TransportBento("quic", "QUIC-Multi", "0-RTT", "4G/5G multi-stream QUIC"),
-        TransportBento("hybrid", "Aether-Hybrid", "4-IN-1", "WS + H3/RPC + Media + Range"),
-        TransportBento("xhttp", "XHTTP", "H2+H1.1", "Dual-stack 4×DL/6×UL"),
-        TransportBento("grpc", "gRPC", "TURBO", "4×DL/6×UL H2 gRPC frames"),
-        TransportBento("h2", "HTTP/2", "TURBO", "4×DL/6×UL binary H2"),
-        TransportBento("rpc", "Aether-RPC", "PROTOBUF", "Cloud API Protobuf H2"),
-        TransportBento("wsh2", "Aether-WS-H2", "ALPN-H2", "RFC 6455 frames inside H2"),
-        TransportBento("asset", "Aether-Asset", "WEBP-CDN", "RIFF WebP/WASM pipeline"),
-        TransportBento("pulse", "Aether-Pulse", "STATELESS", "4× overlapping H2 bursts"),
-        TransportBento("doh", "Aether-DoH", "DNS-MSG", "RFC 8484 DNS-over-HTTPS")
+        TransportBento("phantom", "PHANTOM", "STANDALONE", "Zero-Magic Cells · Noise PQ · AnyTLS · /p"),
+        TransportBento("auto", "AUTO", "SMART", "PHANTOM → WS → H3 → XHTTP → Media → Range"),
+        TransportBento("ws", "WebSocket", "TURBO", "0-alloc pool + AnyTLS opening split"),
+        TransportBento("h3", "H3 / QUIC", "UDP-443", "True QUIC · 0-RTT · ECH · zero TCP HoL"),
+        TransportBento("xhttp", "XHTTP", "H2+H1.1", "Polymorphic dual-stack split-stream"),
+        TransportBento("media", "Aether-Media", "VIDEO-CDN", "fMP4 · YouTube DASH · WebM · Live HLS"),
+        TransportBento("range", "Aether-Range", "206-CDN", "Stateless 206 byte-range CDN bursts")
     )
 
     val mediaPersonas = listOf(

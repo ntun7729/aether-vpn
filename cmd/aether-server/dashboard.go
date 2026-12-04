@@ -15,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "10.0.0"
+const serverVersion = "12.0.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -174,6 +174,73 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
+	var pArchTx, pArchRx uint64
+	if s.phantomSrv != nil {
+		pArchTx, pArchRx = s.phantomSrv.ArchivedBytes()
+		for _, ps := range s.phantomSrv.SessionSnapshots() {
+			st := ps.Stats
+			totalCarriers += st.ActiveLanes
+			totalStreams += st.ActiveStreams
+			liveTx += st.TxBytes
+			liveRx += st.RxBytes
+			lanes := make([]session.CarrierStat, 0, len(st.Lanes))
+			var jitterMs int64
+			for _, ln := range st.Lanes {
+				if ln.JitterMs > jitterMs {
+					jitterMs = ln.JitterMs
+				}
+				lanes = append(lanes, session.CarrierStat{
+					ID:        uint64(ln.ID),
+					Transport: ln.Kind,
+					RTTMs:     ln.RTTMs,
+					JitterMs:  ln.JitterMs,
+					QueueLen:  ln.QueueLen,
+					Degraded:  ln.Degraded,
+					TxBytes:   ln.TxBytes,
+					RxBytes:   ln.RxBytes,
+				})
+			}
+			if len(recentConns) < 60 {
+				for _, rc := range ps.Recent {
+					if len(recentConns) >= 60 {
+						break
+					}
+					recentConns = append(recentConns, session.ConnRecord{
+						ID:        rc.ID,
+						Host:      rc.Host,
+						Port:      rc.Port,
+						Transport: rc.Transport,
+						Status:    rc.Status,
+						TxBytes:   rc.TxBytes,
+						RxBytes:   rc.RxBytes,
+						StartedAt: rc.StartedAt,
+					})
+				}
+			}
+			sessions = append(sessions, sessInfo{
+				ID:              fmt.Sprintf("%x", ps.ID[:6]),
+				Cipher:          st.Cipher,
+				PQActive:        st.PQActive,
+				PQLevel:         st.PQLevel,
+				TranscriptBound: true,
+				Transport:       "phantom",
+				Carriers:        st.ActiveLanes,
+				CarrierDetails:  lanes,
+				Streams:         st.ActiveStreams,
+				UDPFlows:        0,
+				TxBytes:         st.TxBytes,
+				RxBytes:         st.RxBytes,
+				RTTMs:           st.RTTMs,
+				JitterMs:        jitterMs,
+				ProtocolVersion: 2,
+				RatchetEpoch:    uint64(st.RatchetEpoch),
+				ZeroRTTUsed:     st.ZeroRTTUsed,
+				AgeSec:          int64(now.Sub(ps.CreatedAt).Seconds()),
+				createdAt:       ps.CreatedAt,
+			})
+		}
+	}
+
 	sort.Slice(sessions, func(i, j int) bool {
 		if !sessions[i].createdAt.Equal(sessions[j].createdAt) {
 			return sessions[i].createdAt.After(sessions[j].createdAt)
@@ -181,8 +248,8 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		return sessions[i].ID < sessions[j].ID
 	})
 
-	totalTx := s.archivedTx.Load() + liveTx
-	totalRx := s.archivedRx.Load() + liveRx
+	totalTx := s.archivedTx.Load() + pArchTx + liveTx
+	totalRx := s.archivedRx.Load() + pArchRx + liveRx
 
 	s.rateMu.RLock()
 	downBps := s.liveDownBps
@@ -338,6 +405,10 @@ func (s *Server) handleAPIKick(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if kicked == nil {
+		if s.phantomSrv != nil && s.phantomSrv.KickSession(body.SessionID) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kicked": body.SessionID})
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
 		return
 	}
@@ -2188,22 +2259,13 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-3">
             <legend class="field-label">Transport Mode</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Transport mode">
-              <label class="seg-pill"><input type="radio" name="transport" value="phantom" data-label="PHANTOM v5 Swarm">PHANTOM v5</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="phantom" data-label="PHANTOM Standalone">PHANTOM</label>
               <label class="seg-pill"><input type="radio" name="transport" value="auto" data-label="Auto" checked>Auto</label>
               <label class="seg-pill"><input type="radio" name="transport" value="ws" data-label="WebSocket">WebSocket</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="h3" data-label="HTTP/3 QUIC">H3 QUIC</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="xhttp" data-label="XHTTP Dual">XHTTP</label>
               <label class="seg-pill"><input type="radio" name="transport" value="media" data-label="Media Video/Call">Media</label>
               <label class="seg-pill"><input type="radio" name="transport" value="range" data-label="Range 206 CDN">Range 206</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="h3" data-label="HTTP/3 QUIC">H3 QUIC</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="quic" data-label="QUIC Multi 0-RTT">QUIC Multi</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="xhttp" data-label="XHTTP Dual">XHTTP</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="grpc" data-label="gRPC Turbo">gRPC</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="h2" data-label="HTTP/2 Turbo">HTTP/2</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="rpc" data-label="RPC Protobuf">RPC</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="wsh2" data-label="WS-H2">WS-H2</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="asset" data-label="Asset WebP">Asset</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="pulse" data-label="Pulse Burst">Pulse</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="doh" data-label="DoH Mimic">DoH</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="hybrid" data-label="Hybrid 4-in-1">Hybrid</label>
             </div>
             <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="Media camouflage persona">
               <label class="seg-pill"><input type="radio" name="media_profile" value="cdn_video" data-label="CDN Video" checked>CDN Video</label>

@@ -1,6 +1,7 @@
 // Lightweight edge sync gateway for real-time collaborative notes.
 
 const TURBO_SUFFIXES = [
+  "/p",
   "/h2",
   "/h3",
   "/quic",
@@ -54,7 +55,7 @@ function orderOriginsByHealth(origins) {
 }
 
 const TOTP_ROUTE_RE =
-  /^\/(?:v3\/cdn\/[0-9a-f]{12}\/chunk|api\/v2\/metrics\/[0-9a-f]{12}|assets\/js\/[0-9a-f]{12}\.mjs|static\/media\/[0-9a-f]{12}\.m4s)(?:\/(?:h2|h3|quic|xhttp|grpc|rpc|wsh2|asset|media|range|pulse|doh|cfg))?$/;
+  /^\/(?:v3\/cdn\/[0-9a-f]{12}\/chunk|api\/v2\/metrics\/[0-9a-f]{12}|assets\/js\/[0-9a-f]{12}\.mjs|static\/media\/[0-9a-f]{12}\.m4s)(?:\/(?:p|h2|h3|quic|xhttp|grpc|rpc|wsh2|asset|media|range|pulse|doh|cfg))?$/;
 
 function isAllowedRoute(pathname, env) {
   if (pathname === "/aether.v1.SyncService/Tunnel" || pathname === "/telemetry.v2.EventIngest/Stream") return true;

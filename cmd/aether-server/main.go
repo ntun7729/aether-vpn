@@ -32,6 +32,7 @@ import (
 	acrypto "github.com/aether-vpn/aether/core/crypto"
 	adns "github.com/aether-vpn/aether/core/dns"
 	"github.com/aether-vpn/aether/core/netguard"
+	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
 	"github.com/aether-vpn/aether/core/session"
 )
@@ -304,8 +305,9 @@ type Server struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	mu       sync.Mutex
-	sessions map[[16]byte]*serverSession
+	mu         sync.Mutex
+	sessions   map[[16]byte]*serverSession
+	phantomSrv *phantom.Server
 }
 
 func buildDecoyProxy(decoyURL string, guard *netguard.Guard) (*httputil.ReverseProxy, error) {
@@ -470,6 +472,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		ticketReplay: acrypto.NewTicketReplayGuard(),
 		sessions:     make(map[[16]byte]*serverSession),
 	}
+	s.initPhantomServer()
 	go s.gcLoop()
 	go s.rateLoop()
 	return s
@@ -542,7 +545,15 @@ func (s *Server) currentTotals() (uint64, uint64) {
 		liveRx += st.RxBytes
 	}
 	s.mu.Unlock()
-	return s.archivedTx.Load() + liveTx, s.archivedRx.Load() + liveRx
+	var pArchTx, pArchRx uint64
+	if s.phantomSrv != nil {
+		for _, ps := range s.phantomSrv.SessionSnapshots() {
+			liveTx += ps.Stats.TxBytes
+			liveRx += ps.Stats.RxBytes
+		}
+		pArchTx, pArchRx = s.phantomSrv.ArchivedBytes()
+	}
+	return s.archivedTx.Load() + pArchTx + liveTx, s.archivedRx.Load() + pArchRx + liveRx
 }
 
 // rateLoop computes a smooth 3-second sliding-window Mbps rate on the server's monotonic clock.
@@ -668,6 +679,9 @@ func (s *Server) broadcastSyncConfig(excludeID [16]byte, hasExclude bool) {
 		go func(target *session.Session) {
 			_ = target.SendConfigSync(raw)
 		}(sess)
+	}
+	if s.phantomSrv != nil {
+		go s.phantomSrv.BroadcastSync(raw, excludeID, hasExclude)
 	}
 }
 
@@ -869,12 +883,9 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 		s.cipherName = acrypto.CipherName(acrypto.ParseCipher(patch.Cipher))
 	}
 	if patch.Transport != "" {
-		tr := strings.ToLower(strings.TrimSpace(patch.Transport))
-		if tr == "sse" {
-			tr = "range" // Legacy SSE transparently upgraded to Aether-Range
-		}
+		tr := carrier.NormalizeTransport(patch.Transport)
 		switch tr {
-		case "auto", "phantom", "ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh", "hybrid":
+		case "auto", "phantom", "ws", "h3", "xhttp", "media", "range":
 			s.transport = tr
 		}
 	}
@@ -1148,6 +1159,8 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 		switch reqPath {
 		case b:
 			return "ws"
+		case b + "/p":
+			return "phantom"
 		case b + "/h2", b + "/h3", b + "/quic":
 			return "h2"
 		case b + "/xhttp":
@@ -1433,6 +1446,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		return
+
+	case route == "phantom" && s.phantomSrv != nil:
+		s.phantomSrv.ServeHTTP(w, r)
 		return
 
 	case route == "ws" && websocket.IsWebSocketUpgrade(r):
@@ -1877,6 +1894,13 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 // resolveUDP53 serves cached DNS responses in <0.1ms, blocks ad domains via NXDOMAIN when enabled,
 // deduplicates concurrent identical queries, and races upstream DNS servers with a 75ms stagger.
 func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.Address, query []byte, upstreams []string) {
+	s.resolveUDP53Reply(query, upstreams,
+		func(qname string) { ss.sess.RecordBlockedConn(qname, 53) },
+		func(resp []byte) { _ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, resp) },
+	)
+}
+
+func (s *Server) resolveUDP53Reply(query []byte, upstreams []string, onBlocked func(string), sendReply func([]byte)) {
 	s.dnsQueries.Add(1)
 
 	s.cfgMu.RLock()
@@ -1887,9 +1911,11 @@ func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.A
 
 	if adblockSNI && blocker != nil {
 		if qname, ok := adblock.ExtractDNSQueryName(query); ok && blocker.IsBlocked(qname) {
-			ss.sess.RecordBlockedConn(qname, 53)
+			if onBlocked != nil {
+				onBlocked(qname)
+			}
 			if nx := adblock.BuildNXDomain(query); nx != nil {
-				_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, nx)
+				sendReply(nx)
 			}
 			return
 		}
@@ -1898,14 +1924,14 @@ func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.A
 	if filterAAAA && adns.IsAAAAQuery(query) {
 		s.dnsAAAAFiltered.Add(1)
 		if empty := adns.BuildEmptyNoError(query); empty != nil {
-			_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, empty)
+			sendReply(empty)
 		}
 		return
 	}
 
 	if cached, ok := s.udpDNSCache.Get(query); ok {
 		s.dnsCacheHits.Add(1)
-		_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, cached)
+		sendReply(cached)
 		return
 	}
 	cacheGen := s.udpDNSCache.Gen()
@@ -1923,7 +1949,7 @@ func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.A
 				copy(out, call.resp)
 				out[0] = query[0]
 				out[1] = query[1]
-				_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, out)
+				sendReply(out)
 			}
 			return
 		}
@@ -1981,7 +2007,7 @@ func (s *Server) resolveUDP53(ss *serverSession, flowID uint32, origAddr proto.A
 			}
 			s.dnsInflightMu.Unlock()
 		}
-		_ = ss.sess.SendUDP(flowID, origAddr.Host, origAddr.Port, resp)
+		sendReply(resp)
 	case <-qctx.Done():
 	}
 }

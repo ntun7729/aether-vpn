@@ -1,0 +1,114 @@
+package carrier
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// NormalizeTransport maps legacy/redundant transport names onto AetherVPN's clean 7-protocol lineup:
+//   - "phantom" (Flagship standalone Zero-Magic Cell + Noise PQ + AnyTLS protocol)
+//   - "auto"    (Smart cascade: phantom -> ws -> h3 -> xhttp -> media -> range)
+//   - "ws"      (WebSocket Turbo)
+//   - "h3"      (HTTP/3 QUIC UDP-443; absorbs legacy "quic"/"quic_multi")
+//   - "xhttp"   (Polymorphic H2/H1.1 split-stream; absorbs legacy "h2"/"grpc"/"rpc"/"wsh2"/"asset")
+//   - "media"   (Video CDN disguise: fMP4/DASH/WebM/HLS)
+//   - "range"   (Stateless 206 byte-range bursts; absorbs legacy "pulse"/"doh"/"sse")
+func NormalizeTransport(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "auto":
+		return "auto"
+	case "phantom", "hybrid":
+		return "phantom"
+	case "ws":
+		return "ws"
+	case "h3", "http3", "http/3", "quic", "quic_multi":
+		return "h3"
+	case "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset":
+		return "xhttp"
+	case "media", "video", "stream":
+		return "media"
+	case "range", "sse", "pulse", "doh":
+		return "range"
+	default:
+		return "auto"
+	}
+}
+
+// ResolveEndpointURL applies an optional custom camouflage path to rawURL.
+func ResolveEndpointURL(rawURL, customPath string) string {
+	return resolveEndpointURL(rawURL, customPath)
+}
+
+// EffectiveSNI returns the TLS ServerName to present for ep.
+func EffectiveSNI(ep Endpoint, fallbackHost string) string {
+	return effectiveSNI(ep, fallbackHost)
+}
+
+// ApplyStealthHeaders populates browser-aligned HTTP headers for ep.
+func ApplyStealthHeaders(h http.Header, ep Endpoint) {
+	applyStealthHeaders(h, ep)
+}
+
+// ApplyHostHeader sets req.Host when ep.HostHeader is configured.
+func ApplyHostHeader(req *http.Request, ep Endpoint) {
+	applyHostHeader(req, ep)
+}
+
+// DialStealthTCP connects a raw TCP socket honoring BindInterface, ResolveIP, and TCP_NODELAY.
+func DialStealthTCP(ctx context.Context, ep Endpoint, network, addr, port string, timeout time.Duration) (net.Conn, error) {
+	d := &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 25 * time.Second,
+	}
+	setDialerInterface(d, ep.BindInterface)
+	target := addr
+	if ep.ResolveIP != "" {
+		target = net.JoinHostPort(ep.ResolveIP, port)
+	}
+	conn, err := d.DialContext(ctx, network, target)
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	return conn, err
+}
+
+// DialStealthTLS connects TCP + uTLS/ECH/TLS-Fragmentation/RecordSplit honoring all Endpoint stealth knobs.
+func DialStealthTLS(ctx context.Context, ep Endpoint, network, addr, host, port string, defaultALPN []string, timeout time.Duration) (net.Conn, error) {
+	d := &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 25 * time.Second,
+	}
+	setDialerInterface(d, ep.BindInterface)
+	target := addr
+	if ep.ResolveIP != "" {
+		target = net.JoinHostPort(ep.ResolveIP, port)
+	}
+	return dialTCPWithTLS(ctx, d, network, target, effectiveSNI(ep, host), ep, defaultALPN)
+}
+
+// BindUDPWithInterface creates a UDP socket bound to ep.BindInterface when set (used by PHANTOM H3 QUIC lanes).
+func BindUDPWithInterface(ep Endpoint) (*net.UDPConn, error) {
+	return listenUDPInterface(ep.BindInterface)
+}
+
+// ParseTargetHostPort extracts host, port, and normalized scheme from an endpoint URL.
+func ParseTargetHostPort(rawURL string) (u *url.URL, host, port string, err error) {
+	u, err = url.Parse(rawURL)
+	if err != nil {
+		return nil, "", "", err
+	}
+	host = u.Hostname()
+	port = u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "ws") {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+	return u, host, port, nil
+}

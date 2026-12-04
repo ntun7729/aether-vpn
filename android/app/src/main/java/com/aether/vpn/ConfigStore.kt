@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 data class ServerNode(
     val id: String,
@@ -100,13 +101,28 @@ fun decodeSavedNodes(raw: String?, primaryUrl: String, fallbackUrl: String, cfCl
     }
 }
 
+fun normalizeTransport(raw: String, allowBlank: Boolean = false): String {
+    val t = raw.trim().lowercase(Locale.US)
+    if (t.isEmpty()) return if (allowBlank) "" else "auto"
+    return when (t) {
+        "auto" -> "auto"
+        "phantom", "hybrid" -> "phantom"
+        "ws" -> "ws"
+        "h3", "http3", "http/3", "quic", "quic_multi" -> "h3"
+        "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "xhttp"
+        "media", "video", "stream" -> "media"
+        "range", "sse", "pulse", "doh" -> "range"
+        else -> if (allowBlank) "" else "auto"
+    }
+}
+
 data class AetherConfig(
     val psk: String = "",
     val primaryUrl: String = "",
     val fallbackUrl: String = "",
     val cfCleanIp: String = "",
     val protocolProfile: String = "mux", // mux | fast | ghost | custom
-    val transport: String = "auto", // auto | ws | media | range | h3 | quic | xhttp | grpc | h2 | rpc | wsh2 | asset | pulse | doh | hybrid
+    val transport: String = "auto", // phantom | auto | ws | h3 | xhttp | media | range
     val mediaProfile: String = "cdn_video", // cdn_video | google_video | video_call | live_stream
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
     val echDomain: String = "auto", // Third-party public ECH domain (auto | cloudflare-ech.com | steamdb.info | ...)
@@ -460,7 +476,7 @@ data class AetherConfig(
             val nextProfile = j.optString("protocol_profile", protocolProfile).ifBlank { protocolProfile }
             val nextCipher = j.optString("cipher", cipher).ifBlank { cipher }
             val rawTransport = j.optString("transport", transport).ifBlank { transport }
-            val nextTransport = if (rawTransport.equals("sse", ignoreCase = true)) "range" else rawTransport
+            val nextTransport = normalizeTransport(rawTransport)
             val nextMediaProfile = j.optString("media_profile", mediaProfile).ifBlank { mediaProfile }
             val nextEchEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", echEnabled) else echEnabled
             val nextEchDomain = if (j.has("ech_domain")) j.optString("ech_domain", echDomain).trim().ifBlank { "auto" } else echDomain
@@ -750,7 +766,7 @@ data class AetherConfig(
                         if (u.isBlank()) continue
                         val hostLabel = try { java.net.URI(u).host?.takeIf { it.isNotBlank() } ?: u } catch (_: Exception) { u }
                         val rawNodeTr = o.optString("transport", "").trim()
-                        val normNodeTr = if (rawNodeTr.equals("sse", ignoreCase = true)) "range" else rawNodeTr
+                        val normNodeTr = normalizeTransport(rawNodeTr, allowBlank = true)
                         importedNodes.add(
                             ServerNode(
                                 id = "node_imp_${System.currentTimeMillis()}_$i",
@@ -837,7 +853,7 @@ data class AetherConfig(
                     savedNodes = mergedNodes,
                     cfCleanIp = importedCleanIp,
                     protocolProfile = j.optString("protocol_profile", current.protocolProfile).ifBlank { current.protocolProfile },
-                    transport = j.optString("transport", current.transport).ifBlank { current.transport }.let { if (it.equals("sse", ignoreCase = true)) "range" else it },
+                    transport = normalizeTransport(j.optString("transport", current.transport).ifBlank { current.transport }),
                     mediaProfile = j.optString("media_profile", current.mediaProfile).ifBlank { current.mediaProfile },
                     echEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", current.echEnabled) else current.echEnabled,
                     echDomain = if (j.has("ech_domain")) j.optString("ech_domain", current.echDomain).trim().ifBlank { "auto" } else current.echDomain,
@@ -907,7 +923,7 @@ object ConfigStore {
             fallbackUrl = fallback,
             cfCleanIp = cleanIp,
             protocolProfile = p.getString("protocol_profile", "mux") ?: "mux",
-            transport = (p.getString("transport", "auto") ?: "auto").let { if (it.equals("sse", ignoreCase = true)) "range" else it },
+            transport = normalizeTransport(p.getString("transport", "auto") ?: "auto"),
             mediaProfile = p.getString("media_profile", "cdn_video") ?: "cdn_video",
             echEnabled = p.getBoolean("ech_enabled", false),
             echDomain = p.getString("ech_domain", "auto") ?: "auto",

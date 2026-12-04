@@ -681,11 +681,8 @@
 const API_TOKEN = (document.querySelector('meta[name="aether-token"]') || {}).content || '';
 
 const PROTOS = [
-  ['auto','Auto Race'],['ws','WebSocket'],['quic','QUIC / H3'],
-  ['h3','HTTP/3 UDP'],['media','Aether-Media'],['range','Range 206'],
-  ['h2','HTTP/2'],['grpc','gRPC'],['rpc','Protobuf'],
-  ['xhttp','XHTTP'],['wsh2','WS-H2'],['asset','WebP Asset'],
-  ['pulse','Pulse Burst'],['doh','DNS-HTTPS'],['hybrid','Hybrid']
+  ['phantom','PHANTOM (Standalone)'],['auto','Auto Cascade'],['ws','WebSocket'],
+  ['h3','HTTP/3 QUIC'],['xhttp','XHTTP Dual'],['media','Aether-Media'],['range','Range 206']
 ];
 
 let state = null;

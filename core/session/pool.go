@@ -16,6 +16,7 @@ import (
 
 	"github.com/aether-vpn/aether/core/carrier"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
+	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
 )
 
@@ -91,10 +92,11 @@ type ClientManager struct {
 	psk   []byte
 	onUDP UDPHandler
 
-	mu         sync.RWMutex
-	failoverMu sync.Mutex
-	sess       *Session
-	epIndex    int
+	mu          sync.RWMutex
+	failoverMu  sync.Mutex
+	sess        *Session
+	phantomSess *phantom.Session
+	epIndex     int
 
 	lastActivity      atomic.Int64
 	idleMode          atomic.Bool
@@ -112,10 +114,14 @@ type ClientManager struct {
 	roaming           atomic.Bool
 	recoveringPrimary atomic.Bool
 
-	// PHANTOM v5 state: 0-RTT encrypted ticket cache & automatic v10->v9 rolling-upgrade downgrade cache
-	ticketMu     sync.Mutex
-	cachedTicket []byte
-	v5Downgraded map[string]bool
+	// Standalone PHANTOM & legacy v5 0-RTT ticket cache
+	ticketMu         sync.Mutex
+	cachedTicket     []byte
+	v5Downgraded     map[string]bool
+	phantomTicket    []byte
+	phantomRoot      [32]byte
+	phantomLaneSeq   atomic.Uint32
+	phantomFailovers atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -244,18 +250,26 @@ func (m *ClientManager) SetStripedMode(mode string) {
 	m.mu.Lock()
 	m.cfg.StripedMode = mode
 	s := m.sess
+	ps := m.phantomSess
 	m.mu.Unlock()
+	if ps != nil {
+		ps.SetStripedMode(mode)
+	}
 	if s != nil {
 		s.SetStripedMode(mode)
 	}
 }
 
-// SetMorphMode updates statistical traffic morphing live (off | https | video).
+// SetMorphMode updates statistical traffic morphing live (off | https | video | phantom).
 func (m *ClientManager) SetMorphMode(mode string) {
 	m.mu.Lock()
 	m.cfg.MorphMode = mode
 	s := m.sess
+	ps := m.phantomSess
 	m.mu.Unlock()
+	if ps != nil {
+		ps.SetMorphMode(mode)
+	}
 	if s != nil {
 		s.SetMorphMode(mode)
 	}
@@ -266,7 +280,11 @@ func (m *ClientManager) SetRedundantCtrl(enabled bool) {
 	m.mu.Lock()
 	m.cfg.RedundantCtrl = enabled
 	s := m.sess
+	ps := m.phantomSess
 	m.mu.Unlock()
+	if ps != nil {
+		ps.SetRedundantCtrl(enabled)
+	}
 	if s != nil {
 		s.SetRedundantCtrl(enabled)
 	}
@@ -277,19 +295,27 @@ func (m *ClientManager) SetFECMode(mode string) {
 	m.mu.Lock()
 	m.cfg.FECMode = mode
 	s := m.sess
+	ps := m.phantomSess
 	m.mu.Unlock()
+	if ps != nil {
+		ps.SetFECMode(mode)
+	}
 	if s != nil {
 		s.SetFECMode(mode)
 	}
 }
 
-// SetAsymmetricSwarm toggles Pillar 5 asymmetric UL/DL split-path bias live.
+// SetAsymmetricSwarm toggles asymmetric UL/DL split-path bias live.
 func (m *ClientManager) SetAsymmetricSwarm(enabled bool) {
 	m.mu.Lock()
 	b := enabled
 	m.cfg.AsymmetricSwarm = &b
 	s := m.sess
+	ps := m.phantomSess
 	m.mu.Unlock()
+	if ps != nil {
+		ps.SetAsymmetricSwarm(enabled)
+	}
 	if s != nil {
 		s.SetAsymmetricSwarm(enabled)
 	}
@@ -415,7 +441,12 @@ func (m *ClientManager) chaffLoop() {
 		if m.idleMode.Load() {
 			continue
 		}
-		if s, err := m.Session(); err == nil {
+		m.mu.RLock()
+		ps := m.phantomSess
+		m.mu.RUnlock()
+		if ps != nil {
+			_ = ps.SendChaff(minLen, maxLen)
+		} else if s, err := m.Session(); err == nil {
 			_ = s.SendChaff(minLen, maxLen)
 		}
 	}
@@ -439,9 +470,26 @@ func (m *ClientManager) TriggerRoaming() {
 
 	m.mu.RLock()
 	s := m.sess
+	ps := m.phantomSess
 	epIdx := m.epIndex
 	targetCarriers := m.cfg.Carriers
 	m.mu.RUnlock()
+	if ps != nil && epIdx < len(m.cfg.Endpoints) {
+		ep := m.cfg.Endpoints[epIdx]
+		go func() {
+			defer m.roaming.Store(false)
+			// Attach a fresh lane on the new Wi-Fi/5G interface, or failover with 0-RTT ticket if session expired
+			m.attachExtraPhantomLane(ps, ep, 0)
+			if ps.LaneCount() == 0 {
+				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+				_ = m.failover(ctx, true)
+				cancel()
+			} else {
+				ps.PingAllLanes()
+			}
+		}()
+		return
+	}
 	if s == nil || epIdx >= len(m.cfg.Endpoints) {
 		m.roaming.Store(false)
 		return
@@ -488,18 +536,35 @@ func (m *ClientManager) Session() (*Session, error) {
 	return s, nil
 }
 
-// OpenStream opens a multiplexed TCP stream on the active session.
-// If Idle Power Mode had scaled carriers down to 1, immediately bursts back to full carrier count!
+// OpenStream opens a multiplexed TCP stream on the active session (standalone PHANTOM or legacy).
 func (m *ClientManager) OpenStream(ctx context.Context, host string, port uint16) (*Stream, error) {
 	m.lastActivity.Store(time.Now().Unix())
-	s, err := m.Session()
-	if err != nil {
-		return nil, err
+	m.mu.RLock()
+	ps := m.phantomSess
+	s := m.sess
+	epIdx := m.epIndex
+	m.mu.RUnlock()
+
+	if ps != nil {
+		if m.idleMode.Swap(false) && epIdx < len(m.cfg.Endpoints) {
+			ep := m.cfg.Endpoints[epIdx]
+			missing := m.cfg.Carriers - ps.LaneCount()
+			for k := 0; k < missing; k++ {
+				go m.attachExtraPhantomLane(ps, ep, ps.LaneCount()+k)
+			}
+		}
+		pst, err := ps.OpenStream(ctx, host, port)
+		if err != nil {
+			return nil, err
+		}
+		return WrapPhantomStream(pst), nil
+	}
+
+	if s == nil {
+		return nil, ErrNoCarriers
 	}
 	if m.idleMode.Swap(false) {
-		m.mu.RLock()
-		ep := m.cfg.Endpoints[m.epIndex]
-		m.mu.RUnlock()
+		ep := m.cfg.Endpoints[epIdx]
 		missing := m.cfg.Carriers - s.ActiveCarriers()
 		for k := 0; k < missing; k++ {
 			go m.attachExtraCarrier(s, ep)
@@ -508,18 +573,31 @@ func (m *ClientManager) OpenStream(ctx context.Context, host string, port uint16
 	return s.OpenStream(ctx, host, port)
 }
 
-// SendUDP sends a UDP datagram on the active session.
-// If Idle Power Mode had scaled carriers down to 1, immediately bursts back to full carrier count!
+// SendUDP sends a UDP datagram on the active session (standalone PHANTOM or legacy).
 func (m *ClientManager) SendUDP(flowID uint32, host string, port uint16, payload []byte) error {
 	m.lastActivity.Store(time.Now().Unix())
-	s, err := m.Session()
-	if err != nil {
-		return err
+	m.mu.RLock()
+	ps := m.phantomSess
+	s := m.sess
+	epIdx := m.epIndex
+	m.mu.RUnlock()
+
+	if ps != nil {
+		if m.idleMode.Swap(false) && epIdx < len(m.cfg.Endpoints) {
+			ep := m.cfg.Endpoints[epIdx]
+			missing := m.cfg.Carriers - ps.LaneCount()
+			for k := 0; k < missing; k++ {
+				go m.attachExtraPhantomLane(ps, ep, ps.LaneCount()+k)
+			}
+		}
+		return ps.SendUDP(flowID, host, port, payload)
+	}
+
+	if s == nil {
+		return ErrNoCarriers
 	}
 	if m.idleMode.Swap(false) {
-		m.mu.RLock()
-		ep := m.cfg.Endpoints[m.epIndex]
-		m.mu.RUnlock()
+		ep := m.cfg.Endpoints[epIdx]
 		missing := m.cfg.Carriers - s.ActiveCarriers()
 		for k := 0; k < missing; k++ {
 			go m.attachExtraCarrier(s, ep)
@@ -533,7 +611,11 @@ func (m *ClientManager) SetWindowProfile(profile string) {
 	m.mu.Lock()
 	m.cfg.WindowProfile = profile
 	s := m.sess
+	ps := m.phantomSess
 	m.mu.Unlock()
+	if ps != nil {
+		ps.SetWindowProfile(profile)
+	}
 	if s != nil {
 		s.SetWindowProfile(profile)
 	}
@@ -549,9 +631,15 @@ func (m *ClientManager) SetIdlePower(enabled bool) {
 
 // SendConfigSync pushes a live encrypted JSON config update to the server over the active session.
 func (m *ClientManager) SendConfigSync(payload []byte) error {
-	s, err := m.Session()
-	if err != nil {
-		return err
+	m.mu.RLock()
+	ps := m.phantomSess
+	s := m.sess
+	m.mu.RUnlock()
+	if ps != nil {
+		return ps.SendConfigSync(payload)
+	}
+	if s == nil {
+		return ErrNoCarriers
 	}
 	return s.SendConfigSync(payload)
 }
@@ -562,18 +650,25 @@ func (m *ClientManager) SetPaddingMode(mode string) {
 	m.mu.Lock()
 	m.cfg.PaddingMode = mode
 	s := m.sess
+	ps := m.phantomSess
 	m.mu.Unlock()
+	if ps != nil {
+		ps.SetPaddingMode(mode)
+	}
 	if s != nil {
 		s.SetMaxPad(pad)
 	}
 }
 
-// Stats returns live telemetry for the active session.
 // RecentConns returns the live Connection Inspector ring buffer from the active session.
 func (m *ClientManager) RecentConns() []ConnRecord {
 	m.mu.RLock()
+	ps := m.phantomSess
 	s := m.sess
 	m.mu.RUnlock()
+	if ps != nil {
+		return m.phantomRecentConnsSnapshot(ps)
+	}
 	if s == nil {
 		return nil
 	}
@@ -582,8 +677,12 @@ func (m *ClientManager) RecentConns() []ConnRecord {
 
 func (m *ClientManager) Stats() Stats {
 	m.mu.RLock()
+	ps := m.phantomSess
 	s := m.sess
 	m.mu.RUnlock()
+	if ps != nil {
+		return m.phantomStatsSnapshot(ps)
+	}
 	if s == nil {
 		return Stats{}
 	}
@@ -598,17 +697,64 @@ func (m *ClientManager) Close() error {
 	m.cancel()
 	m.mu.Lock()
 	s := m.sess
+	ps := m.phantomSess
 	m.sess = nil
+	m.phantomSess = nil
 	m.mu.Unlock()
-	if s != nil {
-		return s.Close()
+	var err error
+	if ps != nil {
+		err = ps.Close()
 	}
-	return nil
+	if s != nil {
+		if e := s.Close(); e != nil && err == nil {
+			err = e
+		}
+	}
+	return err
 }
 
 func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 	var lastErr error
 	for i, ep := range m.cfg.Endpoints {
+		normTr := carrier.NormalizeTransport(ep.Transport)
+		// Standalone PHANTOM (explicit "phantom" OR first-choice in "auto" mode!)
+		if normTr == "phantom" || normTr == "auto" {
+			psCtx := ctx
+			var psCancel context.CancelFunc
+			if normTr == "auto" {
+				psCtx, psCancel = context.WithTimeout(ctx, 4*time.Second)
+			}
+			ps, perr := m.dialNewPhantomSession(psCtx, ep)
+			if psCancel != nil {
+				psCancel()
+			}
+			if perr == nil {
+				m.mu.Lock()
+				oldS := m.sess
+				oldPS := m.phantomSess
+				m.sess = nil
+				m.phantomSess = ps
+				m.epIndex = i
+				m.mu.Unlock()
+				if oldS != nil {
+					_ = oldS.Close()
+				}
+				if oldPS != nil {
+					m.phantomFailovers.Add(1)
+					_ = oldPS.Close()
+				}
+				for k := 1; k < m.cfg.Carriers; k++ {
+					go m.attachExtraPhantomLane(ps, ep, k)
+				}
+				return nil
+			}
+			lastErr = perr
+			if normTr == "phantom" {
+				log.Printf("[aether] standalone phantom endpoint %s (%s) failed: %v", ep.Name, ep.URL, perr)
+				continue
+			}
+		}
+
 		s, err := m.dialNewSession(ctx, ep)
 		if err != nil {
 			lastErr = err
@@ -616,13 +762,18 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 			continue
 		}
 		m.mu.Lock()
-		old := m.sess
+		oldS := m.sess
+		oldPS := m.phantomSess
 		m.sess = s
+		m.phantomSess = nil
 		m.epIndex = i
 		m.mu.Unlock()
-		if old != nil {
+		if oldPS != nil {
+			_ = oldPS.Close()
+		}
+		if oldS != nil {
 			s.RecordFailover()
-			_ = old.Close()
+			_ = oldS.Close()
 		}
 		log.Printf("[aether] session %x established on %s (%s)", s.ID[:6], ep.Name, ep.URL)
 		for k := 1; k < m.cfg.Carriers; k++ {
@@ -969,30 +1120,63 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 
 	m.mu.RLock()
 	curSess := m.sess
+	curPS := m.phantomSess
 	curIdx := m.epIndex
 	n := len(m.cfg.Endpoints)
 	m.mu.RUnlock()
 
-	if !force && curSess != nil && curSess.ActiveCarriers() > 0 {
+	if !force && ((curSess != nil && curSess.ActiveCarriers() > 0) || (curPS != nil && curPS.LaneCount() > 0)) {
 		return nil
 	}
 
 	for offset := 1; offset <= n; offset++ {
 		idx := (curIdx + offset) % n
 		ep := m.cfg.Endpoints[idx]
+		normTr := carrier.NormalizeTransport(ep.Transport)
+		if normTr == "phantom" || normTr == "auto" {
+			ps, perr := m.dialNewPhantomSession(ctx, ep)
+			if perr == nil {
+				m.mu.Lock()
+				oldS := m.sess
+				oldPS := m.phantomSess
+				m.sess = nil
+				m.phantomSess = ps
+				m.epIndex = idx
+				m.mu.Unlock()
+				m.phantomFailovers.Add(1)
+				if oldS != nil {
+					_ = oldS.Close()
+				}
+				if oldPS != nil {
+					_ = oldPS.Close()
+				}
+				for k := 1; k < m.cfg.Carriers; k++ {
+					go m.attachExtraPhantomLane(ps, ep, k)
+				}
+				return nil
+			}
+			if normTr == "phantom" {
+				continue
+			}
+		}
 		s, err := m.dialNewSession(ctx, ep)
 		if err != nil {
 			log.Printf("[aether] failover candidate %s failed: %v", ep.Name, err)
 			continue
 		}
 		m.mu.Lock()
-		old := m.sess
+		oldS := m.sess
+		oldPS := m.phantomSess
 		m.sess = s
+		m.phantomSess = nil
 		m.epIndex = idx
 		m.mu.Unlock()
-		if old != nil {
+		if oldPS != nil {
+			_ = oldPS.Close()
+		}
+		if oldS != nil {
 			s.RecordFailover()
-			_ = old.Close()
+			_ = oldS.Close()
 		}
 		log.Printf("[aether] failed over to %s (%s)", ep.Name, ep.URL)
 		for k := 1; k < m.cfg.Carriers; k++ {
@@ -1016,20 +1200,32 @@ func (m *ClientManager) watchdogLoop() {
 	for {
 		select {
 		case tickNow := <-baseTicker.C:
-			// 1. Live configurable forward-secret AEAD key rotation (FrameRekey)
+			m.mu.RLock()
+			s := m.sess
+			ps := m.phantomSess
+			epIdx := m.epIndex
+			targetCarriers := m.cfg.Carriers
+			m.mu.RUnlock()
+
+			// 1. Live configurable forward-secret AEAD key rotation
 			if rekeyMin := m.rekeyIntervalMin.Load(); rekeyMin > 0 && tickNow.Sub(lastRekeyAt) >= time.Duration(rekeyMin)*time.Minute {
 				lastRekeyAt = tickNow
-				if s, err := m.Session(); err == nil {
+				if ps != nil {
+					_ = ps.TriggerRekey()
+				} else if s != nil {
 					_ = s.RotateKeys()
 				}
 			}
 
 			// 2. Seamless zero-drop connection rotation (applies to ALL stateful protocols when connRotateSec > 0)
-			m.mu.RLock()
-			s := m.sess
-			epIdx := m.epIndex
-			targetCarriers := m.cfg.Carriers
-			m.mu.RUnlock()
+			if ps != nil && epIdx < len(m.cfg.Endpoints) {
+				ep := m.cfg.Endpoints[epIdx]
+				rotSec := m.connRotateSec.Load()
+				if rotSec > 0 && tickNow.Sub(lastRotateAt) >= time.Duration(rotSec)*time.Second {
+					lastRotateAt = tickNow
+					go m.attachExtraPhantomLane(ps, ep, 0)
+				}
+			}
 			if s != nil && epIdx < len(m.cfg.Endpoints) {
 				ep := m.cfg.Endpoints[epIdx]
 				rotSec := m.connRotateSec.Load()
@@ -1064,13 +1260,32 @@ func (m *ClientManager) watchdogLoop() {
 			}
 			if tickNow.Sub(lastPingAt) >= effPing {
 				lastPingAt = tickNow
-				if s != nil {
+				if ps != nil {
+					ps.PingAllLanes()
+				} else if s != nil {
 					_ = s.Ping()
 				}
 			}
 
-			// 4. Carrier pool healing & Idle Power Mode scaling
-			if s != nil {
+			// 4. Carrier / lane pool healing & Idle Power Mode scaling
+			if ps != nil {
+				active := ps.LaneCount()
+				if active == 0 {
+					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+					_ = m.failover(ctx, false)
+					cancel()
+					continue
+				}
+				if m.idlePower.Load() && ps.Stats(0).ActiveStreams == 0 && time.Now().Unix()-m.lastActivity.Load() > 60 {
+					if !m.idleMode.Swap(true) && active > 1 {
+						ps.ScaleDownLanes(1)
+						log.Printf("[aether] idle power mode active — scaled PHANTOM lanes %d -> 1", active)
+					}
+				} else if !m.idleMode.Load() && active+int(m.inFlightDials.Load()) < targetCarriers && epIdx < len(m.cfg.Endpoints) {
+					ep := m.cfg.Endpoints[epIdx]
+					go m.attachExtraPhantomLane(ps, ep, active)
+				}
+			} else if s != nil {
 				active := s.ActiveCarriers()
 				if active == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
@@ -1106,6 +1321,41 @@ func (m *ClientManager) watchdogLoop() {
 						}
 						ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 						defer cancel()
+						normTr := carrier.NormalizeTransport(prim.Transport)
+						if normTr == "phantom" || normTr == "auto" {
+							pCtx, pCancel := context.WithTimeout(ctx, 4*time.Second)
+							newP, perr := m.dialNewPhantomSession(pCtx, prim)
+							pCancel()
+							if perr == nil {
+								m.mu.Lock()
+								if m.closed.Load() || m.epIndex == 0 {
+									m.mu.Unlock()
+									_ = newP.Close()
+									return
+								}
+								oldS := m.sess
+								oldP := m.phantomSess
+								m.sess = nil
+								m.phantomSess = newP
+								m.epIndex = 0
+								m.mu.Unlock()
+								m.phantomFailovers.Add(1)
+								if oldS != nil {
+									_ = oldS.Close()
+								}
+								if oldP != nil {
+									_ = oldP.Close()
+								}
+								log.Printf("[aether] primary %s recovered (PHANTOM) — switched back automatically", prim.Name)
+								for k := 1; k < count; k++ {
+									go m.attachExtraPhantomLane(newP, prim, k)
+								}
+								return
+							}
+							if normTr == "phantom" {
+								return
+							}
+						}
 						newS, err := m.dialNewSession(ctx, prim)
 						if err != nil {
 							return
@@ -1117,12 +1367,18 @@ func (m *ClientManager) watchdogLoop() {
 							return
 						}
 						old := m.sess
+						oldP := m.phantomSess
 						m.sess = newS
+						m.phantomSess = nil
 						m.epIndex = 0
 						m.mu.Unlock()
 						if old != nil {
 							newS.RecordFailover()
 							_ = old.Close()
+						}
+						if oldP != nil {
+							newS.RecordFailover()
+							_ = oldP.Close()
 						}
 						log.Printf("[aether] primary %s recovered — switched back automatically", prim.Name)
 						for k := 1; k < count; k++ {

@@ -26,6 +26,7 @@ import (
 
 	"github.com/aether-vpn/aether/core/carrier"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
+	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
 	"github.com/aether-vpn/aether/core/session"
 )
@@ -1142,7 +1143,7 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 			}
 		}
 	}
-	protos := []string{"ws", "quic", "h3", "media", "range", "h2", "grpc", "rpc", "xhttp", "wsh2", "asset", "pulse", "doh"}
+	protos := []string{"phantom", "ws", "h3", "xhttp", "media", "range"}
 	results := make([]ProtocolBenchResult, len(protos))
 	psk := []byte(strings.TrimSpace(cfg.PSK))
 	pqWanted := cfg.PQEnabled
@@ -1160,6 +1161,35 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 			ep.Transport = name
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			if name == "phantom" {
+				pqLvl := "768"
+				if !pqWanted {
+					pqLvl = "off"
+				}
+				rtt, pqOK, err := phantom.ProbeEndpoint(ctx, ep, phantom.HandshakeConfig{
+					PSK:      psk,
+					CipherID: phantom.ParseCipherID(cfg.Cipher),
+					PQLevel:  pqLvl,
+				}, 4500*time.Millisecond)
+				if err != nil {
+					results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
+					return
+				}
+				host := ep.SNIHost
+				if host == "" {
+					if u, perr := url.Parse(ep.URL); perr == nil {
+						host = u.Hostname()
+					}
+				}
+				results[idx] = ProtocolBenchResult{
+					Transport: name,
+					OK:        true,
+					RTTMs:     rtt,
+					PQ:        pqOK,
+					ECH:       ep.ECHEnabled && carrier.WasECHAccepted(host),
+				}
+				return
+			}
 			t0 := time.Now()
 			c, err := carrier.Dial(ctx, ep, 4500*time.Millisecond)
 			if err != nil {

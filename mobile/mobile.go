@@ -41,6 +41,7 @@ import (
 	"github.com/aether-vpn/aether/core/carrier"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
 	adns "github.com/aether-vpn/aether/core/dns"
+	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
 	"github.com/aether-vpn/aether/core/session"
 )
@@ -1501,8 +1502,8 @@ func PingNodes(nodesJSON string) string {
 	return string(b)
 }
 
-// BenchmarkProtocols tests all 13 Aether transports concurrently against the user's primary server
-// (real carrier dial + PQ/PSK handshake), returning ranked JSON sorted by fastest handshake RTT.
+// BenchmarkProtocols tests all 6 concrete Aether protocols (including standalone PHANTOM /p) concurrently
+// against the user's primary server, returning ranked JSON sorted by fastest handshake RTT.
 func BenchmarkProtocols(configJSON string) string {
 	type protoRes struct {
 		Transport string `json:"transport"`
@@ -1522,7 +1523,7 @@ func BenchmarkProtocols(configJSON string) string {
 	pqWanted := cfg.PQEnabled == nil || *cfg.PQEnabled
 	pqLevel := acrypto.NormalizePQLevel(cfg.PQLevel, pqWanted)
 
-	allTransports := []string{"ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh"}
+	allTransports := []string{"phantom", "ws", "h3", "xhttp", "media", "range"}
 	results := make([]protoRes, len(allTransports))
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -1538,14 +1539,40 @@ func BenchmarkProtocols(configJSON string) string {
 			ep.Transport = tr
 			ep.PSK = cfg.PSK
 			// Clear ALPN override when probing incompatible transports so benchmarks test each transport cleanly
-			if tr != "h3" && tr != "quic" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
+			if tr != "h3" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
 				ep.ALPNMode = ""
 			}
-			if tr == "ws" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
+			if (tr == "ws" || tr == "phantom") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
 				ep.ALPNMode = ""
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
+
+			if tr == "phantom" {
+				ms, pqOK, err := phantom.ProbeEndpoint(ctx, ep, phantom.HandshakeConfig{
+					PSK:      psk,
+					CipherID: phantom.ParseCipherID(cfg.Cipher),
+					PQLevel:  pqLevel,
+				}, 5*time.Second)
+				if err != nil {
+					results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: err.Error()}
+					return
+				}
+				host := ep.SNIHost
+				if host == "" {
+					if u, perr := url.Parse(ep.URL); perr == nil {
+						host = u.Hostname()
+					}
+				}
+				results[idx] = protoRes{
+					Transport: tr,
+					OK:        true,
+					DialMs:    ms,
+					PQ:        pqOK,
+					ECH:       ep.ECHEnabled && carrier.WasECHAccepted(host),
+				}
+				return
+			}
 
 			t0 := time.Now()
 			c, err := carrier.Dial(ctx, ep, 5*time.Second)
