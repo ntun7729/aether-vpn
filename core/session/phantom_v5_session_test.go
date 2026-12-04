@@ -315,3 +315,46 @@ func TestV5PathBrainAndWFQAndShaper(t *testing.T) {
 		t.Fatalf("expected valid TLS-in-TLS ClientHello split, got (%d, %v)", splitAt, ok)
 	}
 }
+
+func TestV5CrossCarrierSkewZeroSpuriousRetransmits(t *testing.T) {
+	// Verify that when Carrier 1 (fast) delivers packets ahead of Carrier 2 (slower by >100ms),
+	// ProcessSACK does NOT falsely fast-retransmit Carrier 2's in-flight packets!
+	ring := newRetransmitRing()
+	defer ring.Close()
+
+	// Packet 1 sent on Carrier 2 (slow); packets 2..10 sent on Carrier 1 (fast)
+	ring.Track(1, []byte("slow-carrier-frame"), false, 2)
+	for seq := uint64(2); seq <= 10; seq++ {
+		ring.Track(seq, []byte("fast-carrier-frame"), false, 1)
+	}
+	// Simulate 100ms elapsed
+	ring.mu.Lock()
+	for _, e := range ring.entries {
+		e.sentAt = time.Now().Add(-120 * time.Millisecond)
+	}
+	ring.mu.Unlock()
+
+	// Receive 5 consecutive SACKs acknowledging packets 2..10 (Carrier 1) while packet 1 (Carrier 2) is still in flight
+	var sackLo uint64
+	for bit := uint64(0); bit < 9; bit++ {
+		sackLo |= 1 << bit // cumAck=0 -> bits 0..8 correspond to seq 1..9; wait: bit 0 is seq 1!
+	}
+	// cumAck=0: seq 2..10 are d=2..10 -> bits 1..9!
+	sackLo = 0
+	for seq := uint64(2); seq <= 10; seq++ {
+		sackLo |= 1 << (seq - 1)
+	}
+	for i := 0; i < 5; i++ {
+		if retrans := ring.ProcessSACK(0, sackLo, 0, 10_000_000); len(retrans) > 0 {
+			t.Fatalf("unexpected spurious cross-carrier fast-retransmit on iteration %d: got %d", i, len(retrans))
+		}
+	}
+	if got := ring.retransmits.Load(); got != 0 {
+		t.Fatalf("expected 0 spurious retransmits under cross-carrier latency skew, got %d", got)
+	}
+	// Clean-link FEC must remain 0% overhead under normal internet jitter (40ms) with 0% loss
+	enc := newFECEncoder("auto")
+	if k := enc.ActiveK(0.0, 40); k != 0 {
+		t.Fatalf("expected ActiveK=0 on clean link with 40ms jitter, got %d", k)
+	}
+}

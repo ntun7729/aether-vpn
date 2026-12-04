@@ -402,9 +402,10 @@ func (s *Session) dispatchV5Inner(src carrier.Conn, flags byte, inner []byte, wi
 			isDup, ackNow := s.rxReliable.MarkReceived(relSeq, wireLen)
 			if ackNow {
 				if ackPayload, ok := s.rxReliable.BuildSACK(isDup); ok {
-					go func(target carrier.Conn, p []byte) {
+					go func(p []byte) {
+						target := s.pickHealthyCarrier()
 						if target == nil || target.IsClosed() {
-							target = s.pickHealthyCarrier()
+							target = src
 						}
 						if target != nil {
 							_ = s.sendOnCarrierV5Raw(target, 0, &proto.Frame{
@@ -412,7 +413,7 @@ func (s *Session) dispatchV5Inner(src carrier.Conn, flags byte, inner []byte, wi
 								Payload: p,
 							}, 0, true, false)
 						}
-					}(src, ackPayload)
+					}(ackPayload)
 				}
 			}
 			if isDup {

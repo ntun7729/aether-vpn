@@ -60,11 +60,11 @@ func (e *fecEncoder) ActiveK(lossRate float64, jitterMs int64) int {
 			return 4
 		}
 		return 8
-	default: // "auto"
-		if lossRate >= 0.05 || jitterMs >= 80 {
+	default: // "auto": true 0% overhead on clean links; activates only under real packet loss
+		if lossRate >= 0.06 {
 			return 4
 		}
-		if lossRate >= 0.015 || jitterMs >= 35 {
+		if lossRate >= 0.02 || (lossRate >= 0.005 && jitterMs >= 120) {
 			return 8
 		}
 		return 0

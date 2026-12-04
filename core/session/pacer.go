@@ -6,9 +6,9 @@ import (
 )
 
 const (
-	pacerMinRateBps = 4 * 1024 * 1024  // 4 MB/s floor (32 Mbps) so pacer never artificially starves fast start
-	pacerMaxBurst   = 256 * 1024       // 256 KB max single pacing burst (keeps SO_SNDBUF bloat low)
-	pacerMaxSleep   = 12 * time.Millisecond
+	pacerMinRateBps = 16 * 1024 * 1024 // 16 MB/s floor (128 Mbps) so pacer never caps clean high-speed links
+	pacerMaxBurst   = 512 * 1024       // 512 KB max single pacing burst
+	pacerMaxSleep   = 8 * time.Millisecond
 )
 
 // carrierPacer implements a lightweight BBR-inspired delivery-rate token bucket per carrier.
@@ -28,9 +28,9 @@ func newCarrierPacer() *carrierPacer {
 }
 
 // PaceBulk consumes bytes from the carrier token bucket and returns an optional brief sleep duration
-// (capped at pacerMaxSleep) only when the carrier is actively queueing (queueLen >= 4).
+// (capped at pacerMaxSleep) only when the carrier is genuinely queueing (queueLen >= 16).
 func (p *carrierPacer) PaceBulk(bytes int, deliveryRateBps int64, queueLen int) time.Duration {
-	if queueLen < 4 || bytes <= 0 {
+	if queueLen < 16 || bytes <= 0 {
 		return 0
 	}
 	rate := float64(deliveryRateBps) * 1.25

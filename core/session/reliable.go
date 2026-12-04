@@ -10,14 +10,15 @@ import (
 )
 
 const (
-	MaxRetransmitBytes  = 16 << 20 // 16 MiB ring matching InitialStreamWindow (zero clean-link stalls!)
-	MaxRetransmitFrames = 2048     // Max concurrent unacked reliable frames
-	MaxRetransmitTries  = 6
-	MinRTO              = 150 * time.Millisecond
-	MaxRTO              = 1500 * time.Millisecond
-	SACKAckBatchCount   = 16
-	SACKAckMaxDelay     = 25 * time.Millisecond
-	SACKPayloadSize     = 28 // cumAck(8) + sackLo(8) + sackHi(8) + rxRateBps(4)
+	MaxRetransmitBytes    = 16 << 20 // 16 MiB ring matching InitialStreamWindow (zero clean-link stalls!)
+	MaxRetransmitFrames   = 2048     // Max concurrent unacked reliable frames
+	MaxRetransmitTries    = 6
+	MaxRetransmitsPerTick = 32 // Prevent transient latency spikes from causing retransmit storms
+	MinRTO                = 2000 * time.Millisecond
+	MaxRTO                = 6000 * time.Millisecond
+	SACKAckBatchCount     = 16
+	SACKAckMaxDelay       = 25 * time.Millisecond
+	SACKPayloadSize       = 28 // cumAck(8) + sackLo(8) + sackHi(8) + rxRateBps(4)
 )
 
 // IsReliableFrameType reports whether a frame type participates in PHANTOM v5 session-layer SACK
@@ -56,26 +57,28 @@ type sentReliableEntry struct {
 // On clean links, cumAck advances rapidly so occupancy stays tiny; if all carriers stall,
 // senders softly block on cond rather than evicting unacked frames (preserving zero-drop failover).
 type retransmitRing struct {
-	mu          sync.Mutex
-	cond        *sync.Cond
-	entries     map[uint64]*sentReliableEntry
-	totalBytes  int
-	closed      bool
-	highestAck  uint64
-	srttNs      int64
-	rttVarNs    int64
-	retransmits atomic.Uint64
-	totalSent   atomic.Uint64
-	recentLoss  [100]uint8 // 1 = retransmitted, 0 = clean ack
-	recentPos   int
-	peerRxBps   atomic.Uint32
+	mu                sync.Mutex
+	cond              *sync.Cond
+	entries           map[uint64]*sentReliableEntry
+	maxAckedByCarrier map[uint64]uint64
+	totalBytes        int
+	closed            bool
+	highestAck        uint64
+	srttNs            int64
+	rttVarNs          int64
+	retransmits       atomic.Uint64
+	totalSent         atomic.Uint64
+	recentLoss        [100]uint8 // 1 = retransmitted, 0 = clean ack
+	recentPos         int
+	peerRxBps         atomic.Uint32
 }
 
 func newRetransmitRing() *retransmitRing {
 	r := &retransmitRing{
-		entries:  make(map[uint64]*sentReliableEntry, 128),
-		srttNs:   int64(80 * time.Millisecond),
-		rttVarNs: int64(25 * time.Millisecond),
+		entries:           make(map[uint64]*sentReliableEntry, 128),
+		maxAckedByCarrier: make(map[uint64]uint64, 16),
+		srttNs:            int64(120 * time.Millisecond),
+		rttVarNs:          int64(40 * time.Millisecond),
 	}
 	r.cond = sync.NewCond(&r.mu)
 	return r
@@ -135,7 +138,7 @@ func (r *retransmitRing) LossRate() float64 {
 // RTO returns the adaptive RFC 6298 retransmission timeout clamped to [MinRTO, MaxRTO].
 func (r *retransmitRing) RTO() time.Duration {
 	r.mu.Lock()
-	rto := time.Duration(r.srttNs + 4*r.rttVarNs)
+	rto := time.Duration(3*r.srttNs + 4*r.rttVarNs)
 	r.mu.Unlock()
 	if rto < MinRTO {
 		return MinRTO
@@ -176,22 +179,10 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 	if cumAck > r.highestAck {
 		r.highestAck = cumAck
 	}
-	highestSacked := cumAck
-	for bit := uint64(0); bit < 64; bit++ {
-		if (sackLo & (1 << bit)) != 0 {
-			seq := cumAck + 1 + bit
-			if seq > highestSacked {
-				highestSacked = seq
-			}
-		}
-		if (sackHi & (1 << bit)) != 0 {
-			seq := cumAck + 65 + bit
-			if seq > highestSacked {
-				highestSacked = seq
-			}
-		}
-	}
 
+	// Pass 1: remove all cumulatively or selectively acknowledged entries and track
+	// the highest acked relSeq PER CARRIER (prevents cross-carrier latency skew from
+	// triggering false fast-retransmits on slower heterogeneous carriers!).
 	freedAny := false
 	for seq, e := range r.entries {
 		acked := false
@@ -206,6 +197,9 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 			}
 		}
 		if acked {
+			if e.carrierID != 0 && seq > r.maxAckedByCarrier[e.carrierID] {
+				r.maxAckedByCarrier[e.carrierID] = seq
+			}
 			if e.retries == 0 {
 				r.updateRTTLocked(now.Sub(e.sentAt))
 				r.recordLossSampleLocked(0)
@@ -213,9 +207,16 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 			r.totalBytes -= len(e.rawFrame)
 			delete(r.entries, seq)
 			freedAny = true
+		}
+	}
+
+	// Pass 2: fast-retransmit ONLY when >= 3 later packets on the EXACT SAME CARRIER
+	// were already acknowledged ahead of e (true same-carrier packet loss).
+	for seq, e := range r.entries {
+		if e.carrierID == 0 || e.retries >= MaxRetransmitTries {
 			continue
 		}
-		if highestSacked > seq && e.retries < MaxRetransmitTries && now.Sub(e.sentAt) >= 40*time.Millisecond {
+		if r.maxAckedByCarrier[e.carrierID] > seq && now.Sub(e.sentAt) >= 80*time.Millisecond {
 			e.sackSkips++
 			if e.sackSkips >= 3 {
 				e.sackSkips = 0
@@ -225,6 +226,9 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 				r.retransmits.Add(1)
 				cp := *e
 				fastRetrans = append(fastRetrans, &cp)
+				if len(fastRetrans) >= MaxRetransmitsPerTick {
+					break
+				}
 			}
 		}
 	}
@@ -285,6 +289,9 @@ func (r *retransmitRing) CollectTimedOut(now time.Time, rto time.Duration) []*se
 		r.retransmits.Add(1)
 		cp := *e
 		out = append(out, &cp)
+		if len(out) >= MaxRetransmitsPerTick {
+			break
+		}
 	}
 	if freed {
 		r.cond.Broadcast()
@@ -350,11 +357,11 @@ func (rx *reliableRxState) MarkReceived(relSeq uint64, wireBytes int) (isDup boo
 	}
 
 	if relSeq <= rx.cumAck {
-		// Duplicate of an already cumulatively-acked frame; trigger quick ACK so sender stops retransmitting
-		return true, true
+		// Duplicate of an already cumulatively-acked frame; rate-limit duplicate ACKs
+		return true, now.Sub(rx.lastAckAt) >= SACKAckMaxDelay
 	}
 	if _, dup := rx.outOfOrder[relSeq]; dup {
-		return true, true
+		return true, now.Sub(rx.lastAckAt) >= SACKAckMaxDelay
 	}
 
 	if relSeq == rx.cumAck+1 {
@@ -375,8 +382,8 @@ func (rx *reliableRxState) MarkReceived(relSeq uint64, wireBytes int) (isDup boo
 	}
 
 	rx.unackedCount++
-	// Immediately ACK if out-of-order gap detected or batch threshold reached
-	if len(rx.outOfOrder) > 0 || rx.unackedCount >= SACKAckBatchCount || now.Sub(rx.lastAckAt) >= SACKAckMaxDelay {
+	// Batch ACKs every SACKAckBatchCount packets or SACKAckMaxDelay (never unthrottled per-packet!)
+	if rx.unackedCount >= SACKAckBatchCount || now.Sub(rx.lastAckAt) >= SACKAckMaxDelay {
 		sendAckNow = true
 	}
 	return false, sendAckNow
