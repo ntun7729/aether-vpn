@@ -963,6 +963,7 @@ private fun AetherApp(
     var syncJob by remember { mutableStateOf<Job?>(null) }
     var pendingReconnect by remember { mutableStateOf(false) }
     var dnsPullGen by remember { mutableIntStateOf(0) }
+    var floatingSave by remember { mutableStateOf<FloatingSaveState?>(null) }
 
     fun reconnectTunnel(nextCfg: AetherConfig) {
         onSave(nextCfg)
@@ -1320,7 +1321,6 @@ private fun AetherApp(
         onError = TextPrimary
     )
 
-    var floatingSave by remember { mutableStateOf<FloatingSaveState?>(null) }
     var hubPulling by remember { mutableStateOf(false) }
     LaunchedEffect(activeTab, engineSection, systemSection) {
         floatingSave = null
