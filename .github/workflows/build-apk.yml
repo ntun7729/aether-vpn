@@ -56,9 +56,36 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
-      - name: Build Android APK
+      - name: Decode Release Keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_B64" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_B64 secret is not configured!" >&2
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/aether-release.p12"
+          chmod 600 "$RUNNER_TEMP/aether-release.p12"
+
+      - name: Build Signed Android Release APK
         working-directory: android
+        env:
+          AETHER_KEYSTORE_PATH: ${{ runner.temp }}/aether-release.p12
+          AETHER_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          AETHER_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          AETHER_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleRelease
+
+      - name: Verify APK Release Signature
+        run: |
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/apksigner.out"
+          grep -qi "20aa3222070c8349eca1882166d43d6cc838d9b1a701dd8605d2e18360b540d0" "$RUNNER_TEMP/apksigner.out" || {
+            echo "ERROR: APK is NOT signed with the persistent AetherVPN release certificate!" >&2
+            exit 1
+          }
+          rm -f "$RUNNER_TEMP/aether-release.p12"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v6

@@ -324,6 +324,7 @@ private fun Modifier.tactileClickable(
 
 private data class FloatingSaveState(
     val label: String,
+    val isLiveOnly: Boolean = false,
     val onApply: () -> Unit
 )
 
@@ -769,11 +770,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "10.0.0"
+    val name = pi.versionName ?: "11.0.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "10.0.0" to 41L
+    "11.0.0" to 42L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -944,8 +945,12 @@ private fun AetherApp(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var tab by remember { mutableIntStateOf(0) } // 0 = Tunnel, 1 = Menu
-    var menuSubPage by remember { mutableStateOf<MenuRoute?>(null) }
+    var activeTab by remember { mutableStateOf(CockpitTab.COCKPIT) }
+    var engineSection by remember { mutableStateOf("protocol") } // protocol | stealth | dns
+    var systemSection by remember { mutableStateOf("diagnostics") } // diagnostics | apps | system
+    var engineSearch by remember { mutableStateOf("") }
+    var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     var cfg by remember { mutableStateOf(initial) }
     val latestCfg by rememberUpdatedState(cfg)
@@ -1055,13 +1060,21 @@ private fun AetherApp(
         onDeepLinkHandled()
     }
 
-    // System back inside Menu sub-screens returns to Menu Hub; from Menu Hub returns to Tunnel tab
-    BackHandler(enabled = tab == 1) {
-        if (menuSubPage != null) {
-            menuSubPage = null
-        } else {
-            tab = 0
+    // Silent auto-update check on launch (rate-limited to every 6h) + stale APK cache cleanup
+    LaunchedEffect(Unit) {
+        AetherUpdateManager.cleanupOldApks(context)
+        if (AetherUpdateManager.shouldAutoCheck(context)) {
+            val (ver, _) = appVersionInfo(context)
+            val res = AetherUpdateManager.checkForUpdate(context, ver)
+            if (res is UpdateUiState.Available) {
+                updateState = res
+            }
         }
+    }
+
+    // System back from Nodes/Engine/System returns smoothly to Cockpit
+    BackHandler(enabled = activeTab != CockpitTab.COCKPIT) {
+        activeTab = CockpitTab.COCKPIT
     }
 
     // 1-second telemetry & live bidirectional server sync loop (paused automatically in background)
@@ -1148,7 +1161,8 @@ private fun AetherApp(
                                     queueLen = co.optInt("queue_len", 0),
                                     degraded = co.optBoolean("degraded", false),
                                     txBytes = co.optLong("tx_bytes", 0L),
-                                    rxBytes = co.optLong("rx_bytes", 0L)
+                                    rxBytes = co.optLong("rx_bytes", 0L),
+                                    role = co.optString("role", "BOTH")
                                 )
                             }
                         } else emptyList()
@@ -1254,7 +1268,7 @@ private fun AetherApp(
     val targetPalette = remember(cfg.accentTheme, cfg.amoledBlack, dynPrimary, dynSecondary) {
         buildAetherPalette(cfg.accentTheme, cfg.amoledBlack, dynPrimary, dynSecondary)
     }
-    val gyroTilt by rememberGyroParallax(enabled = !cfg.reducedMotion && tab == 0)
+    val gyroTilt by rememberGyroParallax(enabled = !cfg.reducedMotion && activeTab == CockpitTab.COCKPIT)
     var shockwaveTrigger by remember { mutableIntStateOf(0) }
     var wasRunningPrev by remember { mutableStateOf(false) }
     LaunchedEffect(telemetry.running) {
@@ -1309,8 +1323,69 @@ private fun AetherApp(
 
     var floatingSave by remember { mutableStateOf<FloatingSaveState?>(null) }
     var hubPulling by remember { mutableStateOf(false) }
-    LaunchedEffect(tab, menuSubPage) {
+    LaunchedEffect(activeTab, engineSection, systemSection) {
         floatingSave = null
+    }
+
+    val (curAppVersion, _) = remember { appVersionInfo(context) }
+
+    fun triggerManualUpdateCheck(openDialogOnResult: Boolean = true) {
+        scope.launch {
+            updateState = UpdateUiState.Checking
+            val res = AetherUpdateManager.checkForUpdate(context, curAppVersion)
+            updateState = res
+            when (res) {
+                is UpdateUiState.Available -> if (openDialogOnResult) showUpdateDialog = true
+                is UpdateUiState.UpToDate -> Toast.makeText(context, "Up to date (v$curAppVersion)", Toast.LENGTH_SHORT).show()
+                is UpdateUiState.Error -> Toast.makeText(context, "Update check: ${res.message}", Toast.LENGTH_SHORT).show()
+                else -> {}
+            }
+        }
+    }
+
+    fun startUpdateDownload(release: AetherReleaseInfo) {
+        scope.launch {
+            updateState = UpdateUiState.Downloading(release, 0L, release.apkSizeBytes)
+            val res = AetherUpdateManager.downloadAndVerifyApk(
+                context = context,
+                release = release,
+                currentVersion = curAppVersion,
+                onProgress = { dl, tot ->
+                    updateState = if (tot > 0L && dl >= tot) {
+                        UpdateUiState.Verifying(release)
+                    } else {
+                        UpdateUiState.Downloading(release, dl, tot)
+                    }
+                }
+            )
+            updateState = res
+            if (res is UpdateUiState.ReadyToInstall) {
+                Toast.makeText(context, "SHA-256 Verified ✓ Ready to install", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun importShareUriFromClipboard() {
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        val primary = cm?.primaryClip
+        val clip = if (primary != null && primary.itemCount > 0) {
+            primary.getItemAt(0)?.text?.toString() ?: ""
+        } else ""
+        val imported = AetherConfig.fromShareUri(clip, latestCfg)
+        if (imported != null) {
+            val needsReconnect = imported.toCoreJson() != latestCfg.toCoreJson()
+            syncToRailway(imported, reconnectIfNeeded = needsReconnect)
+            Toast.makeText(context, "Imported aether:// config", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Copy an aether:// link first", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun copyShareUriToClipboard() {
+        val uri = latestCfg.toShareUri()
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("AetherVPN", uri))
+        Toast.makeText(context, "Copied aether:// share link", Toast.LENGTH_SHORT).show()
     }
 
     fun pullFromServer(onDone: () -> Unit = {}) {
@@ -1378,7 +1453,7 @@ private fun AetherApp(
                         throughputMbps = telemetry.downMbps + telemetry.upMbps,
                         tilt = gyroTilt,
                         reducedMotion = cfg.reducedMotion,
-                        isHomeTab = tab == 0
+                        isHomeTab = activeTab == CockpitTab.COCKPIT
                     )
                     Canvas(
                         modifier = Modifier
@@ -1386,7 +1461,7 @@ private fun AetherApp(
                             .height(380.dp)
                             .align(Alignment.TopCenter)
                     ) {
-                        if (tab == 0) {
+                        if (activeTab == CockpitTab.COCKPIT) {
                             val step = 22.dp.toPx()
                             val cx = size.width * 0.5f + gyroTilt.x * 14.dp.toPx()
                             val cy = size.height * 0.44f + gyroTilt.y * 10.dp.toPx()
@@ -1414,52 +1489,34 @@ private fun AetherApp(
                         }
                     }
 
+                    val updateTagAvailable = when (val st = updateState) {
+                        is UpdateUiState.Available -> st.release.tagName
+                        is UpdateUiState.ReadyToInstall -> st.release.tagName
+                        else -> null
+                    }
+
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .statusBarsPadding()
                     ) {
-                        TopBrandBar(running = telemetry.running, connecting = telemetry.connecting)
-
-                        // Pinned Back Bar for Menu Sub-Screens
-                        AnimatedVisibility(
-                            visible = tab == 1 && menuSubPage != null,
-                            enter = fadeIn(tween(150)) + slideInHorizontally(tween(200)) { it / 6 },
-                            exit = fadeOut(tween(120))
-                        ) {
-                            val sub = menuSubPage
-                            if (sub != null) {
-                                SubPageTopBar(
-                                    title = sub.title,
-                                    onBack = { menuSubPage = null }
-                                )
-                            }
-                        }
+                        TopBrandBar(
+                            running = telemetry.running,
+                            connecting = telemetry.connecting,
+                            updateTag = updateTagAvailable,
+                            onTapUpdate = { showUpdateDialog = true }
+                        )
 
                         AnimatedContent(
-                            targetState = Pair(tab, menuSubPage),
+                            targetState = Triple(activeTab, engineSection, systemSection),
                             transitionSpec = {
-                                val (oldTab, oldSub) = initialState
-                                val (newTab, newSub) = targetState
-                                when {
-                                    oldTab == 1 && newTab == 1 && oldSub == null && newSub != null -> {
-                                        (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 3 } + fadeIn(tween(200)))
-                                            .togetherWith(slideOutHorizontally(tween(180)) { -it / 6 } + fadeOut(tween(140)))
-                                    }
-                                    oldTab == 1 && newTab == 1 && oldSub != null && newSub == null -> {
-                                        (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 4 } + fadeIn(tween(200)))
-                                            .togetherWith(slideOutHorizontally(tween(180)) { it / 3 } + fadeOut(tween(140)))
-                                    }
-                                    else -> {
-                                        fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(130))
-                                    }
-                                }
+                                fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(130))
                             },
                             modifier = Modifier.weight(1f),
-                            label = "screenTransition"
-                        ) { (activeTab, activeSub) ->
-                            when {
-                                activeTab == 0 -> {
+                            label = "cockpitScreenTransition"
+                        ) { (curTab, curEng, curSys) ->
+                            when (curTab) {
+                                CockpitTab.COCKPIT -> {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxSize()
@@ -1557,16 +1614,18 @@ private fun AetherApp(
                                                 }
                                             },
                                             onOpenDiagnostics = {
-                                                tab = 1
-                                                menuSubPage = MenuRoute.DIAGNOSTICS
+                                                activeTab = CockpitTab.SYSTEM
+                                                systemSection = "diagnostics"
+                                            },
+                                            onOpenNodes = {
+                                                activeTab = CockpitTab.NODES
                                             },
                                             onToggle = {
                                                 if (telemetry.running || telemetry.connecting) {
                                                     onDisconnect()
                                                 } else if (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank()) {
                                                     Toast.makeText(context, "Add a server node or import aether:// first", Toast.LENGTH_SHORT).show()
-                                                    tab = 1
-                                                    menuSubPage = MenuRoute.ROUTES
+                                                    activeTab = CockpitTab.NODES
                                                 } else {
                                                     onConnect(cfg)
                                                 }
@@ -1577,96 +1636,172 @@ private fun AetherApp(
                                     }
                                 }
 
-                                activeSub == null -> {
+                                CockpitTab.NODES -> {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .verticalScroll(rememberScrollState())
-                                            .padding(horizontal = 20.dp)
+                                            .padding(horizontal = 20.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        Spacer(Modifier.height(4.dp))
-                                        MenuHubTab(
+                                        // Quick Import / Share aether:// Bar
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(livePalette.elevated.copy(alpha = 0.85f))
+                                                    .border(1.dp, livePalette.border, RoundedCornerShape(12.dp))
+                                                    .clickable { importShareUriFromClipboard() }
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("⬇ Import aether://", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = livePalette.accentBright)
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(livePalette.elevated.copy(alpha = 0.85f))
+                                                    .border(1.dp, livePalette.border, RoundedCornerShape(12.dp))
+                                                    .clickable { copyShareUriToClipboard() }
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("⬆ Share aether://", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                            }
+                                        }
+
+                                        NodesFleetScreen(
                                             cfg = cfg,
-                                            pulling = hubPulling,
-                                            onOpen = { menuSubPage = it },
-                                            onPull = {
-                                                if (!hubPulling) {
-                                                    hubPulling = true
-                                                    pullFromServer { hubPulling = false }
-                                                }
+                                            pullGen = dnsPullGen,
+                                            cardColor = livePalette.card,
+                                            elevatedColor = livePalette.elevated,
+                                            recessedColor = livePalette.recessed,
+                                            borderColor = livePalette.border,
+                                            specularTop = livePalette.specularTop,
+                                            accent = livePalette.accent,
+                                            accentBright = livePalette.accentBright,
+                                            onAccent = livePalette.onAccent,
+                                            onSaveAndSync = { updated ->
+                                                val reconnect = updated.toCoreJson() != cfg.toCoreJson()
+                                                syncToRailway(updated, reconnectIfNeeded = reconnect)
                                             },
-                                            onPush = {
-                                                syncToRailway(latestCfg, reconnectIfNeeded = false)
+                                            onFloatingChange = { lbl, liveOnly, act ->
+                                                floatingSave = if (lbl != null && act != null) {
+                                                    FloatingSaveState(lbl, liveOnly, act)
+                                                } else null
                                             }
                                         )
-                                        Spacer(Modifier.height(104.dp))
+                                        Spacer(Modifier.height(if (floatingSave != null) 168.dp else 108.dp))
                                         Spacer(Modifier.navigationBarsPadding())
                                     }
                                 }
 
-                                activeSub == MenuRoute.BYPASS_APPS -> {
-                                    // Dedicated non-scrollable root so LazyColumn scrolls at 120 FPS
-                                    BypassAppsSubScreen(
-                                        cfg = cfg,
-                                        running = telemetry.running,
-                                        onUpdateBypass = { updated ->
-                                            cfg = updated
-                                            onSave(updated)
-                                        },
-                                        onReconnectNow = { updated ->
-                                            reconnectTunnel(updated)
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(horizontal = 20.dp)
-                                    )
-                                }
-
-                                else -> {
+                                CockpitTab.ENGINE -> {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .verticalScroll(rememberScrollState())
-                                            .padding(horizontal = 20.dp)
+                                            .padding(horizontal = 20.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        Spacer(Modifier.height(6.dp))
-                                        when (activeSub) {
-                                            MenuRoute.ROUTES -> RoutesSubScreen(
-                                                cfg = cfg,
-                                                pullGen = dnsPullGen,
-                                                onImport = {
-                                                    val cm = context.getSystemService(ClipboardManager::class.java)
-                                                    val primary = cm?.primaryClip
-                                                    val clip = if (primary != null && primary.itemCount > 0) {
-                                                        primary.getItemAt(0)?.text?.toString() ?: ""
-                                                    } else ""
-                                                    val imported = AetherConfig.fromShareUri(clip, cfg)
-                                                    if (imported != null) {
-                                                        val needsReconnect = imported.toCoreJson() != cfg.toCoreJson()
-                                                        syncToRailway(imported, reconnectIfNeeded = needsReconnect)
-                                                    } else {
-                                                        Toast.makeText(context, "Copy an aether:// link first", Toast.LENGTH_SHORT).show()
-                                                    }
-                                                },
-                                                onCopy = {
-                                                    val uri = cfg.toShareUri()
-                                                    val cm = context.getSystemService(ClipboardManager::class.java)
-                                                    cm?.setPrimaryClip(ClipData.newPlainText("AetherVPN", uri))
-                                                    Toast.makeText(context, "Copied aether:// share link", Toast.LENGTH_SHORT).show()
-                                                },
-                                                onSwap = { swapped ->
-                                                    syncToRailway(swapped, reconnectIfNeeded = true, includeFallback = false)
-                                                },
-                                                onSaveAndSync = { updated ->
-                                                    val reconnect = updated.toCoreJson() != cfg.toCoreJson()
-                                                    syncToRailway(updated, reconnectIfNeeded = reconnect)
-                                                },
-                                                onFloatingSave = { floatingSave = it }
-                                            )
+                                        // Active Stack Live Summary + Pull/Push Sync Pills
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(livePalette.card.copy(alpha = 0.90f))
+                                                .border(1.dp, livePalette.accent.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = "ACTIVE ENGINE STACK",
+                                                    fontSize = 8.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 0.9.sp,
+                                                    color = livePalette.accentBright
+                                                )
+                                                Text(
+                                                    text = "${transportLabel(cfg.transport)} · ${cfg.carriers}× · PQ-${cfg.pqLevel} · FEC ${cfg.fecMode}",
+                                                    fontSize = 10.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = TextPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(9.dp))
+                                                        .background(livePalette.recessed)
+                                                        .border(1.dp, livePalette.border, RoundedCornerShape(9.dp))
+                                                        .clickable(enabled = !hubPulling) {
+                                                            hubPulling = true
+                                                            pullFromServer { hubPulling = false }
+                                                        }
+                                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                                ) {
+                                                    Text(if (hubPulling) "…" else "Pull", fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = livePalette.accentBright)
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(9.dp))
+                                                        .background(livePalette.recessed)
+                                                        .border(1.dp, livePalette.border, RoundedCornerShape(9.dp))
+                                                        .clickable { syncToRailway(latestCfg, reconnectIfNeeded = false) }
+                                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                                ) {
+                                                    Text("Push", fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                                }
+                                            }
+                                        }
 
-                                            MenuRoute.PROTOCOL -> ProtocolSubScreen(
+                                        // Segmented Engine Switcher: Protocol | Stealth | DNS
+                                        SegmentedGlassBar(
+                                            items = listOf(
+                                                "protocol" to "Protocol",
+                                                "stealth" to "Stealth",
+                                                "dns" to "DNS"
+                                            ),
+                                            selectedKey = curEng,
+                                            onSelect = { engineSection = it },
+                                            cardColor = livePalette.card,
+                                            recessedColor = livePalette.recessed,
+                                            borderColor = livePalette.border,
+                                            accent = livePalette.accent,
+                                            accentBright = livePalette.accentBright,
+                                            onAccent = livePalette.onAccent
+                                        )
+
+                                        // Instant Settings Search Filter
+                                        AetherTextField(
+                                            value = engineSearch,
+                                            onValueChange = { engineSearch = it },
+                                            label = "Search Engine Settings",
+                                            placeholder = "Type FEC, TOTP, ECH, SNI, Rekey, DNS…",
+                                            trailingIcon = if (engineSearch.isNotBlank()) {
+                                                {
+                                                    TextButton(onClick = { engineSearch = "" }) {
+                                                        Text("Clear", fontSize = 11.sp, color = livePalette.accentBright)
+                                                    }
+                                                }
+                                            } else null
+                                        )
+
+                                        when (curEng) {
+                                            "protocol" -> ProtocolSubScreen(
                                                 cfg = cfg,
                                                 pullGen = dnsPullGen,
+                                                searchQuery = engineSearch,
                                                 onApplyAndSync = { updated ->
                                                     val reconnect = updated.transport != cfg.transport ||
                                                         updated.mediaProfile != cfg.mediaProfile ||
@@ -1674,15 +1809,18 @@ private fun AetherApp(
                                                         updated.cipher != cfg.cipher ||
                                                         updated.fingerprint != cfg.fingerprint ||
                                                         updated.fragmentMode != cfg.fragmentMode ||
+                                                        updated.totpPaths != cfg.totpPaths ||
+                                                        updated.zeroRtt != cfg.zeroRtt ||
                                                         updated.customPath != cfg.customPath
                                                     syncToRailway(updated, reconnectIfNeeded = reconnect)
                                                 },
                                                 onFloatingSave = { floatingSave = it }
                                             )
 
-                                            MenuRoute.ENCRYPTION -> EncryptionSubScreen(
+                                            "stealth" -> EncryptionSubScreen(
                                                 cfg = cfg,
                                                 pullGen = dnsPullGen,
+                                                searchQuery = engineSearch,
                                                 onApplyAndSync = { updated ->
                                                     val reconnect = updated.cipher != cfg.cipher ||
                                                         updated.pqEnabled != cfg.pqEnabled ||
@@ -1706,7 +1844,7 @@ private fun AetherApp(
                                                 onFloatingSave = { floatingSave = it }
                                             )
 
-                                            MenuRoute.DNS_SHIELD -> DnsShieldSubScreen(
+                                            else -> DnsShieldSubScreen(
                                                 cfg = cfg,
                                                 pullGen = dnsPullGen,
                                                 onSyncToRailway = { updated ->
@@ -1723,61 +1861,127 @@ private fun AetherApp(
                                                 },
                                                 onFloatingSave = { floatingSave = it }
                                             )
-
-                                            MenuRoute.ACCESS_KEY -> AccessKeySubScreen(
-                                                cfg = cfg,
-                                                onCopyPsk = { keyVal ->
-                                                    if (keyVal.isBlank()) {
-                                                        Toast.makeText(context, "Secret key is empty", Toast.LENGTH_SHORT).show()
-                                                    } else {
-                                                        val cm = context.getSystemService(ClipboardManager::class.java)
-                                                        cm?.setPrimaryClip(ClipData.newPlainText("AETHER_PSK", keyVal.trim()))
-                                                        Toast.makeText(context, "Copied AETHER_PSK", Toast.LENGTH_SHORT).show()
-                                                    }
-                                                },
-                                                onSaveKey = { updated ->
-                                                    val pskChanged = updated.psk.trim() != cfg.psk.trim()
-                                                    cfg = updated
-                                                    onSave(updated)
-                                                    Toast.makeText(context, "Access key saved", Toast.LENGTH_SHORT).show()
-                                                    if (pskChanged && telemetry.running) {
-                                                        reconnectTunnel(updated)
-                                                    }
-                                                },
-                                                onUpdateAppearance = { updated ->
-                                                    cfg = updated
-                                                    onSave(updated)
-                                                }
-                                            )
-
-                                            MenuRoute.DIAGNOSTICS -> DiagnosticsSubScreen(
-                                                cfg = cfg,
-                                                isRunning = telemetry.running,
-                                                palette = DiagPalette(
-                                                    accent = SignalEmerald,
-                                                    accentBright = SignalEmeraldBright,
-                                                    card = SurfaceCard,
-                                                    recessed = SurfaceRecessed,
-                                                    border = BorderHairline,
-                                                    textPrimary = TextPrimary,
-                                                    textSecondary = TextSecondary,
-                                                    textDim = TextDim,
-                                                    onAccent = OnEmeraldDark,
-                                                    amber = SignalAmber,
-                                                    rose = SignalRose
-                                                ),
-                                                onSelectTransport = { tr ->
-                                                    val next = cfg.copy(transport = tr)
-                                                    val updated = next.copy(protocolProfile = inferProtocolProfile(next))
-                                                    syncToRailway(updated, reconnectIfNeeded = true)
-                                                    Toast.makeText(context, "Switched transport to ${transportLabel(tr)}", Toast.LENGTH_SHORT).show()
-                                                }
-                                            )
-
-                                            MenuRoute.BYPASS_APPS -> Unit
                                         }
-                                        Spacer(Modifier.height(if (floatingSave != null) 164.dp else 108.dp))
+                                        Spacer(Modifier.height(if (floatingSave != null) 168.dp else 108.dp))
                                         Spacer(Modifier.navigationBarsPadding())
+                                    }
+                                }
+
+                                CockpitTab.SYSTEM -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(horizontal = 20.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        SegmentedGlassBar(
+                                            items = listOf(
+                                                "diagnostics" to "Diagnostics",
+                                                "apps" to "Split Apps",
+                                                "system" to "System"
+                                            ),
+                                            selectedKey = curSys,
+                                            onSelect = { systemSection = it },
+                                            cardColor = livePalette.card,
+                                            recessedColor = livePalette.recessed,
+                                            borderColor = livePalette.border,
+                                            accent = livePalette.accent,
+                                            accentBright = livePalette.accentBright,
+                                            onAccent = livePalette.onAccent
+                                        )
+
+                                        if (curSys == "apps") {
+                                            // Non-scrollable root so LazyColumn runs at buttery 120 FPS
+                                            BypassAppsSubScreen(
+                                                cfg = cfg,
+                                                running = telemetry.running,
+                                                onUpdateBypass = { updated ->
+                                                    cfg = updated
+                                                    onSave(updated)
+                                                },
+                                                onReconnectNow = { updated ->
+                                                    reconnectTunnel(updated)
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .weight(1f)
+                                            )
+                                        } else {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .weight(1f)
+                                                    .verticalScroll(rememberScrollState()),
+                                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                if (curSys == "diagnostics") {
+                                                    DiagnosticsSubScreen(
+                                                        cfg = cfg,
+                                                        isRunning = telemetry.running,
+                                                        palette = DiagPalette(
+                                                            accent = SignalEmerald,
+                                                            accentBright = SignalEmeraldBright,
+                                                            card = SurfaceCard,
+                                                            recessed = SurfaceRecessed,
+                                                            border = BorderHairline,
+                                                            textPrimary = TextPrimary,
+                                                            textSecondary = TextSecondary,
+                                                            textDim = TextDim,
+                                                            onAccent = OnEmeraldDark,
+                                                            amber = SignalAmber,
+                                                            rose = SignalRose
+                                                        ),
+                                                        onSelectTransport = { tr ->
+                                                            val next = cfg.copy(transport = tr)
+                                                            val updated = next.copy(protocolProfile = inferProtocolProfile(next))
+                                                            syncToRailway(updated, reconnectIfNeeded = true)
+                                                            Toast.makeText(context, "Switched transport to ${transportLabel(tr)}", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    )
+                                                } else {
+                                                    AccessKeySubScreen(
+                                                        cfg = cfg,
+                                                        updateState = updateState,
+                                                        pulling = hubPulling,
+                                                        onCheckUpdates = { triggerManualUpdateCheck(openDialogOnResult = true) },
+                                                        onOpenUpdateDialog = { showUpdateDialog = true },
+                                                        onPullSync = {
+                                                            if (!hubPulling) {
+                                                                hubPulling = true
+                                                                pullFromServer { hubPulling = false }
+                                                            }
+                                                        },
+                                                        onPushSync = { syncToRailway(latestCfg, reconnectIfNeeded = false) },
+                                                        onImportUri = { importShareUriFromClipboard() },
+                                                        onCopyUri = { copyShareUriToClipboard() },
+                                                        onCopyPsk = { keyVal ->
+                                                            if (keyVal.isBlank()) {
+                                                                Toast.makeText(context, "Secret key is empty", Toast.LENGTH_SHORT).show()
+                                                            } else {
+                                                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                                                cm?.setPrimaryClip(ClipData.newPlainText("AETHER_PSK", keyVal.trim()))
+                                                                Toast.makeText(context, "Copied AETHER_PSK", Toast.LENGTH_SHORT).show()
+                                                            }
+                                                        },
+                                                        onSaveKey = { updated ->
+                                                            val pskChanged = updated.psk.trim() != cfg.psk.trim()
+                                                            cfg = updated
+                                                            onSave(updated)
+                                                            Toast.makeText(context, "Access key saved", Toast.LENGTH_SHORT).show()
+                                                            if (pskChanged && telemetry.running) {
+                                                                reconnectTunnel(updated)
+                                                            }
+                                                        },
+                                                        onUpdateAppearance = { updated ->
+                                                            cfg = updated
+                                                            onSave(updated)
+                                                        }
+                                                    )
+                                                }
+                                                Spacer(Modifier.height(108.dp))
+                                                Spacer(Modifier.navigationBarsPadding())
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1797,92 +2001,57 @@ private fun AetherApp(
                             )
                     )
 
-                    // Smart Floating Apply & Sync Bar (slides up cleanly whenever unsaved changes exist)
-                    AnimatedVisibility(
-                        visible = floatingSave != null && tab == 1 && menuSubPage != null,
-                        enter = slideInVertically(
-                            animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
-                        ) { it } + fadeIn(tween(160)),
-                        exit = slideOutVertically(tween(150)) { it } + fadeOut(tween(120)),
+                    // Smart Floating Apply Pill (Emerald for Live 0ms-drop vs Amber for Reconnect)
+                    val curFloating = floatingSave
+                    SmartFloatingApplyBar(
+                        visible = curFloating != null && activeTab != CockpitTab.COCKPIT,
+                        label = curFloating?.label ?: "",
+                        isLiveOnly = curFloating?.isLiveOnly ?: false,
+                        accent = livePalette.accent,
+                        accentBright = livePalette.accentBright,
+                        onAccent = livePalette.onAccent,
+                        onApply = { curFloating?.onApply?.invoke() },
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(horizontal = 20.dp)
                             .padding(bottom = 78.dp)
-                    ) {
-                        val action = floatingSave
-                        if (action != null) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(SurfaceElevated.copy(alpha = 0.96f))
-                                    .border(1.dp, specularCardBorderBrush(highlightAccent = true), RoundedCornerShape(16.dp))
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(SignalEmeraldBright)
-                                    )
-                                    Text(
-                                        text = "Unsaved changes",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = TextSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Button(
-                                    onClick = { action.onApply() },
-                                    modifier = Modifier.height(36.dp),
-                                    shape = RoundedCornerShape(11.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = SignalEmerald,
-                                        contentColor = OnEmeraldDark
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp)
-                                ) {
-                                    Text(
-                                        text = action.label,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = OnEmeraldDark
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    )
 
-                    // U14: Floating Liquid-Glass Pill Bottom Dock with Morphing Capsule & Live Status Dot
+                    // 4-Tab Obsidian Floating Glass Dock (Cockpit · Nodes · Engine · System)
                     Box(modifier = Modifier.align(Alignment.BottomCenter)) {
-                        AetherFloatingDock(
-                            selectedTab = tab,
-                            running = telemetry.running,
-                            connecting = telemetry.connecting,
+                        FloatingGlassDock(
+                            selectedTab = activeTab,
+                            onSelect = { activeTab = it },
+                            hasUpdateBadge = updateTagAvailable != null,
+                            connected = telemetry.running,
                             cardColor = livePalette.card,
+                            elevatedColor = livePalette.elevated,
                             borderColor = livePalette.border,
                             accent = livePalette.accent,
+                            accentBright = livePalette.accentBright
+                        )
+                    }
+
+                    // Verified SHA-256 Auto-Update Sheet Dialog
+                    if (showUpdateDialog) {
+                        AetherUpdateDialog(
+                            state = updateState,
+                            currentVersion = curAppVersion,
+                            accent = livePalette.accent,
                             accentBright = livePalette.accentBright,
-                            textDim = TextDim,
-                            onSelectTab = { target ->
-                                if (target == 1 && tab == 1 && menuSubPage != null) {
-                                    menuSubPage = null
-                                } else {
-                                    tab = target
+                            onAccent = livePalette.onAccent,
+                            cardBg = livePalette.card,
+                            recessedBg = livePalette.recessed,
+                            borderColor = livePalette.border,
+                            onDismiss = { showUpdateDialog = false },
+                            onStartDownload = { rel -> startUpdateDownload(rel) },
+                            onInstallNow = { apkFile ->
+                                val launched = AetherUpdateManager.launchApkInstaller(context, apkFile)
+                                if (!launched) {
+                                    Toast.makeText(context, "Allow 'Install unknown apps' for AetherVPN, then tap Install again", Toast.LENGTH_LONG).show()
                                 }
                             },
-                            homeIcon = { col -> TunnelTabIcon(color = col, modifier = Modifier.size(18.dp)) },
-                            menuIcon = { col -> MenuHubIcon(color = col, modifier = Modifier.size(18.dp)) }
+                            onRetryCheck = { triggerManualUpdateCheck(openDialogOnResult = true) }
                         )
                     }
                 }
@@ -1892,11 +2061,16 @@ private fun AetherApp(
 }
 
 // ---------------------------------------------------------------------------
-// TOP BRAND BAR, SUB-PAGE BAR & FLOATING 2-TAB DOCK
+// TOP BRAND BAR (Obsidian Command Header + Live Update Pill)
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
+private fun TopBrandBar(
+    running: Boolean,
+    connecting: Boolean = false,
+    updateTag: String? = null,
+    onTapUpdate: () -> Unit = {}
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1920,9 +2094,9 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
             Spacer(Modifier.width(8.dp))
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(7.dp))
                     .background(SurfaceElevated)
-                    .border(1.dp, BorderHairline, RoundedCornerShape(6.dp))
+                    .border(1.dp, BorderHairline, RoundedCornerShape(7.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 val versionCtx = LocalContext.current
@@ -1934,6 +2108,25 @@ private fun TopBrandBar(running: Boolean, connecting: Boolean = false) {
                     fontWeight = FontWeight.Medium,
                     color = SignalEmeraldBright
                 )
+            }
+            if (!updateTag.isNullOrBlank()) {
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(SignalAmber.copy(alpha = 0.18f))
+                        .border(1.dp, SignalAmber.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                        .clickable { onTapUpdate() }
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "↑ $updateTag",
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = SignalAmber
+                    )
+                }
             }
         }
         StatusBadge(running = running, connecting = connecting)
@@ -2170,6 +2363,7 @@ private fun TunnelTab(
     onCycleNode: (Int) -> Unit,
     onQuickRaceFastest: (onDone: () -> Unit) -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onOpenNodes: () -> Unit,
     onToggle: () -> Unit
 ) {
     val palette = LocalAetherPalette.current
@@ -2192,7 +2386,7 @@ private fun TunnelTab(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Hero Mode Switcher (Quantum Dial | 3D Globe) + 1-Tap Fastest Race Radar (U1 + U9)
+        // 3-Mode Hero Switcher (Quantum | 3D Globe | Swarm Radar) + 1-Tap Race Fastest
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -2204,22 +2398,23 @@ private fun TunnelTab(
                     .background(SurfaceCard.copy(alpha = 0.85f))
                     .border(1.dp, BorderHairline, RoundedCornerShape(999.dp))
                     .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                listOf("dial" to "QUANTUM DIAL", "globe" to "3D GLOBE").forEach { (key, label) ->
-                    val sel = cfg.heroStyle.equals(key, ignoreCase = true)
+                listOf("dial" to "QUANTUM", "globe" to "GLOBE", "radar" to "RADAR").forEach { (key, label) ->
+                    val sel = cfg.heroStyle.equals(key, ignoreCase = true) ||
+                        (key == "dial" && !cfg.heroStyle.equals("globe", true) && !cfg.heroStyle.equals("radar", true))
                     Text(
                         text = label,
                         fontSize = 8.5.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.6.sp,
+                        letterSpacing = 0.5.sp,
                         color = if (sel) OnEmeraldDark else TextSecondary,
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(if (sel) SignalEmeraldBright else Color.Transparent)
                             .clickable { onSwitchHeroStyle(key) }
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
                     )
                 }
             }
@@ -2234,13 +2429,13 @@ private fun TunnelTab(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         onQuickRaceFastest { quickRacing = false }
                     }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 PulseIcon(color = SignalEmeraldBright, modifier = Modifier.size(11.dp))
                 Text(
-                    text = if (quickRacing) "RACING..." else "RACE FASTEST",
+                    text = if (quickRacing) "RACING…" else "RACE",
                     fontSize = 8.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
@@ -2250,7 +2445,17 @@ private fun TunnelTab(
             }
         }
 
-        // U1 + U2 + U3 + U8: Gyroscope-Tilted 3D Hero Stage (Orbital Quantum Dial OR Interactive 3D Globe + Shockwave)
+        // Gyroscope-Tilted 3D Hero Stage (Quantum Dial | 3D Globe | PHANTOM Swarm Radar)
+        val heroMode = when (cfg.heroStyle.lowercase(Locale.US)) {
+            "globe" -> "globe"
+            "radar" -> "radar"
+            else -> "dial"
+        }
+        val pqHeroShort = when {
+            telemetry.pqLevel.contains("1024", true) || cfg.pqLevel.equals("1024", true) -> "KEM-1024"
+            cfg.pqEnabled -> "KEM-768"
+            else -> "X25519"
+        }
         Box(
             modifier = Modifier
                 .size(248.dp)
@@ -2264,12 +2469,12 @@ private fun TunnelTab(
                 reducedMotion = cfg.reducedMotion
             )
             AnimatedContent(
-                targetState = cfg.heroStyle.equals("globe", ignoreCase = true),
-                transitionSpec = { fadeIn(tween(280)) togetherWith fadeOut(tween(220)) },
+                targetState = heroMode,
+                transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(200)) },
                 label = "heroModeSwitch"
-            ) { isGlobe ->
-                if (isGlobe) {
-                    HolographicGlobe3D(
+            ) { mode ->
+                when (mode) {
+                    "globe" -> HolographicGlobe3D(
                         running = telemetry.running,
                         connecting = telemetry.connecting,
                         endpointLabel = if (telemetry.running) telemetry.endpoint else cfg.primaryUrl,
@@ -2279,8 +2484,20 @@ private fun TunnelTab(
                         reducedMotion = cfg.reducedMotion,
                         onTapToggle = onToggle
                     )
-                } else {
-                    Box(modifier = Modifier.size(244.dp), contentAlignment = Alignment.Center) {
+                    "radar" -> SwarmRadarHero(
+                        running = telemetry.running,
+                        connecting = telemetry.connecting,
+                        protocolVersion = telemetry.protocolVersion,
+                        pqLabel = pqHeroShort,
+                        carriers = telemetry.carrierList,
+                        plannedCarriers = cfg.carriers,
+                        throughputMbps = telemetry.downMbps + telemetry.upMbps,
+                        accent = palette.accent,
+                        accentBright = palette.accentBright,
+                        reducedMotion = cfg.reducedMotion,
+                        onTapToggle = onToggle
+                    )
+                    else -> Box(modifier = Modifier.size(244.dp), contentAlignment = Alignment.Center) {
                         CarrierOrbitalRingsOverlay(
                             running = telemetry.running,
                             connecting = telemetry.connecting,
@@ -2323,6 +2540,7 @@ private fun TunnelTab(
                     .clip(RoundedCornerShape(999.dp))
                     .background(SurfaceCard.copy(alpha = 0.88f))
                     .border(1.dp, if (telemetry.running) SignalEmerald.copy(alpha = 0.35f) else BorderHairline, RoundedCornerShape(999.dp))
+                    .clickable { onOpenNodes() }
                     .pointerInput(cfg.savedNodes.size, cfg.primaryUrl) {
                         detectHorizontalDragGestures(
                             onDragStart = { swipeAccum = 0f },
@@ -2487,62 +2705,35 @@ private fun TunnelTab(
             onClickOpenDiag = onOpenDiagnostics
         )
 
-        // PHANTOM v5 Live Protocol Telemetry Strip (shown when active session negotiated v5)
+        // PHANTOM v5 Live Protocol Telemetry & Per-Carrier Swarm Bars
         if (telemetry.running && telemetry.protocolVersion >= 5) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(palette.card)
-                    .border(1.dp, palette.accent.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "PHANTOM v${telemetry.protocolVersion}",
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.accentBright
-                    )
-                    if (telemetry.zeroRttUsed) {
-                        Text(
-                            text = "0-RTT",
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            color = SignalEmeraldBright
-                        )
+            ObsidianGlassCard(
+                title = "PHANTOM v${telemetry.protocolVersion} LIVE TELEMETRY",
+                highlightAccent = true,
+                liveModeBadge = true,
+                cardColor = palette.card,
+                elevatedColor = palette.elevated,
+                borderColor = palette.border,
+                specularTop = palette.specularTop,
+                accent = palette.accent,
+                accentBright = palette.accentBright,
+                trailing = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (telemetry.zeroRttUsed) {
+                            Text("0-RTT", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = SignalEmeraldBright)
+                        }
+                        Text("R#${telemetry.ratchetEpoch}", fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextPrimary)
+                        Text("FEC ${telemetry.fecRecovered}", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = if (telemetry.fecRecovered > 0) SignalEmeraldBright else TextDim)
+                        Text("SACK ${telemetry.sackRetransmits}", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = if (telemetry.sackRetransmits > 0) SignalAmber else TextDim)
                     }
                 }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "R#${telemetry.ratchetEpoch}",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextSecondary
-                    )
-                    Text(
-                        text = "FEC ${telemetry.fecRecovered}",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = if (telemetry.fecRecovered > 0) SignalEmeraldBright else TextDim
-                    )
-                    Text(
-                        text = "SACK ${telemetry.sackRetransmits}",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = if (telemetry.sackRetransmits > 0) SignalAmber else TextDim
-                    )
-                }
+            ) {
+                LiveCarrierTelemetryBars(
+                    carriers = telemetry.carrierList,
+                    accentBright = palette.accentBright,
+                    recessedColor = palette.recessed,
+                    borderColor = palette.border
+                )
             }
         }
 
@@ -3315,157 +3506,6 @@ private fun CarrierMatrixBar(
 }
 
 // ---------------------------------------------------------------------------
-// TAB 1: MENU HUB (Zero-Scroll 6-Item Control Center)
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun MenuHubTab(
-    cfg: AetherConfig,
-    pulling: Boolean,
-    onOpen: (MenuRoute) -> Unit,
-    onPull: () -> Unit,
-    onPush: () -> Unit
-) {
-    val ctx = LocalContext.current
-    val (verName, _) = remember { appVersionInfo(ctx) }
-    val bypassCount = cfg.bypassSet().size
-    val sysKillSwitch = AetherVpnService.systemLockdownEnabled
-
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "CONTROL CENTER",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.1.sp,
-                    color = TextDim
-                )
-                Text(
-                    text = "Configuration & Control",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.4).sp,
-                    color = TextPrimary
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(SurfaceCard)
-                        .border(1.dp, BorderHairline, RoundedCornerShape(999.dp))
-                        .clickable(enabled = !pulling, onClick = onPull)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = if (pulling) "..." else "PULL",
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        color = SignalEmeraldBright
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(SurfaceCard)
-                        .border(1.dp, BorderHairline, RoundedCornerShape(999.dp))
-                        .clickable(onClick = onPush)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = "SYNC",
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        color = TextSecondary
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (cfg.autoSync) SignalEmerald.copy(alpha = 0.12f) else SurfaceCard)
-                        .border(
-                            1.dp,
-                            if (cfg.autoSync) SignalEmerald.copy(alpha = 0.35f) else BorderHairline,
-                            RoundedCornerShape(999.dp)
-                        )
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (cfg.autoSync) SignalEmeraldBright else TextDim)
-                    )
-                    Text(
-                        text = if (cfg.autoSync) "LIVE" else "LOCAL",
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        color = if (cfg.autoSync) SignalEmeraldBright else TextDim
-                    )
-                }
-            }
-        }
-
-        MenuHubRow(
-            title = "Diagnostics, Speedtest & Inspector",
-            subtitle = "In-app DL/UL + 24-img burst · 13-protocol ranker · live connections",
-            icon = { ProtocolIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
-            onClick = { onOpen(MenuRoute.DIAGNOSTICS) }
-        )
-        MenuHubRow(
-            title = "Server & Routes",
-            subtitle = "${extractHost(cfg.primaryUrl)} → ${extractHost(cfg.fallbackUrl)}${if (cfg.autoFastestNode) " · Auto-Fastest" else ""}",
-            icon = { RoutesTabIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
-            onClick = { onOpen(MenuRoute.ROUTES) }
-        )
-        MenuHubRow(
-            title = "Protocol & Transport",
-            subtitle = "${protocolProfileLabel(cfg.protocolProfile)} · ${transportLabel(cfg.transport)} · ${cfg.carriers}C · ${stripedLabel(cfg.stripedMode)}${if (cfg.idlePower) " · Idle" else ""}",
-            icon = { ProtocolIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
-            onClick = { onOpen(MenuRoute.PROTOCOL) }
-        )
-        MenuHubRow(
-            title = "Encryption & Stealth",
-            subtitle = "${shortCipherName(cfg.cipher)} · ${when { !cfg.pqEnabled || cfg.pqLevel == "off" -> "X25519"; cfg.pqLevel == "1024" -> "PQ ML-KEM-1024"; else -> "PQ ML-KEM-768" }} · ${if (cfg.echEnabled) "ECH ON" else "uTLS ${fingerprintLabel(cfg.fingerprint)}"}",
-            icon = { ShieldLockIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
-            onClick = { onOpen(MenuRoute.ENCRYPTION) }
-        )
-        MenuHubRow(
-            title = "DNS & Shield",
-            subtitle = "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.fakeIp) "FakeIP 0ms" else "Standard DNS"}${if (sysKillSwitch) " · Lockdown" else ""}",
-            icon = { DnsGlobeIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
-            onClick = { onOpen(MenuRoute.DNS_SHIELD) }
-        )
-        MenuHubRow(
-            title = "Split Tunneling & Bypass Apps",
-            subtitle = "LAN Bypass ${if (cfg.bypassLan) "ON" else "OFF"} · $bypassCount ${if (bypassCount == 1) "app" else "apps"} excluded",
-            icon = { AppsGridIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
-            onClick = { onOpen(MenuRoute.BYPASS_APPS) }
-        )
-        MenuHubRow(
-            title = "Access Key & Appearance",
-            subtitle = "${if (cfg.psk.isNotBlank()) "PSK Configured" else "PSK Missing"} · ${accentLabel(cfg.accentTheme)}${if (cfg.amoledBlack) " · AMOLED" else ""} · v$verName",
-            icon = { KeyIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
-            onClick = { onOpen(MenuRoute.ACCESS_KEY) }
-        )
-    }
-}
-
 private fun accentLabel(key: String): String = when (key.lowercase(Locale.US)) {
     "cyan" -> "Arctic Cyan"
     "amber" -> "Obsidian Gold"
@@ -3477,1373 +3517,6 @@ private fun accentLabel(key: String): String = when (key.lowercase(Locale.US)) {
     else -> "Emerald"
 }
 
-@Composable
-private fun MenuHubRow(
-    title: String,
-    subtitle: String,
-    icon: @Composable () -> Unit,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(SurfaceCard)
-            .border(1.dp, specularCardBorderBrush(), RoundedCornerShape(16.dp))
-            .tactileClickable(pressedScale = 0.98f, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(SignalEmerald.copy(alpha = 0.11f))
-                .border(1.dp, SignalEmerald.copy(alpha = 0.24f), RoundedCornerShape(11.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            icon()
-        }
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = title,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = subtitle,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                color = TextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        ChevronRightIcon(color = TextDim, modifier = Modifier.size(15.dp))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SUB-SCREEN 1: SERVER & ROUTES
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun RoutesSubScreen(
-    cfg: AetherConfig,
-    pullGen: Int = 0,
-    onImport: () -> Unit,
-    onCopy: () -> Unit,
-    onSwap: (AetherConfig) -> Unit,
-    onSaveAndSync: (AetherConfig) -> Unit,
-    onFloatingSave: (FloatingSaveState?) -> Unit
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var primaryUrl by remember(cfg.primaryUrl, pullGen) { mutableStateOf(cfg.primaryUrl) }
-    var fallbackUrl by remember(cfg.fallbackUrl, pullGen) { mutableStateOf(cfg.fallbackUrl) }
-    var cfCleanIp by remember(cfg.cfCleanIp, pullGen) { mutableStateOf(cfg.cfCleanIp) }
-    var nodes by remember(cfg.savedNodes, pullGen) { mutableStateOf(cfg.savedNodes) }
-    var dialTimeoutSec by remember(cfg.dialTimeoutSec, pullGen) { mutableIntStateOf(if (cfg.dialTimeoutSec in listOf(5, 8, 15)) cfg.dialTimeoutSec else 8) }
-    var autoReturnPrimary by remember(cfg.autoReturnPrimary, pullGen) { mutableStateOf(cfg.autoReturnPrimary) }
-    var autoFastestNode by remember(cfg.autoFastestNode, pullGen) { mutableStateOf(cfg.autoFastestNode) }
-    var sessionTtlSec by remember(cfg.sessionTtlSec, pullGen) { mutableIntStateOf(if (cfg.sessionTtlSec in listOf(60, 90, 180)) cfg.sessionTtlSec else 90) }
-    var decoyUrl by remember(cfg.decoyUrl, pullGen) { mutableStateOf(cfg.decoyUrl) }
-    var scanCidrsDraft by remember(cfg.cfScanCidrs, pullGen) { mutableStateOf(cfg.cfScanCidrs) }
-    var scanCount by remember(cfg.cfScanCount, pullGen) { mutableIntStateOf(cfg.cfScanCount.coerceIn(10, 500)) }
-    var customCountDraft by remember(cfg.cfScanCount, pullGen) { mutableStateOf(cfg.cfScanCount.coerceIn(10, 500).toString()) }
-
-    fun buildRoutesConfig(
-        overridePrimary: String = primaryUrl.trim(),
-        overrideFallback: String = fallbackUrl.trim(),
-        overrideCleanIp: String = cfCleanIp.trim(),
-        overrideNodes: List<ServerNode> = nodes,
-        baseCfg: AetherConfig = cfg
-    ): AetherConfig {
-        val effCount = customCountDraft.trim().toIntOrNull()?.coerceIn(10, 500) ?: scanCount.coerceIn(10, 500)
-        return baseCfg.copy(
-            primaryUrl = overridePrimary,
-            fallbackUrl = overrideFallback,
-            cfCleanIp = overrideCleanIp,
-            savedNodes = overrideNodes,
-            dialTimeoutSec = dialTimeoutSec,
-            autoReturnPrimary = autoReturnPrimary,
-            autoFastestNode = autoFastestNode,
-            sessionTtlSec = sessionTtlSec,
-            decoyUrl = decoyUrl.trim(),
-            cfScanCidrs = scanCidrsDraft.trim(),
-            cfScanCount = effCount
-        )
-    }
-
-    val effectiveCountNow = customCountDraft.trim().toIntOrNull()?.coerceIn(10, 500) ?: scanCount.coerceIn(10, 500)
-    val isDirty = primaryUrl.trim() != cfg.primaryUrl.trim() ||
-        fallbackUrl.trim() != cfg.fallbackUrl.trim() ||
-        cfCleanIp.trim() != cfg.cfCleanIp.trim() ||
-        dialTimeoutSec != cfg.dialTimeoutSec ||
-        autoReturnPrimary != cfg.autoReturnPrimary ||
-        autoFastestNode != cfg.autoFastestNode ||
-        sessionTtlSec != cfg.sessionTtlSec ||
-        decoyUrl.trim() != cfg.decoyUrl.trim() ||
-        scanCidrsDraft.trim() != cfg.cfScanCidrs.trim() ||
-        effectiveCountNow != cfg.cfScanCount.coerceIn(10, 500)
-
-    LaunchedEffect(
-        isDirty, primaryUrl, fallbackUrl, cfCleanIp, nodes,
-        dialTimeoutSec, autoReturnPrimary, autoFastestNode, sessionTtlSec, decoyUrl, scanCidrsDraft, scanCount, customCountDraft, cfg
-    ) {
-        onFloatingSave(
-            if (isDirty) {
-                FloatingSaveState("Save & Sync") {
-                    onSaveAndSync(buildRoutesConfig())
-                }
-            } else null
-        )
-    }
-    DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
-
-    var pinging by remember { mutableStateOf(false) }
-    var primaryPingMs by remember { mutableStateOf<Long?>(null) }
-    var fallbackPingMs by remember { mutableStateOf<Long?>(null) }
-
-    var racing by remember { mutableStateOf(false) }
-    var nodePings by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
-    var showAddNode by remember { mutableStateOf(false) }
-    var editingNodeId by remember { mutableStateOf<String?>(null) }
-    var newNodeName by remember { mutableStateOf("") }
-    var newNodeUrl by remember { mutableStateOf("") }
-    var newNodeCleanIp by remember { mutableStateOf("") }
-    var newNodeTransport by remember { mutableStateOf("") }
-    var newNodeFingerprint by remember { mutableStateOf("") }
-    var newNodePath by remember { mutableStateOf("") }
-    var newNodeSni by remember { mutableStateOf("") }
-    var newNodeHost by remember { mutableStateOf("") }
-
-    var scanningCf by remember { mutableStateOf(false) }
-    var cfScanResults by remember { mutableStateOf<List<Pair<String, Long>>>(emptyList()) }
-    var cfScanHint by remember { mutableStateOf<String?>(null) }
-
-    fun cfScanHost(): String {
-        val candidate = listOf(fallbackUrl, primaryUrl).firstOrNull {
-            it.isNotBlank() && !it.contains("railway.app", ignoreCase = true) && !it.contains("onrender.com", ignoreCase = true)
-        } ?: listOf(fallbackUrl, primaryUrl).firstOrNull { it.isNotBlank() } ?: ""
-        return if (candidate.isBlank()) "" else extractHost(candidate)
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        // 1-Tap Provisioning Row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Button(
-                onClick = onImport,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(44.dp),
-                shape = RoundedCornerShape(13.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = TextPrimary,
-                    contentColor = BgCarbon
-                ),
-                contentPadding = PaddingValues(horizontal = 12.dp)
-            ) {
-                ClipboardImportIcon(color = BgCarbon, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = "Import aether://",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = BgCarbon,
-                    maxLines = 1
-                )
-            }
-
-            OutlinedButton(
-                onClick = onCopy,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(44.dp),
-                shape = RoundedCornerShape(13.dp),
-                border = BorderStroke(1.dp, BorderHairline),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = SurfaceElevated,
-                    contentColor = TextPrimary
-                ),
-                contentPadding = PaddingValues(horizontal = 12.dp)
-            ) {
-                ShareCopyIcon(color = TextPrimary, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = "Copy Share Link",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary,
-                    maxLines = 1
-                )
-            }
-        }
-
-        // Visual PRIMARY → FALLBACK Route Card + Swap & Ping
-        SectionCard(title = "ACTIVE FAILOVER ROUTE") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(SurfaceRecessed)
-                    .border(1.dp, BorderHairline, RoundedCornerShape(12.dp))
-                    .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(SignalEmerald)
-                        )
-                        Text(
-                            text = "PRIMARY",
-                            fontSize = 9.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp,
-                            color = SignalEmeraldBright
-                        )
-                    }
-                    Text(
-                        text = extractHost(primaryUrl),
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    PingBadge(ms = primaryPingMs, pinging = pinging)
-                }
-
-                ArrowRightIcon(
-                    color = SignalEmeraldBright,
-                    modifier = Modifier
-                        .padding(horizontal = 8.dp)
-                        .size(16.dp)
-                )
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(TextDim)
-                        )
-                        Text(
-                            text = "FALLBACK",
-                            fontSize = 9.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp,
-                            color = TextSecondary
-                        )
-                    }
-                    Text(
-                        text = extractHost(fallbackUrl),
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    PingBadge(ms = fallbackPingMs, pinging = pinging)
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        val oldP = primaryUrl
-                        primaryUrl = fallbackUrl
-                        fallbackUrl = oldP
-                        val oldPing = primaryPingMs
-                        primaryPingMs = fallbackPingMs
-                        fallbackPingMs = oldPing
-                        onSwap(
-                            cfg.copy(
-                                primaryUrl = primaryUrl,
-                                fallbackUrl = fallbackUrl,
-                                cfCleanIp = cfCleanIp,
-                                savedNodes = nodes
-                            )
-                        )
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, BorderHairline),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = SurfaceElevated,
-                        contentColor = TextPrimary
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp)
-                ) {
-                    SwapArrowsIcon(color = SignalEmeraldBright, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Swap",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary
-                    )
-                }
-
-                OutlinedButton(
-                    enabled = !pinging,
-                    onClick = {
-                        pinging = true
-                        scope.launch {
-                            val pIp = if (!primaryUrl.contains("railway.app", ignoreCase = true)) cfCleanIp.trim() else ""
-                            val fIp = if (!fallbackUrl.contains("railway.app", ignoreCase = true)) cfCleanIp.trim() else ""
-                            val (pMs, fMs) = withContext(Dispatchers.IO) {
-                                coroutineScope {
-                                    val d1 = async {
-                                        try {
-                                            Aethermobile.pingEndpointWithIP(primaryUrl, pIp, cfg.sniHost)
-                                        } catch (_: Throwable) {
-                                            -1L
-                                        }
-                                    }
-                                    val d2 = async {
-                                        try {
-                                            Aethermobile.pingEndpointWithIP(fallbackUrl, fIp, cfg.sniHost)
-                                        } catch (_: Throwable) {
-                                            -1L
-                                        }
-                                    }
-                                    d1.await() to d2.await()
-                                }
-                            }
-                            primaryPingMs = pMs
-                            fallbackPingMs = fMs
-                            pinging = false
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.42f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = SignalEmerald.copy(alpha = 0.10f),
-                        contentColor = SignalEmeraldBright
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp)
-                ) {
-                    PulseIcon(color = SignalEmeraldBright, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (pinging) "Testing..." else "Test Latency",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SignalEmeraldBright,
-                        maxLines = 1
-                    )
-                }
-            }
-        }
-
-        // Feature #1: Multi-Node Profiles + 1-Tap Auto-Fastest Race
-        SectionCard(
-            title = "SAVED SERVER NODES",
-            trailing = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "${nodes.size} saved",
-                        fontSize = 10.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = SignalEmeraldBright
-                    )
-                    if (nodes.isNotEmpty()) {
-                        Text(
-                            text = "Clear All",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFFDA4AF),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(SignalRose.copy(alpha = 0.12f))
-                                .border(1.dp, SignalRose.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
-                                .clickable {
-                                    nodes = emptyList()
-                                    primaryUrl = ""
-                                    fallbackUrl = ""
-                                    editingNodeId = null
-                                    showAddNode = false
-                                    onSaveAndSync(
-                                        buildRoutesConfig(
-                                            overridePrimary = "",
-                                            overrideFallback = "",
-                                            overrideNodes = emptyList()
-                                        )
-                                    )
-                                    Toast.makeText(context, "Cleared all server nodes", Toast.LENGTH_SHORT).show()
-                                }
-                                .padding(horizontal = 7.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-            }
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    enabled = !racing && nodes.isNotEmpty(),
-                    onClick = {
-                        racing = true
-                        scope.launch {
-                            val measured = withContext(Dispatchers.IO) {
-                                val reqArr = JSONArray()
-                                nodes.forEach { node ->
-                                    val useIp = if (!node.url.contains("railway.app", ignoreCase = true) &&
-                                        !node.url.contains("onrender.com", ignoreCase = true)
-                                    ) {
-                                        node.cfCleanIp.ifBlank { cfCleanIp }.trim()
-                                    } else ""
-                                    reqArr.put(JSONObject().apply {
-                                        put("name", node.name)
-                                        put("url", node.url)
-                                        if (useIp.isNotBlank()) put("resolve_ip", useIp)
-                                        val sni = node.sniHost.ifBlank { cfg.sniHost }
-                                        if (sni.isNotBlank()) put("sni_host", sni)
-                                    })
-                                }
-                                val raw = try {
-                                    Aethermobile.probeEndpoints(reqArr.toString())
-                                } catch (_: Throwable) {
-                                    "[]"
-                                }
-                                val parsed = mutableMapOf<Int, Long>()
-                                try {
-                                    val arr = JSONArray(raw)
-                                    for (i in 0 until arr.length()) {
-                                        val obj = arr.optJSONObject(i) ?: continue
-                                        val idx = obj.optInt("index", i)
-                                        val ms = if (obj.optBoolean("ok", false)) obj.optLong("rtt_ms", -1L) else -1L
-                                        parsed[idx] = ms
-                                    }
-                                } catch (_: Throwable) {}
-                                nodes.mapIndexed { idx, node -> node to (parsed[idx] ?: -1L) }
-                            }
-                            nodePings = measured.associate { (n, ms) -> n.id to ms }
-                            val ranked = measured.filter { it.second >= 0L }.sortedBy { it.second }
-                            if (ranked.isNotEmpty()) {
-                                val best = ranked[0]
-                                val second = ranked.getOrNull(1)
-                                primaryUrl = best.first.url
-                                primaryPingMs = best.second
-                                if (second != null) {
-                                    fallbackUrl = second.first.url
-                                    fallbackPingMs = second.second
-                                }
-                                onSaveAndSync(
-                                    buildRoutesConfig(
-                                        overridePrimary = primaryUrl,
-                                        overrideFallback = fallbackUrl,
-                                        overrideNodes = nodes
-                                    )
-                                )
-                                Toast.makeText(
-                                    context,
-                                    "Auto-Fastest: ${best.first.name} (${best.second} ms)",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            } else {
-                                Toast.makeText(context, "No reachable nodes during race", Toast.LENGTH_SHORT).show()
-                            }
-                            racing = false
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1.3f)
-                        .height(40.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SignalEmerald,
-                        contentColor = OnEmeraldDark
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp)
-                ) {
-                    PulseIcon(color = OnEmeraldDark, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (racing) "Racing..." else "Auto-Fastest Race",
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = OnEmeraldDark,
-                        maxLines = 1
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        if (showAddNode) {
-                            showAddNode = false
-                            editingNodeId = null
-                            newNodeName = ""
-                            newNodeUrl = ""
-                            newNodeCleanIp = ""
-                            newNodeTransport = ""
-                            newNodeFingerprint = ""
-                            newNodePath = ""
-                            newNodeSni = ""
-                            newNodeHost = ""
-                        } else {
-                            editingNodeId = null
-                            showAddNode = true
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(0.7f)
-                        .height(40.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, BorderHairline),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = SurfaceElevated,
-                        contentColor = TextPrimary
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp)
-                ) {
-                    Text(
-                        text = if (showAddNode) "Cancel" else "+ Add Node",
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary,
-                        maxLines = 1
-                    )
-                }
-            }
-
-            if (showAddNode) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(SurfaceRecessed)
-                        .border(1.dp, SignalEmerald.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                        .padding(11.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    AetherTextField(
-                        value = newNodeName,
-                        onValueChange = { newNodeName = it },
-                        label = "Node Label",
-                        placeholder = "e.g. Singapore CF Edge"
-                    )
-                    AetherTextField(
-                        value = newNodeUrl,
-                        onValueChange = { newNodeUrl = it },
-                        label = "Endpoint URL",
-                        placeholder = "wss://example.workers.dev/ws/sync"
-                    )
-                    AetherTextField(
-                        value = newNodeCleanIp,
-                        onValueChange = { newNodeCleanIp = it },
-                        label = "Optional Clean IP",
-                        placeholder = "e.g. 104.16.132.229"
-                    )
-                    Text(
-                        text = "PER-NODE TRANSPORT OVERRIDE",
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.8.sp,
-                        color = TextDim
-                    )
-                    listOf(
-                        listOf("" to "Inherit", "ws" to "WS", "media" to "Media", "range" to "Range"),
-                        listOf("h3" to "H3", "quic" to "QUIC", "h2" to "H2", "xhttp" to "XHTTP"),
-                        listOf("grpc" to "gRPC", "rpc" to "RPC", "wsh2" to "WS-H2", "asset" to "Asset"),
-                        listOf("pulse" to "Pulse", "doh" to "DoH", "hybrid" to "Hybrid")
-                    ).forEach { row ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            row.forEach { (key, label) ->
-                                SelectableChip(
-                                    label = label,
-                                    selected = newNodeTransport.equals(key, ignoreCase = true),
-                                    onClick = { newNodeTransport = key },
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        text = "PER-NODE uTLS FINGERPRINT OVERRIDE",
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.8.sp,
-                        color = TextDim
-                    )
-                    listOf(
-                        listOf("" to "Inherit", "chrome" to "Chrome", "firefox" to "Firefox"),
-                        listOf("safari" to "Safari", "ios" to "iOS", "randomized" to "Random")
-                    ).forEach { row ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            row.forEach { (key, label) ->
-                                SelectableChip(
-                                    label = label,
-                                    selected = newNodeFingerprint.equals(key, ignoreCase = true),
-                                    onClick = { newNodeFingerprint = key },
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-                    }
-                    AetherTextField(
-                        value = newNodePath,
-                        onValueChange = { newNodePath = it },
-                        label = "Optional Camouflage Path",
-                        placeholder = "Leave blank to inherit (e.g. /api/v2/events)"
-                    )
-                    AetherTextField(
-                        value = newNodeSni,
-                        onValueChange = { newNodeSni = it },
-                        label = "Optional Custom SNI",
-                        placeholder = "Leave blank to inherit"
-                    )
-                    AetherTextField(
-                        value = newNodeHost,
-                        onValueChange = { newNodeHost = it },
-                        label = "Optional HTTP Host Header",
-                        placeholder = "Leave blank to inherit"
-                    )
-                    Button(
-                        onClick = {
-                            val u = newNodeUrl.trim()
-                            if (u.isBlank()) {
-                                Toast.makeText(context, "Enter an endpoint URL", Toast.LENGTH_SHORT).show()
-                                return@Button
-                            }
-                            val label = newNodeName.trim().ifBlank { extractHost(u) }
-                            val editId = editingNodeId
-                            val updatedNodes = if (editId != null) {
-                                val oldNode = nodes.firstOrNull { it.id == editId }
-                                val edited = ServerNode(
-                                    id = editId,
-                                    name = label,
-                                    url = u,
-                                    cfCleanIp = newNodeCleanIp.trim(),
-                                    sniHost = newNodeSni.trim(),
-                                    hostHeader = newNodeHost.trim(),
-                                    transport = newNodeTransport.trim(),
-                                    customPath = newNodePath.trim(),
-                                    fingerprint = newNodeFingerprint.trim()
-                                )
-                                if (oldNode != null) {
-                                    if (primaryUrl.trim().equals(oldNode.url.trim(), ignoreCase = true)) {
-                                        primaryUrl = u
-                                    }
-                                    if (fallbackUrl.trim().equals(oldNode.url.trim(), ignoreCase = true)) {
-                                        fallbackUrl = u
-                                    }
-                                }
-                                nodes.map { if (it.id == editId) edited else it }
-                            } else {
-                                val added = ServerNode(
-                                    id = "node_${System.currentTimeMillis()}",
-                                    name = label,
-                                    url = u,
-                                    cfCleanIp = newNodeCleanIp.trim(),
-                                    sniHost = newNodeSni.trim(),
-                                    hostHeader = newNodeHost.trim(),
-                                    transport = newNodeTransport.trim(),
-                                    customPath = newNodePath.trim(),
-                                    fingerprint = newNodeFingerprint.trim()
-                                )
-                                if (primaryUrl.isBlank()) {
-                                    primaryUrl = u
-                                }
-                                nodes + added
-                            }
-                            nodes = updatedNodes
-                            editingNodeId = null
-                            newNodeName = ""
-                            newNodeUrl = ""
-                            newNodeCleanIp = ""
-                            newNodeTransport = ""
-                            newNodeFingerprint = ""
-                            newNodePath = ""
-                            newNodeSni = ""
-                            newNodeHost = ""
-                            showAddNode = false
-                            onSaveAndSync(buildRoutesConfig(overridePrimary = primaryUrl.trim(), overrideFallback = fallbackUrl.trim(), overrideNodes = updatedNodes))
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(38.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = TextPrimary,
-                            contentColor = BgCarbon
-                        )
-                    ) {
-                        Text(
-                            text = if (editingNodeId != null) "Update Node" else "Save Node",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = BgCarbon
-                        )
-                    }
-                }
-            }
-
-            if (nodes.isEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(SurfaceRecessed)
-                        .border(1.dp, BorderHairline, RoundedCornerShape(12.dp))
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = "No server endpoints configured",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "Tap Import aether:// above or + Add Node to add your own server. You can edit or delete any node freely.",
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
-                        color = TextSecondary
-                    )
-                }
-            }
-
-            nodes.forEach { node ->
-                val isPrimary = node.url.trim().equals(primaryUrl.trim(), ignoreCase = true)
-                val isFallback = node.url.trim().equals(fallbackUrl.trim(), ignoreCase = true)
-                val rttMs = nodePings[node.id]
-                val nodeSummary = buildString {
-                    append(extractHost(node.url))
-                    if (node.transport.isNotBlank()) append(" · ${transportLabel(node.transport)}")
-                    if (node.customPath.isNotBlank()) append(" · ${node.customPath}")
-                    if (node.cfCleanIp.isNotBlank()) append(" · IP ${node.cfCleanIp}")
-                    if (node.sniHost.isNotBlank()) append(" · SNI ${node.sniHost}")
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (isPrimary) SignalEmerald.copy(alpha = 0.08f) else SurfaceRecessed)
-                        .border(
-                            1.dp,
-                            if (isPrimary) SignalEmerald.copy(alpha = 0.45f) else BorderHairline,
-                            RoundedCornerShape(12.dp)
-                        )
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = node.name,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (isPrimary) {
-                                    Text(
-                                        text = "PRIMARY",
-                                        fontSize = 8.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        color = SignalEmeraldBright
-                                    )
-                                } else if (isFallback) {
-                                    Text(
-                                        text = "FALLBACK",
-                                        fontSize = 8.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        color = TextSecondary
-                                    )
-                                }
-                            }
-                            Text(
-                                text = nodeSummary,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = TextDim,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        PingBadge(ms = rttMs, pinging = racing)
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (isPrimary) SignalEmerald.copy(alpha = 0.16f) else SurfaceElevated)
-                                .border(1.dp, if (isPrimary) SignalEmerald else BorderHairline, RoundedCornerShape(8.dp))
-                                .clickable {
-                                    primaryUrl = node.url
-                                    onSaveAndSync(buildRoutesConfig(overridePrimary = node.url))
-                                }
-                                .padding(vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Use Primary",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isPrimary) SignalEmeraldBright else TextSecondary
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (isFallback) SignalEmerald.copy(alpha = 0.12f) else SurfaceElevated)
-                                .border(1.dp, if (isFallback) SignalEmerald.copy(alpha = 0.5f) else BorderHairline, RoundedCornerShape(8.dp))
-                                .clickable {
-                                    fallbackUrl = node.url
-                                    onSaveAndSync(buildRoutesConfig(overrideFallback = node.url))
-                                }
-                                .padding(vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Use Fallback",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isFallback) SignalEmeraldBright else TextSecondary
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(SurfaceElevated)
-                                .border(1.dp, BorderHairline, RoundedCornerShape(8.dp))
-                                .clickable {
-                                    editingNodeId = node.id
-                                    newNodeName = node.name
-                                    newNodeUrl = node.url
-                                    newNodeCleanIp = node.cfCleanIp
-                                    newNodeTransport = node.transport
-                                    newNodeFingerprint = node.fingerprint
-                                    newNodePath = node.customPath
-                                    newNodeSni = node.sniHost
-                                    newNodeHost = node.hostHeader
-                                    showAddNode = true
-                                }
-                                .padding(horizontal = 9.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Edit",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TextSecondary
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(SignalRose.copy(alpha = 0.10f))
-                                .border(1.dp, SignalRose.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                                .clickable {
-                                    val nextNodes = nodes.filterNot { it.id == node.id }
-                                    nodes = nextNodes
-                                    if (editingNodeId == node.id) {
-                                        editingNodeId = null
-                                        showAddNode = false
-                                    }
-                                    var nextP = primaryUrl.trim()
-                                    var nextF = fallbackUrl.trim()
-                                    if (nextP.equals(node.url.trim(), ignoreCase = true)) {
-                                        nextP = nextNodes.firstOrNull()?.url?.trim() ?: ""
-                                    }
-                                    if (nextF.equals(node.url.trim(), ignoreCase = true)) {
-                                        nextF = nextNodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
-                                    }
-                                    primaryUrl = nextP
-                                    fallbackUrl = nextF
-                                    onSaveAndSync(
-                                        buildRoutesConfig(
-                                            overridePrimary = nextP,
-                                            overrideFallback = nextF,
-                                            overrideNodes = nextNodes
-                                        )
-                                    )
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Del",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFFFDA4AF)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Feature #1 + v5.3: CIDR-Based Cloudflare Clean IP Scanner with User-Chosen IP Count
-        SectionCard(
-            title = "CLOUDFLARE CLEAN IP SCANNER (CIDR)",
-            trailing = {
-                Text(
-                    text = cfScanHost(),
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = TextDim
-                )
-            }
-        ) {
-            Text(
-                text = "Randomly samples IPs across all 14 official Cloudflare IPv4 Anycast CIDRs (or your custom CIDRs) and verifies real TLS SNI + /health directly from your phone.",
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
-                color = TextSecondary
-            )
-
-            // Quick Scan Count Picker (20 / 50 / 100 / 200)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                listOf(20, 50, 100, 200).forEach { presetCount ->
-                    val sel = effectiveCountNow == presetCount
-                    SelectableChip(
-                        label = "$presetCount IPs",
-                        selected = sel,
-                        onClick = {
-                            scanCount = presetCount
-                            customCountDraft = presetCount.toString()
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(modifier = Modifier.weight(0.38f)) {
-                    AetherTextField(
-                        value = customCountDraft,
-                        onValueChange = { txt ->
-                            val filtered = txt.filter { it.isDigit() }.take(3)
-                            customCountDraft = filtered
-                            filtered.toIntOrNull()?.let { v ->
-                                if (v in 10..500) scanCount = v
-                            }
-                        },
-                        label = "IPs (10–500)",
-                        placeholder = "50"
-                    )
-                }
-                Box(modifier = Modifier.weight(0.62f)) {
-                    AetherTextField(
-                        value = scanCidrsDraft,
-                        onValueChange = { scanCidrsDraft = it },
-                        label = "Custom CIDRs (Optional)",
-                        placeholder = "Blank = all 14 CF CIDRs"
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    enabled = !scanningCf && cfScanHost().isNotBlank(),
-                    onClick = {
-                        val targetHost = cfScanHost()
-                        if (targetHost.isBlank()) {
-                            Toast.makeText(context, "Add a server endpoint first to scan Cloudflare IPs", Toast.LENGTH_SHORT).show()
-                            return@OutlinedButton
-                        }
-                        val targetCount = customCountDraft.trim().toIntOrNull()?.coerceIn(10, 500) ?: scanCount.coerceIn(10, 500)
-                        scanCount = targetCount
-                        customCountDraft = targetCount.toString()
-                        scanningCf = true
-                        cfScanHint = "Scanning $targetCount random CIDR IPs across Cloudflare edge..."
-                        scope.launch {
-                            val raw = withContext(Dispatchers.IO) {
-                                try {
-                                    Aethermobile.scanCloudflareCIDRs(targetHost, scanCidrsDraft.trim(), targetCount.toLong())
-                                } catch (_: Throwable) {
-                                    "{}"
-                                }
-                            }
-                            val parsed = mutableListOf<Pair<String, Long>>()
-                            var scannedN = targetCount
-                            var foundN = 0
-                            try {
-                                val trimmedRaw = raw.trim()
-                                if (trimmedRaw.startsWith("{")) {
-                                    val root = JSONObject(trimmedRaw)
-                                    scannedN = root.optInt("scanned", targetCount)
-                                    foundN = root.optInt("found", 0)
-                                    val arr = root.optJSONArray("results")
-                                    if (arr != null) {
-                                        for (i in 0 until arr.length()) {
-                                            val o = arr.optJSONObject(i) ?: continue
-                                            val ip = o.optString("ip", "").trim()
-                                            val rtt = o.optLong("rtt_ms", -1L)
-                                            if (ip.isNotBlank() && rtt >= 0L) parsed.add(ip to rtt)
-                                        }
-                                    }
-                                    if (foundN == 0) foundN = parsed.size
-                                } else if (trimmedRaw.startsWith("[")) {
-                                    val arr = JSONArray(trimmedRaw)
-                                    for (i in 0 until arr.length()) {
-                                        val o = arr.optJSONObject(i) ?: continue
-                                        val ip = o.optString("ip", "").trim()
-                                        val rtt = o.optLong("rtt_ms", -1L)
-                                        if (ip.isNotBlank() && rtt >= 0L) parsed.add(ip to rtt)
-                                    }
-                                    foundN = parsed.size
-                                }
-                            } catch (_: Exception) {
-                            }
-                            cfScanResults = parsed
-                            cfScanHint = if (parsed.isEmpty()) {
-                                "Scanned $scannedN CIDR IPs · 0 clean responded (try pausing VPN or widening CIDR)"
-                            } else {
-                                "Scanned $scannedN CIDR IPs · $foundN clean · showing top ${parsed.take(10).size}"
-                            }
-                            scanningCf = false
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.45f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = SignalEmerald.copy(alpha = 0.12f),
-                        contentColor = SignalEmeraldBright
-                    )
-                ) {
-                    PulseIcon(color = SignalEmeraldBright, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (scanningCf) "Scanning $effectiveCountNow IPs..." else "Scan $effectiveCountNow CIDR IPs",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SignalEmeraldBright,
-                        maxLines = 1
-                    )
-                }
-
-                if (cfCleanIp.isNotBlank()) {
-                    OutlinedButton(
-                        onClick = {
-                            cfCleanIp = ""
-                            val targetHost = cfScanHost()
-                            val updatedNodes = nodes.map {
-                                if (targetHost.isNotBlank() && extractHost(it.url).equals(targetHost, ignoreCase = true)) {
-                                    it.copy(cfCleanIp = "")
-                                } else it
-                            }
-                            nodes = updatedNodes
-                            onSaveAndSync(buildRoutesConfig(overrideCleanIp = "", overrideNodes = updatedNodes))
-                        },
-                        modifier = Modifier.height(40.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, BorderHairline),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = SurfaceElevated,
-                            contentColor = TextSecondary
-                        )
-                    ) {
-                        Text(
-                            text = "Clear IP",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextSecondary
-                        )
-                    }
-                }
-            }
-
-            if (!cfScanHint.isNullOrBlank()) {
-                Text(
-                    text = cfScanHint!!,
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = if (cfScanResults.isNotEmpty()) SignalEmeraldBright else TextDim
-                )
-            }
-
-            if (cfScanResults.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    cfScanResults.take(10).forEach { (ip, rtt) ->
-                        val activeIp = cfCleanIp.trim() == ip
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (activeIp) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
-                                .border(
-                                    1.dp,
-                                    if (activeIp) SignalEmerald else BorderHairline,
-                                    RoundedCornerShape(10.dp)
-                                )
-                                .clickable {
-                                    cfCleanIp = ip
-                                    val targetHost = cfScanHost()
-                                    val updatedNodes = nodes.map { n ->
-                                        if (targetHost.isNotBlank() && extractHost(n.url).equals(targetHost, ignoreCase = true)) {
-                                            n.copy(cfCleanIp = ip)
-                                        } else n
-                                    }
-                                    nodes = updatedNodes
-                                    onSaveAndSync(buildRoutesConfig(overrideCleanIp = ip, overrideNodes = updatedNodes))
-                                    Toast.makeText(context, "Applied CF Clean IP $ip ($rtt ms) to $targetHost", Toast.LENGTH_SHORT).show()
-                                }
-                                .padding(horizontal = 11.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = ip,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (activeIp) FontWeight.Bold else FontWeight.Medium,
-                                color = if (activeIp) SignalEmeraldBright else TextPrimary
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                PingBadge(ms = rtt, pinging = false)
-                                Text(
-                                    text = if (activeIp) "APPLIED" else "APPLY",
-                                    fontSize = 9.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (activeIp) SignalEmeraldBright else TextSecondary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Endpoints Editor Card
-        SectionCard(title = "MANUAL ENDPOINTS") {
-            AetherTextField(
-                value = primaryUrl,
-                onValueChange = { primaryUrl = it },
-                label = "Primary Endpoint URL",
-                placeholder = "wss://your-server.example.com/ws/sync"
-            )
-            AetherTextField(
-                value = fallbackUrl,
-                onValueChange = { fallbackUrl = it },
-                label = "Fallback Endpoint URL (Optional)",
-                placeholder = "wss://your-edge.example.com/ws/sync"
-            )
-            AetherTextField(
-                value = cfCleanIp,
-                onValueChange = { cfCleanIp = it },
-                label = "Optional Cloudflare Clean IP",
-                placeholder = "Leave blank for automatic DNS"
-            )
-        }
-
-        // Server Policy & Failover Resilience Card (v5.3)
-        SectionCard(
-            title = "SERVER POLICY & FAILOVER",
-            trailing = {
-                Text(
-                    text = "Dial ${dialTimeoutSec}s · TTL ${sessionTtlSec}s",
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = SignalEmeraldBright
-                )
-            }
-        ) {
-            Text(
-                text = "DIAL TIMEOUT",
-                fontSize = 9.5.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.8.sp,
-                color = TextDim
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(
-                    Triple(5, "5s", "Fast Failover"),
-                    Triple(8, "8s", "Default"),
-                    Triple(15, "15s", "High Latency")
-                ).forEach { (sec, label, sub) ->
-                    SegmentedChipWithSub(
-                        label = label,
-                        sublabel = sub,
-                        selected = dialTimeoutSec == sec,
-                        onClick = { dialTimeoutSec = sec },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
-
-            SwitchSettingRow(
-                title = "Auto-Return to Primary",
-                subtitle = "Probe primary every 60s when on fallback and seamlessly switch back",
-                checked = autoReturnPrimary,
-                onCheckedChange = { autoReturnPrimary = it }
-            )
-
-            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
-
-            SwitchSettingRow(
-                title = "Auto-Fastest Node on Connect",
-                subtitle = "Concurrently ping all saved nodes before connecting and pick the lowest-latency server",
-                checked = autoFastestNode,
-                onCheckedChange = { autoFastestNode = it }
-            )
-
-            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
-
-            Text(
-                text = "SERVER SESSION IDLE TTL",
-                fontSize = 9.5.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.8.sp,
-                color = TextDim
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(
-                    Triple(60, "60s", "Tight"),
-                    Triple(90, "90s", "Default"),
-                    Triple(180, "180s", "Long Sleep")
-                ).forEach { (sec, label, sub) ->
-                    SegmentedChipWithSub(
-                        label = label,
-                        sublabel = sub,
-                        selected = sessionTtlSec == sec,
-                        onClick = { sessionTtlSec = sec },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
-
-            AetherTextField(
-                value = decoyUrl,
-                onValueChange = { decoyUrl = it },
-                label = "Live Decoy Website URL (Optional)",
-                placeholder = "https://example.com (blank = built-in cover site)"
-            )
-        }
-
-        PrimaryActionButton(
-            label = "Save & Sync",
-            onClick = { onSaveAndSync(buildRoutesConfig()) }
-        )
-    }
-}
-
-@Composable
-private fun PingBadge(ms: Long?, pinging: Boolean) {
-    val (text, color) = when {
-        pinging -> "Pinging..." to TextDim
-        ms == null -> "Untested" to TextDim
-        ms < 0L -> "Unreachable" to SignalRose
-        ms <= 120L -> "$ms ms" to SignalEmeraldBright
-        ms <= 280L -> "$ms ms" to SignalAmber
-        else -> "$ms ms" to SignalRose
-    }
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(color.copy(alpha = 0.12f))
-            .border(1.dp, color.copy(alpha = 0.30f), RoundedCornerShape(6.dp))
-            .padding(horizontal = 7.dp, vertical = 2.dp)
-    ) {
-        Text(
-            text = text,
-            fontSize = 9.5.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            color = color
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
 // SUB-SCREEN 2: PROTOCOL & TRANSPORT
 // ---------------------------------------------------------------------------
 
@@ -4851,9 +3524,13 @@ private fun PingBadge(ms: Long?, pinging: Boolean) {
 private fun ProtocolSubScreen(
     cfg: AetherConfig,
     pullGen: Int = 0,
+    searchQuery: String = "",
     onApplyAndSync: (AetherConfig) -> Unit,
     onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
+    val palette = LocalAetherPalette.current
+    val q = searchQuery.trim().lowercase(Locale.US)
+    fun matchesSearch(vararg keywords: String): Boolean = q.isNotEmpty() && keywords.any { it.contains(q) }
     val activeProfile = cfg.protocolProfile.ifBlank { "mux" }
     var selectedTransport by remember(cfg.transport, pullGen) { mutableStateOf(cfg.transport.ifBlank { "auto" }) }
     var selectedMediaProfile by remember(cfg.mediaProfile, pullGen) { mutableStateOf(cfg.mediaProfile.ifBlank { "cdn_video" }) }
@@ -4911,14 +3588,23 @@ private fun ProtocolSubScreen(
         zeroRtt != cfg.zeroRtt ||
         asymmetricSwarm != cfg.asymmetricSwarm
 
+    val needsReconnect = !selectedTransport.equals(cfg.transport.ifBlank { "auto" }, ignoreCase = true) ||
+        !selectedMediaProfile.equals(cfg.mediaProfile.ifBlank { "cdn_video" }, ignoreCase = true) ||
+        selectedCarriers != cfg.carriers.coerceIn(1, 8) ||
+        totpPaths != cfg.totpPaths ||
+        zeroRtt != cfg.zeroRtt
+
     LaunchedEffect(
-        isDirty, selectedTransport, selectedMediaProfile, selectedCarriers, selectedWindow,
+        isDirty, needsReconnect, selectedTransport, selectedMediaProfile, selectedCarriers, selectedWindow,
         selectedStriped, selectedConnRotate, selectedPingSec, idlePower, redundantCtrl,
         selectedFecMode, totpPaths, zeroRtt, asymmetricSwarm, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
-                FloatingSaveState("Apply & Sync") {
+                FloatingSaveState(
+                    label = if (needsReconnect) "Apply & Reconnect" else "Apply Live (0ms drop)",
+                    isLiveOnly = !needsReconnect
+                ) {
                     onApplyAndSync(buildProtocolConfig())
                 }
             } else null
@@ -5065,18 +3751,19 @@ private fun ProtocolSubScreen(
             }
         }
 
-        // Aether-Media Streaming / Video Call / Google Video / CDN Video Persona
-        SectionCard(
+        // Collapsible Power-User Accordions (60% less scrolling, 0 lost controls, auto-expand on Search!)
+        GlassAccordionCard(
             title = "AETHER-MEDIA STREAMING PERSONA",
-            trailing = {
-                Text(
-                    text = mediaProfileLabel(selectedMediaProfile),
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
-                )
-            }
+            summary = "${mediaProfileLabel(selectedMediaProfile)} · 4×DL / 6×UL Binary",
+            forceExpanded = matchesSearch("media", "video", "youtube", "dash", "hls", "zoom", "stream"),
+            liveModeBadge = false,
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright
         ) {
             Text(
                 text = "Binary video/RTC container framing (zero Base64 bloat, 4×DL / 6×UL HTTP/2). Mimics MP4 CDN segments, Google Video DASH, Zoom/Meet WebM calls, or HLS live streams.",
@@ -5107,17 +3794,20 @@ private fun ProtocolSubScreen(
             }
         }
 
-        SectionCard(
-            title = "PARALLEL CARRIERS (1–8 POOL)",
-            trailing = {
-                Text(
-                    text = "$selectedCarriers active pool",
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = SignalEmeraldBright
-                )
-            }
+        GlassAccordionCard(
+            title = "PARALLEL CARRIERS & STRIPING",
+            summary = "$selectedCarriers carriers · ${stripedLabel(selectedStriped)} · ${windowProfileDetail(selectedWindow)}",
+            forceExpanded = matchesSearch("carrier", "pool", "strip", "pinned", "smart", "window", "chunk", "gaming", "speed"),
+            liveModeBadge = true,
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright
         ) {
+            Text("PARALLEL CARRIERS (1–8 POOL)", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextDim)
             listOf(
                 listOf(1 to "SOLO", 2 to "LIGHT", 3 to "BALANCED"),
                 listOf(4 to "OPTIMAL", 6 to "TURBO", 8 to "MAX")
@@ -5133,59 +3823,22 @@ private fun ProtocolSubScreen(
                                 .weight(1f)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (sel) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (sel) SignalEmerald else BorderHairline,
-                                    shape = RoundedCornerShape(12.dp)
-                                )
+                                .border(1.dp, if (sel) SignalEmerald else BorderHairline, RoundedCornerShape(12.dp))
                                 .clickable { selectedCarriers = count }
                                 .padding(vertical = 9.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                text = "$count",
-                                fontSize = 15.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                color = if (sel) SignalEmeraldBright else TextPrimary
-                            )
-                            Text(
-                                text = tag,
-                                fontSize = 8.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.5.sp,
-                                color = if (sel) SignalEmeraldBright else TextDim
-                            )
+                            Text("$count", fontSize = 15.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = if (sel) SignalEmeraldBright else TextPrimary)
+                            Text(tag, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp, color = if (sel) SignalEmeraldBright else TextDim)
                         }
                     }
                 }
             }
-        }
 
-        SectionCard(
-            title = "SINGLE-STREAM MULTI-CARRIER STRIPING",
-            trailing = {
-                Text(
-                    text = "LIVE · NO RESTART",
-                    fontSize = 9.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
-                )
-            }
-        ) {
-            Text(
-                text = "Pinned = lowest latency for manhua/web. Smart = pinned for images (seq ≤ 4) & bonds all carriers on large downloads. Striped = always bond every stream.",
-                fontSize = 10.5.sp,
-                lineHeight = 14.5.sp,
-                color = TextSecondary
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Text("SINGLE-STREAM STRIPING (LIVE)", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = SignalEmeraldBright)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 stripedModes.forEach { (key, title, detail) ->
                     SegmentedChipWithSub(
                         label = title,
@@ -5199,30 +3852,44 @@ private fun ProtocolSubScreen(
                     )
                 }
             }
+
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Text("CHUNK & WINDOW PROFILE (LIVE)", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextDim)
+            windows.chunked(2).forEach { pair ->
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    pair.forEach { (key, title, detail) ->
+                        SegmentedChipWithSub(
+                            label = title,
+                            sublabel = detail,
+                            selected = selectedWindow.equals(key, ignoreCase = true),
+                            onClick = { selectedWindow = key },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
         }
 
-        SectionCard(
-            title = "AUTO-ROTATE CONNECTIONS (ALL PROTOCOLS)",
-            trailing = {
-                Text(
-                    text = connRotateLabel(selectedConnRotate),
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
-                )
-            }
+        GlassAccordionCard(
+            title = "CONNECTION ROTATION & KEEPALIVE TIMERS",
+            summary = "Rotate ${connRotateLabel(selectedConnRotate)} · Ping ${selectedPingSec}s",
+            forceExpanded = matchesSearch("rotate", "ping", "keepalive", "timer", "interval"),
+            liveModeBadge = true,
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright
         ) {
             Text(
-                text = "Proactively rotates long-lived carrier sockets (WS, Media, gRPC, H3, QUIC, XHTTP, H2, RPC, WS-H2, Asset, Hybrid) with zero stream drops to defeat stateful DPI & proxy idle caps.",
+                text = "Proactively rotates long-lived carrier sockets with zero stream drops to defeat stateful DPI & proxy idle caps.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = TextSecondary
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 rotateOptions.forEach { (sec, label) ->
                     SelectableChip(
                         label = label,
@@ -5235,24 +3902,9 @@ private fun ProtocolSubScreen(
                     )
                 }
             }
-        }
-
-        SectionCard(
-            title = "KEEPALIVE PING INTERVAL",
-            trailing = {
-                Text(
-                    text = "${selectedPingSec}s · LIVE",
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
-                )
-            }
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Text("KEEPALIVE PING INTERVAL", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextDim)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 pingOptions.forEach { (sec, label) ->
                     SelectableChip(
                         label = label,
@@ -5263,35 +3915,6 @@ private fun ProtocolSubScreen(
                         },
                         modifier = Modifier.weight(1f)
                     )
-                }
-            }
-        }
-
-        SectionCard(
-            title = "CHUNK & WINDOW PROFILE",
-            trailing = {
-                Text(
-                    text = windowProfileDetail(selectedWindow),
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = SignalEmeraldBright
-                )
-            }
-        ) {
-            windows.chunked(2).forEach { pair ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    pair.forEach { (key, title, detail) ->
-                        SegmentedChipWithSub(
-                            label = title,
-                            sublabel = detail,
-                            selected = selectedWindow.equals(key, ignoreCase = true),
-                            onClick = { selectedWindow = key },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
                 }
             }
         }
@@ -5385,9 +4008,13 @@ private fun ProtocolSubScreen(
 private fun EncryptionSubScreen(
     cfg: AetherConfig,
     pullGen: Int = 0,
+    searchQuery: String = "",
     onApplyAndSync: (AetherConfig) -> Unit,
     onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
+    val palette = LocalAetherPalette.current
+    val q = searchQuery.trim().lowercase(Locale.US)
+    fun matchesSearch(vararg keywords: String): Boolean = q.isNotEmpty() && keywords.any { it.contains(q) }
     val scope = rememberCoroutineScope()
     var selectedCipher by remember(cfg.cipher, pullGen) { mutableStateOf(cfg.cipher.ifBlank { "xchacha20-poly1305" }) }
     var selectedPqLevel by remember(cfg.pqLevel, cfg.pqEnabled, pullGen) {
@@ -5478,14 +4105,34 @@ private fun EncryptionSubScreen(
         sniHostDraft.trim() != cfg.sniHost.trim() ||
         hostHeaderDraft.trim() != cfg.hostHeader.trim()
 
+    val encNeedsReconnect = !selectedCipher.equals(cfg.cipher.ifBlank { "xchacha20-poly1305" }, ignoreCase = true) ||
+        !selectedPqLevel.equals(initialPqLevel, ignoreCase = true) ||
+        recordSplit != cfg.recordSplit ||
+        wireMask != cfg.wireMask ||
+        echEnabled != cfg.echEnabled ||
+        !echDomainDraft.trim().ifBlank { "auto" }.equals(cfg.echDomain.ifBlank { "auto" }, ignoreCase = true) ||
+        !selectedFingerprint.equals(cfg.fingerprint.ifBlank { "chrome" }, ignoreCase = true) ||
+        !selectedFragment.equals(cfg.fragmentMode.ifBlank { "off" }, ignoreCase = true) ||
+        selectedFragDelay != cfg.fragDelayMs ||
+        !selectedUa.equals(cfg.uaProfile.ifBlank { "auto" }, ignoreCase = true) ||
+        customRefererDraft.trim() != cfg.customReferer.trim() ||
+        !selectedAlpn.equals(cfg.alpnMode.ifBlank { "auto" }, ignoreCase = true) ||
+        rotatePaths != cfg.rotatePaths ||
+        normalizedPath(customPathDraft) != normalizedPath(cfg.customPath) ||
+        sniHostDraft.trim() != cfg.sniHost.trim() ||
+        hostHeaderDraft.trim() != cfg.hostHeader.trim()
+
     LaunchedEffect(
-        isDirty, selectedCipher, selectedPqLevel, recordSplit, wireMask, selectedMorph, echEnabled, echDomainDraft, selectedFingerprint, selectedPadding,
+        isDirty, encNeedsReconnect, selectedCipher, selectedPqLevel, recordSplit, wireMask, selectedMorph, echEnabled, echDomainDraft, selectedFingerprint, selectedPadding,
         selectedFragment, selectedFragDelay, selectedUa, customRefererDraft, selectedAlpn, selectedRekeyMin,
         selectedChaff, rotatePaths, customPathDraft, sniHostDraft, hostHeaderDraft, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
-                FloatingSaveState("Apply & Sync") {
+                FloatingSaveState(
+                    label = if (encNeedsReconnect) "Apply & Reconnect" else "Apply Live (0ms drop)",
+                    isLiveOnly = !encNeedsReconnect
+                ) {
                     onApplyAndSync(buildEncryptionConfig())
                 }
             } else null
@@ -5774,225 +4421,129 @@ private fun EncryptionSubScreen(
             }
         }
 
-        SectionCard(title = "uTLS BROWSER FINGERPRINT") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+        GlassAccordionCard(
+            title = "uTLS FINGERPRINT, HTTP PERSONA & ALPN",
+            summary = "${fingerprintLabel(selectedFingerprint)} · UA ${uaProfileLabel(selectedUa)} · ALPN ${alpnModeLabel(selectedAlpn)}",
+            forceExpanded = matchesSearch("utls", "fingerprint", "chrome", "firefox", "safari", "ua", "persona", "alpn", "h2", "h3"),
+            liveModeBadge = false,
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright
+        ) {
+            Text("uTLS BROWSER FINGERPRINT", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextDim)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("chrome" to "Chrome", "firefox" to "Firefox", "safari" to "Safari").forEach { (key, label) ->
-                    SelectableChip(
-                        label = label,
-                        selected = selectedFingerprint.equals(key, ignoreCase = true),
-                        onClick = { selectedFingerprint = key },
-                        modifier = Modifier.weight(1f)
-                    )
+                    SelectableChip(label = label, selected = selectedFingerprint.equals(key, ignoreCase = true), onClick = { selectedFingerprint = key }, modifier = Modifier.weight(1f))
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("ios" to "iOS", "randomized" to "Random").forEach { (key, label) ->
-                    SelectableChip(
-                        label = label,
-                        selected = selectedFingerprint.equals(key, ignoreCase = true),
-                        onClick = { selectedFingerprint = key },
-                        modifier = Modifier.weight(1f)
-                    )
+                    SelectableChip(label = label, selected = selectedFingerprint.equals(key, ignoreCase = true), onClick = { selectedFingerprint = key }, modifier = Modifier.weight(1f))
                 }
             }
-        }
 
-        // Browser-Matched HTTP Persona (UA + Sec-CH-UA headers)
-        SectionCard(
-            title = "HTTP PERSONA (USER-AGENT)",
-            trailing = {
-                Text(
-                    text = uaProfileLabel(selectedUa),
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
-                )
-            }
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Text("HTTP USER-AGENT PERSONA", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextDim)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 listOf("auto" to "Auto", "chrome" to "Chrome", "firefox" to "Firefox", "safari" to "Safari").forEach { (key, label) ->
-                    SelectableChip(
-                        label = label,
-                        selected = selectedUa.equals(key, ignoreCase = true),
-                        onClick = { selectedUa = key },
-                        modifier = Modifier.weight(1f)
-                    )
+                    SelectableChip(label = label, selected = selectedUa.equals(key, ignoreCase = true), onClick = { selectedUa = key }, modifier = Modifier.weight(1f))
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 listOf("ios" to "iOS", "api_sdk" to "API SDK", "random" to "Random").forEach { (key, label) ->
-                    SelectableChip(
-                        label = label,
-                        selected = selectedUa.equals(key, ignoreCase = true),
-                        onClick = { selectedUa = key },
-                        modifier = Modifier.weight(1f)
-                    )
+                    SelectableChip(label = label, selected = selectedUa.equals(key, ignoreCase = true), onClick = { selectedUa = key }, modifier = Modifier.weight(1f))
+                }
+            }
+
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Text("TLS ALPN NEGOTIATION", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextDim)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(Triple("auto", "Auto", "Fast H1.1"), Triple("http/1.1", "HTTP/1.1", "No H2 Drop")).forEach { (key, label, sub) ->
+                    SegmentedChipWithSub(label = label, sublabel = sub, selected = selectedAlpn.equals(key, ignoreCase = true), onClick = { selectedAlpn = key }, modifier = Modifier.weight(1f))
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(Triple("h2", "Force H2", "HTTP/2"), Triple("h3", "Force H3", "UDP/443 QUIC")).forEach { (key, label, sub) ->
+                    SegmentedChipWithSub(label = label, sublabel = sub, selected = selectedAlpn.equals(key, ignoreCase = true), onClick = { selectedAlpn = key }, modifier = Modifier.weight(1f))
                 }
             }
         }
 
-        // TLS ALPN Mode Override (Auto / HTTP/1.1 / Force H2 / Force H3)
-        SectionCard(
-            title = "TLS ALPN NEGOTIATION",
-            trailing = {
-                Text(
-                    text = alpnModeLabel(selectedAlpn),
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
-                )
-            }
+        GlassAccordionCard(
+            title = "TLS FRAGMENTATION, PADDING & WIRE STEALTH",
+            summary = "Pad $selectedPadding · Frag $selectedFragment · Split ${if (recordSplit) "ON" else "OFF"} · Mask ${if (wireMask) "ON" else "OFF"}",
+            forceExpanded = matchesSearch("frag", "pad", "split", "wire", "mask", "dpi", "record", "delay"),
+            liveModeBadge = false,
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(
-                        Triple("auto", "Auto", "Fast H1.1 / Default"),
-                        Triple("http/1.1", "HTTP/1.1", "No H2 Drop")
-                    ).forEach { (key, label, sub) ->
-                        SegmentedChipWithSub(
-                            label = label,
-                            sublabel = sub,
-                            selected = selectedAlpn.equals(key, ignoreCase = true),
-                            onClick = { selectedAlpn = key },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(
-                        Triple("h2", "Force H2", "HTTP/2 Dual-Conn"),
-                        Triple("h3", "Force H3", "UDP/443 QUIC")
-                    ).forEach { (key, label, sub) ->
-                        SegmentedChipWithSub(
-                            label = label,
-                            sublabel = sub,
-                            selected = selectedAlpn.equals(key, ignoreCase = true),
-                            onClick = { selectedAlpn = key },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
+            Text("ANTI-DPI PADDING (LIVE)", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = SignalEmeraldBright)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("balanced" to "Balanced", "stealth" to "Stealth", "off" to "Off").forEach { (key, label) ->
+                    SelectableChip(label = label, selected = selectedPadding.equals(key, ignoreCase = true), onClick = { selectedPadding = key }, modifier = Modifier.weight(1f))
                 }
             }
-        }
 
-        SectionCard(title = "ANTI-DPI PADDING") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(
-                    "balanced" to "Balanced",
-                    "stealth" to "Stealth",
-                    "off" to "Off"
-                ).forEach { (key, label) ->
-                    SelectableChip(
-                        label = label,
-                        selected = selectedPadding.equals(key, ignoreCase = true),
-                        onClick = { selectedPadding = key },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-
-        SectionCard(title = "TLS CLIENTHELLO FRAGMENTATION & WIRE STEALTH") {
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Text("TLS CLIENTHELLO FRAGMENTATION", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextDim)
             fragments.chunked(2).forEach { pair ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     pair.forEach { (key, label, range) ->
-                        SegmentedChipWithSub(
-                            label = label,
-                            sublabel = range,
-                            selected = selectedFragment.equals(key, ignoreCase = true),
-                            onClick = { selectedFragment = key },
-                            modifier = Modifier.weight(1f)
-                        )
+                        SegmentedChipWithSub(label = label, sublabel = range, selected = selectedFragment.equals(key, ignoreCase = true), onClick = { selectedFragment = key }, modifier = Modifier.weight(1f))
                     }
                 }
             }
-            Text(
-                text = "INTER-FRAGMENT JITTER DELAY",
-                fontSize = 9.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.8.sp,
-                color = TextDim
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 fragDelays.forEach { (ms, label, sub) ->
-                    SegmentedChipWithSub(
-                        label = label,
-                        sublabel = sub,
-                        selected = selectedFragDelay == ms,
-                        onClick = { selectedFragDelay = ms },
-                        modifier = Modifier.weight(1f)
-                    )
+                    SegmentedChipWithSub(label = label, sublabel = sub, selected = selectedFragDelay == ms, onClick = { selectedFragDelay = ms }, modifier = Modifier.weight(1f))
                 }
             }
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "SNI-Targeted TLS Record Splitting",
-                subtitle = "Always split TLS ClientHello into 3 RFC records right across the SNI hostname to defeat DPI even without TCP fragmentation",
+                subtitle = "Split TLS ClientHello into 3 RFC records right across the SNI hostname",
                 checked = recordSplit,
                 onCheckedChange = { recordSplit = it }
             )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "PSK ChaCha20 Wire Masking (Turbo)",
-                subtitle = "Mask Turbo frame length headers on XHTTP/H2/gRPC/RPC/Media/Range with a PSK-derived stream so headers look like high-entropy noise",
+                subtitle = "Mask Turbo frame headers on XHTTP/H2/gRPC/RPC/Media/Range",
                 checked = wireMask,
                 onCheckedChange = { wireMask = it }
             )
         }
 
-        // Statistical Traffic Morphing (Live No-Restart)
-        SectionCard(
-            title = "STATISTICAL TRAFFIC MORPHING",
+        // Statistical Traffic Morphing + Chaff (Live No-Restart — Always Up Front!)
+        ObsidianGlassCard(
+            title = "TRAFFIC MORPHING & CHAFF",
+            liveModeBadge = true,
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright,
             trailing = {
                 Text(
-                    text = "${morphModeLabel(selectedMorph)} · LIVE",
+                    text = "${morphModeLabel(selectedMorph)} · Chaff $selectedChaff",
                     fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
+                    color = palette.accentBright
                 )
             }
         ) {
-            Text(
-                text = "Shapes packet-size distribution to mimic real HTTPS browsing or 4K video streaming against ML/statistical traffic classifiers.",
-                fontSize = 10.5.sp,
-                lineHeight = 14.5.sp,
-                color = TextSecondary
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 morphModes.forEach { (key, label, sub) ->
                     SegmentedChipWithSub(
                         label = label,
@@ -6006,25 +4557,9 @@ private fun EncryptionSubScreen(
                     )
                 }
             }
-        }
-
-        // Feature #3: Traffic Shaping / Chaff Mode (Live No-Restart)
-        SectionCard(
-            title = "TRAFFIC SHAPING / CHAFF MODE",
-            trailing = {
-                Text(
-                    text = "LIVE · NO RESTART",
-                    fontSize = 9.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
-                )
-            }
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            Text("DECOY CHAFF STREAM", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextDim)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 chaffModes.forEach { (key, label, sub) ->
                     SegmentedChipWithSub(
                         label = label,
@@ -6040,20 +4575,27 @@ private fun EncryptionSubScreen(
             }
         }
 
-        // Feature #3: 9 Polymorphic Camouflage Path Presets + Rotating Paths per Carrier (incl. gRPC & H3)
-        SectionCard(title = "CAMOUFLAGE PATH & ROTATION") {
+        GlassAccordionCard(
+            title = "CAMOUFLAGE PATH, SNI, HOST & REFERER",
+            summary = "${if (rotatePaths) "Rotating 9 paths" else normalizedPath(customPathDraft)}${if (sniHostDraft.isNotBlank()) " · SNI $sniHostDraft" else ""}",
+            forceExpanded = matchesSearch("path", "sni", "host", "referer", "origin", "camouflage", "rotate"),
+            liveModeBadge = false,
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright
+        ) {
             SwitchSettingRow(
                 title = "Rotate Path per Carrier",
-                subtitle = "Cycle 9 polymorphic HTTPS paths across parallel carriers (works across all 14 Aether transports & Hybrid)",
+                subtitle = "Cycle 9 polymorphic HTTPS paths across parallel carriers",
                 checked = rotatePaths,
                 onCheckedChange = { rotatePaths = it }
             )
-
             listOf(pathPresetsRow1, pathPresetsRow2, pathPresetsRow3).forEach { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     row.forEach { preset ->
                         val sel = !rotatePaths && normalizedPath(customPathDraft).equals(preset, ignoreCase = true)
                         Box(
@@ -6061,11 +4603,7 @@ private fun EncryptionSubScreen(
                                 .weight(1f)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (sel) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (sel) SignalEmerald else BorderHairline,
-                                    shape = RoundedCornerShape(10.dp)
-                                )
+                                .border(1.dp, if (sel) SignalEmerald else BorderHairline, RoundedCornerShape(10.dp))
                                 .clickable {
                                     rotatePaths = false
                                     customPathDraft = preset
@@ -6073,48 +4611,15 @@ private fun EncryptionSubScreen(
                                 .padding(horizontal = 6.dp, vertical = 9.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = preset,
-                                fontSize = 9.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                                color = if (sel) SignalEmeraldBright else TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Text(preset, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, color = if (sel) SignalEmeraldBright else TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
             }
-
-            AetherTextField(
-                value = customPathDraft,
-                onValueChange = { customPathDraft = it },
-                label = "Custom Endpoint Path",
-                placeholder = "/ws/sync"
-            )
-        }
-
-        // Feature #3 + v5.3: Custom TLS SNI, HTTP Host & Referer/Origin Headers
-        SectionCard(title = "CUSTOM SNI, HOST & REFERER") {
-            AetherTextField(
-                value = sniHostDraft,
-                onValueChange = { sniHostDraft = it },
-                label = "Custom TLS SNI (Optional)",
-                placeholder = "Leave blank for automatic URL host"
-            )
-            AetherTextField(
-                value = hostHeaderDraft,
-                onValueChange = { hostHeaderDraft = it },
-                label = "Custom HTTP Host Header (Optional)",
-                placeholder = "Leave blank for automatic URL host"
-            )
-            AetherTextField(
-                value = customRefererDraft,
-                onValueChange = { customRefererDraft = it },
-                label = "Custom Referer / Origin (Optional)",
-                placeholder = "e.g. https://cdn.cloudflare.com/"
-            )
+            AetherTextField(value = customPathDraft, onValueChange = { customPathDraft = it }, label = "Custom Endpoint Path", placeholder = "/ws/sync")
+            AetherTextField(value = sniHostDraft, onValueChange = { sniHostDraft = it }, label = "Custom TLS SNI (Optional)", placeholder = "Leave blank for automatic URL host")
+            AetherTextField(value = hostHeaderDraft, onValueChange = { hostHeaderDraft = it }, label = "Custom HTTP Host Header (Optional)", placeholder = "Leave blank for automatic URL host")
+            AetherTextField(value = customRefererDraft, onValueChange = { customRefererDraft = it }, label = "Custom Referer / Origin (Optional)", placeholder = "e.g. https://cdn.cloudflare.com/")
         }
 
         PrimaryActionButton(
@@ -6166,7 +4671,7 @@ private fun DnsShieldSubScreen(
     LaunchedEffect(isDirty, selectedDns, customDns, selectedQuic, blockDot, adblockSni, adblockBlock, adblockAllow, filterAaaa, fakeIp, killSwitch, autoConnectBoot, autoSync, cfg) {
         onFloatingSave(
             if (isDirty) {
-                FloatingSaveState("Sync to Railway") {
+                FloatingSaveState("Apply DNS Live (0ms drop)", isLiveOnly = true) {
                     onSyncToRailway(
                         cfg.copy(
                             dnsPreset = selectedDns,
@@ -6816,134 +5321,139 @@ private fun AppBypassRow(
 @Composable
 private fun AccessKeySubScreen(
     cfg: AetherConfig,
+    updateState: UpdateUiState,
+    pulling: Boolean,
+    onCheckUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onPullSync: () -> Unit,
+    onPushSync: () -> Unit,
+    onImportUri: () -> Unit,
+    onCopyUri: () -> Unit,
     onCopyPsk: (String) -> Unit,
     onSaveKey: (AetherConfig) -> Unit,
     onUpdateAppearance: (AetherConfig) -> Unit
 ) {
+    val palette = LocalAetherPalette.current
+    val ctx = LocalContext.current
+    val (verName, verCode) = remember { appVersionInfo(ctx) }
+    val releaseSigned = remember { AetherUpdateManager.isReleaseSigned(ctx) }
+    val certFingerprint = remember { AetherUpdateManager.readSigningCertSha256(ctx) }
     var pskDraft by remember(cfg.psk) { mutableStateOf(cfg.psk) }
     var showKey by remember { mutableStateOf(false) }
 
     val themeSwatches = listOf(
-        Triple("emerald", "Emerald", Color(0xFF10B981)),
-        Triple("cyan", "Cyan", Color(0xFF06B6D4)),
-        Triple("amber", "Gold", Color(0xFFF59E0B)),
-        Triple("violet", "Violet", Color(0xFF8B5CF6)),
-        Triple("crimson", "Crimson", Color(0xFFE11D48)),
-        Triple("titanium", "Titanium", Color(0xFF94A3B8)),
-        Triple("dynamic", "Wallpaper", Color(0xFF38BDF8)),
-        Triple("monochrome", "Mono", Color(0xFFE4E4E7))
+        Triple("emerald", "Emerald", Color(0xFF10B981) to Color(0xFF34D399)),
+        Triple("cyan", "Cyan", Color(0xFF06B6D4) to Color(0xFF22D3EE)),
+        Triple("amber", "Gold", Color(0xFFF59E0B) to Color(0xFFFBBF24)),
+        Triple("violet", "Violet", Color(0xFF8B5CF6) to Color(0xFFA78BFA)),
+        Triple("crimson", "Crimson", Color(0xFFE11D48) to Color(0xFFFB7185)),
+        Triple("titanium", "Titanium", Color(0xFF64748B) to Color(0xFFCBD5E1)),
+        Triple("dynamic", "Wallpaper", Color(0xFF0284C7) to Color(0xFF38BDF8)),
+        Triple("monochrome", "Mono", Color(0xFF71717A) to Color(0xFFFAFAFA))
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        // U13: Expanded Pro Themes + Material You + Hero Visual Style + Reduced Motion
-        SectionCard(
-            title = "APPEARANCE, 3D HERO & MOTION",
+        // 1. SIGNED AUTO-UPDATE & INTEGRITY CARD
+        val hasNewRelease = updateState is UpdateUiState.Available || updateState is UpdateUiState.ReadyToInstall
+        ObsidianGlassCard(
+            title = "SOFTWARE UPDATE & SIGNING",
+            subtitle = if (releaseSigned) "Persistent 4096-bit RSA Release Key · Seamless In-Place Updates" else "Development Signature",
+            highlightAccent = hasNewRelease,
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright,
             trailing = {
                 Text(
-                    text = accentLabel(cfg.accentTheme),
-                    fontSize = 10.5.sp,
+                    text = if (releaseSigned) "SIGNED ✓" else "DEV KEY",
+                    fontSize = 9.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SignalEmeraldBright
+                    fontWeight = FontWeight.Bold,
+                    color = if (releaseSigned) palette.accentBright else SignalAmber,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background((if (releaseSigned) palette.accent else SignalAmber).copy(alpha = 0.16f))
+                        .border(1.dp, (if (releaseSigned) palette.accentBright else SignalAmber).copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
                 )
             }
         ) {
-            themeSwatches.chunked(4).forEach { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    row.forEach { (key, label, swatchColor) ->
-                        val sel = cfg.accentTheme.equals(key, ignoreCase = true)
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (sel) swatchColor.copy(alpha = 0.14f) else SurfaceRecessed)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (sel) swatchColor else BorderHairline,
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                                .tactileClickable(pressedScale = 0.95f) {
-                                    onUpdateAppearance(cfg.copy(accentTheme = key))
-                                }
-                                .padding(vertical = 9.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .clip(CircleShape)
-                                    .background(swatchColor.copy(alpha = 0.25f))
-                                    .border(1.5.dp, swatchColor, CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(9.dp)
-                                        .clip(CircleShape)
-                                        .background(swatchColor)
-                                )
-                            }
-                            Text(
-                                text = label,
-                                fontSize = 9.5.sp,
-                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                                color = if (sel) TextPrimary else TextSecondary,
-                                maxLines = 1
-                            )
-                        }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.recessed)
+                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Installed Build", fontSize = 10.sp, color = TextDim)
+                    Text("v$verName (code $verCode)", fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextPrimary)
+                    if (certFingerprint.isNotBlank()) {
+                        Text(
+                            text = "CERT ${certFingerprint.take(16).uppercase(Locale.US)}…",
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextDim
+                        )
                     }
                 }
-            }
-
-            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(
-                    Triple("dial", "Quantum Dial", "3D Carrier Orbits"),
-                    Triple("globe", "3D Globe", "Interactive Sphere")
-                ).forEach { (key, title, sub) ->
-                    SegmentedChipWithSub(
-                        label = title,
-                        sublabel = sub,
-                        selected = cfg.heroStyle.equals(key, ignoreCase = true),
-                        onClick = { onUpdateAppearance(cfg.copy(heroStyle = key)) },
-                        modifier = Modifier.weight(1f)
+                val btnLabel = when (updateState) {
+                    is UpdateUiState.Checking -> "Checking…"
+                    is UpdateUiState.Available -> "Get ${updateState.release.tagName}"
+                    is UpdateUiState.ReadyToInstall -> "Install Now"
+                    is UpdateUiState.Downloading -> "Downloading…"
+                    else -> "Check Updates"
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            if (hasNewRelease) Brush.horizontalGradient(listOf(palette.accent, palette.accentBright))
+                            else Brush.horizontalGradient(listOf(palette.elevated, palette.elevated))
+                        )
+                        .border(1.dp, if (hasNewRelease) palette.accentBright else palette.border, RoundedCornerShape(12.dp))
+                        .clickable(enabled = updateState !is UpdateUiState.Checking && updateState !is UpdateUiState.Downloading) {
+                            if (hasNewRelease) onOpenUpdateDialog() else onCheckUpdates()
+                        }
+                        .padding(horizontal = 13.dp, vertical = 9.dp)
+                ) {
+                    Text(
+                        text = btnLabel,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = if (hasNewRelease) palette.onAccent else palette.accentBright
                     )
                 }
             }
-
-            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
-
-            SwitchSettingRow(
-                title = "Pure AMOLED Black",
-                subtitle = "True #000000 pixel-off OLED surface for maximum contrast",
-                checked = cfg.amoledBlack,
-                onCheckedChange = { enabled ->
-                    onUpdateAppearance(cfg.copy(amoledBlack = enabled))
-                }
-            )
-
-            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
-
-            SwitchSettingRow(
-                title = "Reduced Motion / Battery Saver",
-                subtitle = "Disable GPU aurora shader, gyroscope 3D tilt, orbital motion & rolling digits",
-                checked = cfg.reducedMotion,
-                onCheckedChange = { enabled ->
-                    onUpdateAppearance(cfg.copy(reducedMotion = enabled))
-                }
+            Text(
+                text = when (updateState) {
+                    is UpdateUiState.UpToDate -> "✓ You are running the latest signed release (v$verName)."
+                    is UpdateUiState.Available -> "Update ${updateState.release.tagName} available — SHA-256 verified before install."
+                    is UpdateUiState.ReadyToInstall -> "Update ${updateState.release.tagName} verified & ready for 1-tap install."
+                    is UpdateUiState.Error -> "Last check: ${updateState.message}"
+                    else -> "Automatically checks GitHub Releases every 6h and verifies SHA256SUMS.txt."
+                },
+                fontSize = 10.5.sp,
+                color = if (hasNewRelease) palette.accentBright else TextSecondary
             )
         }
 
-        SectionCard(
-            title = "AUTHENTICATION",
+        // 2. CLOUD SYNC & ACCESS KEY HUB
+        ObsidianGlassCard(
+            title = "CLOUD SYNC & ACCESS KEY",
+            liveModeBadge = true,
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright,
             trailing = {
                 Row(
                     modifier = Modifier
@@ -6956,15 +5466,69 @@ private fun AccessKeySubScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     ShareCopyIcon(color = TextSecondary, modifier = Modifier.size(12.dp))
-                    Text(
-                        text = "Copy",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = TextSecondary
-                    )
+                    Text("Copy PSK", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = TextSecondary)
                 }
             }
         ) {
+            SwitchSettingRow(
+                title = "Live Auto-Sync with Server",
+                subtitle = "Automatically apply changes pushed from your Railway Web Dashboard",
+                checked = cfg.autoSync,
+                onCheckedChange = { onUpdateAppearance(cfg.copy(autoSync = it)) }
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(palette.recessed)
+                        .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+                        .clickable(enabled = !pulling) { onPullSync() }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(if (pulling) "Pulling…" else "⬇ Pull Server", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = palette.accentBright)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(palette.recessed)
+                        .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+                        .clickable { onPushSync() }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("⬆ Push Server", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextPrimary)
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(palette.recessed)
+                        .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+                        .clickable { onImportUri() }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Import aether://", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(palette.recessed)
+                        .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+                        .clickable { onCopyUri() }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Share aether://", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+                }
+            }
+            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
             AetherTextField(
                 value = pskDraft,
                 onValueChange = { pskDraft = it },
@@ -6982,18 +5546,103 @@ private fun AccessKeySubScreen(
                     }
                 }
             )
-
             PrimaryActionButton(
-                label = "Save Key",
-                onClick = {
-                    onSaveKey(cfg.copy(psk = pskDraft.trim()))
-                }
+                label = "Save Secret Key",
+                onClick = { onSaveKey(cfg.copy(psk = pskDraft.trim())) }
             )
         }
 
-        SectionCard(title = "ENGINE SPECIFICATION") {
-            val specCtx = LocalContext.current
-            val (verName, verCode) = remember { appVersionInfo(specCtx) }
+        // 3. VISUAL THEME & COCKPIT STUDIO
+        ObsidianGlassCard(
+            title = "VISUAL THEME & COCKPIT STUDIO",
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright,
+            trailing = {
+                Text(
+                    text = accentLabel(cfg.accentTheme),
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.accentBright
+                )
+            }
+        ) {
+            themeSwatches.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { (key, label, colors) ->
+                        ThemeOrbTile(
+                            title = label,
+                            orbColor = colors.first,
+                            orbBright = colors.second,
+                            selected = cfg.accentTheme.equals(key, ignoreCase = true),
+                            cardColor = palette.recessed,
+                            borderColor = palette.border,
+                            onClick = { onUpdateAppearance(cfg.copy(accentTheme = key)) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                listOf(
+                    Triple("dial", "Quantum", "3D Orbits"),
+                    Triple("globe", "3D Globe", "Geodesic"),
+                    Triple("radar", "Radar", "Swarm Map")
+                ).forEach { (key, title, sub) ->
+                    SegmentedChipWithSub(
+                        label = title,
+                        sublabel = sub,
+                        selected = cfg.heroStyle.equals(key, ignoreCase = true),
+                        onClick = { onUpdateAppearance(cfg.copy(heroStyle = key)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
+
+            SwitchSettingRow(
+                title = "Pure AMOLED Black",
+                subtitle = "True #000000 pixel-off OLED surface for maximum contrast",
+                checked = cfg.amoledBlack,
+                onCheckedChange = { enabled -> onUpdateAppearance(cfg.copy(amoledBlack = enabled)) }
+            )
+
+            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
+
+            SwitchSettingRow(
+                title = "Reduced Motion / Battery Saver",
+                subtitle = "Disable GPU aurora shader, gyroscope 3D tilt, orbital motion & radar sweep",
+                checked = cfg.reducedMotion,
+                onCheckedChange = { enabled -> onUpdateAppearance(cfg.copy(reducedMotion = enabled)) }
+            )
+        }
+
+        // 4. COLLAPSIBLE ENGINE SPECIFICATION ACCORDION
+        GlassAccordionCard(
+            title = "ENGINE SPECIFICATION",
+            summary = "v$verName ($verCode) · ${protocolProfileLabel(cfg.protocolProfile)} · ${transportLabel(cfg.transport)}",
+            cardColor = palette.card,
+            elevatedColor = palette.elevated,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            specularTop = palette.specularTop,
+            accent = palette.accent,
+            accentBright = palette.accentBright
+        ) {
             val ksStatus = when {
                 AetherVpnService.systemLockdownEnabled -> "Lockdown ON"
                 AetherVpnService.systemAlwaysOnEnabled -> "Always-On"
@@ -7008,12 +5657,12 @@ private fun AccessKeySubScreen(
                 },
                 "Active Cipher" to "${fullCipherName(cfg.cipher)} · Rekey ${rekeyLabel(cfg.rekeyIntervalMin)}",
                 "Transport" to "${transportLabel(cfg.transport)} · ${cfg.carriers}C · ${stripedLabel(cfg.stripedMode)}",
-                "Media Persona" to "${mediaProfileLabel(cfg.mediaProfile)} · 4×DL / 6×UL Binary",
+                "PHANTOM v5" to "FEC ${cfg.fecMode} · 0-RTT ${if (cfg.zeroRtt) "ON" else "OFF"} · TOTP ${if (cfg.totpPaths) "ON" else "OFF"}",
                 "TLS 1.3 ECH" to if (cfg.echEnabled) "ON (${cfg.echDomain.ifBlank { "auto" }})" else "OFF (uTLS ${fingerprintLabel(cfg.fingerprint)})",
                 "DNS & FakeIP" to "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.fakeIp) "FakeIP 0ms" else "Standard"} · ${if (cfg.filterAaaa) "IPv4" else "Dual"}",
                 "Protection" to "KillSwitch $ksStatus · Boot ${if (cfg.autoConnectBoot) "ON" else "OFF"}",
                 "Rotation & Ping" to "Rotate ${connRotateLabel(cfg.connRotateSec)} · Ping ${cfg.pingIntervalSec}s · Dial ${cfg.dialTimeoutSec}s",
-                "Window & Power" to "${windowProfileShort(cfg.windowProfile)} (${windowProfileDetail(cfg.windowProfile)}) · ${if (cfg.idlePower) "Idle Save" else "Full Pool"}",
+                "Signature" to if (releaseSigned) "Release PKCS12 RSA-4096 ✓" else "Debug / Dev",
                 "Build" to "v$verName ($verCode)"
             )
             Column {
@@ -7021,19 +5670,15 @@ private fun AccessKeySubScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 8.dp),
+                            .padding(vertical = 7.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = key,
-                            fontSize = 12.sp,
-                            color = TextDim
-                        )
+                        Text(text = key, fontSize = 11.5.sp, color = TextDim)
                         Spacer(Modifier.width(12.dp))
                         Text(
                             text = value,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Medium,
                             color = TextPrimary,
@@ -7042,10 +5687,7 @@ private fun AccessKeySubScreen(
                         )
                     }
                     if (idx < specs.lastIndex) {
-                        HorizontalDivider(
-                            color = BorderHairline.copy(alpha = 0.75f),
-                            thickness = 1.dp
-                        )
+                        HorizontalDivider(color = BorderHairline.copy(alpha = 0.65f), thickness = 1.dp)
                     }
                 }
             }
@@ -7054,7 +5696,7 @@ private fun AccessKeySubScreen(
 }
 
 // ---------------------------------------------------------------------------
-// SHARED UI PRIMITIVES
+// SHARED UI PRIMITIVES (Upgraded to Obsidian Glass Aesthetic!)
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -7063,31 +5705,18 @@ private fun SectionCard(
     trailing: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(SurfaceCard)
-            .border(1.dp, specularCardBorderBrush(), RoundedCornerShape(18.dp))
-            .padding(15.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = title,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.1.sp,
-                color = TextDim
-            )
-            trailing?.invoke()
-        }
-        content()
-    }
+    val palette = LocalAetherPalette.current
+    ObsidianGlassCard(
+        title = title,
+        cardColor = palette.card,
+        elevatedColor = palette.elevated,
+        borderColor = palette.border,
+        specularTop = palette.specularTop,
+        accent = palette.accent,
+        accentBright = palette.accentBright,
+        trailing = trailing,
+        content = content
+    )
 }
 
 @Composable

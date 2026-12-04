@@ -81,7 +81,8 @@ data class HomeCarrierPulse(
     val queueLen: Int,
     val degraded: Boolean,
     val txBytes: Long,
-    val rxBytes: Long
+    val rxBytes: Long,
+    val role: String = "BOTH"
 )
 
 private data class Vec3(val x: Float, val y: Float, val z: Float)
