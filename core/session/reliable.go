@@ -57,28 +57,30 @@ type sentReliableEntry struct {
 // On clean links, cumAck advances rapidly so occupancy stays tiny; if all carriers stall,
 // senders softly block on cond rather than evicting unacked frames (preserving zero-drop failover).
 type retransmitRing struct {
-	mu                sync.Mutex
-	cond              *sync.Cond
-	entries           map[uint64]*sentReliableEntry
-	maxAckedByCarrier map[uint64]uint64
-	totalBytes        int
-	closed            bool
-	highestAck        uint64
-	srttNs            int64
-	rttVarNs          int64
-	retransmits       atomic.Uint64
-	totalSent         atomic.Uint64
-	recentLoss        [100]uint8 // 1 = retransmitted, 0 = clean ack
-	recentPos         int
-	peerRxBps         atomic.Uint32
+	mu                    sync.Mutex
+	cond                  *sync.Cond
+	entries               map[uint64]*sentReliableEntry
+	maxAckedByCarrier     map[uint64]uint64
+	lastProgressByCarrier map[uint64]time.Time
+	totalBytes            int
+	closed                bool
+	highestAck            uint64
+	srttNs                int64
+	rttVarNs              int64
+	retransmits           atomic.Uint64
+	totalSent             atomic.Uint64
+	recentLoss            [100]uint8 // 1 = retransmitted, 0 = clean ack
+	recentPos             int
+	peerRxBps             atomic.Uint32
 }
 
 func newRetransmitRing() *retransmitRing {
 	r := &retransmitRing{
-		entries:           make(map[uint64]*sentReliableEntry, 128),
-		maxAckedByCarrier: make(map[uint64]uint64, 16),
-		srttNs:            int64(120 * time.Millisecond),
-		rttVarNs:          int64(40 * time.Millisecond),
+		entries:               make(map[uint64]*sentReliableEntry, 128),
+		maxAckedByCarrier:     make(map[uint64]uint64, 16),
+		lastProgressByCarrier: make(map[uint64]time.Time, 16),
+		srttNs:                int64(120 * time.Millisecond),
+		rttVarNs:              int64(40 * time.Millisecond),
 	}
 	r.cond = sync.NewCond(&r.mu)
 	return r
@@ -106,12 +108,18 @@ func (r *retransmitRing) Track(relSeq uint64, rawFrame []byte, bundled bool, car
 		r.mu.Unlock()
 		return false
 	}
+	now := time.Now()
 	r.entries[relSeq] = &sentReliableEntry{
 		relSeq:    relSeq,
 		rawFrame:  cp,
 		bundled:   bundled,
 		carrierID: carrierID,
-		sentAt:    time.Now(),
+		sentAt:    now,
+	}
+	if carrierID != 0 {
+		if _, ok := r.lastProgressByCarrier[carrierID]; !ok {
+			r.lastProgressByCarrier[carrierID] = now
+		}
 	}
 	r.totalBytes += len(cp)
 	r.totalSent.Add(1)
@@ -197,8 +205,11 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 			}
 		}
 		if acked {
-			if e.carrierID != 0 && seq > r.maxAckedByCarrier[e.carrierID] {
-				r.maxAckedByCarrier[e.carrierID] = seq
+			if e.carrierID != 0 {
+				if seq > r.maxAckedByCarrier[e.carrierID] {
+					r.maxAckedByCarrier[e.carrierID] = seq
+				}
+				r.lastProgressByCarrier[e.carrierID] = now
 			}
 			if e.retries == 0 {
 				r.updateRTTLocked(now.Sub(e.sentAt))
@@ -260,6 +271,8 @@ func (r *retransmitRing) CollectForDeadCarrier(deadCarrierID uint64) []*sentReli
 			replay = append(replay, &cp)
 		}
 	}
+	delete(r.maxAckedByCarrier, deadCarrierID)
+	delete(r.lastProgressByCarrier, deadCarrierID)
 	r.mu.Unlock()
 	return replay
 }
@@ -276,6 +289,15 @@ func (r *retransmitRing) CollectTimedOut(now time.Time, rto time.Duration) []*se
 	for seq, e := range r.entries {
 		if now.Sub(e.sentAt) < rto {
 			continue
+		}
+		// Progress-aware RTO: if this carrier is actively delivering and ACKing packets
+		// (e.g., draining a deep Envoy/CDN TCP buffer over a slower link), its FIFO queue
+		// is healthy — do NOT falsely retransmit frames still smoothly draining in order!
+		// Only trigger RTO when the carrier itself has stalled with ZERO ACK progress for >= rto.
+		if e.carrierID != 0 {
+			if lastProg, ok := r.lastProgressByCarrier[e.carrierID]; ok && now.Sub(lastProg) < rto {
+				continue
+			}
 		}
 		if e.retries >= MaxRetransmitTries {
 			r.totalBytes -= len(e.rawFrame)
