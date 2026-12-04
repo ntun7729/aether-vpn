@@ -834,7 +834,7 @@ private fun AetherApp(
                     else if (startElapsedMs == 0L) startElapsedMs = nowMs
 
                     try {
-                        val statsRaw = withContext(Dispatchers.IO) { Aethermobile.statsJSON() }
+                        val statsRaw = withContext(Dispatchers.IO) { Aethermobile.getStatsJSON() }
                         val j = JSONObject(statsRaw)
                         val tx = j.optLong("tx_bytes")
                         val rx = j.optLong("rx_bytes")
