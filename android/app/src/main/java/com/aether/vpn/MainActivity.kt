@@ -3817,7 +3817,6 @@ private fun ProtocolSubScreen(
                         selectedWindow = applied.windowProfile
                         selectedStriped = applied.stripedMode
                         selectedFecMode = applied.fecMode
-                        totpPaths = applied.totpPaths
                         zeroRtt = applied.zeroRtt
                         asymmetricSwarm = applied.asymmetricSwarm
                         onApplyAndSync(applied)
