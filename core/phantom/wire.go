@@ -90,9 +90,11 @@ func buildPhantomURL(ep carrier.Endpoint, forWS bool) (string, error) {
 
 type binaryLane struct {
 	conn      *websocket.Conn
-	writeMu   sync.Mutex
-	closed    atomic.Bool
-	closeOnce sync.Once
+	writeMu         sync.Mutex
+	lastWriteDeadNs int64
+	lastReadDeadNs  int64
+	closed          atomic.Bool
+	closeOnce       sync.Once
 }
 
 func wrapBinaryLane(conn *websocket.Conn) *binaryLane {
@@ -112,7 +114,11 @@ func (l *binaryLane) WriteFrame(data []byte) error {
 	}
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
-	_ = l.conn.SetWriteDeadline(time.Now().Add(binaryWriteTimeout))
+	now := time.Now()
+	if now.UnixNano()-l.lastWriteDeadNs > int64(2*time.Second) {
+		_ = l.conn.SetWriteDeadline(now.Add(binaryWriteTimeout))
+		l.lastWriteDeadNs = now.UnixNano()
+	}
 	err := l.conn.WriteMessage(websocket.BinaryMessage, data)
 	if err != nil {
 		_ = l.Close()
@@ -122,7 +128,11 @@ func (l *binaryLane) WriteFrame(data []byte) error {
 
 func (l *binaryLane) ReadFrame() ([]byte, error) {
 	for {
-		_ = l.conn.SetReadDeadline(time.Now().Add(binaryReadTimeout))
+		now := time.Now()
+		if now.UnixNano()-l.lastReadDeadNs > int64(2*time.Second) {
+			_ = l.conn.SetReadDeadline(now.Add(binaryReadTimeout))
+			l.lastReadDeadNs = now.UnixNano()
+		}
 		mt, data, err := l.conn.ReadMessage()
 		if err != nil {
 			_ = l.Close()

@@ -19,7 +19,7 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
         val svcIntent = Intent(context, AetherVpnService::class.java).apply {
-            this.action = AetherVpnService.ACTION_START
+            this.action = AetherVpnService.ACTION_BOOT_START
         }
         try {
             context.startForegroundService(svcIntent)

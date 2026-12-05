@@ -15,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "13.0.0"
+const serverVersion = "13.1.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -179,8 +179,10 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		pArchTx, pArchRx = s.phantomSrv.ArchivedBytes()
 		for _, ps := range s.phantomSrv.SessionSnapshots() {
 			st := ps.Stats
+			pUDP := s.activePhantomUDPFlowsFor(ps.ID)
 			totalCarriers += st.ActiveLanes
 			totalStreams += st.ActiveStreams
+			totalUDP += pUDP
 			liveTx += st.TxBytes
 			liveRx += st.RxBytes
 			lanes := make([]session.CarrierStat, 0, len(st.Lanes))
@@ -227,7 +229,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 				Carriers:        st.ActiveLanes,
 				CarrierDetails:  lanes,
 				Streams:         st.ActiveStreams,
-				UDPFlows:        0,
+				UDPFlows:        pUDP,
 				TxBytes:         st.TxBytes,
 				RxBytes:         st.RxBytes,
 				RTTMs:           st.RTTMs,

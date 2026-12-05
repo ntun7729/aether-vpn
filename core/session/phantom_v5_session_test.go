@@ -428,3 +428,32 @@ func TestV5CipherNoneAetherFastRoundTrip(t *testing.T) {
 		t.Fatal("CipherNone round-trip payload mismatch")
 	}
 }
+
+func TestSACKDualLaneNoFalseFastRetransmit(t *testing.T) {
+	ring := newRetransmitRing()
+	defer ring.Close()
+
+	// Bulk frame (seq=1) goes on carrier 7 lane 0 (Strand B / bulk POST)
+	ring.TrackWithLane(1, bytes.Repeat([]byte("B"), 8192), false, 7, 0)
+	// Express frames (seq=2..6) go on the SAME carrier 7 lane 1 (Strand A / express POST) and overtake seq=1!
+	for seq := uint64(2); seq <= 6; seq++ {
+		ring.TrackWithLane(seq, []byte("express-ctrl"), false, 7, 1)
+	}
+	// Age entry 1 past 120ms so any same-lane skip would fire
+	ring.mu.Lock()
+	ring.entries[1].sentAt = time.Now().Add(-300 * time.Millisecond)
+	ring.mu.Unlock()
+
+	// Receive 4 SACKs confirming Express frames 2..6 arrived ahead of Bulk frame 1 on carrier 7
+	sackLo := uint64(0b11111) // bits 0..4 => seqs 1..5 ahead of cumAck=0 => wait: seqs 2..6 => cumAck=0, d=2..6 => bits 1..5
+	sackLo = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)
+	for i := 0; i < 4; i++ {
+		retrans := ring.ProcessSACK(0, sackLo, 0, 1024*1024)
+		if len(retrans) != 0 {
+			t.Fatalf("express frames on lane 1 must NEVER trigger false fast-retransmit of bulk frame on lane 0 (iter=%d, got=%d)", i, len(retrans))
+		}
+	}
+	if ring.LossRate() != 0 {
+		t.Fatalf("expected 0 false loss samples, got %.2f", ring.LossRate())
+	}
+}

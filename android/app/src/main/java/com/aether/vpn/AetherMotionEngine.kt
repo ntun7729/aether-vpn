@@ -268,8 +268,9 @@ fun AetherAuroraBackdrop(
     )
 
     var shaderTime by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(reducedMotion, isResumed) {
-        if (reducedMotion || !isResumed) return@LaunchedEffect
+    LaunchedEffect(reducedMotion, isResumed, isHomeTab, running, connecting) {
+        // Save battery: pause 60-120Hz AGSL shader clock on Settings tabs or while disconnected!
+        if (reducedMotion || !isResumed || !isHomeTab || (!running && !connecting)) return@LaunchedEffect
         var lastNs = 0L
         while (true) {
             withFrameNanos { ns ->

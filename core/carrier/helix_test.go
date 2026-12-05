@@ -166,3 +166,22 @@ func TestHelixDualStrandQoSAndWireCloaking(t *testing.T) {
 		t.Fatalf("expected physical strand separation: A=%d B=%d", client.strandAWrites.Load(), client.strandBWrites.Load())
 	}
 }
+
+func TestOrderedInboundExpressPriority(t *testing.T) {
+	q := newOrderedInbound()
+	defer q.Close()
+	ctx := context.Background()
+	if err := q.Feed(ctx, 1, [][]byte{[]byte("bulk-1"), []byte("bulk-2")}); err != nil {
+		t.Fatalf("Feed bulk: %v", err)
+	}
+	if err := q.Feed(ctx, 0, [][]byte{[]byte("express-ping")}); err != nil {
+		t.Fatalf("Feed express: %v", err)
+	}
+	first, err := q.Read(time.Second, time.Second)
+	if err != nil {
+		t.Fatalf("Read first: %v", err)
+	}
+	if string(first) != "express-ping" {
+		t.Fatalf("expected express-ping to jump ahead of queued bulk frames, got %q", string(first))
+	}
+}

@@ -5,12 +5,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -32,11 +37,11 @@ class AetherVpnService : VpnService() {
 
     companion object {
         const val ACTION_START = "com.aether.vpn.START"
+        const val ACTION_BOOT_START = "com.aether.vpn.BOOT_START"
         const val ACTION_STOP = "com.aether.vpn.STOP"
         const val ACTION_RECONNECT = "com.aether.vpn.RECONNECT"
         private const val CHANNEL_ID = "aether_vpn_channel"
         private const val NOTIF_ID = 1001
-        private const val MTU = 1500
 
         private val vpnExecutor = Executors.newSingleThreadExecutor()
         private val notifScheduler = Executors.newSingleThreadScheduledExecutor()
@@ -79,7 +84,7 @@ class AetherVpnService : VpnService() {
             "176.0.0.0" to 4, "192.0.0.0" to 9, "192.128.0.0" to 11, "192.160.0.0" to 13,
             "192.169.0.0" to 16, "192.170.0.0" to 15, "192.172.0.0" to 14, "192.176.0.0" to 12,
             "192.192.0.0" to 10, "193.0.0.0" to 8, "194.0.0.0" to 7, "196.0.0.0" to 6,
-            "200.0.0.0" to 5, "208.0.0.0" to 4, "224.0.0.0" to 3
+            "200.0.0.0" to 5, "208.0.0.0" to 4
         )
     }
 
@@ -111,8 +116,18 @@ class AetherVpnService : VpnService() {
     private var networkLostPending: Boolean = false
 
     @Volatile
+    private var lastLinkSignature: String = ""
+
+    @Volatile
+    private var wakeReceiver: BroadcastReceiver? = null
+
+    @Volatile
+    private var lastWakeProbeMs: Long = 0L
+
+    @Volatile
     private var notifTask: ScheduledFuture<*>? = null
 
+    private var notifTickCount = 0
     private var prevNotifTx = 0L
     private var prevNotifRx = 0L
     private var prevNotifAt = 0L
@@ -174,12 +189,13 @@ class AetherVpnService : VpnService() {
                 return START_STICKY
             }
 
-            ACTION_START, VpnService.SERVICE_INTERFACE -> {
+            ACTION_START, ACTION_BOOT_START, VpnService.SERVICE_INTERFACE -> {
+                val isBootStart = action == ACTION_BOOT_START
                 val gen = sessionGen.incrementAndGet()
                 isConnecting = true
                 lastError = null
-                liveTileSubtitle = "Connecting..."
-                startForegroundCompat("AetherVPN", "Connecting encrypted tunnel...")
+                liveTileSubtitle = if (isBootStart) "Waiting for network..." else "Connecting..."
+                startForegroundCompat("AetherVPN", if (isBootStart) "Waiting for network after boot..." else "Connecting encrypted tunnel...")
                 vpnExecutor.execute {
                     if (sessionGen.get() != gen) return@execute
                     val alreadyRunning = try {
@@ -193,12 +209,33 @@ class AetherVpnService : VpnService() {
                         refreshQuickTile()
                         return@execute
                     }
+                    if (isBootStart) {
+                        waitForBootNetwork(gen)
+                        if (sessionGen.get() != gen) return@execute
+                    }
                     startTunnelInternal(gen, startId)
                 }
                 return START_STICKY
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun waitForBootNetwork(gen: Long) {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val deadline = SystemClock.elapsedRealtime() + 25_000L
+        while (sessionGen.get() == gen && SystemClock.elapsedRealtime() < deadline) {
+            val net = cm.activeNetwork
+            val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return
+            }
+            try {
+                Thread.sleep(1000L)
+            } catch (_: InterruptedException) {
+                return
+            }
+        }
     }
 
     private fun pickFastestConfigIfEnabled(cfg: AetherConfig): AetherConfig {
@@ -221,18 +258,20 @@ class AetherVpnService : VpnService() {
             }
             val raw = Aethermobile.pingNodes(arr.toString())
             val res = JSONArray(raw)
-            var bestUrl = ""
+            val healthyUrls = mutableListOf<String>()
             for (i in 0 until res.length()) {
                 val item = res.optJSONObject(i) ?: continue
                 if (item.optBoolean("ok", false)) {
-                    bestUrl = item.optString("url", "").trim()
-                    break
+                    val u = item.optString("url", "").trim()
+                    if (u.isNotBlank()) healthyUrls.add(u)
                 }
             }
-            if (bestUrl.isNotBlank() && !bestUrl.equals(cfg.primaryUrl.trim(), ignoreCase = true)) {
+            val bestUrl = healthyUrls.firstOrNull().orEmpty()
+            val secondUrl = healthyUrls.getOrNull(1) ?: cfg.primaryUrl
+            if (bestUrl.isNotBlank() && (!bestUrl.equals(cfg.primaryUrl.trim(), ignoreCase = true) || !secondUrl.equals(cfg.fallbackUrl.trim(), ignoreCase = true))) {
                 val nextCfg = cfg.copy(
                     primaryUrl = bestUrl,
-                    fallbackUrl = cfg.primaryUrl
+                    fallbackUrl = if (secondUrl.equals(bestUrl, ignoreCase = true)) cfg.fallbackUrl else secondUrl
                 )
                 ConfigStore.save(this, nextCfg)
                 configReloadGen += 1L
@@ -269,7 +308,7 @@ class AetherVpnService : VpnService() {
                 ?.takeIf { it.isNotBlank() }
                 ?: cfg.transport
             val effMtu = when (primaryNodeTr.lowercase(Locale.US)) {
-                "phantom", "h3", "quic", "hybrid" -> 1360
+                "auto", "phantom", "h3", "quic", "hybrid" -> 1360
                 else -> 1420
             }
 
@@ -291,8 +330,12 @@ class AetherVpnService : VpnService() {
                     builder.addRoute("0.0.0.0", 0)
                     val lanExcludes = listOf(
                         "10.0.0.0" to 8,
+                        "100.64.0.0" to 10,
+                        "169.254.0.0" to 16,
                         "172.16.0.0" to 12,
                         "192.168.0.0" to 16,
+                        "224.0.0.0" to 4,
+                        "255.255.255.255" to 32,
                         "fc00::" to 7,
                         "fe80::" to 10
                     )
@@ -322,6 +365,11 @@ class AetherVpnService : VpnService() {
 
             val pfd = builder.establish() ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
             tunInterface = pfd
+            try {
+                val activeNet = getSystemService(ConnectivityManager::class.java)?.activeNetwork
+                if (activeNet != null) setUnderlyingNetworks(arrayOf(activeNet))
+            } catch (_: Throwable) {
+            }
 
             detachedFd = pfd.detachFd()
             tunInterface = null
@@ -372,7 +420,6 @@ class AetherVpnService : VpnService() {
     }
 
     private fun formatShortRate(bytesPerSec: Double): String = when {
-        bytesPerSec >= 1_000_000.0 -> String.format(Locale.US, "%.1f Mbps", bytesPerSec * 8.0 / 1_000_000.0)
         bytesPerSec >= 125_000.0 -> String.format(Locale.US, "%.1f Mbps", bytesPerSec * 8.0 / 1_000_000.0)
         bytesPerSec >= 1_000.0 -> String.format(Locale.US, "%.0f Kbps", bytesPerSec * 8.0 / 1_000.0)
         else -> "0 Kbps"
@@ -380,13 +427,22 @@ class AetherVpnService : VpnService() {
 
     private fun startLiveNotifLoop(gen: Long) {
         stopLiveNotifLoop()
+        notifTickCount = 0
         val pm = getSystemService(PowerManager::class.java)
         notifTask = notifScheduler.scheduleAtFixedRate({
             if (sessionGen.get() != gen) return@scheduleAtFixedRate
             try {
                 // Save battery: skip notification redraws while screen is off
                 if (pm != null && !pm.isInteractive) return@scheduleAtFixedRate
-                if (!Aethermobile.isRunning()) return@scheduleAtFixedRate
+                if (!Aethermobile.isRunning()) {
+                    // Dead-TUN recovery: if Go core shut down unexpectedly, clean up foreground notification cleanly!
+                    if (!isConnecting && sessionGen.get() == gen) {
+                        stopLiveNotifLoop()
+                        stopTunnelInternal(removeForeground = true)
+                        stopSelf()
+                    }
+                    return@scheduleAtFixedRate
+                }
                 val j = JSONObject(Aethermobile.getStatsJSON())
                 val rx = j.optLong("rx_bytes", 0L)
                 val tx = j.optLong("tx_bytes", 0L)
@@ -413,6 +469,10 @@ class AetherVpnService : VpnService() {
                 val ulStr = formatShortRate(ulBps)
                 liveTileSubtitle = "$tr · ↓$dlStr"
                 updateNotificationIfCurrent(gen, "AetherVPN · $badges", "↓ $dlStr  ↑ $ulStr")
+                notifTickCount++
+                if (notifTickCount % 4 == 0) {
+                    AetherWidgetProvider.updateAllWidgets(this, running = true, connecting = false, speedLine = "↓ $dlStr · ↑ $ulStr")
+                }
             } catch (_: Throwable) {
             }
         }, 0L, 2500L, TimeUnit.MILLISECONDS)
@@ -426,9 +486,10 @@ class AetherVpnService : VpnService() {
     private fun registerRoamingCallback() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         unregisterRoamingCallback()
-        lastNetwork = null
-        hadActiveNetwork = false
+        lastNetwork = cm.activeNetwork
+        hadActiveNetwork = lastNetwork != null
         networkLostPending = false
+        lastLinkSignature = ""
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val prev = lastNetwork
@@ -441,8 +502,11 @@ class AetherVpnService : VpnService() {
                     setUnderlyingNetworks(arrayOf(network))
                 } catch (_: Throwable) {
                 }
-                // Trigger roaming on any subsequent network switch OR recovery after onLost (e.g. Wi-Fi dropped -> 5G)
-                val shouldRoam = wasActive && (wasLost || (prev != null && prev != network))
+                // Wait for NET_CAPABILITY_VALIDATED if capabilities aren't validated yet so captive portals
+                // or associating Wi-Fi don't waste the roaming window; trigger immediately if already validated.
+                val caps = try { cm.getNetworkCapabilities(network) } catch (_: Throwable) { null }
+                val validated = caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val shouldRoam = wasActive && validated && (wasLost || (prev != null && prev != network))
                 if (!shouldRoam) return
                 try {
                     Aethermobile.onNetworkChanged()
@@ -450,10 +514,36 @@ class AetherVpnService : VpnService() {
                 }
             }
 
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (network == lastNetwork && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) && networkLostPending) {
+                    networkLostPending = false
+                    try {
+                        Aethermobile.onNetworkChanged()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                if (network != lastNetwork) return
+                val sig = (linkProperties.interfaceName ?: "") + "|" +
+                    linkProperties.linkAddresses.joinToString(",") { it.address.hostAddress ?: "" }
+                val prevSig = lastLinkSignature
+                lastLinkSignature = sig
+                // Trigger roaming on DHCP renewal or LTE<->5G bearer IP change on the same Network handle!
+                if (prevSig.isNotEmpty() && prevSig != sig) {
+                    try {
+                        Aethermobile.onNetworkChanged()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
             override fun onLost(network: Network) {
                 if (lastNetwork == network) {
                     lastNetwork = null
                     networkLostPending = true
+                    lastLinkSignature = ""
                     try {
                         setUnderlyingNetworks(null)
                     } catch (_: Throwable) {
@@ -466,14 +556,58 @@ class AetherVpnService : VpnService() {
             networkCallback = cb
         } catch (_: Exception) {
         }
+
+        // Wake-up & Doze-exit carrier probe: NAT mappings silently expire during deep sleep without
+        // firing ConnectivityManager callbacks — probe/refresh carriers cleanly when waking up!
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val act = intent?.action ?: return
+                val pm = getSystemService(PowerManager::class.java)
+                val exitingDoze = act == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED && (pm == null || !pm.isDeviceIdleMode)
+                val screenOn = act == Intent.ACTION_SCREEN_ON
+                if (!exitingDoze && !screenOn) return
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastWakeProbeMs < 30_000L) return
+                lastWakeProbeMs = now
+                try {
+                    if (Aethermobile.isRunning()) {
+                        Aethermobile.onNetworkChanged()
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(receiver, filter)
+            }
+            wakeReceiver = receiver
+        } catch (_: Throwable) {
+        }
     }
 
     private fun unregisterRoamingCallback() {
+        val wr = wakeReceiver
+        if (wr != null) {
+            wakeReceiver = null
+            try {
+                unregisterReceiver(wr)
+            } catch (_: Throwable) {
+            }
+        }
         val cb = networkCallback ?: return
         networkCallback = null
         lastNetwork = null
         hadActiveNetwork = false
         networkLostPending = false
+        lastLinkSignature = ""
         try {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
         } catch (_: Exception) {
@@ -558,14 +692,20 @@ class AetherVpnService : VpnService() {
             this, 1, stopIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val reconIntent = Intent(this, AetherVpnService::class.java).apply { action = ACTION_RECONNECT }
+        val reconPi = PendingIntent.getService(
+            this, 2, reconIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_aether_tile)
             .setContentIntent(pi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .addAction(android.R.drawable.ic_popup_sync, "Reconnect", reconPi)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", stopPi)
             .build()
     }

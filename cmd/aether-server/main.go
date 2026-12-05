@@ -306,9 +306,11 @@ type Server struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	mu         sync.Mutex
-	sessions   map[[16]byte]*serverSession
-	phantomSrv *phantom.Server
+	mu           sync.Mutex
+	sessions     map[[16]byte]*serverSession
+	phantomSrv   *phantom.Server
+	phantomUDPMu sync.Mutex
+	phantomUDP   map[[16]byte]map[uint32]*udpRelay
 }
 
 func buildDecoyProxy(decoyURL string, guard *netguard.Guard) (*httputil.ReverseProxy, error) {
@@ -525,7 +527,24 @@ func (s *Server) CloseAll() {
 		_ = c.Close()
 		delete(s.burstMap, k)
 	}
+	for k, c := range s.helixMap {
+		_ = c.Close()
+		delete(s.helixMap, k)
+	}
 	s.xhttpMu.Unlock()
+
+	if s.phantomSrv != nil {
+		s.phantomSrv.CloseAll()
+	}
+	s.phantomUDPMu.Lock()
+	for sid, flows := range s.phantomUDP {
+		for _, r := range flows {
+			r.cancel()
+			_ = r.conn.Close()
+		}
+		delete(s.phantomUDP, sid)
+	}
+	s.phantomUDPMu.Unlock()
 
 	s.mu.Lock()
 	all := make([]*serverSession, 0, len(s.sessions))

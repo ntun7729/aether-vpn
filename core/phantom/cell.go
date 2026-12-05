@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,8 +109,24 @@ type Address struct {
 	Port uint16
 }
 
-// EncodeAddress encodes host+port compactly for CellOpen / CellUDP.
+// EncodeAddress encodes host+port compactly for CellOpen / CellUDP (IPv4, IPv6, or Domain).
 func EncodeAddress(host string, port uint16) []byte {
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			out := make([]byte, 1+4+2)
+			out[0] = AddrIPv4
+			copy(out[1:5], ip4)
+			binary.BigEndian.PutUint16(out[5:7], port)
+			return out
+		}
+		if ip16 := ip.To16(); ip16 != nil {
+			out := make([]byte, 1+16+2)
+			out[0] = AddrIPv6
+			copy(out[1:17], ip16)
+			binary.BigEndian.PutUint16(out[17:19], port)
+			return out
+		}
+	}
 	hb := []byte(host)
 	if len(hb) > 255 {
 		hb = hb[:255]
@@ -144,6 +161,13 @@ func DecodeAddress(b []byte) (Address, []byte, error) {
 		host := fmt.Sprintf("%d.%d.%d.%d", b[1], b[2], b[3], b[4])
 		port := binary.BigEndian.Uint16(b[5:7])
 		return Address{Host: host, Port: port}, b[7:], nil
+	case AddrIPv6:
+		if len(b) < 1+16+2 {
+			return Address{}, nil, ErrCellCorrupt
+		}
+		host := net.IP(b[1:17]).String()
+		port := binary.BigEndian.Uint16(b[17:19])
+		return Address{Host: host, Port: port}, b[19:], nil
 	default:
 		return Address{}, nil, ErrCellCorrupt
 	}

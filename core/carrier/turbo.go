@@ -440,6 +440,8 @@ type TurboCarrier struct {
 	bulkCh        chan []byte
 	jobsCh        chan turboSendJob
 	expressJobsCh chan turboSendJob
+	orderedSeq    atomic.Uint64
+	expressSeq    atomic.Uint64
 	inFlightUL    atomic.Int32
 	onWritten  atomic.Value // func(int)
 	degraded   atomic.Bool
@@ -769,8 +771,8 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		downMask:       downMask,
 		highCh:         make(chan []byte, 256),
 		bulkCh:         make(chan []byte, 16),
-		jobsCh:         make(chan turboSendJob),
-		expressJobsCh:  make(chan turboSendJob, 32),
+		jobsCh:         make(chan turboSendJob, 8),
+		expressJobsCh:  make(chan turboSendJob, 64),
 		closeCh:        make(chan struct{}),
 		runCtx:         reqCtx,
 		runCancel:      reqCancel,
@@ -796,7 +798,8 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 	for w := 0; w < 2; w++ {
 		go c.uplinkWorker(c.expressJobsCh)
 	}
-	go c.batcherLoop()
+	go c.expressBatcherLoop()
+	go c.bulkBatcherLoop()
 	return c, nil
 }
 
@@ -931,9 +934,65 @@ func (c *TurboCarrier) failDownlink(err error) {
 	_ = c.Close()
 }
 
-func (c *TurboCarrier) batcherLoop() {
-	var orderedSeq uint64
-	var expressSeq uint64
+// expressBatcherLoop drains highCh with 0ms delay and NEVER blocks behind bulk jobsCh!
+func (c *TurboCarrier) expressBatcherLoop() {
+	for {
+		buf := acquireBuf()
+		payloadBytes := 0
+		pktCount := 0
+		select {
+		case <-c.closeCh:
+			releaseBuf(buf)
+			return
+		case pkt := <-c.highCh:
+			appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
+			payloadBytes += len(pkt)
+			pktCount++
+		}
+		for buf.Len() < 128*1024 && pktCount < 32 {
+			select {
+			case pkt := <-c.highCh:
+				appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
+				payloadBytes += len(pkt)
+				pktCount++
+			default:
+				goto sendTurboExpress
+			}
+		}
+	sendTurboExpress:
+		bodyCopy := make([]byte, buf.Len())
+		copy(bodyCopy, buf.Bytes())
+		releaseBuf(buf)
+
+		if c.orderedSeq.Load() == 0 && c.orderedSeq.CompareAndSwap(0, 1) {
+			if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+				if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-1"); err == nil {
+					um.XORKeyStream(bodyCopy, bodyCopy)
+				}
+			}
+			select {
+			case c.jobsCh <- turboSendJob{seq: 1, body: bodyCopy, payloadBytes: payloadBytes}:
+			case <-c.closeCh:
+				return
+			}
+			continue
+		}
+		eSeq := c.expressSeq.Add(1)
+		if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+			if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-e-"+strconv.FormatUint(eSeq, 10)); err == nil {
+				um.XORKeyStream(bodyCopy, bodyCopy)
+			}
+		}
+		select {
+		case c.expressJobsCh <- turboSendJob{expressSeq: eSeq, express: true, body: bodyCopy, payloadBytes: payloadBytes}:
+		case <-c.closeCh:
+			return
+		}
+	}
+}
+
+// bulkBatcherLoop drains bulkCh independently with 1.0ms micro-coalescing into buffered jobsCh.
+func (c *TurboCarrier) bulkBatcherLoop() {
 	coalesceTimer := time.NewTimer(time.Hour)
 	if !coalesceTimer.Stop() {
 		select {
@@ -947,67 +1006,31 @@ func (c *TurboCarrier) batcherLoop() {
 		buf := acquireBuf()
 		payloadBytes := 0
 		pktCount := 0
-		hasHigh := false
-		hasBulk := false
-
 		select {
 		case <-c.closeCh:
 			releaseBuf(buf)
 			return
-		case pkt := <-c.highCh:
+		case pkt := <-c.bulkCh:
 			appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 			payloadBytes += len(pkt)
 			pktCount++
-			hasHigh = true
-		default:
-			select {
-			case <-c.closeCh:
-				releaseBuf(buf)
-				return
-			case pkt := <-c.highCh:
-				appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
-				payloadBytes += len(pkt)
-				pktCount++
-				hasHigh = true
-			case pkt := <-c.bulkCh:
-				appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
-				payloadBytes += len(pkt)
-				pktCount++
-				hasBulk = true
-			}
 		}
 
-		drainReady := func(maxBytes int, allowBulk bool) {
-			for buf.Len() < maxBytes && pktCount < 64 {
+		drainBulk := func() {
+			for buf.Len() < 256*1024 && pktCount < 64 {
 				select {
-				case pkt := <-c.highCh:
+				case pkt := <-c.bulkCh:
 					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
-					hasHigh = true
-					continue
 				default:
+					return
 				}
-				if allowBulk {
-					select {
-					case pkt := <-c.bulkCh:
-						appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
-						payloadBytes += len(pkt)
-						pktCount++
-						hasBulk = true
-						continue
-					default:
-					}
-				}
-				break
 			}
 		}
-		// Keep pure Express batches (Ping/DNS/StreamOpen/WindowUpdate after handshake) strictly isolated
-		// from bulk chunks so they ride the Zero-HoL Express lane immediately with 0ms coalescing delay!
-		isPureExpress := hasHigh && !hasBulk && orderedSeq >= 1
-		drainReady(256*1024, !isPureExpress)
+		drainBulk()
 
-		if !isPureExpress && (!hasHigh || c.inFlightUL.Load() >= turboUplinkWorkers) && buf.Len() < 192*1024 && pktCount < 48 {
+		if buf.Len() < 192*1024 && pktCount < 48 {
 			coalesceTimer.Reset(1000 * time.Microsecond)
 		coalesceLoop:
 			for buf.Len() < 192*1024 && pktCount < 48 {
@@ -1015,20 +1038,11 @@ func (c *TurboCarrier) batcherLoop() {
 				case <-c.closeCh:
 					releaseBuf(buf)
 					return
-				case pkt := <-c.highCh:
-					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
-					payloadBytes += len(pkt)
-					pktCount++
-					drainReady(256*1024, true)
-					if c.inFlightUL.Load() < turboUplinkWorkers {
-						break coalesceLoop
-					}
 				case pkt := <-c.bulkCh:
 					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
-					hasBulk = true
-					drainReady(256*1024, true)
+					drainBulk()
 				case <-coalesceTimer.C:
 					break coalesceLoop
 				}
@@ -1045,33 +1059,16 @@ func (c *TurboCarrier) batcherLoop() {
 		copy(bodyCopy, buf.Bytes())
 		releaseBuf(buf)
 
-		var job turboSendJob
-		if isPureExpress {
-			expressSeq++
-			if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
-				if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-e-"+strconv.FormatUint(expressSeq, 10)); err == nil {
-					um.XORKeyStream(bodyCopy, bodyCopy)
-				}
+		seq := c.orderedSeq.Add(1)
+		if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+			if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-"+strconv.FormatUint(seq, 10)); err == nil {
+				um.XORKeyStream(bodyCopy, bodyCopy)
 			}
-			job = turboSendJob{expressSeq: expressSeq, express: true, body: bodyCopy, payloadBytes: payloadBytes}
-			select {
-			case c.expressJobsCh <- job:
-			case <-c.closeCh:
-				return
-			}
-		} else {
-			orderedSeq++
-			if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
-				if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-"+strconv.FormatUint(orderedSeq, 10)); err == nil {
-					um.XORKeyStream(bodyCopy, bodyCopy)
-				}
-			}
-			job = turboSendJob{seq: orderedSeq, body: bodyCopy, payloadBytes: payloadBytes}
-			select {
-			case c.jobsCh <- job:
-			case <-c.closeCh:
-				return
-			}
+		}
+		select {
+		case c.jobsCh <- turboSendJob{seq: seq, body: bodyCopy, payloadBytes: payloadBytes}:
+		case <-c.closeCh:
+			return
 		}
 	}
 }

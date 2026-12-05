@@ -478,14 +478,34 @@ func (m *ClientManager) TriggerRoaming() {
 		ep := m.cfg.Endpoints[epIdx]
 		go func() {
 			defer m.roaming.Store(false)
-			// Attach a fresh lane on the new Wi-Fi/5G interface, or failover with 0-RTT ticket if session expired
-			m.attachExtraPhantomLane(ps, ep, 0)
-			if ps.LaneCount() == 0 {
-				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-				_ = m.failover(ctx, true)
-				cancel()
-			} else {
-				ps.PingAllLanes()
+			// Make-Before-Break PHANTOM roaming: dial a fresh lane on the new Wi-Fi/5G interface,
+			// verify end-to-end encrypted data plane with PingLane, then immediately retire dead old lanes!
+			firstLaneID, err := m.attachExtraPhantomLaneWithID(ps, ep, 0)
+			if err != nil {
+				if ps.LaneCount() == 0 {
+					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+					_ = m.failover(ctx, true)
+					cancel()
+				} else {
+					ps.PingAllLanes()
+				}
+				return
+			}
+			if _, perr := ps.PingLane(firstLaneID, 1500*time.Millisecond); perr != nil {
+				ps.RetireLane(firstLaneID)
+				if ps.LaneCount() == 0 {
+					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+					_ = m.failover(ctx, true)
+					cancel()
+				} else {
+					ps.PingAllLanes()
+				}
+				return
+			}
+			ps.ReplaceOldLanes(firstLaneID)
+			missing := targetCarriers - ps.LaneCount()
+			for k := 0; k < missing; k++ {
+				go m.attachExtraPhantomLane(ps, ep, k+1)
 			}
 		}()
 		return

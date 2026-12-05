@@ -156,6 +156,7 @@ type MediaCarrier struct {
 	bulkCh        chan []byte
 	jobsCh        chan mediaSendJob
 	expressJobsCh chan mediaSendJob
+	orderedSeq    atomic.Uint64
 	inFlightUL    atomic.Int32
 	onWritten  atomic.Value // func(int)
 	degraded   atomic.Bool
@@ -287,9 +288,13 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 			},
 			TLSClientConfig: &tls.Config{ServerName: effectiveSNI(ep, host)},
 		}
+		h1post := h1tr.Clone()
 		tr = h1tr
-		postTR = h1tr
-		closeTR = h1tr.CloseIdleConnections
+		postTR = h1post
+		closeTR = func() {
+			h1tr.CloseIdleConnections()
+			h1post.CloseIdleConnections()
+		}
 	} else {
 		makeH2 := func() *http2.Transport {
 			return &http2.Transport{
@@ -405,8 +410,8 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 		closeTR:     closeTR,
 		highCh:        make(chan []byte, 256),
 		bulkCh:        make(chan []byte, 16),
-		jobsCh:        make(chan mediaSendJob),
-		expressJobsCh: make(chan mediaSendJob, 32),
+		jobsCh:        make(chan mediaSendJob, 8),
+		expressJobsCh: make(chan mediaSendJob, 64),
 		closeCh:       make(chan struct{}),
 		runCtx:      reqCtx,
 		runCancel:   reqCancel,
@@ -432,7 +437,8 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 	for w := 0; w < 2; w++ {
 		go c.uplinkWorker(c.expressJobsCh)
 	}
-	go c.batcherLoop()
+	go c.expressBatcherLoop()
+	go c.bulkBatcherLoop()
 	return c, nil
 }
 
@@ -655,9 +661,67 @@ func (c *MediaCarrier) uplinkWorker(ch <-chan mediaSendJob) {
 	}
 }
 
-func (c *MediaCarrier) batcherLoop() {
+func (c *MediaCarrier) encodeMediaBatch(pkts [][]byte, payloadBytes int) []byte {
+	// Authentic binary media segment: [24B container preamble] + N * ([4B boxLen][4B boxTag][payload])
+	totalSize := mediaPreambleLen + payloadBytes + len(pkts)*8
+	body := make([]byte, totalSize)
+	copy(body[:mediaPreambleLen], c.spec.Preamble[:])
+	off := mediaPreambleLen
+	for _, pkt := range pkts {
+		binary.BigEndian.PutUint32(body[off:off+4], uint32(8+len(pkt)))
+		copy(body[off+4:off+8], c.spec.BoxTag[:])
+		copy(body[off+8:off+8+len(pkt)], pkt)
+		off += 8 + len(pkt)
+		ReleaseFrameBuf(pkt)
+	}
+	return body
+}
+
+// expressBatcherLoop drains highCh with 0ms delay and NEVER blocks behind bulk jobsCh!
+func (c *MediaCarrier) expressBatcherLoop() {
 	var pkts [][]byte
-	var orderedSeq uint64
+	for {
+		pkts = pkts[:0]
+		payloadBytes := 0
+		select {
+		case <-c.closeCh:
+			return
+		case pkt := <-c.highCh:
+			pkts = append(pkts, pkt)
+			payloadBytes += len(pkt)
+		}
+		for payloadBytes < 128*1024 && len(pkts) < 32 {
+			select {
+			case pkt := <-c.highCh:
+				pkts = append(pkts, pkt)
+				payloadBytes += len(pkt)
+			default:
+				goto sendExpress
+			}
+		}
+	sendExpress:
+		body := c.encodeMediaBatch(pkts, payloadBytes)
+		// First packet (ClientHello) takes seq=1 on ordered path so server marks gotFirst=true;
+		// all subsequent Express packets ride the Zero-HoL Express workers immediately!
+		if c.orderedSeq.Load() == 0 && c.orderedSeq.CompareAndSwap(0, 1) {
+			select {
+			case c.jobsCh <- mediaSendJob{seq: 1, body: body, payloadBytes: payloadBytes}:
+			case <-c.closeCh:
+				return
+			}
+			continue
+		}
+		select {
+		case c.expressJobsCh <- mediaSendJob{express: true, body: body, payloadBytes: payloadBytes}:
+		case <-c.closeCh:
+			return
+		}
+	}
+}
+
+// bulkBatcherLoop drains bulkCh independently with 1.0ms micro-coalescing into buffered jobsCh.
+func (c *MediaCarrier) bulkBatcherLoop() {
+	var pkts [][]byte
 	coalesceTimer := time.NewTimer(time.Hour)
 	if !coalesceTimer.Stop() {
 		select {
@@ -670,77 +734,38 @@ func (c *MediaCarrier) batcherLoop() {
 	for {
 		pkts = pkts[:0]
 		payloadBytes := 0
-		hasHigh := false
-		hasBulk := false
-
 		select {
 		case <-c.closeCh:
 			return
-		case pkt := <-c.highCh:
+		case pkt := <-c.bulkCh:
 			pkts = append(pkts, pkt)
 			payloadBytes += len(pkt)
-			hasHigh = true
-		default:
-			select {
-			case <-c.closeCh:
-				return
-			case pkt := <-c.highCh:
-				pkts = append(pkts, pkt)
-				payloadBytes += len(pkt)
-				hasHigh = true
-			case pkt := <-c.bulkCh:
-				pkts = append(pkts, pkt)
-				payloadBytes += len(pkt)
-				hasBulk = true
-			}
 		}
 
-		drainReady := func(allowBulk bool) {
+		drainBulk := func() {
 			for payloadBytes < 512*1024 && len(pkts) < 64 {
 				select {
-				case pkt := <-c.highCh:
+				case pkt := <-c.bulkCh:
 					pkts = append(pkts, pkt)
 					payloadBytes += len(pkt)
-					hasHigh = true
-					continue
 				default:
+					return
 				}
-				if allowBulk {
-					select {
-					case pkt := <-c.bulkCh:
-						pkts = append(pkts, pkt)
-						payloadBytes += len(pkt)
-						hasBulk = true
-						continue
-					default:
-					}
-				}
-				break
 			}
 		}
-		isPureExpress := hasHigh && !hasBulk && orderedSeq >= 1
-		drainReady(!isPureExpress)
+		drainBulk()
 
-		if !isPureExpress && (!hasHigh || c.inFlightUL.Load() >= mediaUplinkWorkers) && payloadBytes < 192*1024 && len(pkts) < 48 {
+		if payloadBytes < 192*1024 && len(pkts) < 48 {
 			coalesceTimer.Reset(1000 * time.Microsecond)
 		coalesceWait:
 			for payloadBytes < 192*1024 && len(pkts) < 48 {
 				select {
 				case <-c.closeCh:
 					return
-				case pkt := <-c.highCh:
-					pkts = append(pkts, pkt)
-					payloadBytes += len(pkt)
-					hasHigh = true
-					drainReady(true)
-					if c.inFlightUL.Load() < mediaUplinkWorkers {
-						break coalesceWait
-					}
 				case pkt := <-c.bulkCh:
 					pkts = append(pkts, pkt)
 					payloadBytes += len(pkt)
-					hasBulk = true
-					drainReady(true)
+					drainBulk()
 				case <-coalesceTimer.C:
 					break coalesceWait
 				}
@@ -753,32 +778,12 @@ func (c *MediaCarrier) batcherLoop() {
 			}
 		}
 
-		// Authentic binary media segment: [24B container preamble] + N * ([4B boxLen][4B boxTag][payload])
-		totalSize := mediaPreambleLen + payloadBytes + len(pkts)*8
-		body := make([]byte, totalSize)
-		copy(body[:mediaPreambleLen], c.spec.Preamble[:])
-		off := mediaPreambleLen
-		for _, pkt := range pkts {
-			binary.BigEndian.PutUint32(body[off:off+4], uint32(8+len(pkt)))
-			copy(body[off+4:off+8], c.spec.BoxTag[:])
-			copy(body[off+8:off+8+len(pkt)], pkt)
-			off += 8 + len(pkt)
-			ReleaseFrameBuf(pkt)
-		}
-
-		if isPureExpress {
-			select {
-			case c.expressJobsCh <- mediaSendJob{express: true, body: body, payloadBytes: payloadBytes}:
-			case <-c.closeCh:
-				return
-			}
-		} else {
-			orderedSeq++
-			select {
-			case c.jobsCh <- mediaSendJob{seq: orderedSeq, body: body, payloadBytes: payloadBytes}:
-			case <-c.closeCh:
-				return
-			}
+		body := c.encodeMediaBatch(pkts, payloadBytes)
+		seq := c.orderedSeq.Add(1)
+		select {
+		case c.jobsCh <- mediaSendJob{seq: seq, body: body, payloadBytes: payloadBytes}:
+		case <-c.closeCh:
+			return
 		}
 	}
 }

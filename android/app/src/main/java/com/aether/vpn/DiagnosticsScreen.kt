@@ -118,6 +118,7 @@ private data class SecurityCheckState(
     val colo: String = "",
     val tlsVersion: String = "",
     val dnsOk: Boolean = false,
+    val dnsMode: String = "",
     val dnsLatencyMs: Long = 0,
     val fakeIpActive: Boolean = false,
     val blockDotActive: Boolean = false,
@@ -248,6 +249,7 @@ fun DiagnosticsSubScreen(
                                     colo = j.optString("colo", ""),
                                     tlsVersion = j.optString("tls_version", ""),
                                     dnsOk = j.optBoolean("dns_ok", false),
+                                    dnsMode = j.optString("dns_mode", ""),
                                     dnsLatencyMs = j.optLong("dns_latency_ms", 0L),
                                     fakeIpActive = j.optBoolean("fake_ip_active", false),
                                     blockDotActive = j.optBoolean("block_dot_active", false),
@@ -359,8 +361,11 @@ fun DiagnosticsSubScreen(
                             fontFamily = FontFamily.Monospace,
                             color = if (sec.echAccepted) palette.accentBright else palette.textSecondary
                         )
+                        val dnsStatusLabel = sec.dnsMode.ifBlank {
+                            if (sec.dnsOk) "OK (${sec.dnsLatencyMs}ms)" else "FAIL"
+                        }
                         Text(
-                            text = "DNS Tunnel: ${if (sec.dnsOk) "OK (${sec.dnsLatencyMs}ms)" else "FAIL"} · FakeIP=${if (sec.fakeIpActive) "ON" else "OFF"} · DoT Block=${if (sec.blockDotActive) "ON" else "OFF"}",
+                            text = "DNS Shield: $dnsStatusLabel${if (sec.dnsLatencyMs > 0) " · ${sec.dnsLatencyMs}ms" else ""} · FakeIP=${if (sec.fakeIpActive) "ON" else "OFF"} · DoT Block=${if (sec.blockDotActive) "ON" else "OFF"}",
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             color = if (sec.dnsOk) palette.textPrimary else palette.rose
@@ -563,14 +568,15 @@ fun DiagnosticsSubScreen(
             }
         }
 
-        // 2. 1-TAP LIVE 13-PROTOCOL BENCHMARKER & RANKER
+        // 2. 1-TAP LIVE PROTOCOL BENCHMARKER & RANKER
+        val protoTotal = if (protoRankings.isNotEmpty()) protoRankings.size else 6
         DiagCard(
             title = "1-TAP LIVE PROTOCOL BENCHMARKER",
-            badge = "${protoRankings.count { it.ok }}/13 OK",
+            badge = "${protoRankings.count { it.ok }}/$protoTotal OK",
             palette = palette
         ) {
             Text(
-                text = "Dials and handshakes all 13 Aether protocols against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
+                text = "Dials and handshakes all $protoTotal Aether protocols (PHANTOM, Helix, WS, H3, XHTTP, Media) against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = palette.textSecondary
@@ -619,14 +625,14 @@ fun DiagnosticsSubScreen(
                         color = palette.accentBright
                     )
                     Text(
-                        text = "  Benchmarking all 13 protocols...",
+                        text = "  Benchmarking all $protoTotal protocols...",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.textPrimary
                     )
                 } else {
                     Text(
-                        text = "Benchmark All 13 Protocols Live",
+                        text = "Benchmark All $protoTotal Protocols Live",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.accentBright

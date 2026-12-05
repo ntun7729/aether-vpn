@@ -27,6 +27,9 @@ type orderedInbound struct {
 	nextSeq      uint64
 	pending      map[uint64][][]byte
 	pendingBytes int
+	express      [][]byte // Priority Express queue (batchSeq == 0): always drained BEFORE bulk ready!
+	expressHead  int
+	expressBytes int
 	ready        [][]byte
 	readyHead    int
 	readyBytes   int
@@ -75,11 +78,15 @@ func (q *orderedInbound) Feed(ctx context.Context, batchSeq uint64, pkts [][]byt
 	}
 
 	if batchSeq == 0 {
-		if err := q.waitSpaceLocked(ctx, sz); err != nil {
-			return err
+		// Express uplink (Ping/DNS/StreamOpen/WindowUpdate): jump straight to priority Express queue
+		// so control frames never sit behind 4 MB of buffered bulk upload frames!
+		if q.expressBytes+sz > 1024*1024 {
+			if err := q.waitSpaceLocked(ctx, sz); err != nil {
+				return err
+			}
 		}
-		q.ready = append(q.ready, pkts...)
-		q.readyBytes += sz
+		q.express = append(q.express, pkts...)
+		q.expressBytes += sz
 		q.gotFirst.Store(true)
 		q.cond.Broadcast()
 		return nil
@@ -161,7 +168,7 @@ func (q *orderedInbound) Read(firstTimeout, idleTimeout time.Duration) ([]byte, 
 	}
 
 	q.mu.Lock()
-	if q.readyHead < len(q.ready) {
+	if q.hasReadyLocked() {
 		pkt := q.popLocked()
 		q.mu.Unlock()
 		return pkt, nil
@@ -181,13 +188,13 @@ func (q *orderedInbound) Read(firstTimeout, idleTimeout time.Duration) ([]byte, 
 			q.mu.Unlock()
 		})
 	}
-	for q.readyHead >= len(q.ready) && !q.closed && !timedOut.Load() {
+	for !q.hasReadyLocked() && !q.closed && !timedOut.Load() {
 		q.cond.Wait()
 	}
 	if timer != nil {
 		timer.Stop()
 	}
-	if q.readyHead < len(q.ready) {
+	if q.hasReadyLocked() {
 		pkt := q.popLocked()
 		q.mu.Unlock()
 		return pkt, nil
@@ -203,7 +210,33 @@ func (q *orderedInbound) Read(firstTimeout, idleTimeout time.Duration) ([]byte, 
 	return nil, io.EOF
 }
 
+func (q *orderedInbound) hasReadyLocked() bool {
+	return q.expressHead < len(q.express) || q.readyHead < len(q.ready)
+}
+
 func (q *orderedInbound) popLocked() []byte {
+	if q.expressHead < len(q.express) {
+		pkt := q.express[q.expressHead]
+		q.express[q.expressHead] = nil
+		q.expressHead++
+		q.expressBytes -= len(pkt)
+		if q.expressBytes < 0 {
+			q.expressBytes = 0
+		}
+		if q.expressHead == len(q.express) {
+			q.express = q.express[:0]
+			q.expressHead = 0
+		} else if q.expressHead >= 64 && q.expressHead*2 >= len(q.express) {
+			n := copy(q.express, q.express[q.expressHead:])
+			for i := n; i < len(q.express); i++ {
+				q.express[i] = nil
+			}
+			q.express = q.express[:n]
+			q.expressHead = 0
+		}
+		q.cond.Broadcast()
+		return pkt
+	}
 	pkt := q.ready[q.readyHead]
 	q.ready[q.readyHead] = nil
 	q.readyHead++

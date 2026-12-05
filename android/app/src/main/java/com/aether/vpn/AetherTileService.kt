@@ -23,57 +23,65 @@ class AetherTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        tileExecutor.execute {
-            val running = try {
-                Aethermobile.isRunning()
-            } catch (_: Throwable) {
-                false
-            }
-            val activeOrLinking = running || AetherVpnService.isConnecting
-            if (activeOrLinking) {
-                val intent = Intent(this, AetherVpnService::class.java).apply {
-                    action = AetherVpnService.ACTION_STOP
-                }
-                try {
-                    startService(intent)
+        val performToggle = {
+            tileExecutor.execute {
+                val running = try {
+                    Aethermobile.isRunning()
                 } catch (_: Throwable) {
+                    false
                 }
-                updateTileUi(active = false, subtitle = "Disconnected")
-            } else {
-                val cfg = ConfigStore.load(this)
-                val needsSetup = cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())
-                if (needsSetup || VpnService.prepare(this) != null) {
-                    val ui = Intent(this, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val activeOrLinking = running || AetherVpnService.isConnecting
+                if (activeOrLinking) {
+                    val intent = Intent(this, AetherVpnService::class.java).apply {
+                        action = AetherVpnService.ACTION_STOP
                     }
-                    mainHandler.post {
-                        try {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                                val pi = PendingIntent.getActivity(
-                                    this,
-                                    0,
-                                    ui,
-                                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                                )
-                                startActivityAndCollapse(pi)
-                            } else {
-                                @Suppress("DEPRECATION")
-                                startActivityAndCollapse(ui)
-                            }
-                        } catch (_: Throwable) {
+                    try {
+                        startService(intent)
+                    } catch (_: Throwable) {
+                    }
+                    updateTileUi(active = false, subtitle = "Disconnected")
+                } else {
+                    val cfg = ConfigStore.load(this)
+                    val needsSetup = cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())
+                    if (needsSetup || VpnService.prepare(this) != null) {
+                        val ui = Intent(this, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
+                        mainHandler.post {
+                            try {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                    val pi = PendingIntent.getActivity(
+                                        this,
+                                        0,
+                                        ui,
+                                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                                    )
+                                    startActivityAndCollapse(pi)
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    startActivityAndCollapse(ui)
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        return@execute
                     }
-                    return@execute
+                    val intent = Intent(this, AetherVpnService::class.java).apply {
+                        action = AetherVpnService.ACTION_START
+                    }
+                    try {
+                        startForegroundService(intent)
+                    } catch (_: Throwable) {
+                    }
+                    updateTileUi(active = true, subtitle = "Connecting...")
                 }
-                val intent = Intent(this, AetherVpnService::class.java).apply {
-                    action = AetherVpnService.ACTION_START
-                }
-                try {
-                    startForegroundService(intent)
-                } catch (_: Throwable) {
-                }
-                updateTileUi(active = true, subtitle = "Connecting...")
             }
+        }
+        // Require device unlock before disconnecting VPN from the lockscreen Quick Settings shade!
+        if (isLocked) {
+            unlockAndRun { performToggle() }
+        } else {
+            performToggle()
         }
     }
 

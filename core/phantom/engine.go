@@ -337,9 +337,18 @@ func newStream(id uint32, sess *Session, lane *laneConn, recvWin, sendWin int, h
 	return st
 }
 
+const maxPhantomStreamBuf = 16 * 1024 * 1024 // 16 MiB OOM cap per stream
+
 func (s *Stream) deliverData(data []byte, fin bool) {
 	s.readMu.Lock()
 	if len(data) > 0 {
+		if s.readBuf.Len()+len(data) > maxPhantomStreamBuf {
+			s.resetErr = errors.New("phantom: stream receive buffer overflow")
+			s.remoteEOF = true
+			s.readCond.Broadcast()
+			s.readMu.Unlock()
+			return
+		}
 		s.readBuf.Write(data)
 		s.rxBytes.Add(uint64(len(data)))
 	}
@@ -646,7 +655,9 @@ type Session struct {
 	onSync   SyncHandler
 	onTicket func(ticket []byte, root [32]byte)
 
-	// Telemetry
+	// Telemetry & synchronous lane ping waiters (for Make-Before-Break roaming!)
+	pingWaitMu   sync.Mutex
+	pingWaiters  map[int64]chan time.Duration
 	txBytes      atomic.Uint64
 	rxBytes      atomic.Uint64
 	lastActiveNs atomic.Int64
@@ -996,6 +1007,89 @@ func (s *Session) SendChaff(minLen, maxLen int) error {
 	return lc.enqueue(2, outboundCell{cell: Cell{Type: CellChaff}, padLen: n})
 }
 
+// PingLane sends a synchronous encrypted ping on laneID and waits up to timeout for its Pong.
+// Used by Make-Before-Break Wi-Fi<->5G roaming to verify a freshly dialed lane before retiring dead sockets.
+func (s *Session) PingLane(laneID uint32, timeout time.Duration) (time.Duration, error) {
+	if s.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	s.lanesMu.RLock()
+	var target *laneConn
+	for _, lc := range s.lanes {
+		if lc.laneID == laneID && !lc.closed.Load() {
+			target = lc
+			break
+		}
+	}
+	s.lanesMu.RUnlock()
+	if target == nil {
+		return 0, net.ErrClosed
+	}
+	sentNs := time.Now().UnixNano()
+	ch := make(chan time.Duration, 1)
+	s.pingWaitMu.Lock()
+	if s.pingWaiters == nil {
+		s.pingWaiters = make(map[int64]chan time.Duration, 4)
+	}
+	for {
+		if _, exists := s.pingWaiters[sentNs]; !exists {
+			s.pingWaiters[sentNs] = ch
+			break
+		}
+		sentNs++
+	}
+	s.pingWaitMu.Unlock()
+	defer func() {
+		s.pingWaitMu.Lock()
+		delete(s.pingWaiters, sentNs)
+		s.pingWaitMu.Unlock()
+	}()
+
+	p := make([]byte, 9)
+	binary.BigEndian.PutUint64(p[:8], uint64(sentNs))
+	p[8] = 0
+	if err := target.enqueue(0, outboundCell{cell: Cell{Type: CellPing, Payload: p}}); err != nil {
+		return 0, err
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case rtt := <-ch:
+		return rtt, nil
+	case <-timer.C:
+		return 0, context.DeadlineExceeded
+	case <-s.ctx.Done():
+		return 0, net.ErrClosed
+	}
+}
+
+// ReplaceOldLanes immediately evicts all lanes other than keepLaneID (used on Wi-Fi<->5G roaming
+// once keepLaneID is verified alive, eliminating 90s blackholes on dead OS interfaces!).
+func (s *Session) ReplaceOldLanes(keepLaneID uint32) {
+	s.lanesMu.Lock()
+	var kept []*laneConn
+	var stale []*laneConn
+	for _, lc := range s.lanes {
+		if lc.laneID == keepLaneID && !lc.closed.Load() {
+			kept = append(kept, lc)
+		} else {
+			stale = append(stale, lc)
+		}
+	}
+	if len(kept) == 0 {
+		s.lanesMu.Unlock()
+		return
+	}
+	s.lanes = kept
+	s.lanesMu.Unlock()
+	for _, lc := range stale {
+		lc.close()
+	}
+}
+
+// Context returns the session's cancellation context (closed when the session closes).
+func (s *Session) Context() context.Context { return s.ctx }
+
 // PingAllLanes probes live RTT & jitter across every attached lane.
 func (s *Session) PingAllLanes() {
 	s.lanesMu.RLock()
@@ -1176,6 +1270,15 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 					lc.rttNs.Store(rtt)
 				}
 			}
+			s.pingWaitMu.Lock()
+			if ch, ok := s.pingWaiters[sentNs]; ok {
+				delete(s.pingWaiters, sentNs)
+				select {
+				case ch <- time.Duration(rtt):
+				default:
+				}
+			}
+			s.pingWaitMu.Unlock()
 		}
 
 	case CellRekey:
@@ -1558,6 +1661,7 @@ func NewServer(
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  256 * 1024,
 			WriteBufferSize: 256 * 1024,
+			WriteBufferPool: &sync.Pool{},
 			CheckOrigin:     func(*http.Request) bool { return true },
 		},
 	}
@@ -1587,6 +1691,28 @@ func (sv *Server) gcLoop() {
 			}
 		}
 		sv.mu.Unlock()
+	}
+}
+
+// CloseAll cleanly terminates every active PHANTOM session and H3 lane on server shutdown.
+func (sv *Server) CloseAll() {
+	sv.mu.Lock()
+	sessions := make([]*Session, 0, len(sv.sessions))
+	for sid, sess := range sv.sessions {
+		sessions = append(sessions, sess)
+		delete(sv.sessions, sid)
+	}
+	h3Lanes := make([]*h3ServerLane, 0, len(sv.h3Lanes))
+	for k, hl := range sv.h3Lanes {
+		h3Lanes = append(h3Lanes, hl)
+		delete(sv.h3Lanes, k)
+	}
+	sv.mu.Unlock()
+	for _, hl := range h3Lanes {
+		_ = hl.Close()
+	}
+	for _, sess := range sessions {
+		_ = sess.Close()
 	}
 }
 

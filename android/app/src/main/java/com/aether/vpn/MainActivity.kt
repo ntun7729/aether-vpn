@@ -1776,8 +1776,12 @@ private fun AetherApp(
                                                         updated.mediaProfile != cfg.mediaProfile ||
                                                         updated.carriers != cfg.carriers ||
                                                         updated.cipher != cfg.cipher ||
+                                                        updated.pqEnabled != cfg.pqEnabled ||
+                                                        updated.pqLevel != cfg.pqLevel ||
                                                         updated.fingerprint != cfg.fingerprint ||
                                                         updated.fragmentMode != cfg.fragmentMode ||
+                                                        updated.recordSplit != cfg.recordSplit ||
+                                                        updated.wireMask != cfg.wireMask ||
                                                         updated.totpPaths != cfg.totpPaths ||
                                                         updated.zeroRtt != cfg.zeroRtt ||
                                                         updated.customPath != cfg.customPath
@@ -1806,7 +1810,8 @@ private fun AetherApp(
                                                         updated.customPath != cfg.customPath ||
                                                         updated.sniHost != cfg.sniHost ||
                                                         updated.hostHeader != cfg.hostHeader ||
-                                                        updated.rotatePaths != cfg.rotatePaths
+                                                        updated.rotatePaths != cfg.rotatePaths ||
+                                                        updated.totpPaths != cfg.totpPaths
                                                     syncToRailway(updated, reconnectIfNeeded = reconnect)
                                                 },
                                                 onFloatingSave = { floatingSave = it }
@@ -3554,7 +3559,7 @@ private fun MenuHubTab(
 
         MenuHubRow(
             title = "Diagnostics, Speedtest & Inspector",
-            subtitle = "In-app DL/UL + 24-img burst · 13-protocol ranker · live connections",
+            subtitle = "In-app DL/UL + 24-img burst · 6-protocol ranker · DNS leak check",
             icon = { ProtocolIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.DIAGNOSTICS) }
         )
@@ -3972,7 +3977,7 @@ private fun ProtocolSubScreen(
             title = "SINGLE-STREAM MULTI-CARRIER STRIPING",
             trailing = {
                 Text(
-                    text = "LIVE · NO RESTART",
+                    text = "LIVE · AUTO-APPLY",
                     fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
@@ -4816,7 +4821,7 @@ private fun EncryptionSubScreen(
             title = "TRAFFIC SHAPING & CHAFF",
             trailing = {
                 Text(
-                    text = "LIVE · NO RESTART",
+                    text = "LIVE · AUTO-APPLY",
                     fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
@@ -5184,7 +5189,7 @@ private fun DnsShieldSubScreen(
             title = "QUIC / UDP MODE",
             trailing = {
                 Text(
-                    text = "LIVE · NO RESTART",
+                    text = "LIVE · AUTO-APPLY",
                     fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
@@ -5269,6 +5274,52 @@ private fun DnsShieldSubScreen(
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     color = SignalEmeraldBright,
+                    modifier = Modifier.padding(start = 10.dp)
+                )
+            }
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            val batteryExempt = remember {
+                try {
+                    val pm = killSwitchCtx.getSystemService(android.os.PowerManager::class.java)
+                    pm?.isIgnoringBatteryOptimizations(killSwitchCtx.packageName) == true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        try {
+                            killSwitchCtx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        } catch (_: Throwable) {
+                            Toast.makeText(killSwitchCtx, "Set AetherVPN battery mode to Unrestricted in Android Settings", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Unrestricted Battery (Anti-Doze)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = if (batteryExempt) "Battery optimization disabled — VPN stays resilient during Doze sleep" else "Recommended on Xiaomi/Samsung/OnePlus to prevent background VPN kills",
+                        fontSize = 11.sp,
+                        lineHeight = 14.5.sp,
+                        color = TextSecondary
+                    )
+                }
+                Text(
+                    text = if (batteryExempt) "EXEMPT" else "OPEN",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = if (batteryExempt) SignalEmeraldBright else SignalAmber,
                     modifier = Modifier.padding(start = 10.dp)
                 )
             }

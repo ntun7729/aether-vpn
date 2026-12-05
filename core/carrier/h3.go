@@ -46,6 +46,8 @@ type H3Carrier struct {
 	bulkCh        chan []byte
 	jobsCh        chan turboSendJob
 	expressJobsCh chan turboSendJob
+	orderedSeq    atomic.Uint64
+	expressSeq    atomic.Uint64
 	inFlightUL    atomic.Int32
 	onWritten  atomic.Value // func(int)
 	degraded   atomic.Bool
@@ -265,21 +267,21 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 						return nil, rerr
 					}
 				}
-				qconn, qerr := qtr.Dial(dctx, udpAddr, tcfg, qcfg)
+				qconn, qerr := qtr.DialEarly(dctx, udpAddr, tcfg, qcfg)
 				if qerr != nil && len(tcfg.EncryptedClientHelloConfigList) > 0 {
 					var echRej *tls.ECHRejectionError
 					if errors.As(qerr, &echRej) && len(echRej.RetryConfigList) >= 16 {
 						UpdateECHCache(ep.ECHDomain, echRej.RetryConfigList)
 						retryCfg := tcfg.Clone()
 						retryCfg.EncryptedClientHelloConfigList = echRej.RetryConfigList
-						qconn, qerr = qtr.Dial(dctx, udpAddr, retryCfg, qcfg)
+						qconn, qerr = qtr.DialEarly(dctx, udpAddr, retryCfg, qcfg)
 					}
 					if qerr != nil && dctx.Err() == nil {
 						// Non-ECH QUIC fallback before dropping all the way to TCP!
 						markECHNegCached(sni)
 						plainCfg := tcfg.Clone()
 						plainCfg.EncryptedClientHelloConfigList = nil
-						qconn, qerr = qtr.Dial(dctx, udpAddr, plainCfg, qcfg)
+						qconn, qerr = qtr.DialEarly(dctx, udpAddr, plainCfg, qcfg)
 					}
 				}
 				if qerr == nil && qconn != nil {
@@ -383,8 +385,8 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		turboSeq:    turboSeq,
 		highCh:        make(chan []byte, 256),
 		bulkCh:        make(chan []byte, 16),
-		jobsCh:        make(chan turboSendJob),
-		expressJobsCh: make(chan turboSendJob, 32),
+		jobsCh:        make(chan turboSendJob, 8),
+		expressJobsCh: make(chan turboSendJob, 64),
 		closeCh:       make(chan struct{}),
 		runCtx:      reqCtx,
 		runCancel:   reqCancel,
@@ -417,7 +419,8 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	for w := 0; w < 2; w++ {
 		go c.uplinkWorker(c.expressJobsCh)
 	}
-	go c.batcherLoop()
+	go c.expressBatcherLoop()
+	go c.bulkBatcherLoop()
 	return c, nil
 }
 
@@ -545,9 +548,54 @@ func (c *H3Carrier) failDownlink(err error) {
 	_ = c.Close()
 }
 
-func (c *H3Carrier) batcherLoop() {
-	var orderedSeq uint64
-	var expressSeq uint64
+// expressBatcherLoop drains highCh with 0ms delay and NEVER blocks behind bulk jobsCh!
+func (c *H3Carrier) expressBatcherLoop() {
+	for {
+		buf := acquireBuf()
+		payloadBytes := 0
+		pktCount := 0
+		select {
+		case <-c.closeCh:
+			releaseBuf(buf)
+			return
+		case pkt := <-c.highCh:
+			appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
+			payloadBytes += len(pkt)
+			pktCount++
+		}
+		for buf.Len() < 128*1024 && pktCount < 32 {
+			select {
+			case pkt := <-c.highCh:
+				appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
+				payloadBytes += len(pkt)
+				pktCount++
+			default:
+				goto sendH3Express
+			}
+		}
+	sendH3Express:
+		bodyCopy := make([]byte, buf.Len())
+		copy(bodyCopy, buf.Bytes())
+		releaseBuf(buf)
+		if c.orderedSeq.Load() == 0 && c.orderedSeq.CompareAndSwap(0, 1) {
+			select {
+			case c.jobsCh <- turboSendJob{seq: 1, body: bodyCopy, payloadBytes: payloadBytes}:
+			case <-c.closeCh:
+				return
+			}
+			continue
+		}
+		eSeq := c.expressSeq.Add(1)
+		select {
+		case c.expressJobsCh <- turboSendJob{expressSeq: eSeq, express: true, body: bodyCopy, payloadBytes: payloadBytes}:
+		case <-c.closeCh:
+			return
+		}
+	}
+}
+
+// bulkBatcherLoop drains bulkCh independently with 1.0ms micro-coalescing into buffered jobsCh.
+func (c *H3Carrier) bulkBatcherLoop() {
 	coalesceTimer := time.NewTimer(time.Hour)
 	if !coalesceTimer.Stop() {
 		select {
@@ -561,64 +609,31 @@ func (c *H3Carrier) batcherLoop() {
 		buf := acquireBuf()
 		payloadBytes := 0
 		pktCount := 0
-		hasHigh := false
-		hasBulk := false
 		select {
 		case <-c.closeCh:
 			releaseBuf(buf)
 			return
-		case pkt := <-c.highCh:
+		case pkt := <-c.bulkCh:
 			appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 			payloadBytes += len(pkt)
 			pktCount++
-			hasHigh = true
-		default:
-			select {
-			case <-c.closeCh:
-				releaseBuf(buf)
-				return
-			case pkt := <-c.highCh:
-				appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-				payloadBytes += len(pkt)
-				pktCount++
-				hasHigh = true
-			case pkt := <-c.bulkCh:
-				appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-				payloadBytes += len(pkt)
-				pktCount++
-				hasBulk = true
-			}
 		}
 
-		drainReady := func(maxBytes int, allowBulk bool) {
-			for buf.Len() < maxBytes && pktCount < 64 {
+		drainBulk := func() {
+			for buf.Len() < 256*1024 && pktCount < 64 {
 				select {
-				case pkt := <-c.highCh:
+				case pkt := <-c.bulkCh:
 					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
-					hasHigh = true
-					continue
 				default:
+					return
 				}
-				if allowBulk {
-					select {
-					case pkt := <-c.bulkCh:
-						appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-						payloadBytes += len(pkt)
-						pktCount++
-						hasBulk = true
-						continue
-					default:
-					}
-				}
-				break
 			}
 		}
-		isPureExpress := hasHigh && !hasBulk && orderedSeq >= 1
-		drainReady(256*1024, !isPureExpress)
+		drainBulk()
 
-		if !isPureExpress && (!hasHigh || c.inFlightUL.Load() >= turboUplinkWorkers) && buf.Len() < 192*1024 && pktCount < 48 {
+		if buf.Len() < 192*1024 && pktCount < 48 {
 			coalesceTimer.Reset(1000 * time.Microsecond)
 		coalesceLoop:
 			for buf.Len() < 192*1024 && pktCount < 48 {
@@ -626,20 +641,11 @@ func (c *H3Carrier) batcherLoop() {
 				case <-c.closeCh:
 					releaseBuf(buf)
 					return
-				case pkt := <-c.highCh:
-					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-					payloadBytes += len(pkt)
-					pktCount++
-					drainReady(256*1024, true)
-					if c.inFlightUL.Load() < turboUplinkWorkers {
-						break coalesceLoop
-					}
 				case pkt := <-c.bulkCh:
 					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
-					hasBulk = true
-					drainReady(256*1024, true)
+					drainBulk()
 				case <-coalesceTimer.C:
 					break coalesceLoop
 				}
@@ -656,20 +662,11 @@ func (c *H3Carrier) batcherLoop() {
 		copy(bodyCopy, buf.Bytes())
 		releaseBuf(buf)
 
-		if isPureExpress {
-			expressSeq++
-			select {
-			case c.expressJobsCh <- turboSendJob{expressSeq: expressSeq, express: true, body: bodyCopy, payloadBytes: payloadBytes}:
-			case <-c.closeCh:
-				return
-			}
-		} else {
-			orderedSeq++
-			select {
-			case c.jobsCh <- turboSendJob{seq: orderedSeq, body: bodyCopy, payloadBytes: payloadBytes}:
-			case <-c.closeCh:
-				return
-			}
+		seq := c.orderedSeq.Add(1)
+		select {
+		case c.jobsCh <- turboSendJob{seq: seq, body: bodyCopy, payloadBytes: payloadBytes}:
+		case <-c.closeCh:
+			return
 		}
 	}
 }

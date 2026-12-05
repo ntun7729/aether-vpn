@@ -61,6 +61,14 @@ import java.net.URI
 // were duplicated across 3 separate cards.
 // ---------------------------------------------------------------------------
 
+private data class CfCandidateRow(
+    val target: String,
+    val resolvedIp: String,
+    val rttMs: Long,
+    val speedMbps: Double,
+    val isDomain: Boolean
+)
+
 private fun fleetHostLabel(rawUrl: String): String {
     val t = rawUrl.trim()
     if (t.isBlank()) return "Not set"
@@ -135,12 +143,13 @@ fun NodesFleetScreen(
     var showNodeDialog by remember { mutableStateOf(false) }
     var editingNode by remember { mutableStateOf<ServerNode?>(null) }
 
-    // Cloudflare Edge Clean IP Scanner state
+    // Cloudflare Edge Clean IP / Domain Scanner state
     var scanCidrs by remember(cfg.cfScanCidrs, pullGen) { mutableStateOf(cfg.cfScanCidrs) }
     var scanCount by remember(cfg.cfScanCount, pullGen) { mutableIntStateOf(cfg.cfScanCount.coerceIn(10, 500)) }
     var scanningCf by remember { mutableStateOf(false) }
-    var cfScanHint by remember { mutableStateOf("Tap Scan to probe clean Cloudflare edge IPs") }
-    var cfScanResults by remember { mutableStateOf<List<Pair<String, Long>>>(emptyList()) }
+    var testingClean by remember { mutableStateOf(false) }
+    var cfScanHint by remember { mutableStateOf("Type a Clean IP/Domain or scan Cloudflare edges below") }
+    var cfScanResults by remember { mutableStateOf<List<CfCandidateRow>>(emptyList()) }
 
     fun buildConfig(
         pUrl: String = primaryUrl.trim(),
@@ -166,6 +175,7 @@ fun NodesFleetScreen(
         autoReturnPrimary != cfg.autoReturnPrimary ||
         autoFastestNode != cfg.autoFastestNode ||
         decoyUrl.trim() != cfg.decoyUrl.trim() ||
+        cfCleanIp.trim() != cfg.cfCleanIp.trim() ||
         scanCidrs.trim() != cfg.cfScanCidrs.trim() ||
         scanCount != cfg.cfScanCount
 
@@ -174,12 +184,18 @@ fun NodesFleetScreen(
         autoFastestNode, decoyUrl, scanCidrs, scanCount, primaryUrl, fallbackUrl, cfCleanIp, nodes, cfg
     ) {
         if (policyDirty) {
-            val reconnectNeeded = dialTimeoutSec != cfg.dialTimeoutSec
+            val cleanChanged = cfCleanIp.trim() != cfg.cfCleanIp.trim()
+            val reconnectNeeded = dialTimeoutSec != cfg.dialTimeoutSec || cleanChanged
             onFloatingChange(
                 if (reconnectNeeded) "Apply & Reconnect" else "Save Policy Live",
                 !reconnectNeeded
             ) {
-                onSaveAndSync(buildConfig())
+                val trimmedClean = cfCleanIp.trim()
+                val updatedFleet = if (cleanChanged) {
+                    nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = trimmedClean) else it }
+                } else nodes
+                nodes = updatedFleet
+                onSaveAndSync(buildConfig(cIp = trimmedClean, fleet = updatedFleet))
             }
         } else {
             onFloatingChange(null, true, null)
@@ -305,16 +321,22 @@ fun NodesFleetScreen(
                     pinging = true
                     scope.launch {
                         val (pMs, fMs) = withContext(Dispatchers.IO) {
-                            val pIp = if (!isPaasDirectUrl(primaryUrl)) cfCleanIp.trim() else ""
-                            val fIp = if (!isPaasDirectUrl(fallbackUrl)) cfCleanIp.trim() else ""
+                            val pNode = nodes.firstOrNull { it.url.trim().equals(primaryUrl.trim(), ignoreCase = true) }
+                            val fNode = nodes.firstOrNull { it.url.trim().equals(fallbackUrl.trim(), ignoreCase = true) }
+                            val pIp = pNode?.cfCleanIp?.trim()?.takeIf { it.isNotBlank() }
+                                ?: if (!isPaasDirectUrl(primaryUrl)) cfCleanIp.trim() else ""
+                            val fIp = fNode?.cfCleanIp?.trim()?.takeIf { it.isNotBlank() }
+                                ?: if (!isPaasDirectUrl(fallbackUrl)) cfCleanIp.trim() else ""
+                            val pSni = pNode?.sniHost?.trim()?.takeIf { it.isNotBlank() } ?: cfg.sniHost
+                            val fSni = fNode?.sniHost?.trim()?.takeIf { it.isNotBlank() } ?: cfg.sniHost
                             val dp = async {
                                 try {
-                                    if (primaryUrl.isNotBlank()) Aethermobile.pingEndpointWithIP(primaryUrl, pIp, cfg.sniHost) else -1L
+                                    if (primaryUrl.isNotBlank()) Aethermobile.pingEndpointWithIP(primaryUrl, pIp, pSni) else -1L
                                 } catch (_: Throwable) { -1L }
                             }
                             val df = async {
                                 try {
-                                    if (fallbackUrl.isNotBlank()) Aethermobile.pingEndpointWithIP(fallbackUrl, fIp, cfg.sniHost) else -1L
+                                    if (fallbackUrl.isNotBlank()) Aethermobile.pingEndpointWithIP(fallbackUrl, fIp, fSni) else -1L
                                 } catch (_: Throwable) { -1L }
                             }
                             dp.await() to df.await()
@@ -341,13 +363,17 @@ fun NodesFleetScreen(
                         val measured = withContext(Dispatchers.IO) {
                             val reqArr = JSONArray()
                             nodes.forEach { n ->
-                                val useIp = if (!isPaasDirectUrl(n.url)) n.cfCleanIp.ifBlank { cfCleanIp }.trim() else ""
+                                val useIp = n.cfCleanIp.trim().ifBlank {
+                                    if (!isPaasDirectUrl(n.url)) cfCleanIp.trim() else ""
+                                }
                                 reqArr.put(JSONObject().apply {
                                     put("name", n.name)
                                     put("url", n.url)
                                     if (useIp.isNotBlank()) put("resolve_ip", useIp)
                                     val sni = n.sniHost.ifBlank { cfg.sniHost }
                                     if (sni.isNotBlank()) put("sni_host", sni)
+                                    val hh = n.hostHeader.ifBlank { cfg.hostHeader }
+                                    if (hh.isNotBlank()) put("host_header", hh)
                                 })
                             }
                             val raw = try { Aethermobile.probeEndpoints(reqArr.toString()) } catch (_: Throwable) { "[]" }
@@ -365,6 +391,9 @@ fun NodesFleetScreen(
                         nodePings = measured.associate { (n, ms) -> n.id to ms }
                         val ranked = measured.filter { it.second >= 0L }.sortedBy { it.second }
                         if (ranked.isNotEmpty()) {
+                            // Sort fleet list fastest-first (unreachable nodes kept at bottom)
+                            val sortedFleet = ranked.map { it.first } + measured.filter { it.second < 0L }.map { it.first }
+                            nodes = sortedFleet
                             val best = ranked[0]
                             val second = ranked.getOrNull(1)
                             primaryUrl = best.first.url
@@ -373,7 +402,7 @@ fun NodesFleetScreen(
                                 fallbackUrl = second.first.url
                                 fallbackPingMs = second.second
                             }
-                            onSaveAndSync(buildConfig(pUrl = primaryUrl, fUrl = fallbackUrl))
+                            onSaveAndSync(buildConfig(pUrl = primaryUrl, fUrl = fallbackUrl, fleet = sortedFleet))
                             Toast.makeText(context, "Fastest: ${best.first.name} (${best.second} ms)", Toast.LENGTH_SHORT).show()
                         } else {
                             Toast.makeText(context, "No reachable nodes during race", Toast.LENGTH_SHORT).show()
@@ -623,11 +652,90 @@ fun NodesFleetScreen(
                 value = cfCleanIp,
                 onValueChange = { cfCleanIp = it },
                 label = "Clean IP or Clean Domain (applies to CF Worker nodes)",
-                placeholder = "e.g. 104.16.x.x or saas.sin.fan or icook.hk",
+                placeholder = "e.g. 104.16.x.x or saas.sin.fan or discord.com",
                 recessedColor = recessedColor,
                 borderColor = borderColor,
                 accentBright = accentBright
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FleetActionPill(
+                    label = if (testingClean) "Testing…" else "◉ Test Live",
+                    enabled = !testingClean && cfCleanIp.isNotBlank() && cfTargetHost().isNotBlank(),
+                    highlighted = false,
+                    recessedColor = recessedColor,
+                    borderColor = borderColor,
+                    accent = accent,
+                    accentBright = accentBright,
+                    onAccent = onAccent,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    val targetHost = cfTargetHost()
+                    val candidate = cfCleanIp.trim()
+                    testingClean = true
+                    cfScanHint = "Resolving & testing $candidate via Chrome uTLS…"
+                    scope.launch {
+                        val raw = withContext(Dispatchers.IO) {
+                            try { Aethermobile.testCleanTarget(targetHost, candidate) } catch (_: Throwable) { "{}" }
+                        }
+                        runCatching {
+                            val o = JSONObject(raw)
+                            if (o.optBoolean("ok", false)) {
+                                val rip = o.optString("resolved_ip", "")
+                                val rtt = o.optLong("rtt_ms", -1L)
+                                val spd = o.optDouble("speed_mbps", 0.0)
+                                val spdTxt = if (spd > 0.0) " · ${String.format(java.util.Locale.US, "%.1f", spd)} Mbps" else ""
+                                val ripTxt = if (rip.isNotBlank() && !rip.equals(candidate, ignoreCase = true)) " → $rip" else ""
+                                cfScanHint = "✓ $candidate$ripTxt OK (${rtt}ms$spdTxt)"
+                            } else {
+                                cfScanHint = "✗ ${o.optString("error", "Edge unreachable")}"
+                            }
+                        }
+                        testingClean = false
+                    }
+                }
+                FleetActionPill(
+                    label = "✓ Apply Target",
+                    enabled = cfCleanIp.trim() != cfg.cfCleanIp.trim(),
+                    highlighted = cfCleanIp.trim() != cfg.cfCleanIp.trim(),
+                    recessedColor = recessedColor,
+                    borderColor = borderColor,
+                    accent = accent,
+                    accentBright = accentBright,
+                    onAccent = onAccent,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    val trimmed = cfCleanIp.trim()
+                    val updatedFleet = nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = trimmed) else it }
+                    nodes = updatedFleet
+                    onSaveAndSync(buildConfig(cIp = trimmed, fleet = updatedFleet))
+                    Toast.makeText(
+                        context,
+                        if (trimmed.isBlank()) "Cleared Cloudflare Clean IP/Domain" else "Applied $trimmed to CF nodes",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                if (cfCleanIp.isNotBlank()) {
+                    FleetActionPill(
+                        label = "Clear",
+                        enabled = true,
+                        highlighted = false,
+                        recessedColor = recessedColor,
+                        borderColor = borderColor,
+                        accent = accent,
+                        accentBright = Color(0xFFFB7185),
+                        onAccent = onAccent,
+                        modifier = Modifier.weight(0.65f)
+                    ) {
+                        cfCleanIp = ""
+                        val updatedFleet = nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = "") else it }
+                        nodes = updatedFleet
+                        onSaveAndSync(buildConfig(cIp = "", fleet = updatedFleet))
+                    }
+                }
+            }
             FleetTextField(
                 value = scanCidrs,
                 onValueChange = { scanCidrs = it },
@@ -657,7 +765,7 @@ fun NodesFleetScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 FleetActionPill(
-                    label = if (scanningCf) "Scanning $scanCount IPs…" else "⚡ Scan Cloudflare Edge",
+                    label = if (scanningCf) "Scanning…" else "⚡ Scan Edge IPs",
                     enabled = !scanningCf && cfTargetHost().isNotBlank(),
                     highlighted = true,
                     recessedColor = recessedColor,
@@ -665,16 +773,16 @@ fun NodesFleetScreen(
                     accent = accent,
                     accentBright = accentBright,
                     onAccent = onAccent,
-                    modifier = Modifier.weight(1.4f)
+                    modifier = Modifier.weight(1f)
                 ) {
                     val targetHost = cfTargetHost()
                     scanningCf = true
-                    cfScanHint = "Probing $scanCount random Cloudflare edge IPs…"
+                    cfScanHint = "Probing $scanCount Cloudflare IPs (Chrome uTLS + speed)…"
                     scope.launch {
                         val raw = withContext(Dispatchers.IO) {
                             try { Aethermobile.scanCloudflareCIDRs(targetHost, scanCidrs.trim(), scanCount.toLong()) } catch (_: Throwable) { "{}" }
                         }
-                        val parsed = mutableListOf<Pair<String, Long>>()
+                        val parsed = mutableListOf<CfCandidateRow>()
                         runCatching {
                             val trimmed = raw.trim()
                             val arr = if (trimmed.startsWith("{")) JSONObject(trimmed).optJSONArray("results") else JSONArray(trimmed)
@@ -683,39 +791,62 @@ fun NodesFleetScreen(
                                     val o = arr.optJSONObject(i) ?: continue
                                     val ip = o.optString("ip", "").trim()
                                     val rtt = o.optLong("rtt_ms", -1L)
-                                    if (ip.isNotBlank() && rtt >= 0L) parsed.add(ip to rtt)
+                                    val spd = o.optDouble("speed_mbps", 0.0)
+                                    if (ip.isNotBlank() && rtt >= 0L) {
+                                        parsed.add(CfCandidateRow(ip, o.optString("resolved_ip", ""), rtt, spd, o.optBoolean("is_domain", false)))
+                                    }
                                 }
                             }
                         }
                         cfScanResults = parsed
-                        cfScanHint = if (parsed.isEmpty()) "0 clean IPs responded — try pausing VPN first" else "Found ${parsed.size} clean IPs · tap any IP to apply"
+                        cfScanHint = if (parsed.isEmpty()) "0 clean IPs responded — try pausing VPN or scanning Clean Domains" else "Found ${parsed.size} fast IPs · tap any result to apply"
                         scanningCf = false
                     }
                 }
 
-                if (cfCleanIp.isNotBlank()) {
-                    FleetActionPill(
-                        label = "Clear IP",
-                        enabled = true,
-                        highlighted = false,
-                        recessedColor = recessedColor,
-                        borderColor = borderColor,
-                        accent = accent,
-                        accentBright = Color(0xFFFB7185),
-                        onAccent = onAccent,
-                        modifier = Modifier.weight(0.75f)
-                    ) {
-                        cfCleanIp = ""
-                        val updatedFleet = nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = "") else it }
-                        nodes = updatedFleet
-                        onSaveAndSync(buildConfig(cIp = "", fleet = updatedFleet))
+                FleetActionPill(
+                    label = if (scanningCf) "Scanning…" else "🌐 Clean Domains",
+                    enabled = !scanningCf && cfTargetHost().isNotBlank(),
+                    highlighted = false,
+                    recessedColor = recessedColor,
+                    borderColor = borderColor,
+                    accent = accent,
+                    accentBright = accentBright,
+                    onAccent = onAccent,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    val targetHost = cfTargetHost()
+                    scanningCf = true
+                    cfScanHint = "Racing Cloudflare Clean Domains (uTLS + speed)…"
+                    scope.launch {
+                        val raw = withContext(Dispatchers.IO) {
+                            try { Aethermobile.scanCleanDomains(targetHost, "") } catch (_: Throwable) { "{}" }
+                        }
+                        val parsed = mutableListOf<CfCandidateRow>()
+                        runCatching {
+                            val arr = JSONObject(raw).optJSONArray("results")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val o = arr.optJSONObject(i) ?: continue
+                                    val dom = o.optString("ip", "").trim()
+                                    val rtt = o.optLong("rtt_ms", -1L)
+                                    val spd = o.optDouble("speed_mbps", 0.0)
+                                    if (dom.isNotBlank() && rtt >= 0L) {
+                                        parsed.add(CfCandidateRow(dom, o.optString("resolved_ip", ""), rtt, spd, o.optBoolean("is_domain", true)))
+                                    }
+                                }
+                            }
+                        }
+                        cfScanResults = parsed
+                        cfScanHint = if (parsed.isEmpty()) "0 clean domains responded — try pausing VPN first" else "Found ${parsed.size} fast Clean Domains · tap any to apply"
+                        scanningCf = false
                     }
                 }
             }
             Text(text = cfScanHint, fontSize = 10.5.sp, color = Color(0xFF9CA3AF))
 
-            cfScanResults.take(8).forEach { (ip, rtt) ->
-                val activeIp = cfCleanIp.equals(ip, ignoreCase = true)
+            cfScanResults.take(8).forEach { row ->
+                val activeIp = cfCleanIp.equals(row.target, ignoreCase = true)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -723,19 +854,33 @@ fun NodesFleetScreen(
                         .background(if (activeIp) accent.copy(alpha = 0.16f) else recessedColor)
                         .border(1.dp, if (activeIp) accentBright else borderColor, RoundedCornerShape(10.dp))
                         .clickable {
-                            cfCleanIp = ip
-                            val updatedFleet = nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = ip) else it }
+                            cfCleanIp = row.target
+                            val updatedFleet = nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = row.target) else it }
                             nodes = updatedFleet
-                            onSaveAndSync(buildConfig(cIp = ip, fleet = updatedFleet))
-                            Toast.makeText(context, "Applied Clean IP $ip ($rtt ms)", Toast.LENGTH_SHORT).show()
+                            onSaveAndSync(buildConfig(cIp = row.target, fleet = updatedFleet))
+                            Toast.makeText(context, "Applied ${row.target} (${row.rttMs} ms)", Toast.LENGTH_SHORT).show()
                         }
                         .padding(horizontal = 12.dp, vertical = 9.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(ip, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, color = Color(0xFFF4F4F5))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(row.target, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, color = Color(0xFFF4F4F5))
+                        if (row.resolvedIp.isNotBlank() && row.resolvedIp != row.target) {
+                            Text("→ ${row.resolvedIp}", fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, color = Color(0xFF9CA3AF))
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        FleetPingPill(ms = rtt, busy = false, accentBright = accentBright)
+                        if (row.speedMbps > 0.0) {
+                            Text(
+                                text = "${String.format(java.util.Locale.US, "%.1f", row.speedMbps)}M",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = if (row.speedMbps >= 10.0) accentBright else Color(0xFFFBBF24)
+                            )
+                        }
+                        FleetPingPill(ms = row.rttMs, busy = false, accentBright = accentBright)
                         Text(
                             text = if (activeIp) "APPLIED" else "USE",
                             fontSize = 9.5.sp,
@@ -832,9 +977,6 @@ fun NodesFleetScreen(
                     primaryUrl = saved.url
                 } else if (fallbackUrl.isBlank() && !primaryUrl.equals(saved.url, ignoreCase = true)) {
                     fallbackUrl = saved.url
-                }
-                if (saved.cfCleanIp.isNotBlank() && !isPaasDirectUrl(saved.url)) {
-                    cfCleanIp = saved.cfCleanIp
                 }
                 showNodeDialog = false
                 onSaveAndSync(buildConfig(pUrl = primaryUrl, fUrl = fallbackUrl, cIp = cfCleanIp, fleet = updatedFleet))

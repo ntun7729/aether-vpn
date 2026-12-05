@@ -237,7 +237,11 @@ func (s *Session) sendOnCarrierV5Raw(c carrier.Conn, relSeq uint64, f *proto.Fra
 	frameBytes := frameBuf[:frameLen]
 
 	if trackReliable && relSeq > 0 {
-		if !s.retransRing.Track(relSeq, frameBytes, false, c.CarrierID()) {
+		lane := uint8(0)
+		if highPriority || len(frameBytes) <= carrier.HelixExpressMaxBytes {
+			lane = 1
+		}
+		if !s.retransRing.TrackWithLane(relSeq, frameBytes, false, c.CarrierID(), lane) {
 			return ErrSessionClosed
 		}
 	}
@@ -353,7 +357,7 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 		_ = s.sendOnCarrierV5Raw(parityCarrier, 0, &proto.Frame{
 			Type:    proto.FrameFECParity,
 			Payload: parityOut,
-		}, 0, true, false)
+		}, 0, false, false)
 	}
 	return nil
 }
@@ -480,7 +484,9 @@ func (s *Session) retransmitEntries(entries []*sentReliableEntry) {
 		if e.bundled {
 			flags |= acrypto.V5FlagBundled
 		}
-		_ = s.sealAndWriteV5Payload(target, flags, e.relSeq, e.rawFrame, false, true, false)
+		// Never flood Express/Strand-A with large bulk retransmits (>4KB); only small/control frames ride Express!
+		retransHigh := len(e.rawFrame) <= carrier.HelixExpressMaxBytes
+		_ = s.sealAndWriteV5Payload(target, flags, e.relSeq, e.rawFrame, false, retransHigh, false)
 	}
 }
 
@@ -497,7 +503,7 @@ func (s *Session) flushCoalescedBundle(bundle []byte, _ int) {
 	flags := acrypto.V5ClassNormal | acrypto.V5FlagBundled
 	if s.retransRing != nil {
 		relSeq = s.nextRelSeq.Add(1)
-		if !s.retransRing.Track(relSeq, bundle, true, c.CarrierID()) {
+		if !s.retransRing.TrackWithLane(relSeq, bundle, true, c.CarrierID(), 1) {
 			return
 		}
 		flags |= acrypto.V5FlagReliable

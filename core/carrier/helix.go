@@ -49,13 +49,15 @@ func VerifyHelixBindMAC(psk []byte, helixID, got string) bool {
 
 // helixStrand wraps one full-duplex binary WebSocket socket with directional ChaCha20 wire cloaking.
 type helixStrand struct {
-	ws        *websocket.Conn
-	sendMask  *acrypto.WireMask
-	recvMask  *acrypto.WireMask
-	writeMu   sync.Mutex
-	closed    atomic.Bool
-	closeOnce sync.Once
-	degraded  atomic.Bool
+	ws               *websocket.Conn
+	sendMask         *acrypto.WireMask
+	recvMask         *acrypto.WireMask
+	writeMu          sync.Mutex
+	lastWriteDeadNs  int64
+	lastReadDeadNs   int64
+	closed           atomic.Bool
+	closeOnce        sync.Once
+	degraded         atomic.Bool
 }
 
 func newHelixStrand(ws *websocket.Conn, psk []byte, helixID, strandTag string, isClient bool) (*helixStrand, error) {
@@ -98,14 +100,21 @@ func (st *helixStrand) writePacket(data []byte) error {
 		return net.ErrClosed
 	}
 	out := data
+	var pooled []byte
 	if st.sendMask != nil {
-		buf := make([]byte, len(data))
-		st.sendMask.XORKeyStream(buf, data)
-		out = buf
+		pooled = AcquireFrameBuf(len(data))[:len(data)]
+		st.sendMask.XORKeyStream(pooled, data)
+		out = pooled
 	}
 	t0 := time.Now()
-	_ = st.ws.SetWriteDeadline(t0.Add(helixWriteTimeout))
+	if t0.UnixNano()-st.lastWriteDeadNs > int64(2*time.Second) {
+		_ = st.ws.SetWriteDeadline(t0.Add(helixWriteTimeout))
+		st.lastWriteDeadNs = t0.UnixNano()
+	}
 	err := st.ws.WriteMessage(websocket.BinaryMessage, out)
+	if pooled != nil {
+		ReleaseFrameBuf(pooled)
+	}
 	if err != nil {
 		st.close()
 		return err
@@ -119,7 +128,11 @@ func (st *helixStrand) readPacket() ([]byte, error) {
 		return nil, net.ErrClosed
 	}
 	for {
-		_ = st.ws.SetReadDeadline(time.Now().Add(helixReadTimeout))
+		now := time.Now()
+		if now.UnixNano()-st.lastReadDeadNs > int64(2*time.Second) {
+			_ = st.ws.SetReadDeadline(now.Add(helixReadTimeout))
+			st.lastReadDeadNs = now.UnixNano()
+		}
 		msgType, msg, err := st.ws.ReadMessage()
 		if err != nil {
 			st.close()
@@ -167,9 +180,10 @@ type HelixCarrier struct {
 	strandB   atomic.Pointer[helixStrand]
 	bHealing  atomic.Bool
 
-	expressCh chan []byte
-	bulkCh    chan []byte
-	readCh    chan []byte
+	expressCh     chan []byte
+	bulkCh        chan []byte
+	expressReadCh chan []byte
+	bulkReadCh    chan []byte
 
 	onWritten atomic.Value // func(int)
 	closeOnce sync.Once
@@ -293,11 +307,12 @@ func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixC
 		isClient:  true,
 		dialURLB:  urlB,
 		dialTO:    timeout,
-		strandA:   stA,
-		expressCh: make(chan []byte, 256),
-		bulkCh:    make(chan []byte, 16),
-		readCh:    make(chan []byte, 512),
-		closeCh:   make(chan struct{}),
+		strandA:       stA,
+		expressCh:     make(chan []byte, 256),
+		bulkCh:        make(chan []byte, 16),
+		expressReadCh: make(chan []byte, 256),
+		bulkReadCh:    make(chan []byte, 256),
+		closeCh:       make(chan struct{}),
 	}
 
 	go hc.readStrandLoop(stA, true)
@@ -320,11 +335,12 @@ func NewServerHelixCarrier(wsA *websocket.Conn, psk []byte, helixID string, ep E
 		endpoint:  ep,
 		psk:       append([]byte(nil), psk...),
 		isClient:  false,
-		strandA:   stA,
-		expressCh: make(chan []byte, 256),
-		bulkCh:    make(chan []byte, 16),
-		readCh:    make(chan []byte, 512),
-		closeCh:   make(chan struct{}),
+		strandA:       stA,
+		expressCh:     make(chan []byte, 256),
+		bulkCh:        make(chan []byte, 16),
+		expressReadCh: make(chan []byte, 256),
+		bulkReadCh:    make(chan []byte, 256),
+		closeCh:       make(chan struct{}),
 	}
 	go hc.readStrandLoop(stA, true)
 	go hc.expressWriterLoop()
@@ -420,13 +436,17 @@ func (c *HelixCarrier) readStrandLoop(st *helixStrand, isPrimary bool) {
 		}
 	}()
 
+	destCh := c.bulkReadCh
+	if isPrimary {
+		destCh = c.expressReadCh
+	}
 	for {
 		pkt, err := st.readPacket()
 		if err != nil {
 			return
 		}
 		select {
-		case c.readCh <- pkt:
+		case destCh <- pkt:
 		case <-c.closeCh:
 			return
 		}
@@ -503,32 +523,37 @@ func (c *HelixCarrier) WritePacketPriority(data []byte, high bool) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
-	cp := append(AcquireFrameBuf(len(data)), data...)
 
-	// Physical Dual-Strand QoS Routing:
+	// Physical Dual-Strand QoS Routing (zero-copy ownership matching WS/Turbo/Media/H3):
 	// Express/Control AND small interactive bursts (<=4KB: Manhua GETs, TLS ClientHello, DNS, Ping)
 	// go to Strand A (empty TCP buffer). Large bulk chunks (>4KB) go to Strand B!
 	if high || len(data) <= HelixExpressMaxBytes {
 		select {
-		case c.expressCh <- cp:
+		case c.expressCh <- data:
 			return nil
 		case <-c.closeCh:
-			ReleaseFrameBuf(cp)
 			return net.ErrClosed
 		}
 	}
 	select {
-	case c.bulkCh <- cp:
+	case c.bulkCh <- data:
 		return nil
 	case <-c.closeCh:
-		ReleaseFrameBuf(cp)
 		return net.ErrClosed
 	}
 }
 
 func (c *HelixCarrier) ReadPacket() ([]byte, error) {
+	// Strict Strand-A priority: always deliver Express packets before queued Strand-B bulk packets!
 	select {
-	case pkt := <-c.readCh:
+	case pkt := <-c.expressReadCh:
+		return pkt, nil
+	default:
+	}
+	select {
+	case pkt := <-c.expressReadCh:
+		return pkt, nil
+	case pkt := <-c.bulkReadCh:
 		return pkt, nil
 	case <-c.closeCh:
 		return nil, net.ErrClosed

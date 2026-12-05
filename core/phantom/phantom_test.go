@@ -307,3 +307,24 @@ func TestEndToEndServerClientMultiLaneRekeyUDPSyncAndDecoy(t *testing.T) {
 		t.Fatalf("unexpected stats after rekey: %+v", st)
 	}
 }
+
+func TestPHANTOMIPv6AddressEncodeDecode(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		port uint16
+	}{
+		{"2606:4700:4700::1111", 443},
+		{"1.1.1.1", 53},
+		{"sync.novv.tech", 443},
+	} {
+		enc := EncodeAddress(tc.host, tc.port)
+		enc = append(enc, []byte("tail")...)
+		addr, rest, err := DecodeAddress(enc)
+		if err != nil {
+			t.Fatalf("DecodeAddress(%s): %v", tc.host, err)
+		}
+		if addr.Host != tc.host || addr.Port != tc.port || string(rest) != "tail" {
+			t.Fatalf("mismatch for %s: got %+v rest=%q", tc.host, addr, string(rest))
+		}
+	}
+}

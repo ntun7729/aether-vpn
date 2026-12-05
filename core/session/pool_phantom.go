@@ -122,12 +122,16 @@ func (m *ClientManager) dialNewPhantomSession(ctx context.Context, ep carrier.En
 }
 
 func (m *ClientManager) attachExtraPhantomLane(ps *phantom.Session, ep carrier.Endpoint, laneIdx int) {
+	_, _ = m.attachExtraPhantomLaneWithID(ps, ep, laneIdx)
+}
+
+func (m *ClientManager) attachExtraPhantomLaneWithID(ps *phantom.Session, ep carrier.Endpoint, laneIdx int) (uint32, error) {
 	if m.closed.Load() || ps == nil {
-		return
+		return 0, ErrSessionClosed
 	}
 	if m.inFlightDials.Add(1) > 4 {
 		m.inFlightDials.Add(-1)
-		return
+		return 0, ErrNoCarriers
 	}
 	defer m.inFlightDials.Add(-1)
 
@@ -143,9 +147,12 @@ func (m *ClientManager) attachExtraPhantomLane(ps *phantom.Session, ep carrier.E
 
 	dctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 	defer cancel()
-	_ = phantom.AttachLane(dctx, ps, dialEp, m.psk, laneID, useH3, m.cfg.DialTimeout, func() {
+	if err := phantom.AttachLane(dctx, ps, dialEp, m.psk, laneID, useH3, m.cfg.DialTimeout, func() {
 		m.onPhantomLaneClosed()
-	})
+	}); err != nil {
+		return 0, err
+	}
+	return laneID, nil
 }
 
 func (m *ClientManager) onPhantomLaneClosed() {

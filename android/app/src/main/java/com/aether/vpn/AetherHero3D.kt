@@ -115,7 +115,8 @@ fun CarrierOrbitalRingsOverlay(
     var phase by remember { mutableFloatStateOf(0f) }
     val latestOrbitalMbps by rememberUpdatedState(throughputMbps)
     LaunchedEffect(reducedMotion, isResumed, running, connecting) {
-        if (reducedMotion || !isResumed) return@LaunchedEffect
+        // Save battery: halt 60-120Hz VSync frame loop when disconnected (orbit dots are hidden when idle)
+        if (reducedMotion || !isResumed || (!running && !connecting)) return@LaunchedEffect
         var lastNs = 0L
         while (true) {
             withFrameNanos { ns ->

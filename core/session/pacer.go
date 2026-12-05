@@ -6,9 +6,10 @@ import (
 )
 
 const (
-	pacerMinRateBps = 16 * 1024 * 1024 // 16 MB/s floor (128 Mbps) so pacer never caps clean high-speed links
-	pacerMaxBurst   = 512 * 1024       // 512 KB max single pacing burst
-	pacerMaxSleep   = 8 * time.Millisecond
+	pacerMinRateBps   = 2 * 1024 * 1024  // 2 MB/s floor (16 Mbps) when rate is known, so mobile links get smooth pacing
+	pacerFallbackRate = 16 * 1024 * 1024 // 16 MB/s default before first delivery rate sample
+	pacerMaxBurst     = 512 * 1024       // 512 KB max single pacing burst
+	pacerMaxSleep     = 6 * time.Millisecond
 )
 
 // carrierPacer implements a lightweight BBR-inspired delivery-rate token bucket per carrier.
@@ -28,14 +29,19 @@ func newCarrierPacer() *carrierPacer {
 }
 
 // PaceBulk consumes bytes from the carrier token bucket and returns an optional brief sleep duration
-// (capped at pacerMaxSleep) only when the carrier is genuinely queueing (queueLen >= 16).
+// (capped at pacerMaxSleep) only when the carrier bulk queue begins building up (queueLen >= 10).
 func (p *carrierPacer) PaceBulk(bytes int, deliveryRateBps int64, queueLen int) time.Duration {
-	if queueLen < 16 || bytes <= 0 {
+	if queueLen < 10 || bytes <= 0 {
 		return 0
 	}
-	rate := float64(deliveryRateBps) * 1.25
-	if rate < pacerMinRateBps {
-		rate = pacerMinRateBps
+	var rate float64
+	if deliveryRateBps > 0 {
+		rate = float64(deliveryRateBps) * 1.25
+		if rate < pacerMinRateBps {
+			rate = pacerMinRateBps
+		}
+	} else {
+		rate = pacerFallbackRate
 	}
 	now := time.Now()
 	p.mu.Lock()

@@ -43,11 +43,17 @@ func IsReliableFrameType(t byte) bool {
 	}
 }
 
+type carrierLaneKey struct {
+	carrierID uint64
+	lane      uint8 // 0 = bulk lane, 1 = express lane
+}
+
 type sentReliableEntry struct {
 	relSeq    uint64
 	rawFrame  []byte // encoded inner proto.Frame (or FrameBundle) without the 8B relSeq prefix
 	bundled   bool
 	carrierID uint64
+	lane      uint8
 	sentAt    time.Time
 	retries   int
 	sackSkips int
@@ -60,7 +66,7 @@ type retransmitRing struct {
 	mu                    sync.Mutex
 	cond                  *sync.Cond
 	entries               map[uint64]*sentReliableEntry
-	maxAckedByCarrier     map[uint64]uint64
+	maxAckedByLane        map[carrierLaneKey]uint64
 	lastProgressByCarrier map[uint64]time.Time
 	totalBytes            int
 	closed                bool
@@ -77,7 +83,7 @@ type retransmitRing struct {
 func newRetransmitRing() *retransmitRing {
 	r := &retransmitRing{
 		entries:               make(map[uint64]*sentReliableEntry, 128),
-		maxAckedByCarrier:     make(map[uint64]uint64, 16),
+		maxAckedByLane:        make(map[carrierLaneKey]uint64, 32),
 		lastProgressByCarrier: make(map[uint64]time.Time, 16),
 		srttNs:                int64(120 * time.Millisecond),
 		rttVarNs:              int64(40 * time.Millisecond),
@@ -95,8 +101,14 @@ func (r *retransmitRing) Close() {
 	r.mu.Unlock()
 }
 
-// Track inserts an outbound reliable packet into the ring (blocking softly only if the 16 MiB / 2048 cap is hit).
+// Track inserts an outbound reliable packet into the ring (default bulk lane 0).
 func (r *retransmitRing) Track(relSeq uint64, rawFrame []byte, bundled bool, carrierID uint64) bool {
+	return r.TrackWithLane(relSeq, rawFrame, bundled, carrierID, 0)
+}
+
+// TrackWithLane inserts an outbound reliable packet tagged by (carrierID, lane) so Express frames
+// overtaking queued Bulk frames on dual-lane carriers (Helix, H3, Media, XHTTP) NEVER trigger false fast-retransmits!
+func (r *retransmitRing) TrackWithLane(relSeq uint64, rawFrame []byte, bundled bool, carrierID uint64, lane uint8) bool {
 	cp := make([]byte, len(rawFrame))
 	copy(cp, rawFrame)
 
@@ -114,6 +126,7 @@ func (r *retransmitRing) Track(relSeq uint64, rawFrame []byte, bundled bool, car
 		rawFrame:  cp,
 		bundled:   bundled,
 		carrierID: carrierID,
+		lane:      lane,
 		sentAt:    now,
 	}
 	if carrierID != 0 {
@@ -206,8 +219,9 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 		}
 		if acked {
 			if e.carrierID != 0 {
-				if seq > r.maxAckedByCarrier[e.carrierID] {
-					r.maxAckedByCarrier[e.carrierID] = seq
+				lk := carrierLaneKey{carrierID: e.carrierID, lane: e.lane}
+				if seq > r.maxAckedByLane[lk] {
+					r.maxAckedByLane[lk] = seq
 				}
 				r.lastProgressByCarrier[e.carrierID] = now
 			}
@@ -221,13 +235,14 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 		}
 	}
 
-	// Pass 2: fast-retransmit ONLY when >= 3 later packets on the EXACT SAME CARRIER
-	// were already acknowledged ahead of e (true same-carrier packet loss).
+	// Pass 2: fast-retransmit ONLY when >= 3 later packets on the EXACT SAME (CARRIER, LANE)
+	// were already acknowledged ahead of e (true same-lane packet loss, zero Express-vs-Bulk false storms!).
 	for seq, e := range r.entries {
 		if e.carrierID == 0 || e.retries >= MaxRetransmitTries {
 			continue
 		}
-		if r.maxAckedByCarrier[e.carrierID] > seq && now.Sub(e.sentAt) >= 80*time.Millisecond {
+		lk := carrierLaneKey{carrierID: e.carrierID, lane: e.lane}
+		if r.maxAckedByLane[lk] > seq && now.Sub(e.sentAt) >= 120*time.Millisecond {
 			e.sackSkips++
 			if e.sackSkips >= 3 {
 				e.sackSkips = 0
@@ -271,7 +286,8 @@ func (r *retransmitRing) CollectForDeadCarrier(deadCarrierID uint64) []*sentReli
 			replay = append(replay, &cp)
 		}
 	}
-	delete(r.maxAckedByCarrier, deadCarrierID)
+	delete(r.maxAckedByLane, carrierLaneKey{carrierID: deadCarrierID, lane: 0})
+	delete(r.maxAckedByLane, carrierLaneKey{carrierID: deadCarrierID, lane: 1})
 	delete(r.lastProgressByCarrier, deadCarrierID)
 	r.mu.Unlock()
 	return replay

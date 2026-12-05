@@ -34,7 +34,10 @@ class AetherWidgetProvider : AppWidgetProvider() {
                     false
                 }
                 val cfg = ConfigStore.load(context)
-                val endpoint = try {
+                val matchedNode = cfg.savedNodes.firstOrNull {
+                    it.url.trim().equals(cfg.primaryUrl.trim(), ignoreCase = true)
+                }
+                val endpoint = matchedNode?.name?.takeIf { it.isNotBlank() } ?: try {
                     java.net.URI(cfg.primaryUrl.trim()).host?.takeIf { it.isNotBlank() } ?: "No endpoint"
                 } catch (_: Exception) {
                     cfg.primaryUrl.trim().ifBlank { "No endpoint" }
