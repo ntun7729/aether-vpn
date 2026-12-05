@@ -107,11 +107,11 @@ fun normalizeTransport(raw: String, allowBlank: Boolean = false): String {
     return when (t) {
         "auto" -> "auto"
         "phantom", "hybrid" -> "phantom"
+        "helix", "range", "sse", "pulse", "doh" -> "helix"
         "ws" -> "ws"
         "h3", "http3", "http/3", "quic", "quic_multi" -> "h3"
         "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "xhttp"
         "media", "video", "stream" -> "media"
-        "range", "sse", "pulse", "doh" -> "range"
         else -> if (allowBlank) "" else "auto"
     }
 }
@@ -122,7 +122,7 @@ data class AetherConfig(
     val fallbackUrl: String = "",
     val cfCleanIp: String = "",
     val protocolProfile: String = "mux", // mux | fast | ghost | custom
-    val transport: String = "auto", // phantom | auto | ws | h3 | xhttp | media | range
+    val transport: String = "auto", // phantom | auto | helix | ws | h3 | xhttp | media
     val mediaProfile: String = "cdn_video", // cdn_video | google_video | video_call | live_stream
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
     val echDomain: String = "auto", // Third-party public ECH domain (auto | cloudflare-ech.com | steamdb.info | ...)

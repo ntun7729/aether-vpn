@@ -135,6 +135,7 @@ func GetMediaProfileSpec(profile string) MediaProfileSpec {
 
 type mediaSendJob struct {
 	seq          uint64
+	express      bool
 	body         []byte
 	payloadBytes int
 }
@@ -151,10 +152,11 @@ type MediaCarrier struct {
 	tr         http.RoundTripper
 	postTR     http.RoundTripper
 	closeTR    func()
-	highCh     chan []byte
-	bulkCh     chan []byte
-	jobsCh     chan mediaSendJob
-	inFlightUL atomic.Int32
+	highCh        chan []byte
+	bulkCh        chan []byte
+	jobsCh        chan mediaSendJob
+	expressJobsCh chan mediaSendJob
+	inFlightUL    atomic.Int32
 	onWritten  atomic.Value // func(int)
 	degraded   atomic.Bool
 	closed     atomic.Bool
@@ -262,7 +264,9 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 				target := addr
 				if ep.ResolveIP != "" {
-					target = net.JoinHostPort(ep.ResolveIP, port)
+					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+						target = resolved
+					}
 				}
 				rawConn, derr := netDialer.DialContext(dctx, network, target)
 				if tc, ok := rawConn.(*net.TCPConn); ok {
@@ -273,7 +277,9 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 			DialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 				target := addr
 				if ep.ResolveIP != "" {
-					target = net.JoinHostPort(ep.ResolveIP, port)
+					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+						target = resolved
+					}
 				}
 				epH1 := ep
 				epH1.ALPNMode = "http/1.1"
@@ -295,7 +301,9 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 				DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 					target := addr
 					if ep.ResolveIP != "" {
-						target = net.JoinHostPort(ep.ResolveIP, port)
+						if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+							target = resolved
+						}
 					}
 					if u.Scheme == "http" {
 						rawConn, err := netDialer.DialContext(dctx, network, target)
@@ -395,10 +403,11 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 		tr:          tr,
 		postTR:      postTR,
 		closeTR:     closeTR,
-		highCh:      make(chan []byte, 256),
-		bulkCh:      make(chan []byte, 16),
-		jobsCh:      make(chan mediaSendJob),
-		closeCh:     make(chan struct{}),
+		highCh:        make(chan []byte, 256),
+		bulkCh:        make(chan []byte, 16),
+		jobsCh:        make(chan mediaSendJob),
+		expressJobsCh: make(chan mediaSendJob, 32),
+		closeCh:       make(chan struct{}),
 		runCtx:      reqCtx,
 		runCancel:   reqCancel,
 		nextDownSeq: 1,
@@ -418,7 +427,10 @@ func DialMedia(ctx context.Context, ep Endpoint, timeout time.Duration) (*MediaC
 		go c.dialExtraDownlinkLane(reqCtx, lane)
 	}
 	for w := 0; w < mediaUplinkWorkers; w++ {
-		go c.uplinkWorker()
+		go c.uplinkWorker(c.jobsCh)
+	}
+	for w := 0; w < 2; w++ {
+		go c.uplinkWorker(c.expressJobsCh)
 	}
 	go c.batcherLoop()
 	return c, nil
@@ -584,46 +596,60 @@ func (c *MediaCarrier) deliverDownlink(seq uint64, pkt []byte) bool {
 	return true
 }
 
-func (c *MediaCarrier) uplinkWorker() {
+func (c *MediaCarrier) uplinkWorker(ch <-chan mediaSendJob) {
 	for {
 		select {
 		case <-c.closeCh:
 			return
-		case job := <-c.jobsCh:
+		case job := <-ch:
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
-			pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
-			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
-			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
-			if err != nil {
-				cancel()
-				c.inFlightUL.Add(-1)
-				_ = c.Close()
-				return
+			var postURL string
+			if job.express {
+				postURL = c.baseURL + "&seq=0&e=1"
+			} else {
+				postURL = c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
 			}
-			applyHostHeader(req, c.endpoint)
-			req.Header.Set("Content-Type", c.spec.ContentType)
-			req.Header.Set("Accept", "*/*")
-			req.Header.Set("Sec-Fetch-Dest", c.spec.SecFetch)
-			req.Header.Set("Sec-Fetch-Mode", "no-cors")
-			applyStealthHeaders(req.Header, c.endpoint)
-			req.ContentLength = int64(len(job.body))
-			resp, err := c.postTR.RoundTrip(req)
+			ok := false
+			for attempt := 0; attempt < 2 && !c.closed.Load(); attempt++ {
+				if attempt > 0 {
+					time.Sleep(40 * time.Millisecond)
+				}
+				pctx, cancel := context.WithTimeout(c.runCtx, 15*time.Second)
+				req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
+				if err != nil {
+					cancel()
+					break
+				}
+				applyHostHeader(req, c.endpoint)
+				req.Header.Set("Content-Type", c.spec.ContentType)
+				req.Header.Set("Accept", "*/*")
+				req.Header.Set("Sec-Fetch-Dest", c.spec.SecFetch)
+				req.Header.Set("Sec-Fetch-Mode", "no-cors")
+				applyStealthHeaders(req.Header, c.endpoint)
+				req.ContentLength = int64(len(job.body))
+				resp, err := c.postTR.RoundTrip(req)
+				if err != nil {
+					cancel()
+					continue
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				cancel()
+				if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+					ok = true
+					break
+				}
+				if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+					break
+				}
+			}
 			c.inFlightUL.Add(-1)
-			if err != nil {
-				cancel()
+			if !ok {
 				_ = c.Close()
 				return
 			}
-			// CRITICAL: Drain & close resp.Body BEFORE calling cancel() to preserve HTTP/1.1 keep-alive & avoid H2 RST_STREAM!
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			cancel()
-			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-				_ = c.Close()
-				return
-			}
-			c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
+			c.degraded.Store(time.Since(t0) > 280*time.Millisecond)
 			c.notifyWritten(job.payloadBytes)
 		}
 	}
@@ -631,7 +657,7 @@ func (c *MediaCarrier) uplinkWorker() {
 
 func (c *MediaCarrier) batcherLoop() {
 	var pkts [][]byte
-	var seq uint64
+	var orderedSeq uint64
 	coalesceTimer := time.NewTimer(time.Hour)
 	if !coalesceTimer.Stop() {
 		select {
@@ -645,6 +671,7 @@ func (c *MediaCarrier) batcherLoop() {
 		pkts = pkts[:0]
 		payloadBytes := 0
 		hasHigh := false
+		hasBulk := false
 
 		select {
 		case <-c.closeCh:
@@ -664,10 +691,11 @@ func (c *MediaCarrier) batcherLoop() {
 			case pkt := <-c.bulkCh:
 				pkts = append(pkts, pkt)
 				payloadBytes += len(pkt)
+				hasBulk = true
 			}
 		}
 
-		drainReady := func() {
+		drainReady := func(allowBulk bool) {
 			for payloadBytes < 512*1024 && len(pkts) < 64 {
 				select {
 				case pkt := <-c.highCh:
@@ -677,20 +705,24 @@ func (c *MediaCarrier) batcherLoop() {
 					continue
 				default:
 				}
-				select {
-				case pkt := <-c.bulkCh:
-					pkts = append(pkts, pkt)
-					payloadBytes += len(pkt)
-					continue
-				default:
+				if allowBulk {
+					select {
+					case pkt := <-c.bulkCh:
+						pkts = append(pkts, pkt)
+						payloadBytes += len(pkt)
+						hasBulk = true
+						continue
+					default:
+					}
 				}
 				break
 			}
 		}
-		drainReady()
+		isPureExpress := hasHigh && !hasBulk && orderedSeq >= 1
+		drainReady(!isPureExpress)
 
-		if (!hasHigh || c.inFlightUL.Load() >= mediaUplinkWorkers) && payloadBytes < 192*1024 && len(pkts) < 48 {
-			coalesceTimer.Reset(2500 * time.Microsecond)
+		if !isPureExpress && (!hasHigh || c.inFlightUL.Load() >= mediaUplinkWorkers) && payloadBytes < 192*1024 && len(pkts) < 48 {
+			coalesceTimer.Reset(1000 * time.Microsecond)
 		coalesceWait:
 			for payloadBytes < 192*1024 && len(pkts) < 48 {
 				select {
@@ -700,14 +732,15 @@ func (c *MediaCarrier) batcherLoop() {
 					pkts = append(pkts, pkt)
 					payloadBytes += len(pkt)
 					hasHigh = true
-					drainReady()
+					drainReady(true)
 					if c.inFlightUL.Load() < mediaUplinkWorkers {
 						break coalesceWait
 					}
 				case pkt := <-c.bulkCh:
 					pkts = append(pkts, pkt)
 					payloadBytes += len(pkt)
-					drainReady()
+					hasBulk = true
+					drainReady(true)
 				case <-coalesceTimer.C:
 					break coalesceWait
 				}
@@ -720,7 +753,6 @@ func (c *MediaCarrier) batcherLoop() {
 			}
 		}
 
-		seq++
 		// Authentic binary media segment: [24B container preamble] + N * ([4B boxLen][4B boxTag][payload])
 		totalSize := mediaPreambleLen + payloadBytes + len(pkts)*8
 		body := make([]byte, totalSize)
@@ -734,10 +766,19 @@ func (c *MediaCarrier) batcherLoop() {
 			ReleaseFrameBuf(pkt)
 		}
 
-		select {
-		case c.jobsCh <- mediaSendJob{seq: seq, body: body, payloadBytes: payloadBytes}:
-		case <-c.closeCh:
-			return
+		if isPureExpress {
+			select {
+			case c.expressJobsCh <- mediaSendJob{express: true, body: body, payloadBytes: payloadBytes}:
+			case <-c.closeCh:
+				return
+			}
+		} else {
+			orderedSeq++
+			select {
+			case c.jobsCh <- mediaSendJob{seq: orderedSeq, body: body, payloadBytes: payloadBytes}:
+			case <-c.closeCh:
+				return
+			}
 		}
 	}
 }

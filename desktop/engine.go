@@ -1143,7 +1143,7 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 			}
 		}
 	}
-	protos := []string{"phantom", "ws", "h3", "xhttp", "media", "range"}
+	protos := []string{"phantom", "helix", "ws", "h3", "xhttp", "media"}
 	results := make([]ProtocolBenchResult, len(protos))
 	psk := []byte(strings.TrimSpace(cfg.PSK))
 	pqWanted := cfg.PQEnabled

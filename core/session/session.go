@@ -1175,7 +1175,8 @@ func (s *Session) probeCarriersRTT() {
 	}
 }
 
-// pickHealthyCarrier selects the least-loaded, lowest-RTT, non-degraded carrier (tie-broken round-robin).
+// pickHealthyCarrier (Stratum Express Lane): selects the lowest (RTT + 2*Jitter + Queue) healthy carrier
+// for P0 control, DNS/UDP, Ping, and ConfigSync so real-time latency stays flat under heavy load.
 func (s *Session) pickHealthyCarrier() carrier.Conn {
 	s.carrierMu.RLock()
 	defer s.carrierMu.RUnlock()
@@ -1191,12 +1192,14 @@ func (s *Session) pickHealthyCarrier() carrier.Conn {
 		if c.IsClosed() {
 			continue
 		}
-		score := int64(c.QueueLen()) * 100
-		if rttNs := s.carrierRTTNs[c.CarrierID()]; rttNs > 0 {
-			score += (rttNs / int64(time.Millisecond)) / 10
+		cid := c.CarrierID()
+		score := int64(c.QueueLen()) * 15 // 15ms equivalent per queued bulk frame
+		if rttNs := s.carrierRTTNs[cid]; rttNs > 0 {
+			score += rttNs / int64(time.Millisecond)
 		}
-		// Gently prefer full-duplex streaming carriers (h3/quic/h2/ws) over chunked HTTP pairs
-		// when equally healthy & unloaded on heterogeneous PHANTOM swarms.
+		if jitNs := s.carrierJitterNs[cid]; jitNs > 0 {
+			score += (jitNs / int64(time.Millisecond)) * 2
+		}
 		tr := strings.ToLower(c.GetEndpoint().Transport)
 		if tr == "media" || tr == "xhttp" || tr == "range" || tr == "pulse" || tr == "doh" {
 			score += 25
@@ -1213,6 +1216,176 @@ func (s *Session) pickHealthyCarrier() carrier.Conn {
 		return best
 	}
 	return s.carriers[start]
+}
+
+// pickDataCarrier (Stratum Data Swarm): spreads concurrent TCP streams (e.g. 30-60 parallel Manhua images)
+// evenly across healthy carriers by active stream count + queue + RTT + 2*Jitter, while softly keeping the
+// lowest-RTT+Jitter Express carrier uncongested whenever >= 2 healthy carriers are active!
+func (s *Session) pickDataCarrier() carrier.Conn {
+	s.carrierMu.RLock()
+	n := len(s.carriers)
+	if n == 0 {
+		s.carrierMu.RUnlock()
+		return nil
+	}
+	if n == 1 {
+		c := s.carriers[0]
+		s.carrierMu.RUnlock()
+		return c
+	}
+	cands := append([]carrier.Conn(nil), s.carriers...)
+	rtts := make(map[uint64]int64, n)
+	jits := make(map[uint64]int64, n)
+	for _, c := range cands {
+		cid := c.CarrierID()
+		rtts[cid] = s.carrierRTTNs[cid]
+		jits[cid] = s.carrierJitterNs[cid]
+	}
+	s.carrierMu.RUnlock()
+
+	// Count active pinned streams per carrier to prevent single-carrier pileups during manhua bursts
+	streamLoads := make(map[uint64]int, n)
+	s.streamMu.RLock()
+	for _, st := range s.streams {
+		st.pinMu.Lock()
+		if st.pinned != nil {
+			streamLoads[st.pinned.CarrierID()]++
+		}
+		st.pinMu.Unlock()
+	}
+	s.streamMu.RUnlock()
+
+	var expressID uint64
+	expressScore := int64(1 << 60)
+	healthyCount := 0
+	for _, c := range cands {
+		if c.IsClosed() {
+			continue
+		}
+		if !c.Degraded() {
+			healthyCount++
+		}
+		cid := c.CarrierID()
+		es := (rtts[cid] + jits[cid]*2) / int64(time.Millisecond)
+		if c.Degraded() {
+			es += 100000
+		}
+		if es < expressScore {
+			expressScore = es
+			expressID = cid
+		}
+	}
+
+	start := s.pickIdx.Add(1) % uint64(len(cands))
+	var best carrier.Conn
+	bestScore := int64(1 << 60)
+	for offset := 0; offset < len(cands); offset++ {
+		c := cands[(start+uint64(offset))%uint64(len(cands))]
+		if c.IsClosed() {
+			continue
+		}
+		cid := c.CarrierID()
+		score := int64(streamLoads[cid])*18 + int64(c.QueueLen())*12
+		if rttNs := rtts[cid]; rttNs > 0 {
+			score += rttNs / int64(time.Millisecond)
+		}
+		if jitNs := jits[cid]; jitNs > 0 {
+			score += (jitNs / int64(time.Millisecond)) * 2
+		}
+		// Keep Express carrier free of bulk bufferbloat whenever >= 2 healthy carriers exist!
+		if healthyCount >= 2 && cid == expressID {
+			score += 80
+		}
+		if c.Degraded() {
+			score += 100000
+		}
+		if score < bestScore {
+			bestScore = score
+			best = c
+		}
+	}
+	if best != nil {
+		return best
+	}
+	return cands[start]
+}
+
+// FindOutlierCarrier detects a persistently degraded or high-RTT/jitter outlier carrier when >= 2 exist
+// so Shadow-Heal can proactively dial a fresh replacement carrier before retiring the slow socket.
+func (s *Session) FindOutlierCarrier() (uint64, bool) {
+	s.carrierMu.RLock()
+	defer s.carrierMu.RUnlock()
+	if len(s.carriers) < 2 {
+		return 0, false
+	}
+	var bestRTT int64
+	for _, c := range s.carriers {
+		if c.IsClosed() || c.Degraded() {
+			continue
+		}
+		if r := s.carrierRTTNs[c.CarrierID()]; r > 0 && (bestRTT == 0 || r < bestRTT) {
+			bestRTT = r
+		}
+	}
+	threshold := int64(300 * time.Millisecond)
+	if bestRTT > 0 {
+		if dyn := bestRTT*25/10 + int64(100*time.Millisecond); dyn > threshold {
+			threshold = dyn
+		}
+	}
+	var worstID uint64
+	var worstEff int64
+	for _, c := range s.carriers {
+		if c.IsClosed() {
+			continue
+		}
+		cid := c.CarrierID()
+		eff := s.carrierRTTNs[cid] + s.carrierJitterNs[cid]*2
+		if c.Degraded() || (eff > threshold && bestRTT > 0) {
+			if worstID == 0 || eff > worstEff {
+				worstID = cid
+				worstEff = eff
+			}
+		}
+	}
+	return worstID, worstID != 0
+}
+
+// RetireCarrier gracefully stops scheduling on a single sluggish carrier, repins its streams, and closes it after drain.
+func (s *Session) RetireCarrier(cid uint64) {
+	s.carrierMu.Lock()
+	if len(s.carriers) <= 1 {
+		s.carrierMu.Unlock()
+		return
+	}
+	var stale []carrier.Conn
+	var kept []carrier.Conn
+	for _, c := range s.carriers {
+		if c.CarrierID() == cid {
+			stale = append(stale, c)
+			s.retiredCarriers[cid] = struct{}{}
+		} else {
+			kept = append(kept, c)
+		}
+	}
+	if len(stale) == 0 || len(kept) == 0 {
+		s.carrierMu.Unlock()
+		return
+	}
+	s.carriers = kept
+	s.carrierMu.Unlock()
+	s.repinStreams(stale, kept)
+	go func(toClose []carrier.Conn) {
+		t := time.NewTimer(1500 * time.Millisecond)
+		select {
+		case <-t.C:
+		case <-s.ctx.Done():
+			t.Stop()
+		}
+		for _, c := range toClose {
+			_ = c.Close()
+		}
+	}(stale)
 }
 
 // pickStripedCarrier implements an MPTCP MinRTT / BLEST arrival-time scheduler with strict
@@ -1887,7 +2060,7 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 		s.carrierMu.RLock()
 		waitCh := s.carrierWait
 		s.carrierMu.RUnlock()
-		c = s.pickHealthyCarrier()
+		c = s.pickDataCarrier()
 		if c != nil {
 			break
 		}

@@ -1001,7 +1001,9 @@ func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 					d := &net.Dialer{Timeout: 4500 * time.Millisecond}
 					if resolveIP != "" {
-						return d.DialContext(ctx, "tcp", net.JoinHostPort(resolveIP, dialPort))
+						if resolved := carrier.ResolveCleanDialAddr(ctx, resolveIP, dialPort, ep.BindInterface); resolved != "" {
+							return d.DialContext(ctx, "tcp", resolved)
+						}
 					}
 					return d.DialContext(ctx, network, addr)
 				},
@@ -1117,7 +1119,9 @@ func pingEndpointFull(rawURL, resolveIP, sniHost, hostHeader string) int64 {
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			d := &net.Dialer{Timeout: 3500 * time.Millisecond}
 			if targetIP != "" {
-				return d.DialContext(ctx, "tcp", net.JoinHostPort(targetIP, dialPort))
+				if resolved := carrier.ResolveCleanDialAddr(ctx, targetIP, dialPort, ""); resolved != "" {
+					return d.DialContext(ctx, "tcp", resolved)
+				}
 			}
 			return d.DialContext(ctx, network, addr)
 		},
@@ -1523,7 +1527,7 @@ func BenchmarkProtocols(configJSON string) string {
 	pqWanted := cfg.PQEnabled == nil || *cfg.PQEnabled
 	pqLevel := acrypto.NormalizePQLevel(cfg.PQLevel, pqWanted)
 
-	allTransports := []string{"phantom", "ws", "h3", "xhttp", "media", "range"}
+	allTransports := []string{"phantom", "helix", "ws", "h3", "xhttp", "media"}
 	results := make([]protoRes, len(allTransports))
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -1542,7 +1546,7 @@ func BenchmarkProtocols(configJSON string) string {
 			if tr != "h3" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
 				ep.ALPNMode = ""
 			}
-			if (tr == "ws" || tr == "phantom") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
+			if (tr == "ws" || tr == "helix" || tr == "phantom") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
 				ep.ALPNMode = ""
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)

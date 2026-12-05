@@ -413,6 +413,8 @@ func readTurboFrame(r *bufio.Reader, mode TurboFrameMode, withSeq bool) (uint64,
 
 type turboSendJob struct {
 	seq          uint64
+	expressSeq   uint64
+	express      bool
 	body         []byte
 	payloadBytes int
 }
@@ -434,10 +436,11 @@ type TurboCarrier struct {
 	wireMaskActive bool
 	wireMaskPSK    []byte
 	downMask       *acrypto.WireMask
-	highCh     chan []byte
-	bulkCh     chan []byte
-	jobsCh     chan turboSendJob
-	inFlightUL atomic.Int32
+	highCh        chan []byte
+	bulkCh        chan []byte
+	jobsCh        chan turboSendJob
+	expressJobsCh chan turboSendJob
+	inFlightUL    atomic.Int32
 	onWritten  atomic.Value // func(int)
 	degraded   atomic.Bool
 	closed     atomic.Bool
@@ -604,7 +607,9 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 				target := addr
 				if ep.ResolveIP != "" {
-					target = net.JoinHostPort(ep.ResolveIP, port)
+					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+						target = resolved
+					}
 				}
 				rawConn, derr := netDialer.DialContext(dctx, network, target)
 				if tc, ok := rawConn.(*net.TCPConn); ok {
@@ -615,7 +620,9 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 			DialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 				target := addr
 				if ep.ResolveIP != "" {
-					target = net.JoinHostPort(ep.ResolveIP, port)
+					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+						target = resolved
+					}
 				}
 				epH1 := ep
 				epH1.ALPNMode = "http/1.1"
@@ -637,7 +644,9 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 				DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 					target := addr
 					if ep.ResolveIP != "" {
-						target = net.JoinHostPort(ep.ResolveIP, port)
+						if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+							target = resolved
+						}
 					}
 					if u.Scheme == "http" {
 						rawConn, derr := netDialer.DialContext(dctx, network, target)
@@ -761,6 +770,7 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		highCh:         make(chan []byte, 256),
 		bulkCh:         make(chan []byte, 16),
 		jobsCh:         make(chan turboSendJob),
+		expressJobsCh:  make(chan turboSendJob, 32),
 		closeCh:        make(chan struct{}),
 		runCtx:         reqCtx,
 		runCancel:      reqCancel,
@@ -781,7 +791,10 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		go c.maintainExtraLane(reqCtx, lane)
 	}
 	for w := 0; w < turboUplinkWorkers; w++ {
-		go c.uplinkWorker()
+		go c.uplinkWorker(c.jobsCh)
+	}
+	for w := 0; w < 2; w++ {
+		go c.uplinkWorker(c.expressJobsCh)
 	}
 	go c.batcherLoop()
 	return c, nil
@@ -919,7 +932,8 @@ func (c *TurboCarrier) failDownlink(err error) {
 }
 
 func (c *TurboCarrier) batcherLoop() {
-	var seq uint64
+	var orderedSeq uint64
+	var expressSeq uint64
 	coalesceTimer := time.NewTimer(time.Hour)
 	if !coalesceTimer.Stop() {
 		select {
@@ -934,6 +948,7 @@ func (c *TurboCarrier) batcherLoop() {
 		payloadBytes := 0
 		pktCount := 0
 		hasHigh := false
+		hasBulk := false
 
 		select {
 		case <-c.closeCh:
@@ -958,10 +973,11 @@ func (c *TurboCarrier) batcherLoop() {
 				appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 				payloadBytes += len(pkt)
 				pktCount++
+				hasBulk = true
 			}
 		}
 
-		drainReady := func(maxBytes int) {
+		drainReady := func(maxBytes int, allowBulk bool) {
 			for buf.Len() < maxBytes && pktCount < 64 {
 				select {
 				case pkt := <-c.highCh:
@@ -972,24 +988,27 @@ func (c *TurboCarrier) batcherLoop() {
 					continue
 				default:
 				}
-				select {
-				case pkt := <-c.bulkCh:
-					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
-					payloadBytes += len(pkt)
-					pktCount++
-					continue
-				default:
+				if allowBulk {
+					select {
+					case pkt := <-c.bulkCh:
+						appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
+						payloadBytes += len(pkt)
+						pktCount++
+						hasBulk = true
+						continue
+					default:
+					}
 				}
 				break
 			}
 		}
-		drainReady(256 * 1024)
+		// Keep pure Express batches (Ping/DNS/StreamOpen/WindowUpdate after handshake) strictly isolated
+		// from bulk chunks so they ride the Zero-HoL Express lane immediately with 0ms coalescing delay!
+		isPureExpress := hasHigh && !hasBulk && orderedSeq >= 1
+		drainReady(256*1024, !isPureExpress)
 
-		// Smart adaptive micro-coalescing:
-		// - High-priority packet (DNS/Ping/StreamOpen/WindowUpdate): 0 ms wait whenever an uplink worker is free!
-		// - Saturated workers or pure bulk upload: 2.5 ms micro-coalesce packs multiple chunks into 1 POST.
-		if (!hasHigh || c.inFlightUL.Load() >= turboUplinkWorkers) && buf.Len() < 192*1024 && pktCount < 48 {
-			coalesceTimer.Reset(2500 * time.Microsecond)
+		if !isPureExpress && (!hasHigh || c.inFlightUL.Load() >= turboUplinkWorkers) && buf.Len() < 192*1024 && pktCount < 48 {
+			coalesceTimer.Reset(1000 * time.Microsecond)
 		coalesceLoop:
 			for buf.Len() < 192*1024 && pktCount < 48 {
 				select {
@@ -1000,7 +1019,7 @@ func (c *TurboCarrier) batcherLoop() {
 					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
-					drainReady(256 * 1024)
+					drainReady(256*1024, true)
 					if c.inFlightUL.Load() < turboUplinkWorkers {
 						break coalesceLoop
 					}
@@ -1008,7 +1027,8 @@ func (c *TurboCarrier) batcherLoop() {
 					appendTurboFrameRelease(buf, c.profile.FrameMode, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
-					drainReady(256 * 1024)
+					hasBulk = true
+					drainReady(256*1024, true)
 				case <-coalesceTimer.C:
 					break coalesceLoop
 				}
@@ -1025,59 +1045,94 @@ func (c *TurboCarrier) batcherLoop() {
 		copy(bodyCopy, buf.Bytes())
 		releaseBuf(buf)
 
-		seq++
-		if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
-			if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-"+strconv.FormatUint(seq, 10)); err == nil {
-				um.XORKeyStream(bodyCopy, bodyCopy)
+		var job turboSendJob
+		if isPureExpress {
+			expressSeq++
+			if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+				if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-e-"+strconv.FormatUint(expressSeq, 10)); err == nil {
+					um.XORKeyStream(bodyCopy, bodyCopy)
+				}
 			}
-		}
-		job := turboSendJob{seq: seq, body: bodyCopy, payloadBytes: payloadBytes}
-		select {
-		case c.jobsCh <- job:
-		case <-c.closeCh:
-			return
+			job = turboSendJob{expressSeq: expressSeq, express: true, body: bodyCopy, payloadBytes: payloadBytes}
+			select {
+			case c.expressJobsCh <- job:
+			case <-c.closeCh:
+				return
+			}
+		} else {
+			orderedSeq++
+			if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+				if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-"+strconv.FormatUint(orderedSeq, 10)); err == nil {
+					um.XORKeyStream(bodyCopy, bodyCopy)
+				}
+			}
+			job = turboSendJob{seq: orderedSeq, body: bodyCopy, payloadBytes: payloadBytes}
+			select {
+			case c.jobsCh <- job:
+			case <-c.closeCh:
+				return
+			}
 		}
 	}
 }
 
-func (c *TurboCarrier) uplinkWorker() {
+func (c *TurboCarrier) uplinkWorker(ch <-chan turboSendJob) {
 	for {
 		select {
 		case <-c.closeCh:
 			return
-		case job := <-c.jobsCh:
+		case job := <-ch:
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
-			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
-			pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
-			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
-			if err != nil {
-				cancel()
-				c.inFlightUL.Add(-1)
-				_ = c.Close()
-				return
+			var postURL string
+			if job.express {
+				postURL = c.baseURL + "&seq=0&e=1&xm=" + strconv.FormatUint(job.expressSeq, 10)
+			} else {
+				postURL = c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
 			}
-			applyHostHeader(req, c.endpoint)
-			applyTurboHeaders(req.Header, c.endpoint, c.profile, true)
-			req.ContentLength = int64(len(job.body))
 
-			resp, err := c.postRT.RoundTrip(req)
-			c.inFlightUL.Add(-1)
-			if err != nil {
+			var lastErr error
+			ok := false
+			for attempt := 0; attempt < 2 && !c.closed.Load(); attempt++ {
+				if attempt > 0 {
+					time.Sleep(40 * time.Millisecond)
+				}
+				pctx, cancel := context.WithTimeout(c.runCtx, 15*time.Second)
+				req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
+				if err != nil {
+					cancel()
+					lastErr = err
+					break
+				}
+				applyHostHeader(req, c.endpoint)
+				applyTurboHeaders(req.Header, c.endpoint, c.profile, true)
+				req.ContentLength = int64(len(job.body))
+
+				resp, err := c.postRT.RoundTrip(req)
+				if err != nil {
+					cancel()
+					lastErr = err
+					continue
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
 				cancel()
+				if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+					ok = true
+					break
+				}
+				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+				if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+					break
+				}
+			}
+			c.inFlightUL.Add(-1)
+			if !ok {
+				_ = lastErr
 				_ = c.Close()
 				return
 			}
-			// CRITICAL: Drain & close resp.Body BEFORE calling cancel() so HTTP/1.1 keep-alive
-			// reuses the TCP socket and HTTP/2 never emits RST_STREAM(CANCEL) on every POST!
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			cancel()
-			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-				_ = c.Close()
-				return
-			}
-			c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
+			c.degraded.Store(time.Since(t0) > 280*time.Millisecond)
 			c.notifyWritten(job.payloadBytes)
 		}
 	}
@@ -1411,12 +1466,20 @@ func (c *TurboServerCarrier) FeedPostBody(r io.Reader, batchSeq uint64) error {
 }
 
 func (c *TurboServerCarrier) FeedPostBodyContext(ctx context.Context, r io.Reader, batchSeq uint64) error {
+	return c.FeedPostBodyExpress(ctx, r, batchSeq, false, 0)
+}
+
+func (c *TurboServerCarrier) FeedPostBodyExpress(ctx context.Context, r io.Reader, batchSeq uint64, express bool, expressMaskSeq uint64) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
 	src := io.LimitReader(r, MaxTurboPostBytes)
 	if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
-		if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-"+strconv.FormatUint(batchSeq, 10)); err == nil {
+		dir := "c2s-" + strconv.FormatUint(batchSeq, 10)
+		if express && expressMaskSeq > 0 {
+			dir = "c2s-e-" + strconv.FormatUint(expressMaskSeq, 10)
+		}
+		if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, dir); err == nil {
 			src = &maskedReader{r: src, mask: um}
 		}
 	}
@@ -1435,7 +1498,11 @@ func (c *TurboServerCarrier) FeedPostBodyContext(ctx context.Context, r io.Reade
 	if len(pkts) == 0 {
 		return nil
 	}
-	if err := c.inbound.Feed(ctx, batchSeq, pkts); err != nil {
+	feedSeq := batchSeq
+	if express {
+		feedSeq = 0
+	}
+	if err := c.inbound.Feed(ctx, feedSeq, pkts); err != nil {
 		if errors.Is(err, ErrInboundOverflow) {
 			_ = c.Close()
 		}

@@ -15,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "12.1.0"
+const serverVersion = "13.0.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -2261,11 +2261,11 @@ const dashboardHTML = `<!doctype html>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Transport mode">
               <label class="seg-pill"><input type="radio" name="transport" value="phantom" data-label="PHANTOM Standalone">PHANTOM</label>
               <label class="seg-pill"><input type="radio" name="transport" value="auto" data-label="Auto" checked>Auto</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="helix" data-label="Aether-Helix Dual-Strand">Helix</label>
               <label class="seg-pill"><input type="radio" name="transport" value="ws" data-label="WebSocket">WebSocket</label>
               <label class="seg-pill"><input type="radio" name="transport" value="h3" data-label="HTTP/3 QUIC">H3 QUIC</label>
               <label class="seg-pill"><input type="radio" name="transport" value="xhttp" data-label="XHTTP Dual">XHTTP</label>
               <label class="seg-pill"><input type="radio" name="transport" value="media" data-label="Media Video/Call">Media</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="range" data-label="Range 206 CDN">Range 206</label>
             </div>
             <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="Media camouflage persona">
               <label class="seg-pill"><input type="radio" name="media_profile" value="cdn_video" data-label="CDN Video" checked>CDN Video</label>

@@ -42,10 +42,11 @@ type H3Carrier struct {
 	quicConn       atomic.Pointer[quic.Conn]
 	rawDatagramsOK atomic.Bool
 	turboSeq       bool
-	highCh     chan []byte
-	bulkCh     chan []byte
-	jobsCh     chan turboSendJob
-	inFlightUL atomic.Int32
+	highCh        chan []byte
+	bulkCh        chan []byte
+	jobsCh        chan turboSendJob
+	expressJobsCh chan turboSendJob
+	inFlightUL    atomic.Int32
 	onWritten  atomic.Value // func(int)
 	degraded   atomic.Bool
 	closed     atomic.Bool
@@ -253,7 +254,9 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 			Dial: func(dctx context.Context, addr string, tcfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
 				dialTarget := addr
 				if ep.ResolveIP != "" {
-					dialTarget = net.JoinHostPort(ep.ResolveIP, port)
+					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+						dialTarget = resolved
+					}
 				}
 				udpAddr, rerr := net.ResolveUDPAddr("udp", dialTarget)
 				if rerr != nil {
@@ -378,10 +381,11 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		qtr:         qtr,
 		udpConn:     udpConn,
 		turboSeq:    turboSeq,
-		highCh:      make(chan []byte, 256),
-		bulkCh:      make(chan []byte, 16),
-		jobsCh:      make(chan turboSendJob),
-		closeCh:     make(chan struct{}),
+		highCh:        make(chan []byte, 256),
+		bulkCh:        make(chan []byte, 16),
+		jobsCh:        make(chan turboSendJob),
+		expressJobsCh: make(chan turboSendJob, 32),
+		closeCh:       make(chan struct{}),
 		runCtx:      reqCtx,
 		runCancel:   reqCancel,
 		nextDownSeq: 1,
@@ -408,7 +412,10 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		go c.maintainExtraLane(reqCtx, lane)
 	}
 	for w := 0; w < turboUplinkWorkers; w++ {
-		go c.uplinkWorker()
+		go c.uplinkWorker(c.jobsCh)
+	}
+	for w := 0; w < 2; w++ {
+		go c.uplinkWorker(c.expressJobsCh)
 	}
 	go c.batcherLoop()
 	return c, nil
@@ -539,7 +546,8 @@ func (c *H3Carrier) failDownlink(err error) {
 }
 
 func (c *H3Carrier) batcherLoop() {
-	var seq uint64
+	var orderedSeq uint64
+	var expressSeq uint64
 	coalesceTimer := time.NewTimer(time.Hour)
 	if !coalesceTimer.Stop() {
 		select {
@@ -554,6 +562,7 @@ func (c *H3Carrier) batcherLoop() {
 		payloadBytes := 0
 		pktCount := 0
 		hasHigh := false
+		hasBulk := false
 		select {
 		case <-c.closeCh:
 			releaseBuf(buf)
@@ -577,10 +586,11 @@ func (c *H3Carrier) batcherLoop() {
 				appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 				payloadBytes += len(pkt)
 				pktCount++
+				hasBulk = true
 			}
 		}
 
-		drainReady := func(maxBytes int) {
+		drainReady := func(maxBytes int, allowBulk bool) {
 			for buf.Len() < maxBytes && pktCount < 64 {
 				select {
 				case pkt := <-c.highCh:
@@ -591,21 +601,25 @@ func (c *H3Carrier) batcherLoop() {
 					continue
 				default:
 				}
-				select {
-				case pkt := <-c.bulkCh:
-					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-					payloadBytes += len(pkt)
-					pktCount++
-					continue
-				default:
+				if allowBulk {
+					select {
+					case pkt := <-c.bulkCh:
+						appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
+						payloadBytes += len(pkt)
+						pktCount++
+						hasBulk = true
+						continue
+					default:
+					}
 				}
 				break
 			}
 		}
-		drainReady(256 * 1024)
+		isPureExpress := hasHigh && !hasBulk && orderedSeq >= 1
+		drainReady(256*1024, !isPureExpress)
 
-		if (!hasHigh || c.inFlightUL.Load() >= turboUplinkWorkers) && buf.Len() < 192*1024 && pktCount < 48 {
-			coalesceTimer.Reset(2500 * time.Microsecond)
+		if !isPureExpress && (!hasHigh || c.inFlightUL.Load() >= turboUplinkWorkers) && buf.Len() < 192*1024 && pktCount < 48 {
+			coalesceTimer.Reset(1000 * time.Microsecond)
 		coalesceLoop:
 			for buf.Len() < 192*1024 && pktCount < 48 {
 				select {
@@ -616,7 +630,7 @@ func (c *H3Carrier) batcherLoop() {
 					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
-					drainReady(256 * 1024)
+					drainReady(256*1024, true)
 					if c.inFlightUL.Load() < turboUplinkWorkers {
 						break coalesceLoop
 					}
@@ -624,7 +638,8 @@ func (c *H3Carrier) batcherLoop() {
 					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
 					payloadBytes += len(pkt)
 					pktCount++
-					drainReady(256 * 1024)
+					hasBulk = true
+					drainReady(256*1024, true)
 				case <-coalesceTimer.C:
 					break coalesceLoop
 				}
@@ -641,53 +656,76 @@ func (c *H3Carrier) batcherLoop() {
 		copy(bodyCopy, buf.Bytes())
 		releaseBuf(buf)
 
-		seq++
-		select {
-		case c.jobsCh <- turboSendJob{seq: seq, body: bodyCopy, payloadBytes: payloadBytes}:
-		case <-c.closeCh:
-			return
+		if isPureExpress {
+			expressSeq++
+			select {
+			case c.expressJobsCh <- turboSendJob{expressSeq: expressSeq, express: true, body: bodyCopy, payloadBytes: payloadBytes}:
+			case <-c.closeCh:
+				return
+			}
+		} else {
+			orderedSeq++
+			select {
+			case c.jobsCh <- turboSendJob{seq: orderedSeq, body: bodyCopy, payloadBytes: payloadBytes}:
+			case <-c.closeCh:
+				return
+			}
 		}
 	}
 }
 
-func (c *H3Carrier) uplinkWorker() {
+func (c *H3Carrier) uplinkWorker(ch <-chan turboSendJob) {
 	for {
 		select {
 		case <-c.closeCh:
 			return
-		case job := <-c.jobsCh:
+		case job := <-ch:
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
-			postURL := c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
-			pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
-			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
-			if err != nil {
-				cancel()
-				c.inFlightUL.Add(-1)
-				_ = c.Close()
-				return
+			var postURL string
+			if job.express {
+				postURL = c.baseURL + "&seq=0&e=1&xm=" + strconv.FormatUint(job.expressSeq, 10)
+			} else {
+				postURL = c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
 			}
-			applyHostHeader(req, c.endpoint)
-			applyStealthHeaders(req.Header, c.endpoint)
-			req.Header.Set("Content-Type", "application/octet-stream")
-			req.ContentLength = int64(len(job.body))
+			ok := false
+			for attempt := 0; attempt < 2 && !c.closed.Load(); attempt++ {
+				if attempt > 0 {
+					time.Sleep(40 * time.Millisecond)
+				}
+				pctx, cancel := context.WithTimeout(c.runCtx, 15*time.Second)
+				req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(job.body))
+				if err != nil {
+					cancel()
+					break
+				}
+				applyHostHeader(req, c.endpoint)
+				applyStealthHeaders(req.Header, c.endpoint)
+				req.Header.Set("Content-Type", "application/octet-stream")
+				req.ContentLength = int64(len(job.body))
 
-			resp, err := c.tr.RoundTrip(req)
-			c.inFlightUL.Add(-1)
-			if err != nil {
+				resp, err := c.tr.RoundTrip(req)
+				if err != nil {
+					cancel()
+					continue
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
 				cancel()
+				if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+					ok = true
+					break
+				}
+				if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+					break
+				}
+			}
+			c.inFlightUL.Add(-1)
+			if !ok {
 				_ = c.Close()
 				return
 			}
-			// CRITICAL: Drain & close resp.Body BEFORE calling cancel() so QUIC never emits STOP_SENDING/RESET_STREAM!
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			cancel()
-			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-				_ = c.Close()
-				return
-			}
-			c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
+			c.degraded.Store(time.Since(t0) > 280*time.Millisecond)
 			c.notifyWritten(job.payloadBytes)
 		}
 	}

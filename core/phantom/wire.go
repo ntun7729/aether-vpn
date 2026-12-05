@@ -211,10 +211,11 @@ type h3ClientLane struct {
 	dlBody    io.ReadCloser
 	dlMask    *chacha20.Cipher
 	ulMask    *chacha20.Cipher
-	ulMu      sync.Mutex
+	ulCh      chan []byte
 	dlMu      sync.Mutex
 	closed    atomic.Bool
 	closeOnce sync.Once
+	closeCh   chan struct{}
 	runCtx    context.Context
 	runCancel context.CancelFunc
 }
@@ -229,41 +230,120 @@ func (l *h3ClientLane) WriteFrame(data []byte) error {
 	if len(data) > maxWireFrameSize {
 		return ErrCellTooLarge
 	}
-
-	l.ulMu.Lock()
-	defer l.ulMu.Unlock()
-	if l.closed.Load() {
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	select {
+	case l.ulCh <- cp:
+		return nil
+	case <-l.closeCh:
 		return net.ErrClosed
 	}
+}
 
-	buf := make([]byte, 4+len(data))
-	binary.BigEndian.PutUint32(buf[:4], uint32(len(data)))
-	l.ulMask.XORKeyStream(buf[:4], buf[:4])
-	copy(buf[4:], data)
+func (l *h3ClientLane) uplinkLoop() {
+	var body bytes.Buffer
+	body.Grow(64 * 1024)
+	coalesce := time.NewTimer(time.Hour)
+	if !coalesce.Stop() {
+		select {
+		case <-coalesce.C:
+		default:
+		}
+	}
+	defer coalesce.Stop()
 
-	pctx, cancel := context.WithTimeout(l.runCtx, h3WriteTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(pctx, http.MethodPost, l.postURL, bytes.NewReader(buf))
-	if err != nil {
-		return err
+	appendMasked := func(frame []byte) {
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
+		l.ulMask.XORKeyStream(hdr[:], hdr[:])
+		body.Write(hdr[:])
+		body.Write(frame)
 	}
-	req.ContentLength = int64(len(buf))
-	carrier.ApplyHostHeader(req, l.ep)
-	carrier.ApplyStealthHeaders(req.Header, l.ep)
-	req.Header.Set("Content-Type", "application/octet-stream")
 
-	resp, err := l.tr.RoundTrip(req)
-	if err != nil {
-		_ = l.Close()
-		return err
+	firstSent := false
+	for {
+		body.Reset()
+		select {
+		case <-l.closeCh:
+			return
+		case first := <-l.ulCh:
+			appendMasked(first)
+		}
+
+		// Drain any immediately queued frames without waiting
+		for body.Len() < 128*1024 {
+			select {
+			case next := <-l.ulCh:
+				appendMasked(next)
+				continue
+			default:
+			}
+			break
+		}
+
+		// After prologue (firstSent == true), micro-coalesce 1ms under burst to pack multiple cells per H3 POST
+		if firstSent && body.Len() < 64*1024 && len(l.ulCh) > 0 {
+			coalesce.Reset(1000 * time.Microsecond)
+		drainLoop:
+			for body.Len() < 128*1024 {
+				select {
+				case <-l.closeCh:
+					return
+				case next := <-l.ulCh:
+					appendMasked(next)
+				case <-coalesce.C:
+					break drainLoop
+				}
+			}
+			if !coalesce.Stop() {
+				select {
+				case <-coalesce.C:
+				default:
+				}
+			}
+		}
+		firstSent = true
+
+		payload := make([]byte, body.Len())
+		copy(payload, body.Bytes())
+
+		ok := false
+		for attempt := 0; attempt < 2 && !l.closed.Load(); attempt++ {
+			if attempt > 0 {
+				time.Sleep(40 * time.Millisecond)
+			}
+			pctx, cancel := context.WithTimeout(l.runCtx, h3WriteTimeout)
+			req, err := http.NewRequestWithContext(pctx, http.MethodPost, l.postURL, bytes.NewReader(payload))
+			if err != nil {
+				cancel()
+				break
+			}
+			req.ContentLength = int64(len(payload))
+			carrier.ApplyHostHeader(req, l.ep)
+			carrier.ApplyStealthHeaders(req.Header, l.ep)
+			req.Header.Set("Content-Type", "application/octet-stream")
+
+			resp, err := l.tr.RoundTrip(req)
+			if err != nil {
+				cancel()
+				continue
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			cancel()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				ok = true
+				break
+			}
+			if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+				break
+			}
+		}
+		if !ok {
+			_ = l.Close()
+			return
+		}
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_ = l.Close()
-		return fmt.Errorf("phantom h3 uplink HTTP %d", resp.StatusCode)
-	}
-	return nil
 }
 
 func (l *h3ClientLane) ReadFrame() ([]byte, error) {
@@ -294,6 +374,9 @@ func (l *h3ClientLane) ReadFrame() ([]byte, error) {
 func (l *h3ClientLane) Close() error {
 	l.closeOnce.Do(func() {
 		l.closed.Store(true)
+		if l.closeCh != nil {
+			close(l.closeCh)
+		}
 		l.runCancel()
 		if l.dlBody != nil {
 			_ = l.dlBody.Close()
@@ -342,11 +425,12 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		}
 	}
 
-	targetHost := host
+	targetAddr := net.JoinHostPort(host, port)
 	if ep.ResolveIP != "" {
-		targetHost = ep.ResolveIP
+		if resolved := carrier.ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+			targetAddr = resolved
+		}
 	}
-	targetAddr := net.JoinHostPort(targetHost, port)
 
 	quicCfg := &quic.Config{
 		HandshakeIdleTimeout:  timeout,
@@ -453,7 +537,7 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		return nil, fmt.Errorf("phantom h3 downlink HTTP %d", resp.StatusCode)
 	}
 
-	return &h3ClientLane{
+	lane := &h3ClientLane{
 		ep:        ep,
 		postURL:   laneURL,
 		tr:        tr,
@@ -462,9 +546,13 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		dlBody:    resp.Body,
 		dlMask:    dlMask,
 		ulMask:    ulMask,
+		ulCh:      make(chan []byte, 256),
+		closeCh:   make(chan struct{}),
 		runCtx:    runCtx,
 		runCancel: runCancel,
-	}, nil
+	}
+	go lane.uplinkLoop()
+	return lane, nil
 }
 
 // ---------------------------------------------------------------------------

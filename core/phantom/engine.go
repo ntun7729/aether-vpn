@@ -100,11 +100,12 @@ type laneConn struct {
 	p1Ch chan outboundCell // Interactive: Data <= 2KB
 	p2Ch chan outboundCell // Bulk: Data > 2KB & FIN
 
-	rttNs     atomic.Int64
-	jitterNs  atomic.Int64
-	txBytes   atomic.Uint64
-	rxBytes   atomic.Uint64
-	degraded  atomic.Bool
+	rttNs         atomic.Int64
+	jitterNs      atomic.Int64
+	activeStreams atomic.Int32
+	txBytes       atomic.Uint64
+	rxBytes       atomic.Uint64
+	degraded      atomic.Bool
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeCh   chan struct{}
@@ -160,7 +161,7 @@ func newLaneConn(laneID uint32, raw RawLane, sendC, recvC *CellCipher, laneRoot 
 		ratchetRoot: laneRoot,
 		p0Ch:        make(chan outboundCell, 256),
 		p1Ch:        make(chan outboundCell, 128),
-		p2Ch:        make(chan outboundCell, 48),
+		p2Ch:        make(chan outboundCell, 24),
 		closeCh:     make(chan struct{}),
 		onClose:     onClose,
 	}
@@ -329,6 +330,7 @@ func newStream(id uint32, sess *Session, lane *laneConn, recvWin, sendWin int, h
 	}
 	if lane != nil {
 		st.pinned.Store(lane)
+		lane.activeStreams.Add(1)
 	}
 	st.readCond = sync.NewCond(&st.readMu)
 	st.writeCond = sync.NewCond(&st.writeMu)
@@ -544,6 +546,9 @@ func (s *Stream) Close() error {
 
 		if !finAlready || !remoteDone {
 			_ = s.sess.sendOnStreamLane(s, 0, Cell{Type: CellReset, StreamID: s.id}, 0)
+		}
+		if prev := s.pinned.Swap(nil); prev != nil {
+			prev.activeStreams.Add(-1)
 		}
 		s.sess.removeStream(s.id, s.txBytes.Load(), s.rxBytes.Load())
 	})
@@ -793,6 +798,12 @@ func (s *Session) LaneCount() int {
 	return n
 }
 
+// Stratum v13 Multi-Path Lane Scheduler:
+//   - Identifies the lowest (EWMA_RTT + 2*Jitter) healthy lane as the Express Lane.
+//   - Control/DNS/Ping/Sync (forControl=true) ALWAYS routes to the Express Lane (zero bulk bufferbloat!).
+//   - Streams (forControl=false, e.g. 40 parallel Manhua images) spread evenly across Data Lanes using
+//     (activeStreams * 18ms + queueLen * 10ms + rtt + 2*jitter) with a soft +80ms bias away from the
+//     Express Lane whenever >= 2 healthy lanes exist so Ping stays rock-solid flat under heavy load!
 func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *laneConn) {
 	s.lanesMu.RLock()
 	defer s.lanesMu.RUnlock()
@@ -800,21 +811,32 @@ func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *
 		return nil, nil
 	}
 
-	var best *laneConn
-	var second *laneConn
-	bestScore := int64(1 << 60)
-
-	// Find best base RTT across healthy lanes
-	var bestRTT int64 = 1 << 60
+	var expressLane *laneConn
+	expressScore := int64(1 << 60)
+	healthyCount := 0
 	for _, lc := range s.lanes {
 		if lc.closed.Load() {
 			continue
 		}
-		r := lc.rttNs.Load()
-		if r > 0 && r < bestRTT {
-			bestRTT = r
+		if !lc.degraded.Load() {
+			healthyCount++
+		}
+		sc := lc.rttNs.Load() + lc.jitterNs.Load()*2 + int64(lc.queueLen())*10_000_000
+		if lc.degraded.Load() {
+			sc += 250_000_000
+		}
+		if lc.raw.LaneKind() != "p-ws" {
+			sc += 35_000_000
+		}
+		if sc < expressScore {
+			expressScore = sc
+			expressLane = lc
 		}
 	}
+
+	var best *laneConn
+	var second *laneConn
+	bestScore := int64(1 << 60)
 
 	start := int(s.lanePickRR.Add(1) % uint64(len(s.lanes)))
 	mode, _ := s.stripedMode.Load().(string)
@@ -823,24 +845,30 @@ func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *
 		if lc.closed.Load() {
 			continue
 		}
-		score := int64(lc.queueLen()) * 8_000_000 // 8ms penalty per queued bulk cell
-		if r := lc.rttNs.Load(); r > 0 {
-			score += r
+		score := int64(lc.queueLen())*10_000_000 + lc.rttNs.Load() + lc.jitterNs.Load()*2
+		if !forControl {
+			// Load-balance parallel image/web streams evenly across all data lanes!
+			if acts := lc.activeStreams.Load(); acts > 0 {
+				score += int64(acts) * 18_000_000
+			}
+			// Keep the Express Lane free of bulk bufferbloat whenever >= 2 healthy lanes exist.
+			if healthyCount >= 2 && lc == expressLane {
+				score += 80_000_000
+			}
+		} else {
+			// Express control prefers the cleanest lane with fewest active bulk streams.
+			if acts := lc.activeStreams.Load(); acts > 0 {
+				score += int64(acts) * 6_000_000
+			}
 		}
 		if lc.degraded.Load() {
-			score += 200_000_000
+			score += 250_000_000
 		}
-		// Never let bulk downloads get stuck on slower split-HTTP lanes when full-duplex binary is healthy!
 		if preferFullDuplex && lc.raw.LaneKind() != "p-ws" {
 			score += 60_000_000
 		}
-		// In asymmetric mode, favor H3 QUIC for P0 control/DNS when healthy and RTT-competitive
-		if forControl && s.asymmetricSwarm.Load() && lc.raw.LaneKind() == "p-h3" && !lc.degraded.Load() {
-			score -= 10_000_000
-		}
-		// In pinned mode, slightly bias toward lane 0 so a single stream stays rock-steady
-		if mode == "pinned" && i > 0 {
-			score += 5_000_000
+		if mode == "pinned" && !forControl && i > 0 {
+			score += 4_000_000
 		}
 		if score < bestScore {
 			second = best
@@ -856,12 +884,22 @@ func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *
 func (s *Session) sendOnStreamLane(st *Stream, prio int, cell Cell, padLen int) error {
 	s.lastActiveNs.Store(time.Now().UnixNano())
 	lc := st.pinned.Load()
-	if lc == nil || lc.closed.Load() {
-		lc, _ = s.pickLane(true, prio == 0)
-		if lc == nil {
-			return net.ErrClosed
+	// Evacuate off a closed lane, OR off a degraded lane before bulk flow starts!
+	if lc == nil || lc.closed.Load() || (lc.degraded.Load() && st.txCells.Load() < 2) {
+		next, _ := s.pickLane(true, prio == 0)
+		if next == nil {
+			if lc == nil || lc.closed.Load() {
+				return net.ErrClosed
+			}
+			next = lc
 		}
-		st.pinned.Store(lc)
+		if next != lc {
+			if prev := st.pinned.Swap(next); prev != nil {
+				prev.activeStreams.Add(-1)
+			}
+			next.activeStreams.Add(1)
+			lc = next
+		}
 	}
 	return lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen})
 }
@@ -1376,6 +1414,78 @@ func (s *Session) ScaleDownLanes(keep int) {
 	s.lanesMu.Unlock()
 	for _, lc := range toClose {
 		lc.close()
+	}
+}
+
+// FindOutlierLane detects a persistently degraded or high-RTT/jitter outlier lane when >= 2 lanes are active
+// so Shadow-Heal can proactively dial a fresh replacement lane before retiring the sluggish edge socket.
+func (s *Session) FindOutlierLane() (uint32, bool) {
+	s.lanesMu.RLock()
+	defer s.lanesMu.RUnlock()
+	if len(s.lanes) < 2 {
+		return 0, false
+	}
+	var bestRTT int64
+	for _, lc := range s.lanes {
+		if lc.closed.Load() || lc.degraded.Load() {
+			continue
+		}
+		if r := lc.rttNs.Load(); r > 0 && (bestRTT == 0 || r < bestRTT) {
+			bestRTT = r
+		}
+	}
+	var worst *laneConn
+	var worstScore int64
+	threshold := int64(300 * time.Millisecond)
+	if bestRTT > 0 {
+		if dyn := bestRTT*25/10 + int64(100*time.Millisecond); dyn > threshold {
+			threshold = dyn
+		}
+	}
+	for _, lc := range s.lanes {
+		if lc.closed.Load() {
+			continue
+		}
+		eff := lc.rttNs.Load() + lc.jitterNs.Load()*2
+		if lc.degraded.Load() || (eff > threshold && bestRTT > 0) {
+			if eff > worstScore || worst == nil {
+				worst = lc
+				worstScore = eff
+			}
+		}
+	}
+	if worst != nil {
+		return worst.laneID, true
+	}
+	return 0, false
+}
+
+// RetireLane gracefully removes a sluggish lane from scheduling and closes it after a brief drain window.
+func (s *Session) RetireLane(laneID uint32) {
+	s.lanesMu.Lock()
+	if len(s.lanes) <= 1 {
+		s.lanesMu.Unlock()
+		return
+	}
+	var target *laneConn
+	for i, lc := range s.lanes {
+		if lc.laneID == laneID {
+			target = lc
+			s.lanes = append(s.lanes[:i], s.lanes[i+1:]...)
+			break
+		}
+	}
+	s.lanesMu.Unlock()
+	if target != nil {
+		go func(lc *laneConn) {
+			t := time.NewTimer(1500 * time.Millisecond)
+			select {
+			case <-t.C:
+			case <-s.ctx.Done():
+				t.Stop()
+			}
+			lc.close()
+		}(target)
 	}
 }
 

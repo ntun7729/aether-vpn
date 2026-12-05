@@ -600,10 +600,10 @@ fun NodesFleetScreen(
             }
         }
 
-        // 3. INTEGRATED CLOUDFLARE CLEAN IP SCANNER (Collapsible Accordion — Zero Duplicate Fields!)
+        // 3. INTEGRATED CLOUDFLARE CLEAN IP / DOMAIN & SCANNER (Collapsible Accordion — Zero Duplicate Fields!)
         GlassAccordionCard(
-            title = "CLOUDFLARE CLEAN IP SCANNER",
-            summary = if (cfCleanIp.isNotBlank()) "Active IP: $cfCleanIp · Tap to scan" else "Automatic DNS · Tap to scan edge CIDRs",
+            title = "CLOUDFLARE CLEAN IP / DOMAIN",
+            summary = if (cfCleanIp.isNotBlank()) "Active: $cfCleanIp · Tap to edit or scan" else "Automatic DNS · Accepts IP or Clean Domain",
             liveModeBadge = false,
             cardColor = cardColor,
             elevatedColor = elevatedColor,
@@ -618,6 +618,15 @@ fun NodesFleetScreen(
                 fontSize = 10.5.sp,
                 fontFamily = FontFamily.Monospace,
                 color = accentBright
+            )
+            FleetTextField(
+                value = cfCleanIp,
+                onValueChange = { cfCleanIp = it },
+                label = "Clean IP or Clean Domain (applies to CF Worker nodes)",
+                placeholder = "e.g. 104.16.x.x or saas.sin.fan or icook.hk",
+                recessedColor = recessedColor,
+                borderColor = borderColor,
+                accentBright = accentBright
             )
             FleetTextField(
                 value = scanCidrs,
@@ -881,10 +890,10 @@ private fun NodeEditorDialog(
             )
             FleetTextField(name, { name = it }, "Node Display Name", "e.g. Cloudflare SG Edge", recessedColor, borderColor, accentBright)
             FleetTextField(url, { url = it }, "Endpoint URL (wss:// or https://)", "https://edge.example.com/ws/sync", recessedColor, borderColor, accentBright)
-            FleetTextField(cleanIp, { cleanIp = it }, "Cloudflare Clean IP Override (Optional)", "Leave blank for automatic DNS", recessedColor, borderColor, accentBright)
+            FleetTextField(cleanIp, { cleanIp = it }, "Cloudflare Clean IP or Domain Override (Optional)", "e.g. 104.16.x.x or saas.sin.fan", recessedColor, borderColor, accentBright)
             FleetTextField(sniHost, { sniHost = it }, "Custom SNI Override (Optional)", "Leave blank to inherit global SNI", recessedColor, borderColor, accentBright)
             FleetTextField(hostHeader, { hostHeader = it }, "Custom Host Header (Optional)", "Leave blank to inherit global Host", recessedColor, borderColor, accentBright)
-            FleetTextField(transport, { transport = it }, "Per-Node Transport Override (Optional)", "phantom, auto, ws, h3, xhttp, media, range", recessedColor, borderColor, accentBright)
+            FleetTextField(transport, { transport = it }, "Per-Node Transport Override (Optional)", "phantom, auto, helix, ws, h3, xhttp, media", recessedColor, borderColor, accentBright)
             FleetTextField(customPath, { customPath = it }, "Per-Node Path Override (Optional)", "/ws/sync", recessedColor, borderColor, accentBright)
             FleetTextField(fingerprint, { fingerprint = it }, "Per-Node uTLS Fingerprint (Optional)", "chrome, firefox, safari, ios, randomized", recessedColor, borderColor, accentBright)
 

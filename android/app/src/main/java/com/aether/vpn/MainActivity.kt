@@ -507,11 +507,11 @@ private fun extractHost(url: String): String {
 
 private fun transportLabel(transport: String): String = when (transport.lowercase(Locale.US)) {
     "phantom", "hybrid" -> "PHANTOM"
+    "helix", "range", "sse", "pulse", "doh" -> "Helix"
     "ws" -> "WebSocket"
     "h3", "http3", "http/3", "quic", "quic_multi" -> "H3 QUIC"
     "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "XHTTP"
     "media", "video", "stream" -> "Media"
-    "range", "sse", "pulse", "doh" -> "Range 206"
     else -> "AUTO"
 }
 
@@ -760,11 +760,11 @@ private fun buildAdminApiUrl(endpointUrl: String, psk: String, apiPath: String):
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "12.1.0"
+    val name = pi.versionName ?: "13.0.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "12.1.0" to 47L
+    "13.0.0" to 48L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -3741,21 +3741,21 @@ private fun ProtocolSubScreen(
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     val protocolModes = listOf(
-        Triple("phantom", "PHANTOM (Standalone)", "Zero-Magic Cells · Noise ML-KEM-1024 · 0-RTT · AnyTLS · Dual-Plane /p · TOTP"),
-        Triple("mux", "Aether-Mux", "Smart Auto Cascade (PHANTOM → WS → H3 → XHTTP · Chrome · Balanced)"),
+        Triple("phantom", "PHANTOM (Standalone)", "Zero-Magic Cells · Noise ML-KEM-1024 · Stratum Express Lane · AnyTLS · /p"),
+        Triple("mux", "Aether-Mux", "Smart Auto Cascade (PHANTOM → Helix → WS → H3 → XHTTP · Chrome · Balanced)"),
         Triple("fast", "Aether-Fast", "Max speed, zero double-encrypt (TLS-Only · WS · Off pad · 60KB/16MB)"),
-        Triple("ghost", "Aether-Ghost", "Heavy anti-DPI stealth (XHTTP · Random uTLS · Strict TLS Frag · Stealth pad)")
+        Triple("ghost", "Aether-Ghost", "Heavy anti-DPI stealth (XHTTP Express · Random Locked JA4/JA4H · Strict Split)")
     )
 
     data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
-        TransportBento("phantom", "PHANTOM", "STANDALONE", "Zero-Magic Cells · Noise PQ · AnyTLS · /p"),
-        TransportBento("auto", "AUTO", "SMART", "PHANTOM → WS → H3 → XHTTP → Media → Range"),
-        TransportBento("ws", "WebSocket", "TURBO", "0-alloc pool + AnyTLS opening split"),
-        TransportBento("h3", "H3 / QUIC", "UDP-443", "True QUIC · 0-RTT · ECH · zero TCP HoL"),
-        TransportBento("xhttp", "XHTTP", "H2+H1.1", "Polymorphic dual-stack split-stream"),
-        TransportBento("media", "Aether-Media", "VIDEO-CDN", "fMP4 · YouTube DASH · WebM · Live HLS"),
-        TransportBento("range", "Aether-Range", "206-CDN", "Stateless 206 byte-range CDN bursts")
+        TransportBento("phantom", "PHANTOM", "STANDALONE", "Zero-Magic Cells · Stratum · Noise PQ · /p"),
+        TransportBento("auto", "AUTO", "SMART", "PHANTOM → Helix → WS → H3 → XHTTP → Media"),
+        TransportBento("helix", "Aether-Helix", "DUAL-STRAND", "Twin Express+Bulk sockets · 0 bufferbloat"),
+        TransportBento("ws", "WebSocket", "TURBO", "0-alloc pool + AnyTLS + Stratum swarm"),
+        TransportBento("h3", "H3 / QUIC", "UDP-443", "QUIC + Zero-HoL Express · 0-RTT · ECH"),
+        TransportBento("xhttp", "XHTTP", "EXPRESS", "Zero-HoL Express + dual-stack H2/H1.1"),
+        TransportBento("media", "Aether-Media", "VIDEO-CDN", "Zero-HoL Express · fMP4 · DASH · WebM")
     )
 
     val mediaPersonas = listOf(
@@ -4018,7 +4018,7 @@ private fun ProtocolSubScreen(
             }
         ) {
             Text(
-                text = "Proactively rotates long-lived sockets (PHANTOM, WS, H3, XHTTP, Media, Range) with zero stream drops to defeat stateful DPI & proxy idle caps.",
+                text = "Proactively rotates long-lived sockets (PHANTOM, Helix, WS, H3, XHTTP, Media) with zero stream drops to defeat stateful DPI & proxy idle caps.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = TextSecondary

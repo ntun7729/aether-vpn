@@ -1188,7 +1188,7 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 }
 
 func (m *ClientManager) watchdogLoop() {
-	baseTicker := time.NewTicker(5 * time.Second)
+	baseTicker := time.NewTicker(2 * time.Second)
 	defer baseTicker.Stop()
 
 	now := time.Now()
@@ -1196,6 +1196,7 @@ func (m *ClientManager) watchdogLoop() {
 	lastPrimaryProbeAt := now
 	lastRekeyAt := now
 	lastRotateAt := now
+	lastShadowHealAt := now
 
 	for {
 		select {
@@ -1249,14 +1250,23 @@ func (m *ClientManager) watchdogLoop() {
 				}
 			}
 
-			// 3. Configurable keepalive Ping (scales 3x slower in Idle Power Mode)
+			// 3. Stratum Adaptive Keepalive Ping (4s active RTT heartbeat for instant jitter/stall tracking;
+			//    relaxes to configured pingIntervalSec when idle, and 3x slower in Idle Power Mode)
 			pingSec := m.pingIntervalSec.Load()
 			if pingSec < 5 {
 				pingSec = 15
 			}
 			effPing := time.Duration(pingSec) * time.Second
+			isActiveTraffic := false
+			if ps != nil {
+				isActiveTraffic = ps.Stats(0).ActiveStreams > 0
+			} else if s != nil {
+				isActiveTraffic = s.Stats().ActiveStreams > 0
+			}
 			if m.idleMode.Load() {
 				effPing *= 3
+			} else if isActiveTraffic && effPing > 4*time.Second {
+				effPing = 4 * time.Second
 			}
 			if tickNow.Sub(lastPingAt) >= effPing {
 				lastPingAt = tickNow
@@ -1264,6 +1274,37 @@ func (m *ClientManager) watchdogLoop() {
 					ps.PingAllLanes()
 				} else if s != nil {
 					_ = s.Ping()
+				}
+			}
+
+			// 3b. Stratum Shadow-Heal: proactively replace any sluggish/degraded edge socket Make-Before-Break!
+			if !m.idleMode.Load() && epIdx < len(m.cfg.Endpoints) && tickNow.Sub(lastShadowHealAt) >= 20*time.Second {
+				if ps != nil && ps.LaneCount() >= 2 {
+					if badLaneID, found := ps.FindOutlierLane(); found {
+						lastShadowHealAt = tickNow
+						ep := m.cfg.Endpoints[epIdx]
+						go func(targetPS *phantom.Session, targetEp carrier.Endpoint, badID uint32) {
+							before := targetPS.LaneCount()
+							m.attachExtraPhantomLane(targetPS, targetEp, before)
+							if targetPS.LaneCount() > before {
+								targetPS.RetireLane(badID)
+							}
+						}(ps, ep, badLaneID)
+					}
+				} else if s != nil && s.ActiveCarriers() >= 2 {
+					if badCID, found := s.FindOutlierCarrier(); found {
+						lastShadowHealAt = tickNow
+						ep := m.cfg.Endpoints[epIdx]
+						go func(targetS *Session, targetEp carrier.Endpoint, badID uint64) {
+							if newID, err := m.attachExtraCarrierWithID(targetS, targetEp); err == nil {
+								if _, perr := targetS.PingCarrier(newID, 1500*time.Millisecond); perr == nil {
+									targetS.RetireCarrier(badID)
+								} else {
+									targetS.CloseCarrier(newID)
+								}
+							}
+						}(s, ep, badCID)
+					}
 				}
 			}
 

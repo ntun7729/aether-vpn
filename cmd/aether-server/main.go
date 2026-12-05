@@ -282,11 +282,12 @@ type Server struct {
 	liveDownBps  float64
 	liveUpBps    float64
 
-	// Active Turbo-Duplex (H2/H3/QUIC/XHTTP/gRPC/RPC/WS-H2/Asset), Media, and Burst (Range/DoH/Pulse) carriers
-	xhttpMu     sync.Mutex
-	turboMap    map[string]*carrier.TurboServerCarrier
-	mediaMap    map[string]*carrier.MediaServerCarrier
+	// Active Turbo-Duplex (H2/H3/QUIC/XHTTP/gRPC/RPC/WS-H2/Asset), Media, Burst, and Aether-Helix carriers
+	xhttpMu      sync.Mutex
+	turboMap     map[string]*carrier.TurboServerCarrier
+	mediaMap     map[string]*carrier.MediaServerCarrier
 	burstMap     map[string]*carrier.BurstServerCarrier
+	helixMap     map[string]*carrier.HelixCarrier
 	replayGuard  *carrier.ReplayGuard
 	ticketReplay *acrypto.TicketReplayGuard
 
@@ -463,11 +464,13 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 			WriteBufferSize:   128 * 1024,
 			WriteBufferPool:   &sync.Pool{},
 			EnableCompression: false,
+			Subprotocols:      []string{"graphql-transport-ws"},
 			CheckOrigin:       func(r *http.Request) bool { return true },
 		},
-		turboMap:    make(map[string]*carrier.TurboServerCarrier),
-		mediaMap:    make(map[string]*carrier.MediaServerCarrier),
+		turboMap:     make(map[string]*carrier.TurboServerCarrier),
+		mediaMap:     make(map[string]*carrier.MediaServerCarrier),
 		burstMap:     make(map[string]*carrier.BurstServerCarrier),
+		helixMap:     make(map[string]*carrier.HelixCarrier),
 		replayGuard:  carrier.NewReplayGuard(carrier.MaxClockSkew * 2),
 		ticketReplay: acrypto.NewTicketReplayGuard(),
 		sessions:     make(map[[16]byte]*serverSession),
@@ -885,7 +888,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	if patch.Transport != "" {
 		tr := carrier.NormalizeTransport(patch.Transport)
 		switch tr {
-		case "auto", "phantom", "ws", "h3", "xhttp", "media", "range":
+		case "auto", "phantom", "helix", "ws", "h3", "xhttp", "media":
 			s.transport = tr
 		}
 	}
@@ -1161,6 +1164,8 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 			return "ws"
 		case b + "/p":
 			return "phantom"
+		case b + "/helix":
+			return "helix"
 		case b + "/h2", b + "/h3", b + "/quic":
 			return "h2"
 		case b + "/xhttp":
@@ -1289,7 +1294,9 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 			return
 		}
 		batchSeq, _ := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
-		if err := tc.FeedPostBodyContext(r.Context(), r.Body, batchSeq); err != nil {
+		isExpress := r.URL.Query().Get("e") == "1"
+		xmSeq, _ := strconv.ParseUint(r.URL.Query().Get("xm"), 10, 64)
+		if err := tc.FeedPostBodyExpress(r.Context(), r.Body, batchSeq, isExpress, xmSeq); err != nil {
 			w.WriteHeader(http.StatusGone)
 			return
 		}
@@ -1450,6 +1457,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case route == "phantom" && s.phantomSrv != nil:
 		s.phantomSrv.ServeHTTP(w, r)
+		return
+
+	case route == "helix":
+		s.serveHelixRoute(w, r)
 		return
 
 	case route == "ws" && websocket.IsWebSocketUpgrade(r):

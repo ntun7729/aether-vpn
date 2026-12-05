@@ -10,20 +10,22 @@ import (
 	"time"
 )
 
-// NormalizeTransport maps legacy/redundant transport names onto AetherVPN's clean 7-protocol lineup:
+// NormalizeTransport maps legacy/redundant transport names onto AetherVPN v13's clean 7-protocol lineup:
 //   - "phantom" (Flagship standalone Zero-Magic Cell + Noise PQ + AnyTLS protocol)
-//   - "auto"    (Smart cascade: phantom -> ws -> h3 -> xhttp -> media -> range)
-//   - "ws"      (WebSocket Turbo)
-//   - "h3"      (HTTP/3 QUIC UDP-443; absorbs legacy "quic"/"quic_multi")
-//   - "xhttp"   (Polymorphic H2/H1.1 split-stream; absorbs legacy "h2"/"grpc"/"rpc"/"wsh2"/"asset")
-//   - "media"   (Video CDN disguise: fMP4/DASH/WebM/HLS)
-//   - "range"   (Stateless 206 byte-range bursts; absorbs legacy "pulse"/"doh"/"sse")
+//   - "auto"    (Smart cascade: phantom -> helix -> ws -> h3 -> xhttp -> media)
+//   - "helix"   (Aether-Helix Dual-Strand Asymmetric Full-Duplex; replaces legacy "range"/"pulse"/"doh"/"sse")
+//   - "ws"      (WebSocket Turbo + AnyTLS opening split)
+//   - "h3"      (HTTP/3 QUIC UDP-443 + Zero-HoL Express; absorbs legacy "quic"/"quic_multi")
+//   - "xhttp"   (Polymorphic H2/H1.1 + Zero-HoL Express; absorbs legacy "h2"/"grpc"/"rpc"/"wsh2"/"asset")
+//   - "media"   (Video CDN disguise + Zero-HoL Express: fMP4/DASH/WebM/HLS)
 func NormalizeTransport(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "auto":
 		return "auto"
 	case "phantom", "hybrid":
 		return "phantom"
+	case "helix", "range", "sse", "pulse", "doh":
+		return "helix"
 	case "ws":
 		return "ws"
 	case "h3", "http3", "http/3", "quic", "quic_multi":
@@ -32,8 +34,6 @@ func NormalizeTransport(name string) string {
 		return "xhttp"
 	case "media", "video", "stream":
 		return "media"
-	case "range", "sse", "pulse", "doh":
-		return "range"
 	default:
 		return "auto"
 	}
@@ -91,7 +91,9 @@ func DialStealthTCP(ctx context.Context, ep Endpoint, network, addr, port string
 	setDialerInterface(d, ep.BindInterface)
 	target := addr
 	if ep.ResolveIP != "" {
-		target = net.JoinHostPort(ep.ResolveIP, port)
+		if resolved := ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+			target = resolved
+		}
 	}
 	conn, err := d.DialContext(ctx, network, target)
 	if tc, ok := conn.(*net.TCPConn); ok {
@@ -109,7 +111,9 @@ func DialStealthTLS(ctx context.Context, ep Endpoint, network, addr, host, port 
 	setDialerInterface(d, ep.BindInterface)
 	target := addr
 	if ep.ResolveIP != "" {
-		target = net.JoinHostPort(ep.ResolveIP, port)
+		if resolved := ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+			target = resolved
+		}
 	}
 	return dialTCPWithTLS(ctx, d, network, target, effectiveSNI(ep, host), ep, defaultALPN)
 }

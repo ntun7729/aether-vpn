@@ -726,10 +726,12 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 	trMode := strings.ToLower(strings.TrimSpace(ep.Transport))
 	alpnMode := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
 	// When user explicitly forces ALPN=h3 on any HTTP transport, upgrade directly to genuine UDP/443 HTTP/3 QUIC!
-	if (alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3") && trMode != "ws" && trMode != "" && trMode != "auto" && trMode != "phantom" && trMode != "h3" && trMode != "quic" && trMode != "quic_multi" {
+	if (alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3") && trMode != "ws" && trMode != "helix" && trMode != "" && trMode != "auto" && trMode != "phantom" && trMode != "h3" && trMode != "quic" && trMode != "quic_multi" {
 		return DialH3(ctx, ep, timeout)
 	}
 	switch trMode {
+	case "helix":
+		return wrap(DialHelix(ctx, ep, timeout))
 	case "xhttp":
 		return wrap(DialXHTTP(ctx, ep, timeout))
 	case "grpc":
@@ -826,17 +828,17 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 			return nil, lastErr
 		}
 
-		// Wave 1: Top upgraded non-PHANTOM transports (staggered 180ms).
-		// When ALPN explicitly requests HTTP/3 or QUIC, prioritize H3 first so TCP WS doesn't preempt it.
-		wave1 := []string{"ws", "h3", "xhttp"}
+		// Wave 1: Top upgraded non-PHANTOM transports (WS -> Helix -> H3 -> XHTTP, staggered 180ms).
+		// When ALPN explicitly requests HTTP/3 or QUIC, prioritize H3 first so TCP doesn't preempt it.
+		wave1 := []string{"ws", "helix", "h3", "xhttp"}
 		if alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3" || alpnMode == "quic" {
-			wave1 = []string{"h3", "ws", "xhttp"}
+			wave1 = []string{"h3", "ws", "helix", "xhttp"}
 		}
 		if c, err := raceWave(wave1, 180*time.Millisecond); err == nil {
 			return c, nil
 		}
-		// Wave 2: Deep video CDN & stateless 206 byte-range camouflage
-		c, err := raceWave([]string{"media", "range"}, 180*time.Millisecond)
+		// Wave 2: Deep video CDN camouflage fallback
+		c, err := raceWave([]string{"media"}, 180*time.Millisecond)
 		if err == nil {
 			return c, nil
 		}
@@ -886,7 +888,9 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 		NetDialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 			target := addr
 			if ep.ResolveIP != "" {
-				target = net.JoinHostPort(ep.ResolveIP, port)
+				if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+					target = resolved
+				}
 			}
 			conn, err := netDialer.DialContext(dctx, network, target)
 			if tc, ok := conn.(*net.TCPConn); ok {
@@ -897,7 +901,9 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 		NetDialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 			target := addr
 			if ep.ResolveIP != "" {
-				target = net.JoinHostPort(ep.ResolveIP, port)
+				if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+					target = resolved
+				}
 			}
 			// WebSocket RFC 6455 requires HTTP/1.1 Upgrade; never negotiate ALPN h2 on WS sockets.
 			epWS := ep

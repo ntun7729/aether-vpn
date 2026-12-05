@@ -135,9 +135,10 @@ func (m *ClientManager) attachExtraPhantomLane(ps *phantom.Session, ep carrier.E
 	lowURL := strings.ToLower(dialEp.URL)
 	isTCPOnly := strings.Contains(lowURL, "railway.app") || strings.Contains(lowURL, "onrender.com") ||
 		strings.HasPrefix(lowURL, "ws://") || strings.HasPrefix(lowURL, "http://")
-	// On Cloudflare Edge (UDP-443 QUIC capable), lane 1 uses native HTTP/3 QUIC split-stream
-	// for zero TCP head-of-line blocking and mobile resilience; other lanes use full-duplex uTLS binary!
-	useH3 := !isTCPOnly && laneIdx == 1
+	alpn := strings.ToLower(strings.TrimSpace(dialEp.ALPNMode))
+	// Stratum v13: Keep default PHANTOM lanes homogeneous full-duplex uTLS binary (/p) so ping stays
+	// rock-solid flat with zero mixed-transport jitter; use pipelined UDP-443 HTTP/3 QUIC when ALPN=h3.
+	useH3 := !isTCPOnly && (alpn == "h3" || alpn == "http/3" || alpn == "http3" || alpn == "quic")
 	laneID := m.phantomLaneSeq.Add(1)
 
 	dctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
