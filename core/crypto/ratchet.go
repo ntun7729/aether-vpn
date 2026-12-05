@@ -94,7 +94,7 @@ func (sc *SessionCipher) pushPrevRecvLocked(aead cipher.AEAD, salt [16]byte, pqG
 	entry := prevRecvKey{
 		aead:     aead,
 		salt:     salt,
-		until:    now.Add(12 * time.Second),
+		until:    now.Add(20 * time.Second),
 		pqGen:    pqGen,
 		symEpoch: symEpoch,
 	}

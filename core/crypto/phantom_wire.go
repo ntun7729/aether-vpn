@@ -338,69 +338,83 @@ func (sc *SessionCipher) openWithEpochV5(ciphertext, aad []byte, seq uint64, pqG
 	var nonceBuf [24]byte
 	nonce := nonceBuf[:sc.nonceSize]
 
-	// Fast path: matches current (recvPQGen, recvSymEpoch)
-	sc.recvMu.RLock()
-	curPQ := sc.recvPQGen
-	curSym := sc.recvSymEpoch
-	curAEAD := sc.recvAEAD
-	curSalt := sc.recvSalt
-	var prevBuf [maxPrevRecvKeys]prevRecvKey
-	nPrev := copy(prevBuf[:], sc.recvPrev)
-	sc.recvMu.RUnlock()
+	// Retry up to 4 times if sibling carriers concurrently promote (recvPQGen, recvSymEpoch)
+	// while we are checking staged/forward epochs — eliminates multi-carrier ratchet races!
+	for attempt := 0; attempt < 4; attempt++ {
+		// Fast path: matches current (recvPQGen, recvSymEpoch)
+		sc.recvMu.RLock()
+		curPQ := sc.recvPQGen
+		curSym := sc.recvSymEpoch
+		curAEAD := sc.recvAEAD
+		curSalt := sc.recvSalt
+		var prevBuf [maxPrevRecvKeys]prevRecvKey
+		nPrev := copy(prevBuf[:], sc.recvPrev)
+		sc.recvMu.RUnlock()
 
-	if uint8(curPQ&0x0F) == pqGenLow && uint8(curSym&0x0F) == symLow {
-		fillNonce(nonce, curSalt, seq)
-		// Decrypt into a fresh slice only if overlap keys exist, else in-place
-		if nPrev == 0 {
-			if plain, err := curAEAD.Open(ciphertext[:0], nonce, ciphertext, aad); err == nil {
+		if uint8(curPQ&0x0F) == pqGenLow && uint8(curSym&0x0F) == symLow {
+			fillNonce(nonce, curSalt, seq)
+			// Always decrypt into a fresh slice on attempt 0 if we might still need ciphertext intact for retry,
+			// or in-place when we are guaranteed not to retry (no overlap keys and epoch matches).
+			if nPrev == 0 {
+				if plain, err := curAEAD.Open(ciphertext[:0], nonce, ciphertext, aad); err == nil {
+					return plain, nil
+				}
+				return nil, ErrDecryptFailed
+			}
+			if plain, err := curAEAD.Open(nil, nonce, ciphertext, aad); err == nil {
 				return plain, nil
 			}
-			return nil, ErrDecryptFailed
 		}
-		if plain, err := curAEAD.Open(nil, nonce, ciphertext, aad); err == nil {
-			return plain, nil
-		}
-	}
 
-	// Check previous retained epochs (multi-carrier out-of-order overlap window)
-	if nPrev > 0 {
-		now := time.Now()
-		anyExpired := false
-		for i := 0; i < nPrev; i++ {
-			pk := prevBuf[i]
-			if now.After(pk.until) {
-				anyExpired = true
-				continue
-			}
-			if uint8(pk.pqGen&0x0F) == pqGenLow && uint8(pk.symEpoch&0x0F) == symLow {
-				fillNonce(nonce, pk.salt, seq)
-				if plain, err := pk.aead.Open(nil, nonce, ciphertext, aad); err == nil {
-					if anyExpired {
-						sc.pruneExpiredPrevRecv(now)
+		// Check previous retained epochs (multi-carrier out-of-order overlap window)
+		if nPrev > 0 {
+			now := time.Now()
+			anyExpired := false
+			for i := 0; i < nPrev; i++ {
+				pk := prevBuf[i]
+				if now.After(pk.until) {
+					anyExpired = true
+					continue
+				}
+				if uint8(pk.pqGen&0x0F) == pqGenLow && uint8(pk.symEpoch&0x0F) == symLow {
+					fillNonce(nonce, pk.salt, seq)
+					if plain, err := pk.aead.Open(nil, nonce, ciphertext, aad); err == nil {
+						if anyExpired {
+							sc.pruneExpiredPrevRecv(now)
+						}
+						return plain, nil
 					}
+				}
+			}
+			if anyExpired {
+				sc.pruneExpiredPrevRecv(now)
+			}
+		}
+
+		// Check staged asymmetric PQ ratchet promotion (packet on new PQ gen arrived on sibling carrier!)
+		if pqGenLow == uint8((curPQ+1)&0x0F) {
+			if plain, ok := sc.tryPromoteAndOpenRecvPQ(curPQ+1, symLow, ciphertext, aad, seq); ok {
+				return plain, nil
+			}
+		}
+
+		// Check forward symmetric KDF ratchet advancement (1..maxSymEpochStep ahead on same PQ gen)
+		if uint8(curPQ&0x0F) == pqGenLow {
+			diff := int((symLow - uint8(curSym&0x0F)) & 0x0F)
+			if diff >= 1 && diff <= maxSymEpochStep {
+				if plain, ok := sc.tryAdvanceRecvSymEpoch(curPQ, curSym, uint32(diff), ciphertext, aad, seq); ok {
 					return plain, nil
 				}
 			}
 		}
-		if anyExpired {
-			sc.pruneExpiredPrevRecv(now)
-		}
-	}
 
-	// Check staged asymmetric PQ ratchet promotion (packet on new PQ gen arrived on sibling carrier!)
-	if pqGenLow == uint8((curPQ+1)&0x0F) {
-		if plain, ok := sc.tryPromoteAndOpenRecvPQ(curPQ+1, symLow, ciphertext, aad, seq); ok {
-			return plain, nil
-		}
-	}
-
-	// Check forward symmetric KDF ratchet advancement (1..maxSymEpochStep ahead on same PQ gen)
-	if uint8(curPQ&0x0F) == pqGenLow {
-		diff := int((symLow - uint8(curSym&0x0F)) & 0x0F)
-		if diff >= 1 && diff <= maxSymEpochStep {
-			if plain, ok := sc.tryAdvanceRecvSymEpoch(curPQ, curSym, uint32(diff), ciphertext, aad, seq); ok {
-				return plain, nil
-			}
+		// If another carrier's readLoop concurrently advanced recvPQGen or recvSymEpoch,
+		// re-run once against the freshly promoted current/prev keys instead of failing!
+		sc.recvMu.RLock()
+		changed := sc.recvPQGen != curPQ || sc.recvSymEpoch != curSym
+		sc.recvMu.RUnlock()
+		if !changed {
+			break
 		}
 	}
 

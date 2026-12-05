@@ -263,7 +263,7 @@ type stagedPQKey struct {
 	stagedAt time.Time
 }
 
-const maxPrevRecvKeys = 6
+const maxPrevRecvKeys = 8
 
 // SessionCipher provides bidirectional AEAD (XChaCha20-Poly1305, AES-256-GCM, AES-128-GCM,
 // ChaCha20-Poly1305, or VLESS-style TLS-only passthrough) with monotonic counters mixed with

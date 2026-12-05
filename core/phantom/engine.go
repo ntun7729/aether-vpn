@@ -1436,9 +1436,9 @@ func (s *Session) FindOutlierLane() (uint32, bool) {
 	}
 	var worst *laneConn
 	var worstScore int64
-	threshold := int64(300 * time.Millisecond)
+	threshold := int64(450 * time.Millisecond)
 	if bestRTT > 0 {
-		if dyn := bestRTT*25/10 + int64(100*time.Millisecond); dyn > threshold {
+		if dyn := bestRTT*3 + int64(150*time.Millisecond); dyn > threshold {
 			threshold = dyn
 		}
 	}
@@ -1447,7 +1447,8 @@ func (s *Session) FindOutlierLane() (uint32, bool) {
 			continue
 		}
 		eff := lc.rttNs.Load() + lc.jitterNs.Load()*2
-		if lc.degraded.Load() || (eff > threshold && bestRTT > 0) {
+		isOutlier := (eff > threshold && bestRTT > 0) || (lc.degraded.Load() && (eff > threshold || len(lc.p2Ch) >= 12))
+		if isOutlier {
 			if eff > worstScore || worst == nil {
 				worst = lc
 				worstScore = eff

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -216,5 +218,42 @@ func TestV5TicketSealOpenReplayAndEarlyData(t *testing.T) {
 	fl, pl, err := sEarly.OpenV5(earlyPkt)
 	if err != nil || fl != (V5ClassEarly0RTT|V5FlagReliable) || string(pl) != "0rtt-dns-query" {
 		t.Fatalf("0-RTT early open failed: fl=%x pl=%q err=%v", fl, pl, err)
+	}
+}
+
+func TestConcurrentMultiCarrierSymRatchetNoDecryptFail(t *testing.T) {
+	cli, srv := makeV5Pair(t, CipherXChaCha20)
+	// Trigger 4 symmetric ratchets across 256 packets (every 64 KiB) while 8 simulated carriers
+	// race across every single epoch boundary simultaneously!
+	srv.SetSymRatchetThresholds(64*1024, time.Hour)
+
+	const totalPkts = 256
+	pkts := make([][]byte, totalPkts)
+	payload := bytes.Repeat([]byte{0x5A}, 1024)
+	for i := 0; i < totalPkts; i++ {
+		pkts[i] = srv.SealV5(V5ClassNormal, payload)
+	}
+
+	var wg sync.WaitGroup
+	var failCount atomic.Int64
+	start := make(chan struct{})
+	const workers = 8
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(offset int) {
+			defer wg.Done()
+			<-start
+			for i := offset; i < totalPkts; i += workers {
+				if _, plain, err := cli.OpenV5(pkts[i]); err != nil || len(plain) != len(payload) {
+					failCount.Add(1)
+					t.Errorf("worker %d pkt %d OpenV5 failed: err=%v len=%d", offset, i, err, len(plain))
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	if failCount.Load() != 0 {
+		t.Fatalf("expected 0 concurrent multi-carrier decrypt failures, got %d", failCount.Load())
 	}
 }

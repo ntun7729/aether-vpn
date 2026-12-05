@@ -1327,9 +1327,9 @@ func (s *Session) FindOutlierCarrier() (uint64, bool) {
 			bestRTT = r
 		}
 	}
-	threshold := int64(300 * time.Millisecond)
+	threshold := int64(450 * time.Millisecond)
 	if bestRTT > 0 {
-		if dyn := bestRTT*25/10 + int64(100*time.Millisecond); dyn > threshold {
+		if dyn := bestRTT*3 + int64(150*time.Millisecond); dyn > threshold {
 			threshold = dyn
 		}
 	}
@@ -1341,7 +1341,9 @@ func (s *Session) FindOutlierCarrier() (uint64, bool) {
 		}
 		cid := c.CarrierID()
 		eff := s.carrierRTTNs[cid] + s.carrierJitterNs[cid]*2
-		if c.Degraded() || (eff > threshold && bestRTT > 0) {
+		// Require sustained outlier latency or degraded+backed-up queue so normal burst writes don't churn healthy sockets.
+		isOutlier := (eff > threshold && bestRTT > 0) || (c.Degraded() && (eff > threshold || c.QueueLen() >= 8))
+		if isOutlier {
 			if worstID == 0 || eff > worstEff {
 				worstID = cid
 				worstEff = eff

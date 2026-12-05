@@ -391,7 +391,7 @@ func (m *ClientManager) endpointForDial(ep carrier.Endpoint) carrier.Endpoint {
 		idx := int(m.pathSeq.Add(1)-1) % len(rotatePathsList)
 		ep.CustomPath = rotatePathsList[idx]
 	}
-	if ep.WireMask {
+	if ep.PSK == "" {
 		ep.PSK = m.cfg.PSK
 	}
 	return ep
