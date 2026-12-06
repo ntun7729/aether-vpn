@@ -2691,6 +2691,9 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store, no-transform")
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
+		if r.URL.Query().Get("v") == "2" {
+			_, _ = w.Write([]byte("PH2\x02"))
+		}
 		flusher.Flush()
 
 		done := make(chan struct{})
@@ -2717,19 +2720,10 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
-			isGRPC := strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/grpc")
-			defer func() {
-				_ = lane.Close()
-				if isGRPC {
-					w.Header().Set("Grpc-Status", "0")
-				}
-			}()
-			if isGRPC {
-				w.Header().Set("Content-Type", "application/grpc")
-				w.Header().Set("Trailer", "Grpc-Status")
-			} else {
-				w.Header().Set("Content-Type", "application/octet-stream")
-			}
+			defer func() { _ = lane.Close() }()
+			// Keep application/octet-stream response MIME so Cloudflare's H2 proxy streams raw binary PHANTOM cells
+			// immediately without enforcing 5-byte gRPC protobuf response framing.
+			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Cache-Control", "no-store, no-transform")
 			w.Header().Set("X-Accel-Buffering", "no")
 			w.WriteHeader(http.StatusOK)

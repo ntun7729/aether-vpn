@@ -502,6 +502,30 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		if !isDirect && s1State == 0 {
 			carrier.RecordStreamOne(host, "p-h2", false)
 		}
+		// Reset h2Tr after failed stream-one probe so fallback GET starts on a clean HTTP/2 connection!
+		h2Tr.CloseIdleConnections()
+		if strings.EqualFold(u.Scheme, "http") {
+			h2Tr = &http2.Transport{
+				AllowHTTP:          true,
+				DisableCompression: true,
+				ReadIdleTimeout:    25 * time.Second,
+				PingTimeout:        10 * time.Second,
+				DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+					return carrier.DialStealthTCP(dctx, ep, network, addr, port, timeout)
+				},
+			}
+		} else {
+			h2Tr = &http2.Transport{
+				DisableCompression: true,
+				ReadIdleTimeout:    25 * time.Second,
+				PingTimeout:        10 * time.Second,
+				DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+					epH2 := ep
+					epH2.ALPNMode = "h2"
+					return carrier.DialStealthTLS(dctx, epH2, network, addr, host, port, []string{"h2"}, timeout)
+				},
+			}
+		}
 		// Fresh token for split fallback
 		_, _ = rand.Read(tokBytes[:])
 		token = hex.EncodeToString(tokBytes[:])
@@ -515,7 +539,7 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		return nil, err
 	}
 	runCtx, runCancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(runCtx, http.MethodGet, laneURL, nil)
+	req, err := http.NewRequestWithContext(runCtx, http.MethodGet, laneURL+"&v=2", nil)
 	if err != nil {
 		runCancel()
 		h2Tr.CloseIdleConnections()
@@ -555,6 +579,26 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		runCancel()
 		h2Tr.CloseIdleConnections()
 		return nil, fmt.Errorf("phantom h2 downlink HTTP %d", resp.StatusCode)
+	}
+	var pre2 [4]byte
+	preCh2 := make(chan error, 1)
+	go func() {
+		_, e := io.ReadFull(resp.Body, pre2[:])
+		preCh2 <- e
+	}()
+	select {
+	case perr := <-preCh2:
+		if perr != nil || string(pre2[:]) != "PH2\x02" {
+			_ = resp.Body.Close()
+			runCancel()
+			h2Tr.CloseIdleConnections()
+			return nil, fmt.Errorf("phantom h2 downlink preamble failed")
+		}
+	case <-dlCtx.Done():
+		_ = resp.Body.Close()
+		runCancel()
+		h2Tr.CloseIdleConnections()
+		return nil, dlCtx.Err()
 	}
 	lane := &h3ClientLane{
 		ep:        ep,
@@ -869,7 +913,7 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	}
 
 	runCtx, runCancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(runCtx, http.MethodGet, laneURL, nil)
+	req, err := http.NewRequestWithContext(runCtx, http.MethodGet, laneURL+"&v=2", nil)
 	if err != nil {
 		runCancel()
 		lease.Release()
@@ -910,6 +954,26 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		runCancel()
 		lease.Release()
 		return nil, fmt.Errorf("phantom h3 downlink HTTP %d", resp.StatusCode)
+	}
+	var pre3 [4]byte
+	preCh3 := make(chan error, 1)
+	go func() {
+		_, e := io.ReadFull(resp.Body, pre3[:])
+		preCh3 <- e
+	}()
+	select {
+	case perr := <-preCh3:
+		if perr != nil || string(pre3[:]) != "PH2\x02" {
+			_ = resp.Body.Close()
+			runCancel()
+			lease.Release()
+			return nil, fmt.Errorf("phantom h3 downlink preamble failed")
+		}
+	case <-dlCtx.Done():
+		_ = resp.Body.Close()
+		runCancel()
+		lease.Release()
+		return nil, dlCtx.Err()
 	}
 
 	lane := &h3ClientLane{
