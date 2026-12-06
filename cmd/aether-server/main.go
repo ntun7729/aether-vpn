@@ -2403,11 +2403,23 @@ func main() {
 		}
 	}()
 
+	// Optional embedded Cloudflare Tunnel connector (activated only when CF_TUNNEL_TOKEN is configured).
+	cfCtx, cfCancel := context.WithCancel(context.Background())
+	var localH2Srv *http.Server
+	if cfToken := strings.TrimSpace(os.Getenv("CF_TUNNEL_TOKEN")); cfToken != "" {
+		localH2Srv = startLocalH2Listener(srv, h2s, debugLogs)
+		startCloudflaredSupervisor(cfCtx, cfToken, debugLogs)
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
+	cfCancel()
 	srv.CloseAll()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if localH2Srv != nil {
+		_ = localH2Srv.Shutdown(ctx)
+	}
 	_ = httpSrv.Shutdown(ctx)
 }

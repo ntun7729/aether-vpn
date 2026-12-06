@@ -8,10 +8,13 @@ COPY core ./core
 COPY cmd/aether-server ./cmd/aether-server
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/aether-server ./cmd/aether-server
 
+FROM cloudflare/cloudflared:latest AS cfbin
+
 FROM alpine:3.23
 RUN apk add --no-cache ca-certificates && adduser -D -u 65532 nonroot
 COPY --from=builder /out/aether-server /usr/local/bin/aether-server
-ENV GOMEMLIMIT=400MiB
+COPY --from=cfbin /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+ENV GOMEMLIMIT=320MiB
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/aether-server"]
