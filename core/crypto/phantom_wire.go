@@ -126,6 +126,13 @@ func DeriveSessionCipherV5(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 		symRatchetAge:   DefaultSymRatchetAge,
 	}
 	copy(sc.masterSecret[:], masterSecret)
+	sc.pqRootByGen = map[uint32][KeySize]byte{0: sc.masterSecret}
+	if noiseMat, nerr := hkdf.Key(sha256.New, masterSecret, sessionID[:], "aether-v5-hdr-noise", 44); nerr == nil {
+		if nc, cerr := chacha20.NewUnauthenticatedCipher(noiseMat[:32], noiseMat[32:44]); cerr == nil {
+			sc.noiseCipher = nc
+		}
+		clear(noiseMat)
+	}
 	copy(sc.sendHPKey[:], sendHP)
 	copy(sc.recvHPKey[:], recvHP)
 	copy(sc.sendKey[:], sendKey)
@@ -207,11 +214,21 @@ func applyHeaderMask(hpKey *[KeySize]byte, sample []byte, hdr []byte) {
 	cc.XORKeyStream(hdr[:V5HeaderSize], hdr[:V5HeaderSize])
 }
 
-func packV5Header(dst []byte, flags byte, pqGen, symEpoch uint32, seq uint64, padHint uint16, payloadLen int) {
+func (sc *SessionCipher) nextHeaderNoise() [3]byte {
+	var out [3]byte
+	if sc.noiseCipher != nil {
+		sc.noiseMu.Lock()
+		sc.noiseCipher.XORKeyStream(out[:], out[:])
+		sc.noiseMu.Unlock()
+		return out
+	}
+	_, _ = rand.Read(out[:])
+	return out
+}
+
+func packV5Header(dst []byte, flags byte, pqGen, symEpoch uint32, seq uint64, noise [3]byte, payloadLen int) {
 	// Mix 4 bits of CSPRNG noise into top nibble of flags (flags only uses bits 0..3)
-	var rb [1]byte
-	_, _ = rand.Read(rb[:])
-	dst[0] = (flags & 0x0F) | (rb[0] & 0xF0)
+	dst[0] = (flags & 0x0F) | (noise[0] & 0xF0)
 	dst[1] = byte(((pqGen & 0x0F) << 4) | (symEpoch & 0x0F))
 	// 48-bit big-endian outer packet sequence number
 	dst[2] = byte(seq >> 40)
@@ -220,7 +237,8 @@ func packV5Header(dst []byte, flags byte, pqGen, symEpoch uint32, seq uint64, pa
 	dst[5] = byte(seq >> 16)
 	dst[6] = byte(seq >> 8)
 	dst[7] = byte(seq)
-	binary.BigEndian.PutUint16(dst[8:10], padHint)
+	dst[8] = noise[1]
+	dst[9] = noise[2]
 	binary.BigEndian.PutUint16(dst[10:12], uint16(payloadLen))
 }
 
@@ -263,6 +281,10 @@ func (sc *SessionCipher) SealV5InPlace(buf []byte, flags byte, plainLen int) []b
 		return sc.SealInPlace(buf, plainLen)
 	}
 
+	if plainLen < 0 || plainLen > 65535 {
+		return nil
+	}
+
 	seq := sc.sendSeq.Add(1) & 0x0000FFFFFFFFFFFF
 	if seq == 0 {
 		seq = sc.sendSeq.Add(1) & 0x0000FFFFFFFFFFFF
@@ -271,10 +293,7 @@ func (sc *SessionCipher) SealV5InPlace(buf []byte, flags byte, plainLen int) []b
 	aead, salt, pqGen, symEpoch := sc.acquireSendKeyV5(uint64(plainLen))
 
 	var plainHdr [V5HeaderSize]byte
-	var hintBuf [2]byte
-	_, _ = rand.Read(hintBuf[:])
-	padHint := binary.BigEndian.Uint16(hintBuf[:])
-	packV5Header(plainHdr[:], flags, pqGen, symEpoch, seq, padHint, plainLen)
+	packV5Header(plainHdr[:], flags, pqGen, symEpoch, seq, sc.nextHeaderNoise(), plainLen)
 	copy(buf[:V5HeaderSize], plainHdr[:])
 
 	var nonceBuf [24]byte

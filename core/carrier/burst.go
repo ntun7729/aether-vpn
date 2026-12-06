@@ -747,7 +747,7 @@ func (c *BurstCarrier) uplinkWorker() {
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
 			pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
-			urlStr := fmt.Sprintf("%s&m=u&s=%d", c.baseURL, job.seq)
+			urlStr := fmt.Sprintf("%s&m=u&s=%d", RefreshTOTPURL(c.baseURL, c.endpoint, c.profile.PathSuffix), job.seq)
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, urlStr, bytes.NewReader(job.body))
 			if err != nil {
 				cancel()
@@ -769,10 +769,11 @@ func (c *BurstCarrier) uplinkWorker() {
 				return
 			}
 			status := resp.StatusCode
+			isDecoy := IsHTMLDecoyResponse(resp)
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			cancel()
-			if status != http.StatusOK && status != http.StatusNoContent {
+			if (status != http.StatusOK && status != http.StatusNoContent) || isDecoy {
 				_ = c.Close()
 				return
 			}

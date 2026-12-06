@@ -8,8 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -366,5 +369,221 @@ func TestSyncClearAdblockEmitsEmptyArraysAndMonotonicTimestamp(t *testing.T) {
 	s := string(raw)
 	if !strings.Contains(s, `"adblock_block":[]`) || !strings.Contains(s, `"adblock_allow":[]`) {
 		t.Fatalf("expected cleared adblock lists to serialize explicitly as [], got: %s", s)
+	}
+}
+
+func TestV14PrismWSWireMaskAdminHardeningReplayAndPersistence(t *testing.T) {
+	const psk = "v14-prism-hardening-psk-secret-999"
+	const adminKey = "v14-admin-key-secret-777"
+
+	// Local TCP echo server
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoHost, echoPortStr, _ := net.SplitHostPort(echoLn.Addr().String())
+	echoPort, _ := strconv.Atoi(echoPortStr)
+
+	// 1. Test runtime config persistence across NewServer restarts
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	t.Setenv("STATE_PATH", stateFile)
+
+	srv1 := NewServer(psk, adminKey, "/ws/sync", true, true, true, []string{"94.140.14.14:53"}, "")
+	_, err = srv1.applySyncPatch(SyncPatch{ProtocolProfile: "prism", DNSPreset: "adguard_doq"}, [16]byte{}, false, true)
+	if err != nil {
+		srv1.CloseAll()
+		t.Fatalf("applySyncPatch prism: %v", err)
+	}
+	// Wait briefly for async savePersistedConfig
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, err := os.Stat(stateFile); err == nil && st.Size() > 10 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	srv1.CloseAll()
+
+	srv := NewServer(psk, adminKey, "/ws/sync", true, false, false, []string{"1.1.1.1:53"}, "")
+	defer srv.CloseAll()
+	loaded := srv.getSyncConfig()
+	if loaded.Transport != "prism" || loaded.DNSPreset != "adguard_doq" || loaded.WindowProfile != "auto" || loaded.StripedMode != "smart" {
+		t.Fatalf("persisted config not restored on restart: %+v", loaded)
+	}
+
+	tsrv := httptest.NewServer(srv)
+	defer tsrv.Close()
+	hc := tsrv.Client()
+
+	// 2. Dashboard auth hardening: no plaintext PSK in /api/stats, /api/provision returns PSK, X-Admin-Key & cookie work, CSRF rejected
+	reqStats, _ := http.NewRequest(http.MethodGet, tsrv.URL+"/api/stats", nil)
+	reqStats.Header.Set("X-Admin-Key", adminKey)
+	resStats, err := hc.Do(reqStats)
+	if err != nil {
+		t.Fatalf("X-Admin-Key /api/stats: %v", err)
+	}
+	rawStats, _ := io.ReadAll(resStats.Body)
+	resStats.Body.Close()
+	if resStats.StatusCode != http.StatusOK || strings.Contains(string(rawStats), psk) || !strings.Contains(string(rawStats), `"psk_set":true`) {
+		t.Fatalf("/api/stats leaked psk or failed: status=%d body=%s", resStats.StatusCode, string(rawStats))
+	}
+
+	// GET /{adminKey}/ sets HttpOnly session cookie
+	resDash, err := hc.Get(tsrv.URL + "/" + adminKey + "/")
+	if err != nil {
+		t.Fatalf("GET dashboard: %v", err)
+	}
+	resDash.Body.Close()
+	var adminCookie *http.Cookie
+	for _, c := range resDash.Cookies() {
+		if c.Name == "aether_admin" {
+			adminCookie = c
+		}
+	}
+	if adminCookie == nil || !adminCookie.HttpOnly {
+		t.Fatalf("expected HttpOnly aether_admin cookie, got %v", resDash.Cookies())
+	}
+
+	// Cookie auth on /api/provision returns PSK
+	reqProv, _ := http.NewRequest(http.MethodGet, tsrv.URL+"/api/provision", nil)
+	reqProv.AddCookie(adminCookie)
+	resProv, err := hc.Do(reqProv)
+	if err != nil {
+		t.Fatalf("cookie /api/provision: %v", err)
+	}
+	var provBody struct {
+		PSK string `json:"psk"`
+	}
+	_ = json.NewDecoder(resProv.Body).Decode(&provBody)
+	resProv.Body.Close()
+	if resProv.StatusCode != http.StatusOK || provBody.PSK != psk {
+		t.Fatalf("expected PSK from /api/provision, got status=%d psk=%q", resProv.StatusCode, provBody.PSK)
+	}
+
+	// Cross-site POST to admin API must be rejected with 403
+	reqCSRF, _ := http.NewRequest(http.MethodPost, tsrv.URL+"/api/dns/flush", nil)
+	reqCSRF.AddCookie(adminCookie)
+	reqCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	resCSRF, err := hc.Do(reqCSRF)
+	if err != nil {
+		t.Fatalf("CSRF POST: %v", err)
+	}
+	resCSRF.Body.Close()
+	if resCSRF.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-site POST, got %d", resCSRF.StatusCode)
+	}
+
+	// 3. Replay rejection on duplicate POST /ws/sync/cfg
+	body := []byte(`{"padding_mode":"stealth"}`)
+	tsStr, sig := signClientSyncRequest(http.MethodPost, psk, time.Now().Unix(), body)
+	req1, _ := http.NewRequest(http.MethodPost, tsrv.URL+"/ws/sync/cfg", bytes.NewReader(body))
+	req1.Header.Set("X-Sync-Ts", tsStr)
+	req1.Header.Set("X-Sync-Auth", sig)
+	r1, err := hc.Do(req1)
+	if err != nil {
+		t.Fatalf("POST /cfg 1: %v", err)
+	}
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusOK || !strings.Contains(r1.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("expected JSON 200 on first POST /cfg, got status=%d ct=%q", r1.StatusCode, r1.Header.Get("Content-Type"))
+	}
+	req2, _ := http.NewRequest(http.MethodPost, tsrv.URL+"/ws/sync/cfg", bytes.NewReader(body))
+	req2.Header.Set("X-Sync-Ts", tsStr)
+	req2.Header.Set("X-Sync-Auth", sig)
+	r2, err := hc.Do(req2)
+	if err != nil {
+		t.Fatalf("POST /cfg replay: %v", err)
+	}
+	r2.Body.Close()
+	if !strings.Contains(r2.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("expected stealth HTML decoy on replayed POST /cfg, got ct=%q", r2.Header.Get("Content-Type"))
+	}
+
+	// 4. End-to-end Aether-Prism stream proxy through ClientManager -> aether-server -> echo server
+	wsURL := "ws" + strings.TrimPrefix(tsrv.URL, "http") + "/ws/sync"
+	prismMgr, err := session.NewClientManager(session.ClientConfig{
+		PSK:         psk,
+		Carriers:    2,
+		StripedMode: "smart",
+		Endpoints: []carrier.Endpoint{
+			{Name: "prism-test", URL: wsURL, Transport: "prism", WireMask: true, Priority: 0},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewClientManager(prism): %v", err)
+	}
+	defer prismMgr.Close()
+	sctx, scancel := context.WithTimeout(context.Background(), 6*time.Second)
+	if err := prismMgr.Start(sctx); err != nil {
+		scancel()
+		t.Fatalf("prismMgr.Start: %v", err)
+	}
+	scancel()
+
+	octx, ocancel := context.WithTimeout(context.Background(), 5*time.Second)
+	st, err := prismMgr.OpenStream(octx, echoHost, uint16(echoPort))
+	ocancel()
+	if err != nil {
+		t.Fatalf("prism OpenStream: %v", err)
+	}
+	payload := bytes.Repeat([]byte("AETHER-PRISM-V14-MULTI-ALPN!"), 3000)
+	wErrCh := make(chan error, 1)
+	go func() {
+		if _, werr := st.Write(payload); werr != nil {
+			wErrCh <- werr
+			return
+		}
+		wErrCh <- st.CloseWrite()
+	}()
+	echoed, err := io.ReadAll(st)
+	st.Close()
+	if err != nil || <-wErrCh != nil || !bytes.Equal(echoed, payload) {
+		t.Fatalf("prism echo failed: err=%v len=%d/%d", err, len(echoed), len(payload))
+	}
+
+	// 5. End-to-end WebSocket WireMask stream proxy
+	wsMgr, err := session.NewClientManager(session.ClientConfig{
+		PSK:      psk,
+		Carriers: 1,
+		Endpoints: []carrier.Endpoint{
+			{Name: "ws-mask", URL: wsURL, Transport: "ws", WireMask: true, Priority: 0},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewClientManager(ws wiremask): %v", err)
+	}
+	defer wsMgr.Close()
+	wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := wsMgr.Start(wctx); err != nil {
+		wcancel()
+		t.Fatalf("wsMgr.Start(wiremask): %v", err)
+	}
+	wcancel()
+	octx2, ocancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	st2, err := wsMgr.OpenStream(octx2, echoHost, uint16(echoPort))
+	ocancel2()
+	if err != nil {
+		t.Fatalf("ws wiremask OpenStream: %v", err)
+	}
+	msg2 := []byte("ws-wiremask-v14-verified")
+	_, _ = st2.Write(msg2)
+	_ = st2.CloseWrite()
+	got2, _ := io.ReadAll(st2)
+	st2.Close()
+	if !bytes.Equal(got2, msg2) {
+		t.Fatalf("ws wiremask echo mismatch: got %q want %q", got2, msg2)
 	}
 }

@@ -53,7 +53,7 @@ func TOTPPathForSlot(psk []byte, now time.Time, slot int) string {
 }
 
 // MatchTOTPPath validates reqPath against all 4 slots across [epoch-1, epoch, epoch+1] (15-min skew window)
-// in constant time. Returns the matched transport route ("ws", "h2", "xhttp", "media", etc.) or "".
+// in constant time. Returns the matched transport route ("ws", "prism", "helix", "h2", "xhttp", etc.) or "".
 func MatchTOTPPath(psk []byte, reqPath string, now time.Time) string {
 	if len(psk) == 0 {
 		return ""
@@ -80,6 +80,8 @@ func MatchTOTPPath(psk []byte, reqPath string, now time.Time) string {
 				switch reqPath[len(base):] {
 				case "/p":
 					return "phantom"
+				case "/prism":
+					return "prism"
 				case "/helix":
 					return "helix"
 				case "/h2", "/h3", "/quic":
@@ -94,8 +96,6 @@ func MatchTOTPPath(psk []byte, reqPath string, now time.Time) string {
 					return "wsh2"
 				case "/asset":
 					return "asset"
-				case "/media":
-					return "media"
 				case "/range":
 					return "range"
 				case "/doh":

@@ -429,6 +429,7 @@ type TurboCarrier struct {
 	profile        TurboProfile
 	streamID       string
 	baseURL        string
+	postBaseURL    string
 	rt             http.RoundTripper
 	postRT         http.RoundTripper // Dedicated uplink transport (decouples POST ACKs/WindowUpdates from streaming GET downlink!)
 	closeRT        func()
@@ -555,7 +556,12 @@ func applyTurboHeaders(h http.Header, ep Endpoint, prof TurboProfile, isPost boo
 
 // DialTurbo dials a Turbo-Duplex carrier for the given profile (H2, gRPC, XHTTP, RPC, WS-H2, or Asset).
 func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof TurboProfile) (*TurboCarrier, error) {
+	origAutoUA := strings.TrimSpace(ep.UAProfile) == "" || strings.EqualFold(strings.TrimSpace(ep.UAProfile), "auto")
 	ep = ResolveEndpointPersona(ep)
+	if origAutoUA && prof.DefaultUA != "" {
+		// Preserve "auto" UA so applyTurboHeaders can apply protocol-authentic UA (e.g. grpc-go)
+		ep.UAProfile = "auto"
+	}
 	ep.Transport = prof.Name
 	baseNoQuery, u, err := resolveTurboURL(ep, prof)
 	if err != nil {
@@ -574,7 +580,8 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 	var sid [12]byte
 	_, _ = rand.Read(sid[:])
 	streamID := hex.EncodeToString(sid[:])
-	baseURL := baseNoQuery + "?id=" + streamID + "&v=3"
+	postBaseURL := baseNoQuery + "?id=" + streamID + "&v=3"
+	baseURL := postBaseURL
 	if ep.WireMask && ep.PSK != "" {
 		baseURL += "&xm=1"
 	}
@@ -762,6 +769,7 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		profile:        prof,
 		streamID:       streamID,
 		baseURL:        baseURL,
+		postBaseURL:    postBaseURL,
 		rt:             rt,
 		postRT:         postRT,
 		closeRT:        closeRT,
@@ -813,7 +821,7 @@ func (c *TurboCarrier) maintainExtraLane(reqCtx context.Context, lane int) {
 			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
 			}
 		}
-		laneURL := c.baseURL + "&lane=" + strconv.Itoa(lane) + "&r=" + strconv.Itoa(attempt)
+		laneURL := RefreshTOTPURL(c.baseURL, c.endpoint, c.profile.PathSuffix) + "&lane=" + strconv.Itoa(lane) + "&r=" + strconv.Itoa(attempt)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, laneURL, nil)
 		if err != nil {
 			return
@@ -1081,11 +1089,12 @@ func (c *TurboCarrier) uplinkWorker(ch <-chan turboSendJob) {
 		case job := <-ch:
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
+			postBase := RefreshTOTPURL(c.postBaseURL, c.endpoint, c.profile.PathSuffix)
 			var postURL string
 			if job.express {
-				postURL = c.baseURL + "&seq=0&e=1&xm=" + strconv.FormatUint(job.expressSeq, 10)
+				postURL = postBase + "&seq=0&e=1&xm=" + strconv.FormatUint(job.expressSeq, 10)
 			} else {
-				postURL = c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
+				postURL = postBase + "&seq=" + strconv.FormatUint(job.seq, 10)
 			}
 
 			var lastErr error
@@ -1114,8 +1123,12 @@ func (c *TurboCarrier) uplinkWorker(ch <-chan turboSendJob) {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
 				cancel()
-				if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+				if (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent) && !IsHTMLDecoyResponse(resp) {
 					ok = true
+					break
+				}
+				if IsHTMLDecoyResponse(resp) {
+					lastErr = errors.New("hit decoy HTML on uplink")
 					break
 				}
 				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)

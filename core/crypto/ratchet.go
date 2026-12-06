@@ -159,7 +159,7 @@ func (sc *SessionCipher) tryAdvanceRecvSymEpoch(expectedPQ, expectedSym, steps u
 }
 
 // StagePQAsymmetricRatchet mixes fresh ephemeral X25519 + ML-KEM shared secrets into BOTH
-// directions' staged next PQ generation (`newPQGen`) without disrupting active traffic.
+// directions' staged next PQ generation (`newPQGen`) with forward-secret root-key chaining.
 // Both client and server call this after exchanging FrameRatchetInit / FrameRatchetAck.
 func (sc *SessionCipher) StagePQAsymmetricRatchet(newPQGen uint32, dhSecret, pqSecret []byte) error {
 	if !sc.IsV5() || sc.CipherID == CipherNone {
@@ -170,16 +170,40 @@ func (sc *SessionCipher) StagePQAsymmetricRatchet(newPQGen uint32, dhSecret, pqS
 		sendDir, recvDir = "s2c", "c2s"
 	}
 
-	// Derive both keys from the session-constant masterSecret + fresh (dhSecret || pqSecret)
-	// so symmetric epoch drift between send & recv NEVER desynchronizes the asymmetric PQ ratchet!
-	sChain, sAEAD, sSalt, err := derivePQRatchetRoot(sc.masterSecret, dhSecret, pqSecret, sc.CipherID, newPQGen, sendDir)
+	// Chain from the previous PQ generation's forward-secret root key (gen 0 = masterSecret),
+	// so compromising memory later can NEVER recover past PQ generations (true forward secrecy + PCS)!
+	sc.pqRootMu.Lock()
+	if sc.pqRootByGen == nil {
+		sc.pqRootByGen = map[uint32][KeySize]byte{0: sc.masterSecret}
+	}
+	prevRoot, ok := sc.pqRootByGen[newPQGen-1]
+	if !ok {
+		prevRoot = sc.masterSecret
+	}
+	sc.pqRootMu.Unlock()
+
+	sChain, sAEAD, sSalt, err := derivePQRatchetRoot(prevRoot, dhSecret, pqSecret, sc.CipherID, newPQGen, sendDir)
 	if err != nil {
 		return err
 	}
-	rChain, rAEAD, rSalt, err := derivePQRatchetRoot(sc.masterSecret, dhSecret, pqSecret, sc.CipherID, newPQGen, recvDir)
+	rChain, rAEAD, rSalt, err := derivePQRatchetRoot(prevRoot, dhSecret, pqSecret, sc.CipherID, newPQGen, recvDir)
 	if err != nil {
 		return err
 	}
+	// Derive next chained PQ root key and wipe superseded roots older than newPQGen-1.
+	nextRoot, _, _, err := derivePQRatchetRoot(prevRoot, dhSecret, pqSecret, sc.CipherID, newPQGen, "root")
+	if err != nil {
+		return err
+	}
+	sc.pqRootMu.Lock()
+	sc.pqRootByGen[newPQGen] = nextRoot
+	for g, old := range sc.pqRootByGen {
+		if g+1 < newPQGen {
+			clear(old[:])
+			delete(sc.pqRootByGen, g)
+		}
+	}
+	sc.pqRootMu.Unlock()
 
 	now := time.Now()
 	sc.sendMu.Lock()
@@ -265,12 +289,24 @@ func (sc *SessionCipher) tryPromoteAndOpenRecvPQ(targetPQGen uint32, symLow uint
 	testChain := st.chainKey
 	targetSym := uint32(0)
 
-	// Also allow 1..maxSymEpochStep symmetric advances inside the new PQ generation
+	type skippedSym struct {
+		aead     cipher.AEAD
+		salt     [16]byte
+		symEpoch uint32
+	}
+	var skipped []skippedSym
+
+	// Also allow 1..maxSymEpochStep symmetric advances inside the new PQ generation,
+	// retaining skipped intermediate epochs (0..symLow-1) so sibling carriers don't drop!
 	if symLow > 0 && symLow <= maxSymEpochStep {
+		skipped = append(skipped, skippedSym{aead: testAEAD, salt: testSalt, symEpoch: 0})
 		for i := uint32(1); i <= uint32(symLow); i++ {
 			nc, na, ns, err := deriveSymRatchetStep(testChain, sc.CipherID, targetPQGen, i)
 			if err != nil {
 				return nil, false
+			}
+			if i < uint32(symLow) {
+				skipped = append(skipped, skippedSym{aead: na, salt: ns, symEpoch: i})
 			}
 			testChain, testAEAD, testSalt, targetSym = nc, na, ns, i
 		}
@@ -284,8 +320,12 @@ func (sc *SessionCipher) tryPromoteAndOpenRecvPQ(targetPQGen uint32, symLow uint
 		return nil, false
 	}
 
+	now := time.Now()
 	delete(sc.stagedRecvPQ, targetPQGen)
-	sc.pushPrevRecvLocked(sc.recvAEAD, sc.recvSalt, sc.recvPQGen, sc.recvSymEpoch, time.Now())
+	sc.pushPrevRecvLocked(sc.recvAEAD, sc.recvSalt, sc.recvPQGen, sc.recvSymEpoch, now)
+	for _, sk := range skipped {
+		sc.pushPrevRecvLocked(sk.aead, sk.salt, targetPQGen, sk.symEpoch, now)
+	}
 	sc.recvChainKey = testChain
 	sc.recvAEAD = testAEAD
 	sc.recvSalt = testSalt

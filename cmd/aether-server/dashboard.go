@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,7 +17,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "13.1.0"
+const serverVersion = "14.0.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -33,28 +35,90 @@ func readMemUsageMB() (allocMB, sysMB float64) {
 	return allocMB, sysMB
 }
 
-// handleAdminRoute authenticates /{ADMIN_KEY}/... in constant time.
+func (s *Server) isAdminKeyValid(candidate string) bool {
+	if len(s.adminKey) == 0 || candidate == "" {
+		return false
+	}
+	gotHash := sha256.Sum256([]byte(candidate))
+	expHash := sha256.Sum256(s.adminKey)
+	return subtle.ConstantTimeCompare(gotHash[:], expHash[:]) == 1
+}
+
+func (s *Server) adminCookieValue() string {
+	mac := hmac.New(sha256.New, s.adminKey)
+	mac.Write([]byte("aether-admin-cookie-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) hasValidAdminCookie(r *http.Request) bool {
+	if len(s.adminKey) == 0 {
+		return false
+	}
+	c, err := r.Cookie("aether_admin")
+	if err != nil || c.Value == "" {
+		return false
+	}
+	expected := s.adminCookieValue()
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(expected)) == 1
+}
+
+// handleAdminRoute authenticates admin requests via /{ADMIN_KEY}/..., X-Admin-Key header,
+// or HttpOnly SameSite=Strict session cookie in constant time.
 // Returns true if the request was handled as an authenticated admin route; false falls through to decoy HTML.
 func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) bool {
 	if len(s.adminKey) == 0 {
 		return false
 	}
+	var subPath string
+	viaPathKey := false
+
 	trimmed := strings.TrimPrefix(r.URL.Path, "/")
-	if trimmed == "" {
-		return false
+	if trimmed != "" {
+		var keyPart, rest string
+		if idx := strings.IndexByte(trimmed, '/'); idx >= 0 {
+			keyPart = trimmed[:idx]
+			rest = trimmed[idx:]
+		} else {
+			keyPart = trimmed
+			rest = "/"
+		}
+		if s.isAdminKeyValid(keyPart) {
+			subPath = rest
+			viaPathKey = true
+		}
 	}
-	var keyPart, subPath string
-	if idx := strings.IndexByte(trimmed, '/'); idx >= 0 {
-		keyPart = trimmed[:idx]
-		subPath = trimmed[idx:]
-	} else {
-		keyPart = trimmed
-		subPath = "/"
+	if !viaPathKey {
+		hdrKey := strings.TrimSpace(r.Header.Get("X-Admin-Key"))
+		if (hdrKey != "" && s.isAdminKeyValid(hdrKey)) || s.hasValidAdminCookie(r) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				subPath = r.URL.Path
+			} else {
+				return false
+			}
+		} else {
+			return false
+		}
 	}
-	gotHash := sha256.Sum256([]byte(keyPart))
-	expHash := sha256.Sum256(s.adminKey)
-	if subtle.ConstantTimeCompare(gotHash[:], expHash[:]) != 1 {
-		return false
+
+	// CSRF protection on state-mutating admin POST endpoints.
+	if r.Method == http.MethodPost {
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+			http.Error(w, "forbidden cross-site request", http.StatusForbidden)
+			return true
+		}
+	}
+
+	if viaPathKey && (subPath == "/" || subPath == "") {
+		isHTTPS := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+		http.SetCookie(w, &http.Cookie{
+			Name:     "aether_admin",
+			Value:    s.adminCookieValue(),
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   isHTTPS,
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   12 * 3600,
+		})
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
@@ -73,6 +137,12 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) bool {
 
 	case subPath == "/api/stats" && r.Method == http.MethodGet:
 		s.handleAPIStats(w, r)
+		return true
+
+	case subPath == "/api/provision" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"psk": string(s.psk),
+		})
 		return true
 
 	case subPath == "/api/sync" && r.Method == http.MethodGet:
@@ -219,11 +289,19 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 					})
 				}
 			}
+			pqLvl := st.PQLevel
+			if st.PQActive {
+				if pqLvl == "1024" {
+					pqLvl = "mlkem1024"
+				} else if pqLvl == "768" {
+					pqLvl = "mlkem768"
+				}
+			}
 			sessions = append(sessions, sessInfo{
 				ID:              fmt.Sprintf("%x", ps.ID[:6]),
 				Cipher:          st.Cipher,
 				PQActive:        st.PQActive,
-				PQLevel:         st.PQLevel,
+				PQLevel:         pqLvl,
 				TranscriptBound: true,
 				Transport:       "phantom",
 				Carriers:        st.ActiveLanes,
@@ -303,7 +381,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		"dns_cache_hit_pct": hitPct,
 		"ws_url":            wsURL,
 		"fallback_default":  sc.FallbackURL,
-		"psk":               string(s.psk),
+		"psk_set":           len(s.psk) > 0,
 		"recent_conns":      recentConns,
 		"sync_config":       sc,
 		"config": map[string]any{
@@ -317,7 +395,6 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"filter_aaaa":         sc.FilterAAAA,
 			"cipher":              sc.Cipher,
 			"transport":           sc.Transport,
-			"media_profile":       sc.MediaProfile,
 			"ech_enabled":         sc.ECHEnabled,
 			"ech_domain":          sc.ECHDomain,
 			"pq_enabled":          sc.PQEnabled,
@@ -2239,6 +2316,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-6">
             <legend class="field-label">Aether Protocol Profile (1-Tap)</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Aether protocol profile">
+              <label class="seg-pill"><input type="radio" name="protocol_profile" value="prism" data-label="Aether-Prism">Aether-Prism</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="phantom" data-label="PHANTOM">PHANTOM</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="mux" data-label="Aether-Mux" checked>Aether-Mux</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="fast" data-label="Aether-Fast">Aether-Fast</label>
@@ -2261,19 +2339,13 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-3">
             <legend class="field-label">Transport Mode</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Transport mode">
+              <label class="seg-pill"><input type="radio" name="transport" value="prism" data-label="Aether-Prism Multi-ALPN">Prism</label>
               <label class="seg-pill"><input type="radio" name="transport" value="phantom" data-label="PHANTOM Standalone">PHANTOM</label>
               <label class="seg-pill"><input type="radio" name="transport" value="auto" data-label="Auto" checked>Auto</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="helix" data-label="Aether-Helix Dual-Strand">Helix</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="helix" data-label="Aether-Helix v2">Helix v2</label>
               <label class="seg-pill"><input type="radio" name="transport" value="ws" data-label="WebSocket">WebSocket</label>
               <label class="seg-pill"><input type="radio" name="transport" value="h3" data-label="HTTP/3 QUIC">H3 QUIC</label>
               <label class="seg-pill"><input type="radio" name="transport" value="xhttp" data-label="XHTTP Dual">XHTTP</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="media" data-label="Media Video/Call">Media</label>
-            </div>
-            <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="Media camouflage persona">
-              <label class="seg-pill"><input type="radio" name="media_profile" value="cdn_video" data-label="CDN Video" checked>CDN Video</label>
-              <label class="seg-pill"><input type="radio" name="media_profile" value="google_video" data-label="Google Video">Google Video</label>
-              <label class="seg-pill"><input type="radio" name="media_profile" value="video_call" data-label="Video Call">Video Call</label>
-              <label class="seg-pill"><input type="radio" name="media_profile" value="live_stream" data-label="Live Stream">Live HLS</label>
             </div>
           </fieldset>
 
@@ -2338,14 +2410,14 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-2">
             <legend class="field-label">Chunk &amp; Stream Striping</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Chunk and window profile">
-              <label class="seg-pill"><input type="radio" name="window_profile" value="max" data-label="Max Speed" checked>Max</label>
-              <label class="seg-pill"><input type="radio" name="window_profile" value="auto" data-label="Adaptive Auto">Auto</label>
+              <label class="seg-pill"><input type="radio" name="window_profile" value="auto" data-label="Adaptive Auto" checked>Auto</label>
+              <label class="seg-pill"><input type="radio" name="window_profile" value="max" data-label="Max Speed">Max</label>
               <label class="seg-pill"><input type="radio" name="window_profile" value="balanced" data-label="Balanced">Balanced</label>
               <label class="seg-pill"><input type="radio" name="window_profile" value="gaming" data-label="Gaming">Gaming</label>
             </div>
             <div class="seg-group seg-wrap" style="margin-top:6px" role="radiogroup" aria-label="Stream striping mode">
-              <label class="seg-pill"><input type="radio" name="striped_mode" value="pinned" data-label="Pinned" checked>Pinned</label>
-              <label class="seg-pill"><input type="radio" name="striped_mode" value="smart" data-label="Smart">Smart</label>
+              <label class="seg-pill"><input type="radio" name="striped_mode" value="smart" data-label="Smart Auto" checked>Smart</label>
+              <label class="seg-pill"><input type="radio" name="striped_mode" value="pinned" data-label="Pinned">Pinned</label>
               <label class="seg-pill"><input type="radio" name="striped_mode" value="striped" data-label="Striped">Striped</label>
             </div>
           </fieldset>
@@ -2628,8 +2700,17 @@ const dashboardHTML = `<!doctype html>
                 <span class="radio-card-name">Quad9 DoH</span>
                 <input type="radio" name="dns_preset" value="quad9_doh">
               </span>
-              <span class="radio-card-ip">9.9.9.9/doh</span>
+              <span class="radio-card-ip">dns.quad9.net</span>
               <span class="radio-card-meta">Malware Shield</span>
+            </label>
+
+            <label class="radio-card">
+              <span class="radio-card-top">
+                <span class="radio-card-name">AdGuard DoQ</span>
+                <input type="radio" name="dns_preset" value="adguard_doq">
+              </span>
+              <span class="radio-card-ip">QUIC/853</span>
+              <span class="radio-card-meta">Encrypted QUIC</span>
             </label>
           </div>
         </fieldset>
@@ -2963,6 +3044,26 @@ const dashboardHTML = `<!doctype html>
   var fallbackTouched = false;
   var rawAndroidUri = '';
   var rawCliCmd = '';
+  var provisionedPsk = '';
+  var provisionFetching = false;
+
+  async function ensureProvisionPsk() {
+    if (provisionedPsk || provisionFetching) return;
+    provisionFetching = true;
+    try {
+      var r = await fetch(base + '/api/provision', { cache: 'no-store' });
+      if (r.ok) {
+        var j = await r.json();
+        if (j && typeof j.psk === 'string' && j.psk) {
+          provisionedPsk = j.psk;
+          renderLinks();
+        }
+      }
+    } catch (e) {}
+    finally {
+      provisionFetching = false;
+    }
+  }
 
   var downSeries = new Array(MAX_SAMPLES).fill(0);
   var upSeries = new Array(MAX_SAMPLES).fill(0);
@@ -3432,7 +3533,6 @@ const dashboardHTML = `<!doctype html>
     if (sc.protocol_profile) setRadioGroup('protocol_profile', sc.protocol_profile);
     if (sc.cipher) setRadioGroup('cipher', sc.cipher);
     if (sc.transport) setRadioGroup('transport', sc.transport);
-    if (sc.media_profile) setRadioGroup('media_profile', sc.media_profile);
     if (sc.fingerprint) setRadioGroup('fingerprint', sc.fingerprint);
     if (sc.padding_mode) setRadioGroup('padding_mode', sc.padding_mode);
     if (sc.fragment_mode) setRadioGroup('fragment_mode', sc.fragment_mode);
@@ -3541,7 +3641,6 @@ const dashboardHTML = `<!doctype html>
     var protocolProfile = sc.protocol_profile || getCheckedVal('protocol_profile', 'mux');
     var cipher = sc.cipher || getCheckedVal('cipher', 'xchacha20-poly1305');
     var transport = sc.transport || getCheckedVal('transport', 'auto');
-    var mediaProfile = sc.media_profile || getCheckedVal('media_profile', 'cdn_video');
     var echChk = document.getElementById('chkEchEnabled');
     var echEnabled = typeof sc.ech_enabled === 'boolean' ? sc.ech_enabled : Boolean(echChk && echChk.checked);
     var echInp = document.getElementById('echDomainInput');
@@ -3553,8 +3652,8 @@ const dashboardHTML = `<!doctype html>
     var uaProfile = sc.ua_profile || getCheckedVal('ua_profile', 'auto');
     var alpnMode = sc.alpn_mode || getCheckedVal('alpn_mode', 'auto');
     var quicMode = sc.quic_mode || getCheckedVal('quic_mode', 'full');
-    var windowProfile = sc.window_profile || getCheckedVal('window_profile', 'max');
-    var stripedMode = sc.striped_mode || getCheckedVal('striped_mode', 'pinned');
+    var windowProfile = sc.window_profile || getCheckedVal('window_profile', 'auto');
+    var stripedMode = sc.striped_mode || getCheckedVal('striped_mode', 'smart');
     var chaffMode = sc.chaff_mode || getCheckedVal('chaff_mode', 'off');
     var connRotateSec = typeof sc.conn_rotate_sec === 'number' ? sc.conn_rotate_sec : parseInt(getCheckedVal('conn_rotate_sec', '0'), 10);
     var pingIntervalSec = typeof sc.ping_interval_sec === 'number' ? sc.ping_interval_sec : parseInt(getCheckedVal('ping_interval_sec', '15'), 10);
@@ -3657,15 +3756,18 @@ const dashboardHTML = `<!doctype html>
       endpoints.push(fbEp);
     }
 
+    var activePsk = provisionedPsk || lastData.psk || '';
+    if (!activePsk && lastData.psk_set) {
+      ensureProvisionPsk();
+    }
     var obj = {
-      psk: lastData.psk,
+      psk: activePsk,
       primary_url: lastData.ws_url,
       endpoints: endpoints,
       protocol_profile: protocolProfile,
       carriers: carriers,
       cipher: cipher,
       transport: transport,
-      media_profile: mediaProfile,
       ech_enabled: echEnabled,
       ech_domain: echDomain,
       pq_enabled: pqEnabled,
@@ -3727,13 +3829,12 @@ const dashboardHTML = `<!doctype html>
     if (redundantCtrl) cliFlags += ' -redundant-ctrl';
     if (uaProfile && uaProfile !== 'auto') cliFlags += ' -ua ' + uaProfile;
     if (alpnMode && alpnMode !== 'auto') cliFlags += ' -alpn ' + alpnMode;
-    if (mediaProfile && mediaProfile !== 'cdn_video') cliFlags += ' -media-profile ' + mediaProfile;
     if (echEnabled) cliFlags += ' -ech -ech-domain ' + sq(echDomain);
     if (!pqEnabled || pqLevel === 'off') cliFlags += ' -pq=false';
     else if (pqLevel === '1024') cliFlags += ' -pq-level 1024';
     if (!autoReturnPrimary) cliFlags += ' -auto-return=false';
-    if (windowProfile && windowProfile !== 'max') cliFlags += ' -window ' + windowProfile;
-    if (stripedMode && stripedMode !== 'pinned') cliFlags += ' -striped ' + stripedMode;
+    if (windowProfile && windowProfile !== 'auto') cliFlags += ' -window ' + windowProfile;
+    if (stripedMode && stripedMode !== 'smart') cliFlags += ' -striped ' + stripedMode;
     if (customPath && customPath !== defaultPath) cliFlags += ' -path ' + sq(customPath);
     if (sniHost) cliFlags += ' -sni ' + sq(sniHost);
     if (hostHeader) cliFlags += ' -host ' + sq(hostHeader);
@@ -3748,7 +3849,7 @@ const dashboardHTML = `<!doctype html>
     if (cip) cliFlags += ' -clean-ip ' + sq(cip);
     if (fb) cliFlags += ' -fallback ' + sq(fb);
 
-    rawCliCmd = './aether-client -server ' + sq(lastData.ws_url) + ' -psk ' + sq(lastData.psk) + cliFlags;
+    rawCliCmd = './aether-client -server ' + sq(lastData.ws_url) + ' -psk ' + sq(activePsk) + cliFlags;
 
     var outEl = document.getElementById('provOutput');
     var wellEl = document.getElementById('provCodeWell');
@@ -3785,6 +3886,9 @@ const dashboardHTML = `<!doctype html>
     record_split: true,
     wire_mask: true,
     redundant_ctrl: true,
+    totp_paths: true,
+    zero_rtt: true,
+    asymmetric_swarm: true,
     filter_aaaa: true,
     auto_return_primary: true,
     ech_enabled: true,
@@ -4203,7 +4307,6 @@ const dashboardHTML = `<!doctype html>
           sc.protocol_profile || '',
           sc.cipher || '',
           sc.transport || '',
-          sc.media_profile || '',
           sc.ech_enabled ? '1' : '0',
           sc.ech_domain || '',
           sc.pq_enabled ? '1' : '0',
@@ -4324,7 +4427,7 @@ const dashboardHTML = `<!doctype html>
         return s ? s.split(/[\s,;]+/).map(function (x) { return x.trim().toLowerCase(); }).filter(Boolean) : [];
       };
       var payload = { adblock_block: parseList(blkRaw), adblock_allow: parseList(alwRaw) };
-      fetch('/api/config', {
+      fetch(base + '/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -4371,7 +4474,6 @@ const dashboardHTML = `<!doctype html>
     { name: 'protocol_profile', title: 'Protocol Profile' },
     { name: 'cipher', title: 'Cipher' },
     { name: 'transport', title: 'Transport' },
-    { name: 'media_profile', title: 'Media Persona' },
     { name: 'fingerprint', title: 'Fingerprint' },
     { name: 'padding_mode', title: 'Padding' },
     { name: 'fragment_mode', title: 'TLS Fragmentation' },
@@ -4587,6 +4689,7 @@ const dashboardHTML = `<!doctype html>
 
   // ── Init ────────────────────────────────────────────────────────────────
   resizeChart();
+  ensureProvisionPsk();
   poll(false);
   setInterval(function () {
     if (!document.hidden) poll(false);

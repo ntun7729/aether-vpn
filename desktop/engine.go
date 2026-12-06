@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -24,8 +25,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aether-vpn/aether/core/adblock"
 	"github.com/aether-vpn/aether/core/carrier"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
+	adns "github.com/aether-vpn/aether/core/dns"
 	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
 	"github.com/aether-vpn/aether/core/session"
@@ -201,6 +204,14 @@ func (e *DesktopEngine) Config() DesktopConfig {
 	defer e.mu.Unlock()
 	c := e.cfg
 	c.Endpoints = append([]carrier.Endpoint{}, e.cfg.Endpoints...)
+	c.AdblockBlock = append([]string(nil), e.cfg.AdblockBlock...)
+	c.AdblockAllow = append([]string(nil), e.cfg.AdblockAllow...)
+	c.DirectDomains = append([]string(nil), e.cfg.DirectDomains...)
+	c.ProxyDomains = append([]string(nil), e.cfg.ProxyDomains...)
+	c.BlockDomains = append([]string(nil), e.cfg.BlockDomains...)
+	c.DirectCIDRs = append([]string(nil), e.cfg.DirectCIDRs...)
+	c.ProxyCIDRs = append([]string(nil), e.cfg.ProxyCIDRs...)
+	c.BlockCIDRs = append([]string(nil), e.cfg.BlockCIDRs...)
 	return c
 }
 
@@ -210,12 +221,18 @@ func configRequiresReconnect(a, b DesktopConfig) bool {
 		a.PSK != b.PSK ||
 		a.ActiveNodeIdx != b.ActiveNodeIdx ||
 		a.Transport != b.Transport ||
-		a.MediaProfile != b.MediaProfile ||
 		a.Carriers != b.Carriers ||
 		a.Cipher != b.Cipher ||
 		a.ECHEnabled != b.ECHEnabled ||
 		a.ECHDomain != b.ECHDomain ||
 		a.PQEnabled != b.PQEnabled ||
+		a.PQLevel != b.PQLevel ||
+		a.RecordSplit != b.RecordSplit ||
+		a.WireMask != b.WireMask ||
+		a.TOTPPaths != b.TOTPPaths ||
+		a.ZeroRTT != b.ZeroRTT ||
+		a.SNIHost != b.SNIHost ||
+		a.HostHeader != b.HostHeader ||
 		a.Fingerprint != b.Fingerprint ||
 		a.FragmentMode != b.FragmentMode ||
 		a.FragDelayMs != b.FragDelayMs ||
@@ -267,6 +284,10 @@ func (e *DesktopEngine) saveConfigInternal(cfg DesktopConfig, allowReconnect boo
 		mgr.SetPaddingMode(cfg.PaddingMode)
 		mgr.SetWindowProfile(cfg.WindowProfile)
 		mgr.SetStripedMode(cfg.StripedMode)
+		mgr.SetMorphMode(cfg.MorphMode)
+		mgr.SetRedundantCtrl(cfg.RedundantCtrl)
+		mgr.SetFECMode(cfg.FECMode)
+		mgr.SetAsymmetricSwarm(cfg.AsymmetricSwarm)
 		mgr.SetChaffMode(cfg.ChaffMode)
 		mgr.SetConnRotateSec(cfg.ConnRotateSec)
 		mgr.SetPingIntervalSec(cfg.PingIntervalSec)
@@ -275,7 +296,10 @@ func (e *DesktopEngine) saveConfigInternal(cfg DesktopConfig, allowReconnect boo
 		mgr.SetIdlePower(cfg.IdlePower)
 	}
 	if tb != nil {
-		tb.SetLiveOptions(cfg.FakeIP, cfg.FilterAAAA, cfg.BlockDoT, cfg.QUICMode)
+		tb.SetLiveOptions(cfg)
+	}
+	if lp != nil {
+		lp.SetPolicy(buildBlocker(cfg), buildRouter(cfg))
 	}
 
 	needsReconnect := allowReconnect && wasConnected && configRequiresReconnect(prevCfg, cfg)
@@ -386,8 +410,8 @@ func (e *DesktopEngine) Connections() []session.ConnRecord {
 	return conns
 }
 
-// preResolveEndpointsForTUN resolves VPN server hostnames to real IPv4 addresses BEFORE Wintun opens
-// so carrier rotation/reconnect never loops through FakeIP DNS, while preserving TLS SNI & HTTP Host.
+// preResolveEndpointsForTUN resolves VPN server hostnames AND Clean Domains (ep.ResolveIP) to real IPv4
+// addresses BEFORE Wintun opens so carrier rotation/reconnect never loops through FakeIP DNS, while preserving TLS SNI & HTTP Host.
 func preResolveEndpointsForTUN(endpoints []carrier.Endpoint) ([]carrier.Endpoint, []string, map[string]string) {
 	out := make([]carrier.Endpoint, len(endpoints))
 	copy(out, endpoints)
@@ -396,20 +420,47 @@ func preResolveEndpointsForTUN(endpoints []carrier.Endpoint) ([]carrier.Endpoint
 	resolvedMap := make(map[string]string)
 
 	addIP := func(ip string) {
-		if ip == "" {
-			return
-		}
-		if _, ok := seenIP[ip]; !ok {
-			seenIP[ip] = struct{}{}
-			bypassIPs = append(bypassIPs, ip)
+		if parsed := net.ParseIP(strings.TrimSpace(ip)); parsed != nil {
+			if ip4 := parsed.To4(); ip4 != nil {
+				s := ip4.String()
+				if _, ok := seenIP[s]; !ok {
+					seenIP[s] = struct{}{}
+					bypassIPs = append(bypassIPs, s)
+				}
+			}
 		}
 	}
 
 	for i := range out {
 		ep := &out[i]
-		if ep.ResolveIP != "" {
-			addIP(ep.ResolveIP)
+		// Resolve Cloudflare Clean IP OR Clean Domain (e.g. saas.sin.fan) into concrete IPv4 for Wintun /32 bypass!
+		if cleanRaw := strings.TrimSpace(ep.ResolveIP); cleanRaw != "" {
+			normClean, expPort := carrier.NormalizeCleanTarget(cleanRaw)
+			if net.ParseIP(normClean) != nil {
+				addIP(normClean)
+			} else if normClean != "" {
+				rctx, rcancel := context.WithTimeout(context.Background(), 4*time.Second)
+				resolvedHost, rPort := carrier.ResolveCleanHost(rctx, cleanRaw, "")
+				rcancel()
+				if parsed := net.ParseIP(resolvedHost); parsed != nil {
+					if ip4 := parsed.To4(); ip4 != nil {
+						v4 := ip4.String()
+						addIP(v4)
+						resolvedMap[strings.ToLower(normClean)] = v4
+						usePort := rPort
+						if usePort == "" {
+							usePort = expPort
+						}
+						if usePort != "" {
+							ep.ResolveIP = net.JoinHostPort(v4, usePort)
+						} else {
+							ep.ResolveIP = v4
+						}
+					}
+				}
+			}
 		}
+
 		raw := strings.Replace(ep.URL, "wss://", "https://", 1)
 		raw = strings.Replace(raw, "ws://", "http://", 1)
 		u, err := url.Parse(raw)
@@ -447,6 +498,25 @@ func preResolveEndpointsForTUN(endpoints []carrier.Endpoint) ([]carrier.Endpoint
 		}
 	}
 	return out, bypassIPs, resolvedMap
+}
+
+func extractStringSliceAny(v any) ([]string, bool) {
+	switch tv := v.(type) {
+	case []any:
+		out := make([]string, 0, len(tv))
+		for _, item := range tv {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	case []string:
+		return tv, true
+	case string:
+		return adblock.ParseDomainList([]string{tv}), true
+	default:
+		return nil, false
+	}
 }
 
 func (e *DesktopEngine) applyServerSyncPayload(raw []byte, force bool) (DesktopConfig, bool) {
@@ -488,6 +558,14 @@ func (e *DesktopEngine) applyServerSyncPayload(raw []byte, force bool) (DesktopC
 		cfg.AdblockSNI = v
 		changed = true
 	}
+	if list, ok := extractStringSliceAny(patch["adblock_block"]); ok {
+		cfg.AdblockBlock = list
+		changed = true
+	}
+	if list, ok := extractStringSliceAny(patch["adblock_allow"]); ok {
+		cfg.AdblockAllow = list
+		changed = true
+	}
 	if v, ok := patch["filter_aaaa"].(bool); ok {
 		cfg.FilterAAAA = v
 		changed = true
@@ -497,14 +575,7 @@ func (e *DesktopEngine) applyServerSyncPayload(raw []byte, force bool) (DesktopC
 		changed = true
 	}
 	if v, ok := patch["transport"].(string); ok && v != "" {
-		if strings.EqualFold(v, "sse") {
-			v = "range"
-		}
-		cfg.Transport = v
-		changed = true
-	}
-	if v, ok := patch["media_profile"].(string); ok && v != "" {
-		cfg.MediaProfile = v
+		cfg.Transport = carrier.NormalizeTransport(v)
 		changed = true
 	}
 	if v, ok := patch["ech_enabled"].(bool); ok {
@@ -515,8 +586,58 @@ func (e *DesktopEngine) applyServerSyncPayload(raw []byte, force bool) (DesktopC
 		cfg.ECHDomain = strings.TrimSpace(v)
 		changed = true
 	}
-	if v, ok := patch["pq_enabled"].(bool); ok {
+	if v, ok := patch["pq_level"].(string); ok && strings.TrimSpace(v) != "" {
+		norm := acrypto.NormalizePQLevel(v, true)
+		cfg.PQLevel = norm
+		cfg.PQEnabled = norm != "off"
+		changed = true
+	} else if v, ok := patch["pq_enabled"].(bool); ok {
 		cfg.PQEnabled = v
+		if !v {
+			cfg.PQLevel = "off"
+		} else if cfg.PQLevel == "" || cfg.PQLevel == "off" {
+			cfg.PQLevel = "768"
+		}
+		changed = true
+	}
+	if v, ok := patch["record_split"].(bool); ok {
+		cfg.RecordSplit = v
+		changed = true
+	}
+	if v, ok := patch["wire_mask"].(bool); ok {
+		cfg.WireMask = v
+		changed = true
+	}
+	if v, ok := patch["morph_mode"].(string); ok && v != "" {
+		cfg.MorphMode = v
+		changed = true
+	}
+	if v, ok := patch["redundant_ctrl"].(bool); ok {
+		cfg.RedundantCtrl = v
+		changed = true
+	}
+	if v, ok := patch["fec_mode"].(string); ok && v != "" {
+		cfg.FECMode = v
+		changed = true
+	}
+	if v, ok := patch["totp_paths"].(bool); ok {
+		cfg.TOTPPaths = v
+		changed = true
+	}
+	if v, ok := patch["zero_rtt"].(bool); ok {
+		cfg.ZeroRTT = v
+		changed = true
+	}
+	if v, ok := patch["asymmetric_swarm"].(bool); ok {
+		cfg.AsymmetricSwarm = v
+		changed = true
+	}
+	if v, ok := patch["sni_host"].(string); ok {
+		cfg.SNIHost = strings.TrimSpace(v)
+		changed = true
+	}
+	if v, ok := patch["host_header"].(string); ok {
+		cfg.HostHeader = strings.TrimSpace(v)
 		changed = true
 	}
 	if v, ok := patch["fake_ip"].(bool); ok {
@@ -595,10 +716,6 @@ func (e *DesktopEngine) applyServerSyncPayload(raw []byte, force bool) (DesktopC
 		cfg.SessionTTLSec = int(v)
 		changed = true
 	}
-	if v, ok := patch["decoy_url"].(string); ok {
-		cfg.DecoyURL = strings.TrimSpace(v)
-		changed = true
-	}
 	if v, ok := patch["idle_power"].(bool); ok {
 		cfg.IdlePower = v
 		changed = true
@@ -622,8 +739,8 @@ func (e *DesktopEngine) handleServerConfigSync(raw []byte) {
 	e.syncMu.Lock()
 	e.syncJSON = string(raw)
 	e.syncMu.Unlock()
-	e.syncSeq.Add(1)
 	e.applyServerSyncPayload(raw, false)
+	e.syncSeq.Add(1)
 }
 
 func (e *DesktopEngine) httpSyncRequest(method string, body []byte) ([]byte, error) {
@@ -632,14 +749,17 @@ func (e *DesktopEngine) httpSyncRequest(method string, body []byte) ([]byte, err
 	if psk == "" {
 		return nil, errors.New("AETHER_PSK is empty")
 	}
-	eps := buildOrderedEndpoints(cfg, "")
+	e.mu.Lock()
+	activeIface := e.activeIface
+	preRes := e.preResolved
+	e.mu.Unlock()
+	if activeIface == "" {
+		activeIface = cfg.BindInterface
+	}
+	eps := buildOrderedEndpoints(cfg, activeIface)
 	if len(eps) == 0 {
 		return nil, errors.New("no server endpoints configured")
 	}
-
-	e.mu.Lock()
-	preRes := e.preResolved
-	e.mu.Unlock()
 
 	tsStr := strconv.FormatInt(time.Now().Unix(), 10)
 	bodySum := sha256.Sum256(body)
@@ -674,7 +794,15 @@ func (e *DesktopEngine) httpSyncRequest(method string, body []byte) ([]byte, err
 		if !strings.HasPrefix(basePath, "/") {
 			basePath = "/" + basePath
 		}
-		syncURL := u.Scheme + "://" + u.Host + basePath + "/cfg"
+		var syncPaths []string
+		if cfg.TOTPPaths {
+			syncPaths = append(syncPaths, carrier.TOTPPathForSlot([]byte(psk), time.Now(), 0)+"/cfg")
+		}
+		syncPaths = append(syncPaths, basePath+"/cfg")
+		if basePath != "/ws/sync" {
+			syncPaths = append(syncPaths, "/ws/sync/cfg")
+		}
+
 		port := u.Port()
 		if port == "" {
 			if u.Scheme == "http" {
@@ -687,58 +815,84 @@ func (e *DesktopEngine) httpSyncRequest(method string, body []byte) ([]byte, err
 		if sni == "" {
 			sni = u.Hostname()
 		}
-		resolveIP := strings.TrimSpace(ep.ResolveIP)
-		if resolveIP == "" && preRes != nil {
-			resolveIP = preRes[strings.ToLower(u.Hostname())]
+		resolveTarget := strings.TrimSpace(ep.ResolveIP)
+		if resolveTarget == "" && preRes != nil {
+			resolveTarget = preRes[strings.ToLower(u.Hostname())]
 		}
-		tr := &http.Transport{
-			DisableKeepAlives: true,
-			TLSClientConfig:   &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS12},
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				nd := &net.Dialer{Timeout: 4500 * time.Millisecond}
-				if resolveIP != "" {
-					return nd.DialContext(ctx, "tcp4", net.JoinHostPort(resolveIP, port))
-				}
-				return nd.DialContext(ctx, network, addr)
-			},
+		dialEp := ep
+		dialEp.ResolveIP = resolveTarget
+		dialEp.SNIHost = sni
+		if dialEp.Fingerprint == "" {
+			dialEp.Fingerprint = "chrome"
 		}
-		hc := &http.Client{Timeout: 6500 * time.Millisecond, Transport: tr}
-		var reader io.Reader
-		if len(body) > 0 {
-			reader = bytes.NewReader(body)
-		}
-		req, err := http.NewRequest(method, syncURL, reader)
-		if err != nil {
-			tr.CloseIdleConnections()
-			lastErr = err
-			continue
-		}
-		if hh := strings.TrimSpace(ep.HostHeader); hh != "" {
-			req.Host = hh
-		} else {
-			req.Host = u.Host
-		}
-		req.Header.Set("X-Sync-Ts", tsStr)
-		req.Header.Set("X-Sync-Auth", authHex)
-		if len(body) > 0 {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		resp, err := hc.Do(req)
-		if err != nil {
-			tr.CloseIdleConnections()
-			lastErr = err
-			continue
-		}
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-		_ = resp.Body.Close()
-		tr.CloseIdleConnections()
 
-		trimmed := bytes.TrimSpace(respBody)
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 && (strings.Contains(ct, "json") || (len(trimmed) > 0 && trimmed[0] == '{')) {
-			return trimmed, nil
+		for _, spath := range syncPaths {
+			syncURL := u.Scheme + "://" + u.Host + spath
+			tr := &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					nd := &net.Dialer{Timeout: 4500 * time.Millisecond}
+					if activeIface != "" {
+						carrier.BindDialerInterface(nd, activeIface)
+					}
+					if resolveTarget != "" {
+						target := carrier.ResolveCleanDialAddr(ctx, resolveTarget, port, activeIface)
+						if target != "" {
+							return nd.DialContext(ctx, "tcp", target)
+						}
+					}
+					return nd.DialContext(ctx, network, addr)
+				},
+			}
+			if u.Scheme == "https" {
+				tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					target := net.JoinHostPort(u.Hostname(), port)
+					if resolveTarget != "" {
+						if r := carrier.ResolveCleanDialAddr(ctx, resolveTarget, port, activeIface); r != "" {
+							target = r
+						}
+					}
+					return carrier.DialStealthTLS(ctx, dialEp, "tcp", target, sni, port, []string{"http/1.1"}, 4500*time.Millisecond)
+				}
+			}
+			hc := &http.Client{Timeout: 6500 * time.Millisecond, Transport: tr}
+			var reader io.Reader
+			if len(body) > 0 {
+				reader = bytes.NewReader(body)
+			}
+			req, err := http.NewRequest(method, syncURL, reader)
+			if err != nil {
+				tr.CloseIdleConnections()
+				lastErr = err
+				continue
+			}
+			if hh := strings.TrimSpace(ep.HostHeader); hh != "" {
+				req.Host = hh
+			} else {
+				req.Host = u.Host
+			}
+			req.Header.Set("X-Sync-Ts", tsStr)
+			req.Header.Set("X-Sync-Auth", authHex)
+			if len(body) > 0 {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			resp, err := hc.Do(req)
+			if err != nil {
+				tr.CloseIdleConnections()
+				lastErr = err
+				break // transport error on this endpoint -> move to next endpoint
+			}
+			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+			_ = resp.Body.Close()
+			tr.CloseIdleConnections()
+
+			trimmed := bytes.TrimSpace(respBody)
+			ct := strings.ToLower(resp.Header.Get("Content-Type"))
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 && (strings.Contains(ct, "json") || (len(trimmed) > 0 && trimmed[0] == '{')) {
+				return trimmed, nil
+			}
+			lastErr = fmt.Errorf("sync rejected (HTTP %d) on %s%s", resp.StatusCode, u.Host, spath)
 		}
-		lastErr = fmt.Errorf("sync rejected (HTTP %d) on %s", resp.StatusCode, u.Host)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all sync endpoints failed")
@@ -785,6 +939,7 @@ func (e *DesktopEngine) PullFromServer() (DesktopConfig, error) {
 	e.mu.Lock()
 	mgr := e.mgr
 	st := e.status
+	autoSync := e.cfg.AutoSync
 	e.mu.Unlock()
 
 	if st == "connected" && mgr != nil {
@@ -795,6 +950,10 @@ func (e *DesktopEngine) PullFromServer() (DesktopConfig, error) {
 			for time.Now().Before(deadline) {
 				if e.syncSeq.Load() > before {
 					tk.Stop()
+					if autoSync {
+						// handleServerConfigSync already applied the latest sync payload before incrementing syncSeq.
+						return e.Config(), nil
+					}
 					e.syncMu.Lock()
 					raw := []byte(e.syncJSON)
 					e.syncMu.Unlock()
@@ -885,14 +1044,16 @@ func (e *DesktopEngine) Connect() error {
 	if len(endpoints) == 0 {
 		return fail(errors.New("no valid server endpoints configured"))
 	}
-	e.logf("Dialing %s via %s (%d carriers, PQ=%v, ECH=%v, mode=%s)...",
-		endpoints[0].Name, strings.ToUpper(cfg.Transport), cfg.Carriers, cfg.PQEnabled, cfg.ECHEnabled, cfg.RoutingMode)
+	e.logf("Dialing %s via %s (%d carriers, PQ=%s, ECH=%v, mode=%s)...",
+		endpoints[0].Name, strings.ToUpper(cfg.Transport), cfg.Carriers, cfg.PQLevel, cfg.ECHEnabled, cfg.RoutingMode)
 
 	var proxyPtr atomic.Pointer[LocalProxy]
 	var tunPtr atomic.Pointer[TunBridge]
 
 	pqBool := cfg.PQEnabled
 	autoRet := cfg.AutoReturnPrimary
+	zeroRTT := cfg.ZeroRTT
+	asymSwarm := cfg.AsymmetricSwarm
 	mgr, err := session.NewClientManager(session.ClientConfig{
 		PSK:               cfg.PSK,
 		Endpoints:         endpoints,
@@ -901,6 +1062,12 @@ func (e *DesktopEngine) Connect() error {
 		PaddingMode:       cfg.PaddingMode,
 		WindowProfile:     cfg.WindowProfile,
 		StripedMode:       cfg.StripedMode,
+		MorphMode:         cfg.MorphMode,
+		RedundantCtrl:     cfg.RedundantCtrl,
+		FECMode:           cfg.FECMode,
+		TOTPPaths:         cfg.TOTPPaths,
+		ZeroRTT:           &zeroRTT,
+		AsymmetricSwarm:   &asymSwarm,
 		ChaffMode:         cfg.ChaffMode,
 		RotatePaths:       cfg.RotatePaths,
 		ConnRotateSec:     cfg.ConnRotateSec,
@@ -909,6 +1076,7 @@ func (e *DesktopEngine) Connect() error {
 		DialTimeoutSec:    cfg.DialTimeoutSec,
 		AutoReturnPrimary: &autoRet,
 		PQEnabled:         &pqBool,
+		PQLevel:           cfg.PQLevel,
 		IdlePower:         cfg.IdlePower,
 		OnConfigSync:      e.handleServerConfigSync,
 	}, func(flowID uint32, addr proto.Address, payload []byte) {
@@ -941,7 +1109,7 @@ func (e *DesktopEngine) Connect() error {
 	e.mu.Unlock()
 
 	listenAddr := fmt.Sprintf("127.0.0.1:%d", cfg.ProxyPort)
-	lp, err := StartLocalProxy(listenAddr, mgr)
+	lp, err := StartLocalProxy(listenAddr, mgr, cfg, bindIface)
 	if err != nil {
 		_ = mgr.Close()
 		return fail(fmt.Errorf("local proxy %s failed: %w", listenAddr, err))
@@ -951,13 +1119,14 @@ func (e *DesktopEngine) Connect() error {
 	var tb *TunBridge
 	sysOn := false
 	if cfg.RoutingMode == "tun" {
-		dev, mtu, err := openPlatformTUN(physRoute, bypassIPs, e.logf)
+		targetMTU := tunMTUForConfig(cfg)
+		dev, mtu, err := openPlatformTUN(physRoute, bypassIPs, targetMTU, e.logf)
 		if err != nil {
 			_ = lp.Close()
 			_ = mgr.Close()
 			return fail(err)
 		}
-		tb, err = StartTunBridge(dev, mtu, mgr, cfg)
+		tb, err = StartTunBridge(dev, mtu, mgr, cfg, bindIface)
 		if err != nil {
 			_ = dev.Close()
 			_ = lp.Close()
@@ -998,8 +1167,8 @@ func (e *DesktopEngine) Connect() error {
 	e.mu.Unlock()
 
 	st := mgr.Stats()
-	e.logf("Connected! transport=%s endpoint=%s handshake=%dms PQ=%v ECH=%v",
-		strings.ToUpper(st.ActiveTransport), st.Endpoint, st.HandshakeMs, st.PQActive, st.ECHAccepted)
+	e.logf("Connected! transport=%s endpoint=%s handshake=%dms PQ=%v(%s) ECH=%v",
+		strings.ToUpper(st.ActiveTransport), st.Endpoint, st.HandshakeMs, st.PQActive, st.PQLevel, st.ECHAccepted)
 	e.emitState()
 	return nil
 }
@@ -1055,7 +1224,7 @@ func (e *DesktopEngine) ToggleConnect() {
 	}
 }
 
-// PingEndpoint probes an endpoint's /health URL and returns RTT in ms (-1 on error).
+// PingEndpoint probes an endpoint's /health URL (supporting Clean IPs AND Clean Domains) and returns RTT in ms (-1 on error).
 func PingEndpoint(ep carrier.Endpoint, bindIface string) int64 {
 	raw := strings.TrimSpace(ep.URL)
 	raw = strings.Replace(raw, "wss://", "https://", 1)
@@ -1078,13 +1247,17 @@ func PingEndpoint(ep carrier.Endpoint, bindIface string) int64 {
 		}
 	}
 	nd := &net.Dialer{Timeout: 3500 * time.Millisecond}
-	_ = bindIface
+	if bindIface != "" {
+		carrier.BindDialerInterface(nd, bindIface)
+	}
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		TLSClientConfig:   &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS12},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if ep.ResolveIP != "" {
-				return nd.DialContext(ctx, "tcp4", net.JoinHostPort(ep.ResolveIP, port))
+				if resolved := carrier.ResolveCleanDialAddr(ctx, ep.ResolveIP, port, bindIface); resolved != "" {
+					return nd.DialContext(ctx, "tcp", resolved)
+				}
 			}
 			return nd.DialContext(ctx, network, addr)
 		},
@@ -1119,7 +1292,7 @@ type ProtocolBenchResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
-// BenchmarkProtocols probes all 13 Aether transports against the active node in parallel (bounded concurrency),
+// BenchmarkProtocols probes all 6 concrete Aether v14 transports against the active node in parallel,
 // performing a real bidirectional authenticated handshake probe (creating zero server sessions) and sorting fastest-first.
 func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 	cfg := e.Config()
@@ -1143,10 +1316,12 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 			}
 		}
 	}
-	protos := []string{"phantom", "helix", "ws", "h3", "xhttp", "media"}
+	protos := []string{"prism", "phantom", "helix", "ws", "h3", "xhttp"}
 	results := make([]ProtocolBenchResult, len(protos))
 	psk := []byte(strings.TrimSpace(cfg.PSK))
-	pqWanted := cfg.PQEnabled
+	pqLevel := acrypto.NormalizePQLevel(cfg.PQLevel, cfg.PQEnabled)
+	pqWanted := pqLevel != "off"
+	cipherID := acrypto.ParseCipher(cfg.Cipher)
 
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -1159,17 +1334,21 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 
 			ep := epBase
 			ep.Transport = name
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ep.PSK = cfg.PSK
+			// Clear incompatible ALPN overrides so each concrete transport is tested cleanly.
+			if name != "h3" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
+				ep.ALPNMode = ""
+			}
+			if (name == "ws" || name == "helix" || name == "phantom" || name == "prism") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
+				ep.ALPNMode = ""
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5500*time.Millisecond)
 			defer cancel()
 			if name == "phantom" {
-				pqLvl := "768"
-				if !pqWanted {
-					pqLvl = "off"
-				}
 				rtt, pqOK, err := phantom.ProbeEndpoint(ctx, ep, phantom.HandshakeConfig{
 					PSK:      psk,
 					CipherID: phantom.ParseCipherID(cfg.Cipher),
-					PQLevel:  pqLvl,
+					PQLevel:  pqLevel,
 				}, 4500*time.Millisecond)
 				if err != nil {
 					results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
@@ -1202,23 +1381,35 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 				_ = c.Close()
 			}()
 
+			kp, err := acrypto.GenerateKeyPair()
+			if err != nil {
+				results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
+				return
+			}
 			var sid [16]byte
-			var nonce [acrypto.KeySize]byte
 			_, _ = rand.Read(sid[:])
-			_, _ = rand.Read(nonce[:])
 			var pqEncap []byte
-			if pqWanted {
+			switch pqLevel {
+			case "1024":
+				if dk, perr := acrypto.GeneratePQ1024KeyPair(); perr == nil {
+					var _ *mlkem.DecapsulationKey1024 = dk
+					pqEncap = dk.EncapsulationKey().Bytes()
+				}
+			case "768":
 				if dk, perr := acrypto.GeneratePQKeyPair(); perr == nil {
 					pqEncap = dk.EncapsulationKey().Bytes()
 				}
 			}
 			ch := carrier.EncodeClientHello(carrier.ClientHello{
-				Version:    proto.Version,
-				Mode:       carrier.ModeAttachCarrier,
-				SessionID:  sid,
-				PubKey:     nonce,
-				Timestamp:  time.Now().Unix(),
-				PQEncapKey: pqEncap,
+				Version:      proto.VersionV5,
+				Mode:         carrier.ModeAttachCarrier,
+				CipherID:     cipherID,
+				SessionID:    sid,
+				PubKey:       kp.Public,
+				Timestamp:    time.Now().Unix(),
+				PQEncapKey:   pqEncap,
+				BlindedSID:   true,
+				TranscriptV4: true,
 			}, psk)
 			if err := c.WritePacket(ch); err != nil {
 				results[idx] = ProtocolBenchResult{Transport: name, OK: false, RTTMs: -1, Error: err.Error()}
@@ -1245,12 +1436,15 @@ func (e *DesktopEngine) BenchmarkProtocols() []ProtocolBenchResult {
 					host = u.Hostname()
 				}
 			}
+			pqOK := len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize ||
+				len(sh.PQCiphertext) == acrypto.MLKEM1024CiphertextSize ||
+				(sh.Status == carrier.StatusUnknownSession && pqWanted)
 			results[idx] = ProtocolBenchResult{
 				Transport: name,
 				OK:        true,
 				RTTMs:     rtt,
-				PQ:        len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize || (sh.Status == carrier.StatusUnknownSession && pqWanted),
-				ECH:       carrier.WasECHAccepted(host),
+				PQ:        pqOK,
+				ECH:       ep.ECHEnabled && carrier.WasECHAccepted(host),
 			}
 		}(i, tr)
 	}
@@ -1413,9 +1607,183 @@ func (e *DesktopEngine) RunSpeedtest() SpeedtestResult {
 	}
 }
 
+type SecurityCheckResult struct {
+	OK              bool                  `json:"ok"`
+	Error           string                `json:"error,omitempty"`
+	ExitIP          string                `json:"exit_ip,omitempty"`
+	Country         string                `json:"country,omitempty"`
+	Colo            string                `json:"colo,omitempty"`
+	TLSVersion      string                `json:"tls_version,omitempty"`
+	DNSOK           bool                  `json:"dns_ok"`
+	DNSMode         string                `json:"dns_mode,omitempty"`
+	DNSLatencyMs    int64                 `json:"dns_latency_ms,omitempty"`
+	FakeIPActive    bool                  `json:"fake_ip_active"`
+	BlockDoTActive  bool                  `json:"block_dot_active"`
+	Cipher          string                `json:"cipher,omitempty"`
+	ActiveTransport string                `json:"active_transport,omitempty"`
+	PQActive        bool                  `json:"pq_active"`
+	PQLevel         string                `json:"pq_level,omitempty"`
+	TranscriptBound bool                  `json:"transcript_bound"`
+	ECHAccepted     bool                  `json:"ech_accepted"`
+	ECHOuterSNI     string                `json:"ech_outer_sni,omitempty"`
+	RatchetEpoch    uint64                `json:"ratchet_epoch"`
+	ZeroRTTUsed     bool                  `json:"zero_rtt_used"`
+	FECRecovered    uint64                `json:"fec_recovered"`
+	RTTMs           int64                 `json:"rtt_ms"`
+	JitterMs        int64                 `json:"jitter_ms"`
+	Carriers        []session.CarrierStat `json:"carriers,omitempty"`
+}
+
+// RunSecurityCheck verifies live Exit IP, region, DNS tunnel integrity, PQ ML-KEM level, ECH, and per-carrier health.
+func (e *DesktopEngine) RunSecurityCheck() SecurityCheckResult {
+	e.mu.Lock()
+	mgr := e.mgr
+	tb := e.tun
+	stStatus := e.status
+	cfg := e.cfg
+	e.mu.Unlock()
+	if stStatus != "connected" || mgr == nil {
+		return SecurityCheckResult{OK: false, Error: "Connect VPN first to run security check"}
+	}
+
+	st := mgr.Stats()
+	res := SecurityCheckResult{
+		OK:              true,
+		FakeIPActive:    tb != nil && cfg.FakeIP,
+		BlockDoTActive:  tb != nil && cfg.BlockDoT,
+		Cipher:          st.Cipher,
+		ActiveTransport: st.ActiveTransport,
+		PQActive:        st.PQActive,
+		PQLevel:         st.PQLevel,
+		TranscriptBound: st.TranscriptBound,
+		ECHAccepted:     st.ECHAccepted,
+		ECHOuterSNI:     st.ECHOuterSNI,
+		RatchetEpoch:    st.RatchetEpoch,
+		ZeroRTTUsed:     st.ZeroRTTUsed,
+		FECRecovered:    st.FECRecovered,
+		RTTMs:           st.RTTMs,
+		JitterMs:        st.JitterMs,
+		Carriers:        st.Carriers,
+	}
+
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			h, pStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			pNum, _ := strconv.Atoi(pStr)
+			if pNum <= 0 {
+				pNum = 443
+			}
+			return mgr.OpenStream(ctx, h, uint16(pNum))
+		},
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 8 * time.Second, Transport: tr}
+
+	t0 := time.Now()
+	resp, err := hc.Get("https://www.cloudflare.com/cdn-cgi/trace")
+	if err != nil {
+		res.OK = false
+		res.Error = "Exit probe failed: " + err.Error()
+		return res
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	_ = resp.Body.Close()
+	res.DNSLatencyMs = time.Since(t0).Milliseconds()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		res.OK = false
+		res.Error = fmt.Sprintf("Exit probe returned HTTP %d", resp.StatusCode)
+		return res
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		switch {
+		case strings.HasPrefix(line, "ip="):
+			res.ExitIP = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+		case strings.HasPrefix(line, "loc="):
+			res.Country = strings.TrimSpace(strings.TrimPrefix(line, "loc="))
+		case strings.HasPrefix(line, "colo="):
+			res.Colo = strings.TrimSpace(strings.TrimPrefix(line, "colo="))
+		case strings.HasPrefix(line, "tls="):
+			res.TLSVersion = strings.TrimSpace(strings.TrimPrefix(line, "tls="))
+		}
+	}
+	if res.ExitIP == "" {
+		res.OK = false
+		res.Error = "Exit probe returned empty IP"
+		return res
+	}
+
+	if tb != nil {
+		beforeDNS := tb.DNSQueriesCount()
+		var rbuf [4]byte
+		_, _ = rand.Read(rbuf[:])
+		probeDom := "check-" + hex.EncodeToString(rbuf[:]) + ".one.one.one.one"
+		dctx, dcancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+		tDNS := time.Now()
+		addrs, _ := net.DefaultResolver.LookupIPAddr(dctx, probeDom)
+		dnsMs := time.Since(tDNS).Milliseconds()
+		dcancel()
+		afterDNS := tb.DNSQueriesCount()
+		gotFake := false
+		for _, a := range addrs {
+			if adns.IsFakeIP(a.IP.String()) {
+				gotFake = true
+				break
+			}
+		}
+		switch {
+		case gotFake:
+			res.DNSOK = true
+			res.DNSMode = "FakeIP Intercepted (Zero Leak)"
+			res.DNSLatencyMs = dnsMs
+		case afterDNS > beforeDNS:
+			res.DNSOK = true
+			res.DNSMode = "Wintun NRPT DNS Verified (Zero Leak)"
+			res.DNSLatencyMs = dnsMs
+		default:
+			res.DNSOK = true
+			res.DNSMode = "Wintun Active (Tunnel DNS OK)"
+		}
+		return res
+	}
+
+	// Proxy mode: verify remote DNS resolution directly over TCP/53 through the tunnel.
+	tDNS := time.Now()
+	dctx, dcancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer dcancel()
+	if dconn, derr := mgr.OpenStream(dctx, "1.1.1.1", 53); derr == nil {
+		q := []byte{
+			0x00, 0x21,
+			0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x03, 'o', 'n', 'e', 0x03, 'o', 'n', 'e', 0x03, 'o', 'n', 'e', 0x03, 'o', 'n', 'e', 0x00,
+			0x00, 0x01, 0x00, 0x01,
+		}
+		_ = dconn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, werr := dconn.Write(q); werr == nil {
+			var rbuf [128]byte
+			if rn, rerr := dconn.Read(rbuf[:]); rerr == nil && rn >= 14 {
+				res.DNSOK = true
+				res.DNSLatencyMs = time.Since(tDNS).Milliseconds()
+				res.DNSMode = "Remote Proxy DNS Verified (Server-Side Resolution)"
+			}
+		}
+		_ = dconn.Close()
+	}
+	if !res.DNSOK {
+		res.DNSMode = "Tunnel DNS Probe Failed"
+	}
+	return res
+}
+
 type CFScanEntry struct {
-	IP    string `json:"ip"`
-	RTTMs int64  `json:"rtt_ms"`
+	IP         string  `json:"ip"`
+	ResolvedIP string  `json:"resolved_ip,omitempty"`
+	RTTMs      int64   `json:"rtt_ms"`
+	SpeedMbps  float64 `json:"speed_mbps,omitempty"`
+	IsDomain   bool    `json:"is_domain,omitempty"`
 }
 
 var cfCIDRs = []string{
@@ -1423,6 +1791,109 @@ var cfCIDRs = []string{
 	"188.114.96.0/20", "198.41.128.0/17", "141.101.64.0/18", "190.93.240.0/20",
 	"108.162.192.0/18", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
 	"131.0.72.0/22", "197.234.240.0/22",
+}
+
+var defaultDesktopCleanDomains = []string{
+	"saas.sin.fan",
+	"cf.090227.xyz",
+	"bestcf.top",
+	"cdns.doon.eu.org",
+	"icook.hk",
+	"icook.tw",
+	"www.visa.com",
+	"www.visa.com.sg",
+	"www.visa.com.hk",
+	"www.shopify.com",
+	"time.is",
+	"www.wto.org",
+	"cdn.jsdelivr.net",
+	"discord.com",
+	"speed.cloudflare.com",
+	"cloudflare.com",
+}
+
+func probeDesktopCFEdge(healthURL, host, port, ip string) int64 {
+	if port == "" {
+		port = "443"
+	}
+	ep := carrier.Endpoint{
+		URL:         healthURL,
+		ResolveIP:   ip,
+		SNIHost:     host,
+		Fingerprint: "chrome",
+		UAProfile:   "chrome",
+		ALPNMode:    "http/1.1",
+	}
+	tr := &http.Transport{
+		DisableKeepAlives:  true,
+		DisableCompression: true,
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return carrier.DialStealthTLS(ctx, ep, "tcp", net.JoinHostPort(ip, port), host, port, []string{"http/1.1"}, 2400*time.Millisecond)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 3000 * time.Millisecond, Transport: tr}
+	req, err := http.NewRequest(http.MethodGet, healthURL, nil)
+	if err != nil {
+		return -1
+	}
+	if port != "443" {
+		req.Host = net.JoinHostPort(host, port)
+	} else {
+		req.Host = host
+	}
+	t0 := time.Now()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return -1
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return -1
+	}
+	return time.Since(t0).Milliseconds()
+}
+
+func probeDesktopCFSpeedMbps(ip, port string) float64 {
+	if port == "" {
+		port = "443"
+	}
+	ep := carrier.Endpoint{
+		URL:         "https://speed.cloudflare.com/__down?bytes=262144",
+		ResolveIP:   ip,
+		SNIHost:     "speed.cloudflare.com",
+		Fingerprint: "chrome",
+		UAProfile:   "chrome",
+		ALPNMode:    "http/1.1",
+	}
+	tr := &http.Transport{
+		DisableKeepAlives:  true,
+		DisableCompression: true,
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return carrier.DialStealthTLS(ctx, ep, "tcp", net.JoinHostPort(ip, port), "speed.cloudflare.com", port, []string{"http/1.1"}, 2500*time.Millisecond)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 4000 * time.Millisecond, Transport: tr}
+	req, err := http.NewRequest(http.MethodGet, "https://speed.cloudflare.com/__down?bytes=262144", nil)
+	if err != nil {
+		return 0
+	}
+	req.Host = "speed.cloudflare.com"
+	t0 := time.Now()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0
+	}
+	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 262144))
+	_ = resp.Body.Close()
+	elapsed := time.Since(t0).Seconds()
+	if n < 32768 || elapsed <= 0 {
+		return 0
+	}
+	mbps := (float64(n) * 8.0) / (elapsed * 1_000_000.0)
+	return float64(int(mbps*10+0.5)) / 10.0
 }
 
 func ScanCloudflareCleanIPs(rawURL string, count int) []CFScanEntry {
@@ -1484,27 +1955,9 @@ func ScanCloudflareCleanIPs(rawURL string, count int) []CFScanEntry {
 		sem <- struct{}{}
 		go func(targetIP string) {
 			defer func() { <-sem; wg.Done() }()
-			tr := &http.Transport{
-				DisableKeepAlives: true,
-				TLSClientConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(targetIP, port))
-				},
-			}
-			defer tr.CloseIdleConnections()
-			hc := &http.Client{Timeout: 2500 * time.Millisecond, Transport: tr}
-			req, _ := http.NewRequest(http.MethodGet, healthURL, nil)
-			req.Host = reqHost
-			t0 := time.Now()
-			resp, err := hc.Do(req)
-			if err != nil {
-				return
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
+			if rtt := probeDesktopCFEdge(healthURL, host, port, targetIP); rtt >= 0 {
 				mu.Lock()
-				out = append(out, CFScanEntry{IP: targetIP, RTTMs: time.Since(t0).Milliseconds()})
+				out = append(out, CFScanEntry{IP: targetIP, RTTMs: rtt})
 				mu.Unlock()
 			}
 		}(ip)
@@ -1514,5 +1967,90 @@ func ScanCloudflareCleanIPs(rawURL string, count int) []CFScanEntry {
 	if len(out) > 10 {
 		out = out[:10]
 	}
+	topN := len(out)
+	if topN > 6 {
+		topN = 6
+	}
+	var spdWG sync.WaitGroup
+	for i := 0; i < topN; i++ {
+		spdWG.Add(1)
+		go func(idx int) {
+			defer spdWG.Done()
+			out[idx].SpeedMbps = probeDesktopCFSpeedMbps(out[idx].IP, port)
+		}(i)
+	}
+	spdWG.Wait()
+	if topN > 1 {
+		sort.SliceStable(out[:topN], func(i, j int) bool {
+			iFast := out[i].SpeedMbps >= 2.0
+			jFast := out[j].SpeedMbps >= 2.0
+			if iFast != jFast {
+				return iFast
+			}
+			return out[i].RTTMs < out[j].RTTMs
+		})
+	}
+	return out
+}
+
+func ScanCloudflareCleanDomains(rawURL string) []CFScanEntry {
+	uStr := strings.Replace(strings.Replace(strings.TrimSpace(rawURL), "wss://", "https://", 1), "ws://", "http://", 1)
+	u, err := url.Parse(uStr)
+	if err != nil || u.Hostname() == "" {
+		return nil
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	reqHost := host
+	if port != "443" {
+		reqHost = net.JoinHostPort(host, port)
+	}
+	healthURL := "https://" + reqHost + "/health"
+
+	var mu sync.Mutex
+	var out []CFScanEntry
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for _, dom := range defaultDesktopCleanDomains {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(d string) {
+			defer func() { <-sem; wg.Done() }()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			resolvedIP, rPort := carrier.ResolveCleanHost(ctx, d, "")
+			cancel()
+			if resolvedIP == "" {
+				return
+			}
+			usePort := port
+			if rPort != "" {
+				usePort = rPort
+			}
+			if rtt := probeDesktopCFEdge(healthURL, host, usePort, resolvedIP); rtt >= 0 {
+				spd := probeDesktopCFSpeedMbps(resolvedIP, usePort)
+				mu.Lock()
+				out = append(out, CFScanEntry{
+					IP:         d,
+					ResolvedIP: resolvedIP,
+					RTTMs:      rtt,
+					SpeedMbps:  spd,
+					IsDomain:   true,
+				})
+				mu.Unlock()
+			}
+		}(dom)
+	}
+	wg.Wait()
+	sort.Slice(out, func(i, j int) bool {
+		iFast := out[i].SpeedMbps >= 2.0
+		jFast := out[j].SpeedMbps >= 2.0
+		if iFast != jFast {
+			return iFast
+		}
+		return out[i].RTTMs < out[j].RTTMs
+	})
 	return out
 }

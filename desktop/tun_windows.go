@@ -234,6 +234,7 @@ type windowsTunDevice struct {
 	closed      atomic.Bool
 	closeOnce   sync.Once
 	tunIfIndex  int
+	mtu         int
 	origRoute   *physicalRoute
 	bypassIPs   []string
 	routesAdded bool
@@ -254,9 +255,18 @@ func preTUNDetect() (bindIface string, phys *physicalRoute, err error) {
 	return strconv.FormatUint(uint64(phys.IfIndex), 10), phys, nil
 }
 
-func openPlatformTUN(phys *physicalRoute, bypassIPs []string, logf func(string, ...any)) (tunDevice, int, error) {
+func openPlatformTUN(phys *physicalRoute, bypassIPs []string, mtu int, logf func(string, ...any)) (tunDevice, int, error) {
 	if err := ensureWintunLoaded(); err != nil {
 		return nil, 0, err
+	}
+	if mtu <= 0 {
+		mtu = wintunMTU
+	}
+	if mtu < 1280 {
+		mtu = 1280
+	}
+	if mtu > 1500 {
+		mtu = 1500
 	}
 
 	namePtr, _ := windows.UTF16PtrFromString(wintunAdapterName)
@@ -293,6 +303,7 @@ func openPlatformTUN(phys *physicalRoute, bypassIPs []string, logf func(string, 
 		session:    sess,
 		readEvent:  windows.Handle(readEv),
 		closeEvent: closeEv,
+		mtu:        mtu,
 		origRoute:  phys,
 		bypassIPs:  bypassIPs,
 		logf:       logf,
@@ -302,7 +313,7 @@ func openPlatformTUN(phys *physicalRoute, bypassIPs []string, logf func(string, 
 		_ = dev.Close()
 		return nil, 0, err
 	}
-	return dev, wintunMTU, nil
+	return dev, dev.mtu, nil
 }
 
 func (d *windowsTunDevice) configureWindowsNetwork() error {
@@ -325,12 +336,12 @@ func (d *windowsTunDevice) configureWindowsNetwork() error {
 	if out, err := runHiddenCmd("netsh", "interface", "ip", "set", "dns", "name="+wintunAdapterName, "static", wintunDNSIP, "validate=no"); err != nil {
 		d.logf("TUN DNS warning: %v (%s)", err, out)
 	}
-	_, _ = runHiddenCmd("netsh", "interface", "ipv4", "set", "subinterface", wintunAdapterName, "mtu="+strconv.Itoa(wintunMTU), "store=active")
+	_, _ = runHiddenCmd("netsh", "interface", "ipv4", "set", "subinterface", wintunAdapterName, "mtu="+strconv.Itoa(d.mtu), "store=active")
 	_, _ = runHiddenCmd("netsh", "interface", "ipv4", "set", "interface", wintunAdapterName, "metric=1")
 
 	// Capture IPv6 on Wintun too so dual-stack Windows apps cannot bypass TUN via IPv6.
 	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "set", "address", "interface="+wintunAdapterName, "address="+wintunLocalIPv6, "store=active")
-	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "set", "subinterface", wintunAdapterName, "mtu="+strconv.Itoa(wintunMTU), "store=active")
+	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "set", "subinterface", wintunAdapterName, "mtu="+strconv.Itoa(d.mtu), "store=active")
 
 	// Persist crash-recovery marker BEFORE modifying routing table / NRPT.
 	if raw, err := json.Marshal(savedTUNState{Active: true, BypassIPs: d.bypassIPs}); err == nil {
@@ -374,7 +385,7 @@ func (d *windowsTunDevice) configureWindowsNetwork() error {
 		d.logf("NRPT DNS policy warning: %v", err)
 	}
 	_, _ = runHiddenCmd("ipconfig", "/flushdns")
-	d.logf("Wintun TUN active (%s + IPv6 + NRPT, MTU %d, if=%d, physIf=%d)", wintunLocalIP, wintunMTU, d.tunIfIndex, d.origRoute.IfIndex)
+	d.logf("Wintun TUN active (%s + IPv6 + NRPT, MTU %d, if=%d, physIf=%d)", wintunLocalIP, d.mtu, d.tunIfIndex, d.origRoute.IfIndex)
 	return nil
 }
 

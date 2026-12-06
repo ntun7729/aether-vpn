@@ -60,6 +60,9 @@ class AetherVpnService : VpnService() {
         var appliedBypassApps: String? = null
 
         @Volatile
+        var appliedSplitAppMode: String? = null
+
+        @Volatile
         var appliedBypassLan: Boolean? = null
 
         @Volatile
@@ -308,7 +311,7 @@ class AetherVpnService : VpnService() {
                 ?.takeIf { it.isNotBlank() }
                 ?: cfg.transport
             val effMtu = when (primaryNodeTr.lowercase(Locale.US)) {
-                "auto", "phantom", "h3", "quic", "hybrid" -> 1360
+                "auto", "prism", "phantom", "h3", "quic", "hybrid" -> 1360
                 else -> 1420
             }
 
@@ -319,7 +322,6 @@ class AetherVpnService : VpnService() {
                 .addAddress("fd00:ae7e::2", 126)
                 .addRoute("::", 0)
                 .addDnsServer("198.18.0.1")
-                .addDisallowedApplication(packageName)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)
@@ -354,8 +356,24 @@ class AetherVpnService : VpnService() {
                 builder.addRoute("0.0.0.0", 0)
             }
 
-            if (cfg.bypassApps.isNotBlank()) {
-                cfg.bypassApps.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { pkg ->
+            // Android VpnService forbids mixing addAllowedApplication and addDisallowedApplication.
+            // In Include-Only mode, only the selected apps (never our own VPN packageName) enter the TUN.
+            val selectedPkgs = cfg.bypassApps.split(",").map { it.trim() }.filter { it.isNotEmpty() && it != packageName }
+            if (cfg.splitAppMode.equals("include", ignoreCase = true) && selectedPkgs.isNotEmpty()) {
+                var addedCount = 0
+                for (pkg in selectedPkgs) {
+                    try {
+                        builder.addAllowedApplication(pkg)
+                        addedCount++
+                    } catch (_: Exception) {
+                    }
+                }
+                if (addedCount == 0) {
+                    builder.addDisallowedApplication(packageName)
+                }
+            } else {
+                builder.addDisallowedApplication(packageName)
+                for (pkg in selectedPkgs) {
                     try {
                         builder.addDisallowedApplication(pkg)
                     } catch (_: Exception) {
@@ -385,6 +403,7 @@ class AetherVpnService : VpnService() {
             isConnecting = false
             connectedSinceElapsedMs = SystemClock.elapsedRealtime()
             appliedBypassApps = cfg.bypassApps
+            appliedSplitAppMode = cfg.splitAppMode
             appliedBypassLan = cfg.bypassLan
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 systemLockdownEnabled = try { isLockdownEnabled } catch (_: Throwable) { false }
@@ -497,16 +516,22 @@ class AetherVpnService : VpnService() {
                 val wasLost = networkLostPending
                 lastNetwork = network
                 hadActiveNetwork = true
-                networkLostPending = false
                 try {
                     setUnderlyingNetworks(arrayOf(network))
                 } catch (_: Throwable) {
                 }
                 // Wait for NET_CAPABILITY_VALIDATED if capabilities aren't validated yet so captive portals
-                // or associating Wi-Fi don't waste the roaming window; trigger immediately if already validated.
+                // or associating Wi-Fi don't waste the roaming window; keep networkLostPending=true until validated!
                 val caps = try { cm.getNetworkCapabilities(network) } catch (_: Throwable) { null }
                 val validated = caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                val shouldRoam = wasActive && validated && (wasLost || (prev != null && prev != network))
+                if (!validated) {
+                    if (wasActive && (wasLost || (prev != null && prev != network))) {
+                        networkLostPending = true
+                    }
+                    return
+                }
+                networkLostPending = false
+                val shouldRoam = wasActive && (wasLost || (prev != null && prev != network))
                 if (!shouldRoam) return
                 try {
                     Aethermobile.onNetworkChanged()

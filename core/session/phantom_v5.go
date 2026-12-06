@@ -4,6 +4,7 @@ import (
 	"crypto/ecdh"
 	"crypto/mlkem"
 	"encoding/binary"
+	"errors"
 	"strings"
 	"time"
 
@@ -17,6 +18,8 @@ const (
 	AsymPQRatchetBytes uint64 = 128 * 1024 * 1024 // 128 MiB
 	AsymPQRatchetAge          = 10 * time.Minute
 )
+
+var ErrPayloadTooLarge = errors.New("aether/session: v5 payload exceeds 65535 bytes")
 
 // pendingPQRatchet stores client-side ephemeral keys awaiting Server's FrameRatchetAck.
 type pendingPQRatchet struct {
@@ -139,13 +142,20 @@ func (s *Session) v5MaintenanceLoop() {
 		case <-brainTick.C:
 			s.updatePathBrainMetrics()
 			if !s.IsServer && s.Cipher != nil && s.Cipher.IsV5() && s.Cipher.CipherID != acrypto.CipherNone {
-				txTotal := s.txBytes.Load() + s.rxBytes.Load()
-				prevBytes := s.lastAsymRatchetBytes.Load()
-				prevAt := time.Unix(0, s.lastAsymRatchetAt.Load())
-				if txTotal-prevBytes >= AsymPQRatchetBytes || (!prevAt.IsZero() && time.Since(prevAt) >= AsymPQRatchetAge) {
-					s.lastAsymRatchetBytes.Store(txTotal)
-					s.lastAsymRatchetAt.Store(time.Now().UnixNano())
-					go func() { _ = s.TriggerPQRatchet() }()
+				rekeyMin := s.rekeyIntervalMin.Load()
+				if rekeyMin >= 0 {
+					ageLimit := AsymPQRatchetAge
+					if rekeyMin > 0 {
+						ageLimit = time.Duration(rekeyMin) * time.Minute
+					}
+					txTotal := s.txBytes.Load() + s.rxBytes.Load()
+					prevBytes := s.lastAsymRatchetBytes.Load()
+					prevAt := time.Unix(0, s.lastAsymRatchetAt.Load())
+					if txTotal-prevBytes >= AsymPQRatchetBytes || (!prevAt.IsZero() && time.Since(prevAt) >= ageLimit) {
+						s.lastAsymRatchetBytes.Store(txTotal)
+						s.lastAsymRatchetAt.Store(time.Now().UnixNano())
+						go func() { _ = s.TriggerPQRatchet() }()
+					}
 				}
 			}
 		}
@@ -320,6 +330,10 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 	} else {
 		wire = s.Cipher.SealV5InPlace(buf, wireFlags, len(wirePlain))
 	}
+	if wire == nil {
+		carrier.ReleaseFrameBuf(raw)
+		return ErrPayloadTooLarge
+	}
 
 	// Fast path: small UDP datagrams over RFC 9221 QUIC datagrams when server explicitly opted in
 	if isUDP && len(wire) <= 1150 && fecGroup == 0 {
@@ -335,17 +349,31 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 			} else {
 				wire = s.Cipher.SealV5InPlace(buf, wireFlags, len(wirePlain))
 			}
+			if wire == nil {
+				carrier.ReleaseFrameBuf(raw)
+				return ErrPayloadTooLarge
+			}
 		}
 	}
 
-	if err := c.WritePacketPriority(wire, highPriority); err != nil {
+	var writeErr error
+	if lac, ok := c.(carrier.LaneAwareConn); ok {
+		var laneTag uint8
+		laneTag, writeErr = lac.WritePacketLane(wire, highPriority)
+		if writeErr == nil && relSeq > 0 && s.retransRing != nil {
+			s.retransRing.SetLane(relSeq, laneTag)
+		}
+	} else {
+		writeErr = c.WritePacketPriority(wire, highPriority)
+	}
+	if writeErr != nil {
 		carrier.ReleaseFrameBuf(wire)
 		s.removeCarrier(c)
 		// If tracked in retransmitRing, removeCarrier already triggers instant fast-replay on surviving carrier!
 		if flags&acrypto.V5FlagReliable != 0 && s.ActiveCarriers() > 0 {
 			return nil
 		}
-		return err
+		return writeErr
 	}
 
 	// Send cross-carrier XOR-FEC parity on a SIBLING carrier (0-RTT loss recovery!)

@@ -63,16 +63,16 @@ var (
 	ErrUnsupportedAE = errors.New("phantom: unsupported cipher")
 )
 
-// ParseCipherID normalizes a user cipher name to a PHANTOM cipher ID.
+// ParseCipherID normalizes a user cipher name to a PHANTOM cipher ID (100% aligned with core/crypto.ParseCipher).
 func ParseCipherID(name string) byte {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "aes-256-gcm", "aes256", "aes-256":
+	case "aes-256-gcm", "aes256gcm", "aes256", "aes-256":
 		return CipherAES256GCM
-	case "aes-128-gcm", "aes128", "aes-128":
+	case "aes-128-gcm", "aes128gcm", "aes128", "aes-128":
 		return CipherAES128GCM
 	case "chacha20-poly1305", "chacha20":
 		return CipherChaCha20
-	case "none", "tls-only", "null":
+	case "none", "tls-only", "vless", "null":
 		return CipherNone
 	default:
 		return CipherXChaCha20

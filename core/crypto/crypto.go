@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -284,6 +285,14 @@ type SessionCipher struct {
 	sendHPKey    [KeySize]byte
 	recvHPKey    [KeySize]byte
 
+	// Forward-secret PQ ratchet root chain (gen 0 = masterSecret; gen N = HKDF(root[N-1], dh || pq))
+	pqRootMu    sync.Mutex
+	pqRootByGen map[uint32][KeySize]byte
+
+	// Fast per-session ChaCha20 CSPRNG stream for V5 3-byte header noise (zero per-packet rand.Read syscalls)
+	noiseMu     sync.Mutex
+	noiseCipher *chacha20.Cipher
+
 	sendMu         sync.RWMutex
 	sendKey        [KeySize]byte
 	sendChainKey   [KeySize]byte
@@ -304,8 +313,10 @@ type SessionCipher struct {
 	recvPQGen     uint32
 	recvSymEpoch  uint32
 	stagedRecvPQ  map[uint32]stagedPQKey
-	recvPrev      []prevRecvKey // Up to 6 recent epochs retained for 12s during multi-carrier ratchet overlap
+	recvPrev      []prevRecvKey // Up to 8 recent epochs retained for 20s during multi-carrier ratchet overlap
 	seenRekeySalt map[[32]byte]struct{}
+	seenRekeyRing [64][32]byte
+	seenRekeyPos  int
 	rekeyCount    atomic.Uint64
 	ratchetCount  atomic.Uint64
 	replay        replayFilter
@@ -484,6 +495,49 @@ func deriveNextKeyMaterial(curKey [KeySize]byte, salt []byte) (newKey [KeySize]b
 	return
 }
 
+// Zeroize wipes all raw symmetric key material held by this SessionCipher (called on Session.Close).
+func (sc *SessionCipher) Zeroize() {
+	if sc == nil {
+		return
+	}
+	sc.sendMu.Lock()
+	clear(sc.sendKey[:])
+	clear(sc.sendChainKey[:])
+	clear(sc.sendSalt[:])
+	for k, v := range sc.stagedSendPQ {
+		clear(v.chainKey[:])
+		clear(v.salt[:])
+		delete(sc.stagedSendPQ, k)
+	}
+	sc.sendMu.Unlock()
+
+	sc.recvMu.Lock()
+	clear(sc.recvKey[:])
+	clear(sc.recvChainKey[:])
+	clear(sc.recvSalt[:])
+	for k, v := range sc.stagedRecvPQ {
+		clear(v.chainKey[:])
+		clear(v.salt[:])
+		delete(sc.stagedRecvPQ, k)
+	}
+	for i := range sc.recvPrev {
+		clear(sc.recvPrev[i].salt[:])
+	}
+	sc.recvPrev = nil
+	sc.recvMu.Unlock()
+
+	sc.pqRootMu.Lock()
+	for k, v := range sc.pqRootByGen {
+		clear(v[:])
+		delete(sc.pqRootByGen, k)
+	}
+	sc.pqRootMu.Unlock()
+
+	clear(sc.masterSecret[:])
+	clear(sc.sendHPKey[:])
+	clear(sc.recvHPKey[:])
+}
+
 // RekeyCount returns how many live key rotations have completed on this session.
 func (sc *SessionCipher) RekeyCount() uint64 {
 	return sc.rekeyCount.Load()
@@ -491,8 +545,9 @@ func (sc *SessionCipher) RekeyCount() uint64 {
 
 // RotateSendKey derives a fresh forward-secret send AEAD key from the given >=16-byte salt.
 // Caller must send FrameRekey(salt) BEFORE calling RotateSendKey so the peer rotates recv cleanly.
+// For PHANTOM v5 sessions, legacy FrameRekey is a no-op because v5 uses continuous symmetric + PQ Double-Ratchet.
 func (sc *SessionCipher) RotateSendKey(salt []byte) error {
-	if sc.CipherID == CipherNone {
+	if sc.CipherID == CipherNone || sc.IsV5() {
 		return nil
 	}
 	if len(salt) < 16 {
@@ -508,6 +563,7 @@ func (sc *SessionCipher) RotateSendKey(salt []byte) error {
 	if err != nil {
 		return err
 	}
+	clear(sc.sendKey[:])
 	sc.sendKey = nk
 	sc.sendSalt = ns
 	sc.sendAEAD = aead
@@ -518,7 +574,7 @@ func (sc *SessionCipher) RotateSendKey(salt []byte) error {
 // RotateRecvKey derives a fresh recv AEAD key from salt while retaining the previous key for 12s
 // so in-flight packets on parallel carriers decrypt with zero packet loss. Idempotent per salt.
 func (sc *SessionCipher) RotateRecvKey(salt []byte) error {
-	if sc.CipherID == CipherNone {
+	if sc.CipherID == CipherNone || sc.IsV5() {
 		return nil
 	}
 	if len(salt) < 16 {
@@ -531,9 +587,14 @@ func (sc *SessionCipher) RotateRecvKey(salt []byte) error {
 		if _, dup := sc.seenRekeySalt[digest]; dup {
 			return nil
 		}
-		if len(sc.seenRekeySalt) >= 64 {
-			clear(sc.seenRekeySalt)
+		// Bounded FIFO ring eviction (eliminates clear-all replay window reset after 64 rekeys)
+		old := sc.seenRekeyRing[sc.seenRekeyPos]
+		var zeroDigest [32]byte
+		if old != zeroDigest {
+			delete(sc.seenRekeySalt, old)
 		}
+		sc.seenRekeyRing[sc.seenRekeyPos] = digest
+		sc.seenRekeyPos = (sc.seenRekeyPos + 1) % len(sc.seenRekeyRing)
 		sc.seenRekeySalt[digest] = struct{}{}
 	}
 	nk, ns, err := deriveNextKeyMaterial(sc.recvKey, salt)
@@ -565,6 +626,7 @@ func (sc *SessionCipher) RotateRecvKey(salt []byte) error {
 		}
 		nextPrev = append(nextPrev, pk)
 	}
+	clear(sc.recvKey[:])
 	sc.recvPrev = nextPrev
 	sc.recvKey = nk
 	sc.recvSalt = ns

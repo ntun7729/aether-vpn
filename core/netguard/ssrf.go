@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,12 +31,30 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("2001:db8::/32"),      // Documentation
 }
 
+const defaultMaxConcurrentDials = 256
+
 // Guard protects the exit server from SSRF and DNS rebinding attacks,
-// and supports staggered Happy-Eyeballs multi-IP dialing with TCP_NODELAY and active TCP keepalives.
+// and implements RFC 8305 interleaved Happy-Eyeballs multi-IP dialing with fast-failure kick,
+// bounded concurrent dial semaphore, TCP_NODELAY, and active TCP keepalives.
 type Guard struct {
-	AllowPrivate bool
-	Resolver     *net.Resolver
-	LookupFn     func(ctx context.Context, host string) ([]net.IP, error)
+	AllowPrivate       bool
+	Resolver           *net.Resolver
+	LookupFn           func(ctx context.Context, host string) ([]net.IP, error)
+	MaxConcurrentDials int
+
+	semOnce sync.Once
+	dialSem chan struct{}
+}
+
+func (g *Guard) semaphore() chan struct{} {
+	g.semOnce.Do(func() {
+		capN := g.MaxConcurrentDials
+		if capN <= 0 {
+			capN = defaultMaxConcurrentDials
+		}
+		g.dialSem = make(chan struct{}, capN)
+	})
+	return g.dialSem
 }
 
 // IsBlockedIP returns true if the IP is loopback, private, link-local, multicast, unspecified,
@@ -61,7 +80,8 @@ func IsBlockedIP(ip net.IP) bool {
 	return false
 }
 
-// ResolveAllAndValidate resolves host, validates all IPs against SSRF, and returns IPv4-first order.
+// ResolveAllAndValidate resolves host, validates all IPs against SSRF, and returns RFC 8305
+// interleaved dual-stack order (IPv4-first for container compatibility: v4[0], v6[0], v4[1], v6[1], ...).
 func (g *Guard) ResolveAllAndValidate(ctx context.Context, host string) ([]net.IP, error) {
 	cleanHost := strings.TrimSpace(host)
 	if strings.HasPrefix(cleanHost, "[") && strings.HasSuffix(cleanHost, "]") {
@@ -110,7 +130,17 @@ func (g *Guard) ResolveAllAndValidate(ctx context.Context, host string) ([]net.I
 			v6 = append(v6, ip)
 		}
 	}
-	return append(v4, v6...), nil
+	// RFC 8305 interleaved address family order (IPv4 first for IPv4-first cloud containers)
+	ordered := make([]net.IP, 0, len(v4)+len(v6))
+	for i := 0; i < len(v4) || i < len(v6); i++ {
+		if i < len(v4) {
+			ordered = append(ordered, v4[i])
+		}
+		if i < len(v6) {
+			ordered = append(ordered, v6[i])
+		}
+	}
+	return ordered, nil
 }
 
 // ResolveAndValidate resolves host and returns the preferred validated IP.
@@ -122,8 +152,9 @@ func (g *Guard) ResolveAndValidate(ctx context.Context, host string) (net.IP, er
 	return ips[0], nil
 }
 
-// DialTCP resolves, validates against SSRF, and uses staggered Happy-Eyeballs (250ms) across up to 3 IPs
-// with TCP_NODELAY and aggressive dead-peer TCP keepalives (30s idle + 3x10s probes = 60s max zombie).
+// DialTCP resolves, validates against SSRF, and runs true RFC 8305 Happy-Eyeballs across up to 4
+// interleaved IPs with 250ms stagger, instant fast-failure kick, bounded dial concurrency semaphore,
+// TCP_NODELAY, and aggressive dead-peer TCP keepalives (30s idle + 3x10s probes = 60s max zombie).
 func (g *Guard) DialTCP(ctx context.Context, host string, port uint16, timeout time.Duration) (net.Conn, error) {
 	if timeout <= 0 {
 		timeout = 8 * time.Second
@@ -136,12 +167,19 @@ func (g *Guard) DialTCP(ctx context.Context, host string, port uint16, timeout t
 		return nil, err
 	}
 	maxTries := len(ips)
-	if maxTries > 3 {
-		maxTries = 3
+	if maxTries > 4 {
+		maxTries = 4
 	}
 	portStr := strconv.Itoa(int(port))
+	sem := g.semaphore()
 
 	dialOne := func(c context.Context, ip net.IP) (net.Conn, error) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-c.Done():
+			return nil, c.Err()
+		}
 		d := &net.Dialer{
 			Timeout: timeout,
 			KeepAliveConfig: net.KeepAliveConfig{
@@ -172,18 +210,11 @@ func (g *Guard) DialTCP(ctx context.Context, host string, port uint16, timeout t
 	raceCtx, raceCancel := context.WithCancel(dialCtx)
 	defer raceCancel()
 
-	for i := 0; i < maxTries; i++ {
-		go func(idx int, targetIP net.IP) {
-			if idx > 0 {
-				t := time.NewTimer(time.Duration(idx) * 250 * time.Millisecond)
-				select {
-				case <-t.C:
-				case <-raceCtx.Done():
-					t.Stop()
-					ch <- res{nil, raceCtx.Err()}
-					return
-				}
-			}
+	started := 0
+	finished := 0
+	launch := func(ip net.IP) {
+		started++
+		go func(targetIP net.IP) {
 			conn, derr := dialOne(raceCtx, targetIP)
 			if derr == nil && raceCtx.Err() != nil {
 				_ = conn.Close()
@@ -191,15 +222,64 @@ func (g *Guard) DialTCP(ctx context.Context, host string, port uint16, timeout t
 				return
 			}
 			ch <- res{conn, derr}
-		}(i, ips[i])
+		}(ip)
 	}
 
+	// Launch IP #0 immediately; trigger next IP after 250ms OR instantly if an attempt fails fast!
+	launch(ips[0])
+	stagger := time.NewTimer(250 * time.Millisecond)
+	defer stagger.Stop()
+
 	var lastErr error
-	for i := 0; i < maxTries; i++ {
-		r := <-ch
-		if r.err == nil && r.conn != nil {
+	for finished < maxTries {
+		var timerC <-chan time.Time
+		if started < maxTries {
+			timerC = stagger.C
+		}
+		select {
+		case r := <-ch:
+			finished++
+			if r.err == nil && r.conn != nil {
+				raceCancel()
+				rem := started - finished
+				if rem > 0 {
+					go func(n int) {
+						for k := 0; k < n; k++ {
+							lr := <-ch
+							if lr.err == nil && lr.conn != nil {
+								_ = lr.conn.Close()
+							}
+						}
+					}(rem)
+				}
+				return r.conn, nil
+			}
+			if r.err != nil {
+				lastErr = r.err
+			}
+			// Fast-failure kick: immediately start next candidate without waiting out 250ms stagger!
+			if started < maxTries {
+				if !stagger.Stop() {
+					select {
+					case <-stagger.C:
+					default:
+					}
+				}
+				launch(ips[started])
+				if started < maxTries {
+					stagger.Reset(250 * time.Millisecond)
+				}
+			}
+		case <-timerC:
+			if started < maxTries {
+				launch(ips[started])
+				if started < maxTries {
+					stagger.Reset(250 * time.Millisecond)
+				}
+			}
+		case <-dialCtx.Done():
 			raceCancel()
-			rem := maxTries - i - 1
+			rem := started - finished
 			if rem > 0 {
 				go func(n int) {
 					for k := 0; k < n; k++ {
@@ -210,10 +290,10 @@ func (g *Guard) DialTCP(ctx context.Context, host string, port uint16, timeout t
 					}
 				}(rem)
 			}
-			return r.conn, nil
-		}
-		if r.err != nil {
-			lastErr = r.err
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, dialCtx.Err()
 		}
 	}
 	return nil, lastErr

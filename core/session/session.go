@@ -269,9 +269,10 @@ type Session struct {
 	udpDedupPos   int
 	nextUDPDedSeq atomic.Uint64
 
-	// Key rotation serialization
-	rekeyMu       sync.Mutex
-	lastAutoRekey atomic.Int64
+	// Key rotation serialization & V5 PQ Double-Ratchet timer interval
+	rekeyMu          sync.Mutex
+	lastAutoRekey    atomic.Int64
+	rekeyIntervalMin atomic.Int64 // 0=default 10m, -1=off, >0=minutes
 
 	// Streams
 	streamMu         sync.RWMutex
@@ -358,8 +359,10 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 	s.maxPad.Store(DefaultMaxPad)
 	s.chunkSize.Store(StreamChunkSize)
 	s.initWindow.Store(InitialStreamWindow)
-	s.stripedMode.Store("pinned")
+	s.adaptiveChunk.Store(true)
+	s.stripedMode.Store("smart")
 	s.morphMode.Store("off")
+	s.rekeyIntervalMin.Store(10)
 	return s
 }
 
@@ -547,7 +550,29 @@ func (s *Session) SetWindowProfile(profile string) {
 	}
 }
 
+// SetRekeyIntervalMin updates V5 PQ Double-Ratchet age cadence live (-1=off, 0=default 10m, >0=minutes).
+func (s *Session) SetRekeyIntervalMin(min int) {
+	if min < 0 {
+		s.rekeyIntervalMin.Store(-1)
+		return
+	}
+	if min == 0 {
+		s.rekeyIntervalMin.Store(10)
+		return
+	}
+	s.rekeyIntervalMin.Store(int64(min))
+}
+
 func (s *Session) getChunkSize() int {
+	return s.getAdaptiveChunkSize(SmartStripeThreshold)
+}
+
+// getAdaptiveChunkSize implements BDP + stream-phase + concurrency + loss/jitter-aware Auto-Adaptive Chunking:
+//   - Interactive / small-burst / Manhua-image phase (<128 KB): 12-16 KB chunks for zero-HoL progressive loading.
+//   - Ramp phase (128-512 KB): 24-32 KB chunks.
+//   - Sustained bulk phase (>=512 KB): dynamically expands 32-60 KB proportional to live BDP on clean links,
+//     and tightens back to 16-24 KB immediately on loss (>1.5%), jitter (>=35ms), or queue bloat (>=80ms)!
+func (s *Session) getAdaptiveChunkSize(streamTxBytes uint64) int {
 	base := int(s.chunkSize.Load())
 	if base <= 0 {
 		base = StreamChunkSize
@@ -555,13 +580,80 @@ func (s *Session) getChunkSize() int {
 	if s.adaptiveChunk.Load() {
 		rtt := s.rttMs.Load()
 		jit := s.jitterMs.Load()
+		loss := 0.0
+		if s.retransRing != nil {
+			loss = s.retransRing.LossRate()
+		}
+		var totalBps int64
+		var minBloatMs int64 = -1
+		s.carrierMu.RLock()
+		for _, c := range s.carriers {
+			if c.IsClosed() {
+				continue
+			}
+			cid := c.CarrierID()
+			if rt := s.carrierRateBps[cid]; rt != nil {
+				if bps := rt.Load(); bps > 0 {
+					totalBps += bps
+				}
+			}
+			if cr, br := s.carrierRTTNs[cid], s.carrierBaseRTTNs[cid]; cr > 0 && br > 0 {
+				bl := (cr - br) / int64(time.Millisecond)
+				if bl < 0 {
+					bl = 0
+				}
+				if minBloatMs < 0 || bl < minBloatMs {
+					minBloatMs = bl
+				}
+			}
+		}
+		s.carrierMu.RUnlock()
+		if minBloatMs < 0 {
+			minBloatMs = 0
+		}
+
+		s.streamMu.RLock()
+		activeStreams := len(s.streams)
+		s.streamMu.RUnlock()
+
+		// 1. Congestion / loss / high-jitter protection takes top priority
 		switch {
-		case rtt >= 140 || jit >= 40:
+		case loss >= 0.015 || jit >= 38 || minBloatMs >= 80 || rtt >= 180:
 			base = 16 * 1024
-		case rtt >= 60 || jit >= 15:
+		case loss >= 0.005 || jit >= 20 || minBloatMs >= 40 || rtt >= 110:
 			base = 32 * 1024
 		default:
-			base = StreamChunkSize
+			// Clean link: scale with BDP (up to 60 KB)
+			if totalBps >= 1200*1024 {
+				base = StreamChunkSize // 60 KB full line rate
+			} else if totalBps > 0 && rtt > 0 {
+				bdpChunk := int((totalBps * rtt / 1000) / 6)
+				if bdpChunk < 24*1024 {
+					bdpChunk = 24 * 1024
+				} else if bdpChunk > StreamChunkSize {
+					bdpChunk = StreamChunkSize
+				}
+				base = bdpChunk
+			} else {
+				base = StreamChunkSize
+			}
+		}
+
+		// 2. Stream lifecycle & concurrency shaping (keeps Manhua/web bursts instantaneous!)
+		if streamTxBytes < 128*1024 {
+			lim := 16 * 1024
+			if activeStreams >= 6 {
+				lim = 12 * 1024
+			}
+			if base > lim {
+				base = lim
+			}
+		} else if streamTxBytes < 512*1024 {
+			if base > 32*1024 {
+				base = 32 * 1024
+			}
+		} else if activeStreams >= 10 && base > 32*1024 {
+			base = 32 * 1024
 		}
 	}
 	switch s.getMorphMode() {
@@ -582,40 +674,54 @@ func (s *Session) getChunkSize() int {
 }
 
 // morphPadBytes returns statistical padding length for traffic-morphing modes (bounded by proto.MaxPaddingSize).
+// Honors explicit Stealth padding floor even when morph_mode is active!
 func (s *Session) morphPadBytes(payloadLen int) int {
+	maxPad := s.getMaxPad()
+	var pad int
 	switch s.getMorphMode() {
 	case "phantom":
 		if s.shaper != nil {
-			return s.shaper.TargetPadBytes(payloadLen)
+			pad = s.shaper.TargetPadBytes(payloadLen)
+		} else {
+			pad = mathrand.IntN(32)
 		}
-		return mathrand.IntN(32)
 	case "https":
 		if payloadLen >= 1400 {
-			return mathrand.IntN(32)
-		}
-		// Pad tiny/medium packets toward realistic TLS record buckets (128, 256, 512, 1024, 1400)
-		buckets := [...]int{128, 256, 512, 1024, 1400}
-		for _, target := range buckets {
-			if payloadLen < target {
-				need := target - payloadLen + mathrand.IntN(24)
-				if need > proto.MaxPaddingSize {
-					return proto.MaxPaddingSize
+			pad = mathrand.IntN(32)
+		} else {
+			buckets := [...]int{128, 256, 512, 1024, 1400}
+			matched := false
+			for _, target := range buckets {
+				if payloadLen < target {
+					pad = target - payloadLen + mathrand.IntN(24)
+					matched = true
+					break
 				}
-				return need
+			}
+			if !matched {
+				pad = mathrand.IntN(32)
 			}
 		}
-		return mathrand.IntN(32)
 	case "video":
 		if payloadLen < 512 {
-			return 64 + mathrand.IntN(160)
+			pad = 64 + mathrand.IntN(160)
+		} else {
+			pad = mathrand.IntN(24)
 		}
-		return mathrand.IntN(24)
 	default:
 		if payloadLen >= 1024 {
 			return 0
 		}
-		return s.getMaxPad()
+		return maxPad
 	}
+	// If user explicitly enabled high Stealth padding (>=64B), keep a minimum jitter floor on small frames
+	if maxPad >= 64 && payloadLen < 1024 && pad < maxPad/2 {
+		pad = maxPad/2 + mathrand.IntN(maxPad/2+1)
+	}
+	if pad > proto.MaxPaddingSize {
+		return proto.MaxPaddingSize
+	}
+	return pad
 }
 
 func (s *Session) getInitialWindow() int64 {
@@ -1201,7 +1307,7 @@ func (s *Session) pickHealthyCarrier() carrier.Conn {
 			score += (jitNs / int64(time.Millisecond)) * 2
 		}
 		tr := strings.ToLower(c.GetEndpoint().Transport)
-		if tr == "media" || tr == "xhttp" || tr == "range" || tr == "pulse" || tr == "doh" {
+		if tr == "xhttp" || tr == "range" || tr == "pulse" || tr == "doh" {
 			score += 25
 		}
 		if c.Degraded() {
@@ -1475,7 +1581,7 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 	}
 
 	// Smart mode stickiness: stay glued to cur when cur is eligible AND competitive with the fastest
-	// carrier (avoiding getting trapped on a slower heterogeneous carrier like media/xhttp when ws/h2/h3 is faster!).
+	// carrier (avoiding getting trapped on a slower heterogeneous carrier like xhttp when prism/helix/ws/h3 is faster!).
 	if smart && isEligible(cur) {
 		curCid := cur.CarrierID()
 		curBaseRTT := s.carrierBaseRTTNs[curCid]
@@ -1483,8 +1589,32 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 			curBaseRTT = s.carrierRTTNs[curCid]
 		}
 		curIsCompetitive := bestBaseRTT <= 0 || curBaseRTT <= 0 || curBaseRTT <= bestBaseRTT+int64(25*time.Millisecond)
-		if cur.QueueLen() < 8 && curIsCompetitive {
+		// Auto-adaptive spill threshold: spill earlier (QueueLen >= 5) when <=2 streams saturate a carrier!
+		s.streamMu.RLock()
+		activeStreams := len(s.streams)
+		s.streamMu.RUnlock()
+		spillQueue := 5
+		if activeStreams >= 4 {
+			spillQueue = 8
+		}
+		if cur.QueueLen() < spillQueue && curIsCompetitive {
 			return cur
+		}
+		chunkBytes := int64(s.getChunkSize())
+		estFrameMs := func(cid uint64) int64 {
+			if rt := s.carrierRateBps[cid]; rt != nil {
+				if bps := rt.Load(); bps >= 64*1024 {
+					fm := (chunkBytes * 1000) / bps
+					if fm < 2 {
+						return 2
+					}
+					if fm > 100 {
+						return 100
+					}
+					return fm
+				}
+			}
+			return 10
 		}
 		var bestIdle carrier.Conn
 		bestIdleETA := int64(1 << 60)
@@ -1497,11 +1627,11 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 			if eta <= 0 {
 				eta = s.carrierBaseRTTNs[cid] / int64(time.Millisecond)
 			}
-			eta += int64(c.QueueLen()) * 12
-			// Prefer low-overhead full-duplex carriers (h3/quic/h2/ws) over chunked HTTP pairs when spilling
+			eta += int64(c.QueueLen()+1) * estFrameMs(cid)
+			// Prefer low-overhead full-duplex carriers (prism/helix/h3/h2/ws) over chunked HTTP pairs when spilling
 			tr := strings.ToLower(c.GetEndpoint().Transport)
-			if tr == "media" || tr == "xhttp" || tr == "range" || tr == "pulse" || tr == "doh" {
-				eta += 35
+			if tr == "xhttp" || tr == "range" || tr == "pulse" || tr == "doh" {
+				eta += 30
 			}
 			if eta < bestIdleETA {
 				bestIdleETA = eta
@@ -1509,9 +1639,8 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 			}
 		}
 		if bestIdle != nil {
-			// Only spill off cur if bestIdle is actually competitive or cur is heavily queued (>= 8)
-			curETA := s.carrierRTTNs[curCid]/int64(time.Millisecond) + int64(cur.QueueLen())*12
-			if !curIsCompetitive || cur.QueueLen() >= 8 && bestIdleETA <= curETA+20 {
+			curETA := s.carrierRTTNs[curCid]/int64(time.Millisecond) + int64(cur.QueueLen()+1)*estFrameMs(curCid)
+			if !curIsCompetitive || (cur.QueueLen() >= spillQueue && bestIdleETA <= curETA+15) {
 				return bestIdle
 			}
 		}
@@ -1591,7 +1720,7 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 	return s.carriers[start]
 }
 
-// pickCarrierForFlow deterministically picks a carrier for a UDP flowID.
+// pickCarrierForFlow deterministically picks a healthy, non-degraded carrier for a UDP flowID.
 func (s *Session) pickCarrierForFlow(flowID uint32) carrier.Conn {
 	s.carrierMu.RLock()
 	defer s.carrierMu.RUnlock()
@@ -1599,7 +1728,23 @@ func (s *Session) pickCarrierForFlow(flowID uint32) carrier.Conn {
 	if n == 0 {
 		return nil
 	}
-	return s.carriers[uint64(flowID)%uint64(n)]
+	var healthy []carrier.Conn
+	var fallback carrier.Conn
+	for _, c := range s.carriers {
+		if c.IsClosed() {
+			continue
+		}
+		if fallback == nil {
+			fallback = c
+		}
+		if !c.Degraded() {
+			healthy = append(healthy, c)
+		}
+	}
+	if len(healthy) > 0 {
+		return healthy[uint64(flowID)%uint64(len(healthy))]
+	}
+	return fallback
 }
 
 // sendOnCarrier performs zero-alloc pooled Frame encode + in-place AEAD seal.
@@ -2320,6 +2465,9 @@ func (s *Session) Close() error {
 	for _, st := range streams {
 		st.deliverReset()
 	}
+	if s.Cipher != nil {
+		s.Cipher.Zeroize()
+	}
 	return nil
 }
 
@@ -2340,6 +2488,7 @@ type Stream struct {
 	writeMu       sync.Mutex
 	nextSendSeq   uint64
 	sentBulk      bool
+	spilled       bool
 	activeCarrier carrier.Conn
 	burstFrames   int
 
@@ -2404,33 +2553,58 @@ func (st *Stream) getPinnedOrHealthy() carrier.Conn {
 	return st.sess.pickHealthyCarrier()
 }
 
+// smartStripeParams computes adaptive graduation threshold & burst cadence based on
+// active stream concurrency and link jitter (fast bonding for single big downloads, zero reorder for Manhua bursts!).
+func (s *Session) smartStripeParams() (threshold uint64, burstFrames int, spillQueue int) {
+	s.streamMu.RLock()
+	activeStreams := len(s.streams)
+	s.streamMu.RUnlock()
+
+	jit := s.jitterMs.Load()
+	if activeStreams <= 2 {
+		threshold = 128 * 1024 // Single/dual bulk download graduates quickly at 128 KB!
+		spillQueue = 5
+		if jit < 20 {
+			burstFrames = 6
+		} else {
+			burstFrames = 12
+		}
+		return
+	}
+	threshold = SmartStripeThreshold // 512 KB keeps 24+ parallel images 100% pinned 1-per-carrier
+	spillQueue = 8
+	burstFrames = SmartBurstFrames
+	return
+}
+
 // selectCarrierForWrite must be called with st.writeMu held.
 func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 	mode := st.mode.Load()
 	if mode == stripeModePinned || (!st.sess.IsServer && seq == 1) {
 		return st.getPinnedOrHealthy()
 	}
-	if mode == stripeModeSmart && st.txBytes.Load() < SmartStripeThreshold {
-		c := st.getPinnedOrHealthy()
-		st.activeCarrier = c
-		st.burstFrames = 0
-		return c
-	}
-
-	cur := st.activeCarrier
-	if cur == nil || cur.IsClosed() || st.sess.IsCarrierRetired(cur.CarrierID()) {
-		cur = st.getPinnedOrHealthy()
-		st.activeCarrier = cur
-		st.burstFrames = 0
-	}
-
 	if mode == stripeModeSmart {
-		// Smart mode: stay glued to the fastest low-queue carrier, spilling smoothly at QueueLen >= 8
-		// or switching back if a faster heterogeneous sibling becomes available.
-		if st.burstFrames == 0 || st.burstFrames >= SmartBurstFrames || cur.Degraded() || cur.QueueLen() >= 8 {
+		thresh, burstLimit, spillQ := st.sess.smartStripeParams()
+		if st.txBytes.Load() < thresh {
+			c := st.getPinnedOrHealthy()
+			st.activeCarrier = c
+			st.burstFrames = 0
+			return c
+		}
+		cur := st.activeCarrier
+		if cur == nil || cur.IsClosed() || st.sess.IsCarrierRetired(cur.CarrierID()) {
+			cur = st.getPinnedOrHealthy()
+			st.activeCarrier = cur
+			st.burstFrames = 0
+		}
+		if st.burstFrames == 0 || st.burstFrames >= burstLimit || cur.Degraded() || cur.QueueLen() >= spillQ {
 			next := st.sess.pickStripedCarrier(cur, true)
 			if next != nil {
 				if cur == nil || next.CarrierID() != cur.CarrierID() {
+					if cur != nil && !st.spilled {
+						st.spilled = true
+						st.capAdaptiveSmartWindow()
+					}
 					st.activeCarrier = next
 					st.burstFrames = 0
 				}
@@ -2439,6 +2613,13 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 		}
 		st.burstFrames++
 		return cur
+	}
+
+	cur := st.activeCarrier
+	if cur == nil || cur.IsClosed() || st.sess.IsCarrierRetired(cur.CarrierID()) {
+		cur = st.getPinnedOrHealthy()
+		st.activeCarrier = cur
+		st.burstFrames = 0
 	}
 
 	// Full striped mode (BDP-bounded BLEST/MinRTT): fine-grained 120 KB bursts under a 1 MB in-flight cap
@@ -2455,6 +2636,36 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 	}
 	st.burstFrames++
 	return cur
+}
+
+func (st *Stream) capAdaptiveSmartWindow() {
+	// Bound in-flight window to ~2x live BDP (clamped [2 MB, 6 MB]) once a smart stream actually spills across carriers
+	capWin := int64(4 << 20)
+	var sumBps int64
+	st.sess.carrierMu.RLock()
+	for _, c := range st.sess.carriers {
+		if !c.IsClosed() {
+			if rt := st.sess.carrierRateBps[c.CarrierID()]; rt != nil {
+				sumBps += rt.Load()
+			}
+		}
+	}
+	st.sess.carrierMu.RUnlock()
+	rttMs := st.sess.rttMs.Load()
+	if sumBps > 0 && rttMs > 0 {
+		bdp2 := (sumBps * rttMs * 2) / 1000
+		if bdp2 < 2<<20 {
+			bdp2 = 2 << 20
+		} else if bdp2 > 6<<20 {
+			bdp2 = 6 << 20
+		}
+		capWin = bdp2
+	}
+	st.winMu.Lock()
+	if st.sendWindow > capWin {
+		st.sendWindow = capWin
+	}
+	st.winMu.Unlock()
 }
 
 func (st *Stream) repinIfMatch(deadID uint64, replacement carrier.Conn) {
@@ -2744,8 +2955,8 @@ func (st *Stream) Write(p []byte) (int, error) {
 	isPhantomMorph := st.sess.getMorphMode() == "phantom"
 	isV5 := st.sess.Cipher != nil && st.sess.Cipher.IsV5()
 	for len(p) > 0 {
-		chunkLimit := st.sess.getChunkSize()
 		curTx := st.txBytes.Load()
+		chunkLimit := st.sess.getAdaptiveChunkSize(curTx)
 		if isPhantomMorph && st.sess.shaper != nil {
 			chunkLimit = st.sess.shaper.TargetChunkSize(curTx, chunkLimit)
 		}

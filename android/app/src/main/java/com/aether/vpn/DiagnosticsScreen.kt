@@ -340,10 +340,10 @@ fun DiagnosticsSubScreen(
                             )
                         }
                         val pqLabel = when {
-                            sec.pqActive && sec.pqLevel == "mlkem1024" -> "ML-KEM-1024"
+                            sec.pqActive && (sec.pqLevel == "mlkem1024" || sec.pqLevel == "1024") -> "ML-KEM-1024"
                             sec.pqActive -> "ML-KEM-768"
                             else -> "X25519 Only"
-                        } + if (sec.transcriptBound) " + v4 Transcript" else ""
+                        } + if (sec.transcriptBound) " + v5 Transcript" else ""
                         Text(
                             text = "Crypto: ${sec.cipher.ifBlank { "xchacha20" }} · $pqLabel",
                             fontSize = 10.5.sp,
@@ -576,7 +576,7 @@ fun DiagnosticsSubScreen(
             palette = palette
         ) {
             Text(
-                text = "Dials and handshakes all $protoTotal Aether protocols (PHANTOM, Helix, WS, H3, XHTTP, Media) against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
+                text = "Dials and handshakes all $protoTotal Aether protocols (Prism, PHANTOM, Helix v2, WS, H3, XHTTP) against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = palette.textSecondary

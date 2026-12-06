@@ -132,7 +132,37 @@ func (g *TicketReplayGuard) CheckAndBurn(ticketID [16]byte, now time.Time) bool 
 			}
 		}
 		if len(g.seen) >= 8192 {
-			clear(g.seen)
+			// Evict oldest 1/4 entries by expiration time instead of clearing the entire anti-replay table!
+			var oldest time.Time
+			var newest time.Time
+			for _, exp := range g.seen {
+				if oldest.IsZero() || exp.Before(oldest) {
+					oldest = exp
+				}
+				if exp.After(newest) {
+					newest = exp
+				}
+			}
+			cutoff := oldest.Add(newest.Sub(oldest) / 4)
+			evicted := 0
+			for k, exp := range g.seen {
+				if !exp.After(cutoff) {
+					delete(g.seen, k)
+					evicted++
+					if evicted >= 2048 {
+						break
+					}
+				}
+			}
+			if evicted < 512 {
+				for k := range g.seen {
+					delete(g.seen, k)
+					evicted++
+					if evicted >= 2048 {
+						break
+					}
+				}
+			}
 		}
 	}
 	if exp, dup := g.seen[ticketID]; dup && now.Before(exp) {

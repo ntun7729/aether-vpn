@@ -22,6 +22,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+
+	acrypto "github.com/aether-vpn/aether/core/crypto"
 )
 
 // Shared TLS 1.3 LRU session cache enables fast QUIC session resumption / 0-RTT across reconnects.
@@ -33,15 +35,21 @@ var quicSessionCache = tls.NewLRUClientSessionCache(64)
 //   - Uplink:   6x pipelined concurrent QUIC POST streams (512 KB coalesced binary batches)
 //   - Security: TLS 1.3 + ECH (with RFC 9849 RetryConfigList auto-retry) + 0-RTT session resumption
 type H3Carrier struct {
-	id         uint64
-	endpoint   Endpoint
-	baseURL    string
-	tr         *http3.Transport
-	qtr        *quic.Transport
-	udpConn    *net.UDPConn
+	id             uint64
+	endpoint       Endpoint
+	streamID       string
+	pathSuffix     string
+	baseURL        string
+	postBaseURL    string
+	tr             *http3.Transport
+	qtr            *quic.Transport
+	udpConn        *net.UDPConn
 	quicConn       atomic.Pointer[quic.Conn]
 	rawDatagramsOK atomic.Bool
 	turboSeq       bool
+	wireMaskActive bool
+	wireMaskPSK    []byte
+	downMask       *acrypto.WireMask
 	highCh        chan []byte
 	bulkCh        chan []byte
 	jobsCh        chan turboSendJob
@@ -199,6 +207,11 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	q.Set("id", streamID)
 	q.Set("v", "3")
 	u.RawQuery = q.Encode()
+	postBaseURL := u.String()
+	if ep.WireMask && ep.PSK != "" {
+		q.Set("xm", "1")
+		u.RawQuery = q.Encode()
+	}
 	baseURL := u.String()
 
 	udpConn, err := listenUDPInterface(ep.BindInterface)
@@ -257,6 +270,10 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 				dialTarget := addr
 				if ep.ResolveIP != "" {
 					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+						dialTarget = resolved
+					}
+				} else if ep.BindInterface != "" {
+					if resolved := ResolveCleanDialAddr(dctx, host, port, ep.BindInterface); resolved != "" {
 						dialTarget = resolved
 					}
 				}
@@ -375,15 +392,30 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		}
 	}
 
+	var downMask *acrypto.WireMask
+	wireMaskActive := false
+	if ep.WireMask && ep.PSK != "" && resp.Header.Get("X-Wire-Mask") == "1" {
+		if dm, merr := acrypto.NewWireMask([]byte(ep.PSK), streamID, "s2c"); merr == nil {
+			downMask = dm
+			wireMaskActive = true
+		}
+	}
+
 	c := &H3Carrier{
-		id:          nextCarrierID.Add(1),
-		endpoint:    ep,
-		baseURL:     baseURL,
-		tr:          h3tr,
-		qtr:         qtr,
-		udpConn:     udpConn,
-		turboSeq:    turboSeq,
-		highCh:        make(chan []byte, 256),
+		id:             nextCarrierID.Add(1),
+		endpoint:       ep,
+		streamID:       streamID,
+		pathSuffix:     suffix,
+		baseURL:        baseURL,
+		postBaseURL:    postBaseURL,
+		tr:             h3tr,
+		qtr:            qtr,
+		udpConn:        udpConn,
+		turboSeq:       turboSeq,
+		wireMaskActive: wireMaskActive,
+		wireMaskPSK:    []byte(ep.PSK),
+		downMask:       downMask,
+		highCh:         make(chan []byte, 256),
 		bulkCh:        make(chan []byte, 16),
 		jobsCh:        make(chan turboSendJob, 8),
 		expressJobsCh: make(chan turboSendJob, 64),
@@ -433,7 +465,7 @@ func (c *H3Carrier) maintainExtraLane(reqCtx context.Context, lane int) {
 			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
 			}
 		}
-		laneURL := c.baseURL + "&lane=" + strconv.Itoa(lane) + "&r=" + strconv.Itoa(attempt)
+		laneURL := RefreshTOTPURL(c.baseURL, c.endpoint, c.pathSuffix) + "&lane=" + strconv.Itoa(lane) + "&r=" + strconv.Itoa(attempt)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, laneURL, nil)
 		if err != nil {
 			return
@@ -459,7 +491,11 @@ func (c *H3Carrier) maintainExtraLane(reqCtx context.Context, lane int) {
 
 func (c *H3Carrier) readLaneLoop(body io.ReadCloser, isPrimary bool) {
 	defer func() { _ = body.Close() }()
-	br := bufio.NewReaderSize(body, 256*1024)
+	var src io.Reader = body
+	if isPrimary && c.downMask != nil {
+		src = &maskedReader{r: body, mask: c.downMask}
+	}
+	br := bufio.NewReaderSize(src, 256*1024)
 	for {
 		seq, pkt, err := readTurboFrame(br, FrameLen4, c.turboSeq)
 		if err != nil {
@@ -578,6 +614,11 @@ func (c *H3Carrier) expressBatcherLoop() {
 		copy(bodyCopy, buf.Bytes())
 		releaseBuf(buf)
 		if c.orderedSeq.Load() == 0 && c.orderedSeq.CompareAndSwap(0, 1) {
+			if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+				if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-1"); err == nil {
+					um.XORKeyStream(bodyCopy, bodyCopy)
+				}
+			}
 			select {
 			case c.jobsCh <- turboSendJob{seq: 1, body: bodyCopy, payloadBytes: payloadBytes}:
 			case <-c.closeCh:
@@ -586,6 +627,11 @@ func (c *H3Carrier) expressBatcherLoop() {
 			continue
 		}
 		eSeq := c.expressSeq.Add(1)
+		if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+			if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-e-"+strconv.FormatUint(eSeq, 10)); err == nil {
+				um.XORKeyStream(bodyCopy, bodyCopy)
+			}
+		}
 		select {
 		case c.expressJobsCh <- turboSendJob{expressSeq: eSeq, express: true, body: bodyCopy, payloadBytes: payloadBytes}:
 		case <-c.closeCh:
@@ -663,6 +709,11 @@ func (c *H3Carrier) bulkBatcherLoop() {
 		releaseBuf(buf)
 
 		seq := c.orderedSeq.Add(1)
+		if c.wireMaskActive && len(c.wireMaskPSK) > 0 {
+			if um, err := acrypto.NewWireMask(c.wireMaskPSK, c.streamID, "c2s-"+strconv.FormatUint(seq, 10)); err == nil {
+				um.XORKeyStream(bodyCopy, bodyCopy)
+			}
+		}
 		select {
 		case c.jobsCh <- turboSendJob{seq: seq, body: bodyCopy, payloadBytes: payloadBytes}:
 		case <-c.closeCh:
@@ -679,11 +730,12 @@ func (c *H3Carrier) uplinkWorker(ch <-chan turboSendJob) {
 		case job := <-ch:
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
+			postBase := RefreshTOTPURL(c.postBaseURL, c.endpoint, c.pathSuffix)
 			var postURL string
 			if job.express {
-				postURL = c.baseURL + "&seq=0&e=1&xm=" + strconv.FormatUint(job.expressSeq, 10)
+				postURL = postBase + "&seq=0&e=1&xm=" + strconv.FormatUint(job.expressSeq, 10)
 			} else {
-				postURL = c.baseURL + "&seq=" + strconv.FormatUint(job.seq, 10)
+				postURL = postBase + "&seq=" + strconv.FormatUint(job.seq, 10)
 			}
 			ok := false
 			for attempt := 0; attempt < 2 && !c.closed.Load(); attempt++ {
@@ -709,11 +761,11 @@ func (c *H3Carrier) uplinkWorker(ch <-chan turboSendJob) {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
 				cancel()
-				if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+				if (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent) && !IsHTMLDecoyResponse(resp) {
 					ok = true
 					break
 				}
-				if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+				if IsHTMLDecoyResponse(resp) || resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
 					break
 				}
 			}

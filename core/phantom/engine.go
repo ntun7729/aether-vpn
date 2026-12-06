@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,6 +94,8 @@ type laneConn struct {
 	isClient       bool
 	ratchetRoot    [32]byte
 	pendingDH      *ecdh.PrivateKey
+	pendingPQ768   *mlkem.DecapsulationKey768
+	pendingPQ1024  *mlkem.DecapsulationKey1024
 	pendingRecvKey [32]byte
 	pendingRecvEp  uint32
 	ratchetMu      sync.Mutex
@@ -294,6 +298,7 @@ type Stream struct {
 	sess     *Session
 	pinned   atomic.Pointer[laneConn]
 	txCells  atomic.Uint32
+	bulkMode atomic.Bool
 	host     string
 	port     uint16
 	txBytes  atomic.Uint64
@@ -314,6 +319,12 @@ type Stream struct {
 	localFinSent bool
 	writeClosed  bool
 	writeDead    time.Time
+
+	// True 0-RTT CellOpen.InitialData piggybacking (first Write within 3ms coalesces with CellOpen!)
+	openMu          sync.Mutex
+	openSent        atomic.Bool
+	pendingOpenAddr []byte
+	openTimer       *time.Timer
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -446,6 +457,44 @@ func (s *Stream) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// flushOpen emits CellOpen (optionally piggybacking 0-RTT initialData in the same encrypted cell).
+// Holding openMu across sendOnStreamLane guarantees CellOpen is strictly enqueued into p0Ch before
+// any concurrent Write or CloseWrite can enqueue CellData on p1Ch/p2Ch.
+// Returns (true, err) if this call sent CellOpen, or (false, nil) if CellOpen was already transmitted.
+func (s *Stream) flushOpen(initialData []byte) (bool, error) {
+	if s.openSent.Load() {
+		return false, nil
+	}
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	if s.openSent.Load() {
+		return false, nil
+	}
+	if s.openTimer != nil {
+		s.openTimer.Stop()
+		s.openTimer = nil
+	}
+	addrBytes := s.pendingOpenAddr
+	s.pendingOpenAddr = nil
+	if len(addrBytes) == 0 {
+		s.openSent.Store(true)
+		return false, nil
+	}
+	payload := addrBytes
+	if len(initialData) > 0 {
+		payload = make([]byte, len(addrBytes)+len(initialData))
+		copy(payload, addrBytes)
+		copy(payload[len(addrBytes):], initialData)
+	}
+	err := s.sess.sendOnStreamLane(s, 0, Cell{
+		Type:     CellOpen,
+		StreamID: s.id,
+		Payload:  payload,
+	}, s.sess.getShaper().PadForOpen(len(payload)))
+	s.openSent.Store(true)
+	return true, err
+}
+
 func (s *Stream) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -455,7 +504,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 	}
 
 	shaper := s.sess.getShaper()
-	maxChunk := s.sess.chunkSize()
+	maxChunk := s.sess.adaptiveChunkSize(s.txBytes.Load())
 	written := 0
 
 	chunks, pads := shaper.PlanChunks(p, s.txCells.Load(), maxChunk)
@@ -498,10 +547,34 @@ func (s *Stream) Write(p []byte) (int, error) {
 		s.sendWindow -= len(chunk)
 		s.writeMu.Unlock()
 
-		// Keep per-stream strict ordering: once a stream sends bulk (>2KB), all subsequent writes on that stream stay on P2
+		// True 0-RTT CellOpen.InitialData piggybacking on first Write!
+		if i == 0 && !s.openSent.Load() {
+			if len(chunk) <= 16*1024 {
+				piggy, perr := s.flushOpen(chunk)
+				if perr != nil {
+					return written, perr
+				}
+				if piggy {
+					s.txCells.Add(1)
+					s.txBytes.Add(uint64(len(chunk)))
+					written += len(chunk)
+					continue
+				}
+			} else {
+				if _, perr := s.flushOpen(nil); perr != nil {
+					return written, perr
+				}
+			}
+		}
+
+		// Keep per-stream strict FIFO ordering: priority can only monotonically step down (P0 -> P1 -> P2).
+		// Once a stream ever sends a cell on P2, bulkMode latches true so subsequent small writes NEVER
+		// jump ahead of queued P2 cells via P1!
 		prio := 2
-		if len(chunk) <= interactiveMaxBytes && s.txCells.Load() < 8 && s.txBytes.Load() < 16*1024 {
+		if !s.bulkMode.Load() && len(chunk) <= interactiveMaxBytes && s.txCells.Load() < 8 && s.txBytes.Load() < 16*1024 {
 			prio = 1
+		} else {
+			s.bulkMode.Store(true)
 		}
 		payloadCopy := make([]byte, len(chunk))
 		copy(payloadCopy, chunk)
@@ -521,6 +594,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 }
 
 func (s *Stream) CloseWrite() error {
+	_, _ = s.flushOpen(nil)
 	s.writeMu.Lock()
 	if s.localFinSent || s.writeClosed {
 		s.writeMu.Unlock()
@@ -539,6 +613,15 @@ func (s *Stream) CloseWrite() error {
 func (s *Stream) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.openMu.Lock()
+		wasOpened := s.openSent.Swap(true)
+		if s.openTimer != nil {
+			s.openTimer.Stop()
+			s.openTimer = nil
+		}
+		s.pendingOpenAddr = nil
+		s.openMu.Unlock()
+
 		s.writeMu.Lock()
 		finAlready := s.localFinSent
 		s.writeClosed = true
@@ -553,7 +636,7 @@ func (s *Stream) Close() error {
 		s.readCond.Broadcast()
 		s.readMu.Unlock()
 
-		if !finAlready || !remoteDone {
+		if wasOpened && (!finAlready || !remoteDone) {
 			_ = s.sess.sendOnStreamLane(s, 0, Cell{Type: CellReset, StreamID: s.id}, 0)
 		}
 		if prev := s.pinned.Swap(nil); prev != nil {
@@ -661,8 +744,16 @@ type Session struct {
 	txBytes      atomic.Uint64
 	rxBytes      atomic.Uint64
 	lastActiveNs atomic.Int64
+	echAccepted  atomic.Bool
+	echOuterSNI  atomic.Value // string
 	recentMu     sync.Mutex
 	recent       []ConnRecord
+
+	// Receiver-side DNS/UDP deduplication ring (prevents redundant_ctrl from duplicating UDP packets!)
+	udpDedupMu   sync.Mutex
+	udpDedupMap  map[[16]byte]int64
+	udpDedupRing [256][16]byte
+	udpDedupPos  int
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -692,10 +783,12 @@ func NewSession(
 	}
 	s.paddingMode.Store("balanced")
 	s.morphMode.Store("phantom")
-	s.windowProfile.Store("max")
+	s.windowProfile.Store("auto")
 	s.stripedMode.Store("smart")
 	s.fecMode.Store("auto")
 	s.asymmetricSwarm.Store(true)
+	s.echOuterSNI.Store("")
+	s.udpDedupMap = make(map[[16]byte]int64, 64)
 	s.lastActiveNs.Store(time.Now().UnixNano())
 	if isClient {
 		s.nextSID.Store(1) // odd stream IDs for client
@@ -743,25 +836,86 @@ func (s *Session) getShaper() PaddingShaper {
 	return PaddingShaper{PaddingMode: pm, MorphMode: mm}
 }
 
+func (s *Session) SetECHInfo(accepted bool, outerSNI string) {
+	s.echAccepted.Store(accepted)
+	if outerSNI != "" {
+		s.echOuterSNI.Store(outerSNI)
+	}
+}
+
+func (s *Session) ECHInfo() (bool, string) {
+	outer, _ := s.echOuterSNI.Load().(string)
+	return s.echAccepted.Load(), outer
+}
+
 func (s *Session) windowSizes() (recvWin, chunk int) {
 	wp, _ := s.windowProfile.Load().(string)
 	switch strings.ToLower(strings.TrimSpace(wp)) {
-	case "gaming":
-		return 2 * 1024 * 1024, 16 * 1024
+	case "gaming", "low_latency":
+		return 1 * 1024 * 1024, 16 * 1024
 	case "balanced":
 		return 8 * 1024 * 1024, 32 * 1024
-	case "auto":
+	case "auto", "adaptive":
 		rtt := s.bestRTTMs()
-		if rtt > 0 && rtt < 50 {
-			return 16 * 1024 * 1024, 60 * 1024
+		jit := s.maxJitterMs()
+		if rtt > 150 || jit > 40 {
+			return 4 * 1024 * 1024, 16 * 1024
 		}
-		if rtt > 150 {
-			return 4 * 1024 * 1024, 24 * 1024
+		if rtt > 70 || jit > 20 {
+			return 8 * 1024 * 1024, 32 * 1024
 		}
-		return 12 * 1024 * 1024, 48 * 1024
+		return 16 * 1024 * 1024, 60 * 1024
 	default: // "max"
 		return defaultStreamWindow, defaultChunkSize
 	}
+}
+
+// adaptiveChunkSize dynamically scales per-cell chunk size based on stream lifecycle,
+// active stream concurrency (manhua/web burst interleaving!), and live RTT/jitter.
+func (s *Session) adaptiveChunkSize(streamTxBytes uint64) int {
+	wp, _ := s.windowProfile.Load().(string)
+	norm := strings.ToLower(strings.TrimSpace(wp))
+	_, base := s.windowSizes()
+	if norm != "auto" && norm != "adaptive" {
+		return base
+	}
+	s.streamsMu.RLock()
+	activeStreams := len(s.streams)
+	s.streamsMu.RUnlock()
+
+	// Interactive / small-image burst phase: keep chunks nimble (12-16 KB) so parallel images interleave cleanly!
+	if streamTxBytes < 128*1024 {
+		if activeStreams >= 6 {
+			return 12 * 1024
+		}
+		return 16 * 1024
+	}
+	// Medium ramp phase (128 KB .. 512 KB)
+	if streamTxBytes < 512*1024 {
+		if base > 32*1024 {
+			return 32 * 1024
+		}
+		return base
+	}
+	// High-concurrency steady state keeps chunks moderate to prevent HoL stalls
+	if activeStreams >= 10 && base > 32*1024 {
+		return 32 * 1024
+	}
+	return base
+}
+
+func (s *Session) maxJitterMs() int64 {
+	s.lanesMu.RLock()
+	var maxJ int64
+	for _, lc := range s.lanes {
+		if !lc.closed.Load() {
+			if j := lc.jitterNs.Load() / int64(time.Millisecond); j > maxJ {
+				maxJ = j
+			}
+		}
+	}
+	s.lanesMu.RUnlock()
+	return maxJ
 }
 
 func (s *Session) chunkSize() int {
@@ -895,8 +1049,9 @@ func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *
 func (s *Session) sendOnStreamLane(st *Stream, prio int, cell Cell, padLen int) error {
 	s.lastActiveNs.Store(time.Now().UnixNano())
 	lc := st.pinned.Load()
-	// Evacuate off a closed lane, OR off a degraded lane before bulk flow starts!
-	if lc == nil || lc.closed.Load() || (lc.degraded.Load() && st.txCells.Load() < 2) {
+	// Evacuate off a closed lane, OR off a degraded lane ONLY before CellOpen has been emitted on the wire
+	// (switching lanes mid-stream while the old lane is still alive could deliver cells out of order!).
+	if lc == nil || lc.closed.Load() || (lc.degraded.Load() && !st.openSent.Load()) {
 		next, _ := s.pickLane(true, prio == 0)
 		if next == nil {
 			if lc == nil || lc.closed.Load() {
@@ -915,21 +1070,22 @@ func (s *Session) sendOnStreamLane(st *Stream, prio int, cell Cell, padLen int) 
 	return lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen})
 }
 
-func (s *Session) sendControl(cell Cell) error {
+func (s *Session) sendControl(cell Cell, allowRedundant bool) error {
 	s.lastActiveNs.Store(time.Now().UnixNano())
 	primary, secondary := s.pickLane(false, true)
 	if primary == nil {
 		return net.ErrClosed
 	}
 	err := primary.enqueue(0, outboundCell{cell: cell, padLen: 0})
-	// Optional redundant control mirroring (safe for Ping/UDP/Sync)
-	if err == nil && s.redundantCtrl.Load() && secondary != nil && secondary != primary && (cell.Type == CellUDP || cell.Type == CellPing) {
+	// Optional redundant control mirroring (strictly restricted to Ping & small DNS queries with receiver dedup!)
+	if err == nil && allowRedundant && s.redundantCtrl.Load() && secondary != nil && secondary != primary {
 		_ = secondary.enqueue(0, outboundCell{cell: cell, padLen: 0})
 	}
 	return err
 }
 
-// OpenStream opens a 0-RTT multiplexed TCP stream (immediately writable with zero extra RTT!).
+// OpenStream opens a true 0-RTT multiplexed TCP stream whose first Write (within 3ms)
+// piggybacks directly inside CellOpen.InitialData (zero extra cell / RTT!).
 func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*Stream, error) {
 	if s.closed.Load() {
 		return nil, net.ErrClosed
@@ -941,6 +1097,7 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 	sid := s.nextSID.Add(2)
 	recvWin, _ := s.windowSizes()
 	st := newStream(sid, s, lc, recvWin, defaultStreamWindow, host, port)
+	st.pendingOpenAddr = EncodeAddress(host, port)
 
 	s.streamsMu.Lock()
 	s.streams[sid] = st
@@ -955,14 +1112,14 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 		StartedAt: time.Now().Unix(),
 	})
 
-	addrBytes := EncodeAddress(host, port)
-	if err := lc.enqueue(0, outboundCell{
-		cell:   Cell{Type: CellOpen, StreamID: sid, Payload: addrBytes},
-		padLen: s.getShaper().padForCell(len(addrBytes), 0, s.getShaper().PaddingMode, s.getShaper().MorphMode),
-	}); err != nil {
-		s.removeStream(sid, 0, 0)
-		return nil, err
+	// Flush bare CellOpen after 3ms if caller doesn't Write immediately (supports server-speaks-first protocols like SSH/SMTP!)
+	st.openMu.Lock()
+	if !st.openSent.Load() {
+		st.openTimer = time.AfterFunc(3*time.Millisecond, func() {
+			_, _ = st.flushOpen(nil)
+		})
 	}
+	st.openMu.Unlock()
 	return st, nil
 }
 
@@ -976,7 +1133,9 @@ func (s *Session) SendUDP(flowID uint32, host string, port uint16, payload []byt
 	binary.BigEndian.PutUint32(buf[:4], flowID)
 	copy(buf[4:], addrBytes)
 	copy(buf[4+len(addrBytes):], payload)
-	return s.sendControl(Cell{Type: CellUDP, Payload: buf})
+	// Only mirror small DNS queries (matching V5 session.go:2035) — never duplicate QUIC/gaming UDP!
+	allowRedundant := port == 53 && len(payload) <= 512
+	return s.sendControl(Cell{Type: CellUDP, Payload: buf}, allowRedundant)
 }
 
 // SendConfigSync sends a live bidirectional JSON config update over CellSync.
@@ -986,7 +1145,7 @@ func (s *Session) SendConfigSync(payload []byte) error {
 	}
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
-	return s.sendControl(Cell{Type: CellSync, Payload: cp})
+	return s.sendControl(Cell{Type: CellSync, Payload: cp}, false)
 }
 
 // SendChaff injects a decoy encrypted CellChaff frame across an active lane.
@@ -1107,7 +1266,8 @@ func (s *Session) PingAllLanes() {
 	}
 }
 
-// TriggerRekey initiates an independent forward-secret in-band DH ratchet on every active lane.
+// TriggerRekey initiates a Hybrid Post-Quantum (X25519 + ML-KEM-768/1024) forward-secret ratchet
+// on every active lane (falls back cleanly to classical X25519 when PQ is off or peer is legacy v13).
 func (s *Session) TriggerRekey() error {
 	if s.closed.Load() {
 		return net.ErrClosed
@@ -1125,13 +1285,33 @@ func (s *Session) TriggerRekey() error {
 		if err != nil {
 			return err
 		}
+		var pqEncap []byte
+		var dk768 *mlkem.DecapsulationKey768
+		var dk1024 *mlkem.DecapsulationKey1024
+		if s.keys.PQActive {
+			if s.keys.PQLevel == "1024" {
+				if dk, perr := mlkem.GenerateKey1024(); perr == nil {
+					dk1024 = dk
+					pqEncap = dk.EncapsulationKey().Bytes()
+				}
+			} else {
+				if dk, perr := mlkem.GenerateKey768(); perr == nil {
+					dk768 = dk
+					pqEncap = dk.EncapsulationKey().Bytes()
+				}
+			}
+		}
+
 		lc.ratchetMu.Lock()
 		lc.pendingDH = priv
+		lc.pendingPQ768 = dk768
+		lc.pendingPQ1024 = dk1024
 		lc.ratchetMu.Unlock()
 
-		payload := make([]byte, 4+32)
+		payload := make([]byte, 4+32+len(pqEncap))
 		binary.BigEndian.PutUint32(payload[:4], nextEp)
 		copy(payload[4:36], priv.PublicKey().Bytes())
+		copy(payload[36:], pqEncap)
 		_ = lc.enqueue(0, outboundCell{cell: Cell{Type: CellRekey, Flags: 0x00, Payload: payload}})
 	}
 	return nil
@@ -1144,7 +1324,7 @@ func (s *Session) SendTicket(ticket []byte) {
 	}
 	cp := make([]byte, len(ticket))
 	copy(cp, ticket)
-	_ = s.sendControl(Cell{Type: CellTicket, Payload: cp})
+	_ = s.sendControl(Cell{Type: CellTicket, Payload: cp}, false)
 }
 
 func (s *Session) readLaneLoop(lc *laneConn) {
@@ -1181,6 +1361,7 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 		}
 		recvWin, _ := s.windowSizes()
 		st := newStream(cell.StreamID, s, lc, recvWin, defaultStreamWindow, addr.Host, addr.Port)
+		st.openSent.Store(true)
 		s.streamsMu.Lock()
 		if _, dup := s.streams[cell.StreamID]; dup {
 			s.streamsMu.Unlock()
@@ -1241,6 +1422,10 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 		if err != nil {
 			return
 		}
+		// Deduplicate mirrored DNS queries (when redundant_ctrl=true) within a 2s window
+		if addr.Port == 53 && len(data) <= 512 && s.isDuplicateUDP(cell.Payload) {
+			return
+		}
 		onUDP(flowID, addr, data)
 
 	case CellPing:
@@ -1299,18 +1484,35 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 			if err != nil {
 				return
 			}
+			defer clear(dh)
+
+			var pqShared, pqCT []byte
+			pqEncap := cell.Payload[36:]
+			switch len(pqEncap) {
+			case mlkem.EncapsulationKeySize1024:
+				if ek, perr := mlkem.NewEncapsulationKey1024(pqEncap); perr == nil {
+					pqShared, pqCT = ek.Encapsulate()
+				}
+			case mlkem.EncapsulationKeySize768:
+				if ek, perr := mlkem.NewEncapsulationKey768(pqEncap); perr == nil {
+					pqShared, pqCT = ek.Encapsulate()
+				}
+			}
+			defer clear(pqShared)
+
 			lc.ratchetMu.Lock()
-			laneC2S, laneS2C, nextRoot := DeriveRatchetStep(lc.ratchetRoot, dh, epoch)
+			laneC2S, laneS2C, nextRoot := DerivePQRatchetStep(lc.ratchetRoot, dh, pqShared, epoch)
 			lc.ratchetRoot = nextRoot
 			lc.pendingRecvKey = laneC2S
 			lc.pendingRecvEp = epoch
 			lc.ratchetMu.Unlock()
 			s.ratchetEp.Store(epoch)
 
-			// Reply with Flags=0x01 and atomically rotate server sendCipher right after emitting it
-			resp := make([]byte, 36)
+			// Reply with Flags=0x01 + optional PQ ciphertext and atomically rotate server sendCipher
+			resp := make([]byte, 36+len(pqCT))
 			binary.BigEndian.PutUint32(resp[:4], epoch)
 			copy(resp[4:36], srvPriv.PublicKey().Bytes())
+			copy(resp[36:], pqCT)
 			_ = lc.enqueue(0, outboundCell{
 				cell:  Cell{Type: CellRekey, Flags: 0x01, Payload: resp},
 				rekey: laneS2C[:],
@@ -1322,10 +1524,12 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 			rk := lc.pendingRecvKey
 			if ok {
 				lc.pendingRecvEp = 0
+				clear(lc.pendingRecvKey[:])
 			}
 			lc.ratchetMu.Unlock()
 			if ok {
 				_ = lc.recvCipher.Rekey(rk[:], "c2s")
+				clear(rk[:])
 			}
 		} else if s.isClient && cell.Flags == 0x01 && len(cell.Payload) >= 36 {
 			peerPub, err := ecdh.X25519().NewPublicKey(cell.Payload[4:36])
@@ -1334,6 +1538,11 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 			}
 			lc.ratchetMu.Lock()
 			priv := lc.pendingDH
+			dk768 := lc.pendingPQ768
+			dk1024 := lc.pendingPQ1024
+			lc.pendingDH = nil
+			lc.pendingPQ768 = nil
+			lc.pendingPQ1024 = nil
 			if priv == nil {
 				lc.ratchetMu.Unlock()
 				return
@@ -1343,9 +1552,23 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 				lc.ratchetMu.Unlock()
 				return
 			}
-			laneC2S, laneS2C, nextRoot := DeriveRatchetStep(lc.ratchetRoot, dh, epoch)
+			defer clear(dh)
+
+			var pqShared []byte
+			pqCT := cell.Payload[36:]
+			if dk1024 != nil && len(pqCT) == mlkem.CiphertextSize1024 {
+				if ss, perr := dk1024.Decapsulate(pqCT); perr == nil {
+					pqShared = ss
+				}
+			} else if dk768 != nil && len(pqCT) == mlkem.CiphertextSize768 {
+				if ss, perr := dk768.Decapsulate(pqCT); perr == nil {
+					pqShared = ss
+				}
+			}
+			defer clear(pqShared)
+
+			laneC2S, laneS2C, nextRoot := DerivePQRatchetStep(lc.ratchetRoot, dh, pqShared, epoch)
 			lc.ratchetRoot = nextRoot
-			lc.pendingDH = nil
 			lc.ratchetMu.Unlock()
 			s.ratchetEp.Store(epoch)
 
@@ -1388,6 +1611,50 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 
 	case CellChaff, CellFEC:
 		// Cover traffic / FEC silently absorbed
+	}
+}
+
+// isDuplicateUDP suppresses duplicate mirrored DNS queries arriving within 2 seconds.
+func (s *Session) isDuplicateUDP(raw []byte) bool {
+	sum := sha256.Sum256(raw)
+	var key [16]byte
+	copy(key[:], sum[:16])
+	now := time.Now().UnixNano()
+	s.udpDedupMu.Lock()
+	defer s.udpDedupMu.Unlock()
+	if s.udpDedupMap == nil {
+		s.udpDedupMap = make(map[[16]byte]int64, 64)
+	}
+	if prev, ok := s.udpDedupMap[key]; ok && now-prev < int64(2*time.Second) {
+		return true
+	}
+	old := s.udpDedupRing[s.udpDedupPos]
+	var zero [16]byte
+	if old != zero {
+		delete(s.udpDedupMap, old)
+	}
+	s.udpDedupRing[s.udpDedupPos] = key
+	s.udpDedupPos = (s.udpDedupPos + 1) % len(s.udpDedupRing)
+	s.udpDedupMap[key] = now
+	return false
+}
+
+// RetireOldestLane gracefully drains & retires the oldest lane other than keepLaneID
+// (used by conn_rotate_sec Make-Before-Break rotation so PHANTOM never leaks lanes!).
+func (s *Session) RetireOldestLane(keepLaneID uint32) {
+	s.lanesMu.RLock()
+	var oldestID uint32
+	found := false
+	for _, lc := range s.lanes {
+		if lc.laneID != keepLaneID && !lc.closed.Load() {
+			oldestID = lc.laneID
+			found = true
+			break
+		}
+	}
+	s.lanesMu.RUnlock()
+	if found {
+		s.RetireLane(oldestID)
 	}
 }
 
@@ -1626,10 +1893,11 @@ type Server struct {
 	tickets     *TicketVault
 	upgrader    websocket.Upgrader
 	serveDecoy  func(http.ResponseWriter, *http.Request)
-	onStream    func(ctx context.Context, sess *Session, st *Stream, addr Address, initialData []byte)
-	onUDP       func(sess *Session, flowID uint32, addr Address, payload []byte)
-	onSync      func(sess *Session, payload []byte)
-	sessionTTL  func() time.Duration
+	onStream       func(ctx context.Context, sess *Session, st *Stream, addr Address, initialData []byte)
+	onUDP          func(sess *Session, flowID uint32, addr Address, payload []byte)
+	onSync         func(sess *Session, payload []byte)
+	onSessionStart func(sess *Session)
+	sessionTTL     func() time.Duration
 
 	mu       sync.RWMutex
 	sessions map[[16]byte]*Session
@@ -1713,6 +1981,43 @@ func (sv *Server) CloseAll() {
 	}
 	for _, sess := range sessions {
 		_ = sess.Close()
+	}
+}
+
+// SetOnSessionStart registers a callback invoked right after a new server-side PHANTOM session attaches
+// (applies server runtime shaping knobs and pushes initial SyncConfig when modified).
+func (sv *Server) SetOnSessionStart(fn func(sess *Session)) {
+	sv.mu.Lock()
+	sv.onSessionStart = fn
+	sv.mu.Unlock()
+}
+
+// ApplyRuntimeConfig updates downlink shaping/window/striping knobs across all active server PHANTOM sessions.
+func (sv *Server) ApplyRuntimeConfig(padding, morph, window, striped, fec string, redundant, asym bool) {
+	sv.mu.RLock()
+	targets := make([]*Session, 0, len(sv.sessions))
+	for _, sess := range sv.sessions {
+		targets = append(targets, sess)
+	}
+	sv.mu.RUnlock()
+	for _, sess := range targets {
+		if padding != "" {
+			sess.SetPaddingMode(padding)
+		}
+		if morph != "" {
+			sess.SetMorphMode(morph)
+		}
+		if window != "" {
+			sess.SetWindowProfile(window)
+		}
+		if striped != "" {
+			sess.SetStripedMode(striped)
+		}
+		if fec != "" {
+			sess.SetFECMode(fec)
+		}
+		sess.SetRedundantCtrl(redundant)
+		sess.SetAsymmetricSwarm(asym)
 	}
 }
 
@@ -1871,7 +2176,8 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if err := lane.ingestPost(io.LimitReader(r.Body, maxH3PostBodyBytes)); err != nil {
+		seq, _ := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
+		if err := lane.ingestPost(io.LimitReader(r.Body, maxH3PostBodyBytes), seq); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -1990,6 +2296,12 @@ func (sv *Server) handleRawLane(lane RawLane, remoteAddr string) {
 	if ticket := sv.tickets.Issue(keys.RatchetRoot); len(ticket) > 0 {
 		sess.SendTicket(ticket)
 	}
+	sv.mu.RLock()
+	onStart := sv.onSessionStart
+	sv.mu.RUnlock()
+	if onStart != nil {
+		go onStart(sess)
+	}
 	<-done
 }
 
@@ -2053,6 +2365,15 @@ func DialSession(
 
 	hsMs := time.Since(t0).Milliseconds()
 	sess := NewSession(sid, true, keys, ep.Name, hsMs)
+	sni := carrier.EffectiveSNI(ep, "")
+	if sni == "" {
+		if _, h, _, perr := carrier.ParseTargetHostPort(ep.URL); perr == nil {
+			sni = h
+		}
+	}
+	if acc, pubName, _ := carrier.ActiveECHInfo(sni); acc {
+		sess.SetECHInfo(true, pubName)
+	}
 	if err := sess.AddLane(0, lane, onLaneClosed); err != nil {
 		_ = sess.Close()
 		return nil, err

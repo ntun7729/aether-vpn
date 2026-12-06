@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -122,7 +123,11 @@ func TestTurboWireMaskRoundTrip(t *testing.T) {
 		id := r.URL.Query().Get("id")
 		if r.Method == http.MethodPost {
 			<-srvReady
-			if err := srvCarrier.FeedPostBodyContext(r.Context(), r.Body, 1); err != nil {
+			q := r.URL.Query()
+			seq, _ := strconv.ParseUint(q.Get("seq"), 10, 64)
+			express := q.Get("e") == "1"
+			xmSeq, _ := strconv.ParseUint(q.Get("xm"), 10, 64)
+			if err := srvCarrier.FeedPostBodyExpress(r.Context(), r.Body, seq, express, xmSeq); err != nil {
 				w.WriteHeader(http.StatusGone)
 				return
 			}
@@ -144,11 +149,13 @@ func TestTurboWireMaskRoundTrip(t *testing.T) {
 		tc.StartDownlink()
 		defer tc.WaitWriter()
 
-		pkt, err := tc.ReadPacket()
-		if err != nil {
-			return
+		for i := 0; i < 6; i++ {
+			pkt, err := tc.ReadPacket()
+			if err != nil {
+				return
+			}
+			_ = tc.WritePacket(append([]byte("echo:"), pkt...))
 		}
-		_ = tc.WritePacket(append([]byte("echo:"), pkt...))
 		time.Sleep(100 * time.Millisecond)
 	}))
 	defer ts.Close()
@@ -168,15 +175,29 @@ func TestTurboWireMaskRoundTrip(t *testing.T) {
 	}
 	defer cli.Close()
 
-	if err := cli.WritePacket([]byte("secret-masked-payload")); err != nil {
-		t.Fatalf("WritePacket: %v", err)
+	// Verify BOTH initial POST, multiple Express POSTs (#1..#4 with unique xm=1..4!), AND Bulk POSTs succeed!
+	for i := 0; i < 6; i++ {
+		msg := "secret-masked-payload-" + strconv.Itoa(i)
+		high := i < 4
+		if err := cli.WritePacketPriority([]byte(msg), high); err != nil {
+			t.Fatalf("WritePacket %d: %v", i, err)
+		}
+		// Small gap so Express POSTs dispatch as distinct HTTP POSTs (regression test for duplicate &xm=1&xm=2 bug!)
+		time.Sleep(15 * time.Millisecond)
 	}
-	got, err := cli.ReadPacket()
-	if err != nil {
-		t.Fatalf("ReadPacket: %v", err)
+	seen := make(map[string]bool)
+	for i := 0; i < 6; i++ {
+		got, err := cli.ReadPacket()
+		if err != nil {
+			t.Fatalf("ReadPacket %d: %v", i, err)
+		}
+		seen[string(got)] = true
 	}
-	if string(got) != "echo:secret-masked-payload" {
-		t.Fatalf("unexpected masked echo: %q", string(got))
+	for i := 0; i < 6; i++ {
+		want := "echo:secret-masked-payload-" + strconv.Itoa(i)
+		if !seen[want] {
+			t.Fatalf("missing masked echo %q (got %v)", want, seen)
+		}
 	}
 }
 

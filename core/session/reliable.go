@@ -107,7 +107,8 @@ func (r *retransmitRing) Track(relSeq uint64, rawFrame []byte, bundled bool, car
 }
 
 // TrackWithLane inserts an outbound reliable packet tagged by (carrierID, lane) so Express frames
-// overtaking queued Bulk frames on dual-lane carriers (Helix, H3, Media, XHTTP) NEVER trigger false fast-retransmits!
+// overtaking queued Bulk frames on multi-strand/multi-ALPN carriers (Helix v2, Prism, H3, XHTTP)
+// NEVER trigger false fast-retransmits!
 func (r *retransmitRing) TrackWithLane(relSeq uint64, rawFrame []byte, bundled bool, carrierID uint64, lane uint8) bool {
 	cp := make([]byte, len(rawFrame))
 	copy(cp, rawFrame)
@@ -138,6 +139,19 @@ func (r *retransmitRing) TrackWithLane(relSeq uint64, rawFrame []byte, bundled b
 	r.totalSent.Add(1)
 	r.mu.Unlock()
 	return true
+}
+
+// SetLane updates the physical sub-lane tag for an in-flight reliable packet right after a
+// LaneAwareConn (Helix v2 multi-strand / Prism multi-ALPN) dispatches it onto a specific plane.
+func (r *retransmitRing) SetLane(relSeq uint64, lane uint8) {
+	if relSeq == 0 {
+		return
+	}
+	r.mu.Lock()
+	if ent, ok := r.entries[relSeq]; ok {
+		ent.lane = lane
+	}
+	r.mu.Unlock()
 }
 
 func (r *retransmitRing) recordLossSampleLocked(lost uint8) {

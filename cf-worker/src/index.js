@@ -2,6 +2,7 @@
 
 const TURBO_SUFFIXES = [
   "/p",
+  "/prism",
   "/helix",
   "/h2",
   "/h3",
@@ -11,7 +12,6 @@ const TURBO_SUFFIXES = [
   "/rpc",
   "/wsh2",
   "/asset",
-  "/media",
   "/range",
   "/cfg",
 ];
@@ -32,10 +32,11 @@ const DEFAULT_PREFIXES = [
 
 const MAX_POST_BYTES = 4 * 1024 * 1024;
 const ORIGIN_TIMEOUT_MS = 8000;
+const MULTI_ORIGIN_TIMEOUT_MS = 5000;
 const ORIGIN_COOLDOWN_MS = 30000;
 
 // In-isolate smart multi-origin health cache: puts healthy origins first so dead backends
-// are skipped instantly without waiting 8s per request, while keeping them as last-resort fallback.
+// are skipped instantly without waiting per request, while keeping them as last-resort fallback.
 const originCooldownUntil = new Map();
 
 function orderOriginsByHealth(origins) {
@@ -56,7 +57,7 @@ function orderOriginsByHealth(origins) {
 }
 
 const TOTP_ROUTE_RE =
-  /^\/(?:v3\/cdn\/[0-9a-f]{12}\/chunk|api\/v2\/metrics\/[0-9a-f]{12}|assets\/js\/[0-9a-f]{12}\.mjs|static\/media\/[0-9a-f]{12}\.m4s)(?:\/(?:p|helix|h2|h3|quic|xhttp|grpc|rpc|wsh2|asset|media|range|pulse|doh|cfg))?$/;
+  /^\/(?:v3\/cdn\/[0-9a-f]{12}\/chunk|api\/v2\/metrics\/[0-9a-f]{12}|assets\/js\/[0-9a-f]{12}\.mjs|static\/media\/[0-9a-f]{12}\.m4s)(?:\/(?:p|prism|helix|h2|h3|quic|xhttp|grpc|rpc|wsh2|asset|range|pulse|doh|cfg))?$/;
 
 function isAllowedRoute(pathname, env) {
   if (pathname === "/aether.v1.SyncService/Tunnel" || pathname === "/telemetry.v2.EventIngest/Stream") return true;
@@ -76,6 +77,46 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/health") {
+      if (url.searchParams.get("deep") === "1") {
+        const rawOrigins = (env.ORIGIN_POOL || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        let originOk = false;
+        let originMs = -1;
+        if (rawOrigins.length > 0) {
+          const t0 = Date.now();
+          const ac = new AbortController();
+          const timer = setTimeout(() => ac.abort(), 3500);
+          try {
+            const target = new URL("/health", rawOrigins[0]);
+            const resp = await fetch(target.toString(), {
+              method: "GET",
+              redirect: "manual",
+              cf: { cacheEverything: false, cacheTtl: -1 },
+              signal: ac.signal,
+            });
+            originOk = resp.status >= 200 && resp.status < 300;
+            originMs = Date.now() - t0;
+            if (resp.body) {
+              try {
+                await resp.body.cancel();
+              } catch (_) {}
+            }
+          } catch (_) {
+            originMs = Date.now() - t0;
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        return new Response(
+          JSON.stringify({ status: originOk ? "ok" : "degraded", edge: "ok", origin_ok: originOk, origin_ms: originMs }),
+          {
+            status: originOk ? 200 : 503,
+            headers: { "content-type": "application/json", "cache-control": "no-store" },
+          }
+        );
+      }
       return new Response(JSON.stringify({ status: "ok" }), {
         headers: { "content-type": "application/json", "cache-control": "no-store" },
       });
@@ -98,7 +139,7 @@ export default {
         .filter(Boolean);
 
       if (rawOrigins.length === 0) {
-        return new Response("", { status: 503 });
+        return new Response("", { status: 503, headers: { "cache-control": "no-store" } });
       }
       const origins = orderOriginsByHealth(rawOrigins);
 
@@ -108,24 +149,26 @@ export default {
         const clHeader = request.headers.get("Content-Length");
         const cl = clHeader ? parseInt(clHeader, 10) : NaN;
         if (Number.isFinite(cl) && cl > MAX_POST_BYTES) {
-          return new Response("", { status: 413 });
+          return new Response("", { status: 413, headers: { "cache-control": "no-store" } });
         }
         // Buffer when multi-origin failover/fan-out OR when Content-Length is absent (chunked POST size cap)
         if (origins.length > 1 || !Number.isFinite(cl)) {
           const buf = await request.arrayBuffer();
           if (buf.byteLength > MAX_POST_BYTES) {
-            return new Response("", { status: 413 });
+            return new Response("", { status: 413, headers: { "cache-control": "no-store" } });
           }
           bufferedBody = buf;
         }
       }
+
+      const timeoutMs = origins.length > 1 ? MULTI_ORIGIN_TIMEOUT_MS : ORIGIN_TIMEOUT_MS;
 
       // Fan-out config sync POSTs to every configured origin so secondary origins stay in sync
       if (isCfgPost && origins.length > 1) {
         const results = await Promise.all(
           origins.map(async (originBase) => {
             const ac = new AbortController();
-            const timer = setTimeout(() => ac.abort(), ORIGIN_TIMEOUT_MS);
+            const timer = setTimeout(() => ac.abort(), timeoutMs);
             try {
               const target = new URL(url.pathname + url.search, originBase);
               const headers = new Headers(request.headers);
@@ -163,13 +206,13 @@ export default {
         if (okResp) {
           return okResp;
         }
-        return new Response("", { status: 502 });
+        return new Response("", { status: 502, headers: { "cache-control": "no-store" } });
       }
 
       for (let i = 0; i < origins.length; i++) {
         const originBase = origins[i];
         const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(), ORIGIN_TIMEOUT_MS);
+        const timer = setTimeout(() => ac.abort(), timeoutMs);
         try {
           const target = new URL(url.pathname + url.search, originBase);
           const headers = new Headers(request.headers);
@@ -205,12 +248,39 @@ export default {
           originCooldownUntil.set(originBase, Date.now() + ORIGIN_COOLDOWN_MS);
         }
       }
-      return new Response("", { status: 502 });
+      return new Response("", { status: 502, headers: { "cache-control": "no-store" } });
+    }
+
+    if (env && env.DECOY_URL) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 3500);
+      try {
+        const decoyTarget = new URL(url.pathname + url.search, env.DECOY_URL);
+        const decoyResp = await fetch(decoyTarget.toString(), {
+          method: "GET",
+          redirect: "follow",
+          signal: ac.signal,
+        });
+        clearTimeout(timer);
+        if (decoyResp.ok) {
+          const h = new Headers(decoyResp.headers);
+          h.delete("set-cookie");
+          return new Response(decoyResp.body, { status: decoyResp.status, headers: h });
+        }
+      } catch (_) {
+        clearTimeout(timer);
+      }
     }
 
     return new Response(
-      `<!doctype html><html><head><title>Note Sync</title></head><body><h1>Note Sync</h1><p>Service Ready</p></body></html>`,
-      { headers: { "content-type": "text/html; charset=utf-8" } }
+      `<!doctype html><html><head><meta charset="utf-8"><title>Note Sync</title></head><body><h1>Note Sync</h1><p>Service Ready</p></body></html>`,
+      {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "x-content-type-options": "nosniff",
+          "cache-control": "public, max-age=300",
+        },
+      }
     );
   },
 };

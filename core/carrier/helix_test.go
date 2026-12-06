@@ -59,8 +59,8 @@ func TestHelixDualStrandQoSAndWireCloaking(t *testing.T) {
 		strand := r.URL.Query().Get("s")
 		sig := r.URL.Query().Get("sig")
 
-		if strand == "b" {
-			if !VerifyHelixBindMAC([]byte(psk), hid, sig) {
+		if HelixBulkSlotIndex(strand) >= 0 {
+			if !VerifyHelixBindMACForStrand([]byte(psk), hid, strand, sig) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -75,8 +75,7 @@ func TestHelixDualStrandQoSAndWireCloaking(t *testing.T) {
 				_ = ws.Close()
 				return
 			}
-			_ = hc.AttachServerStrandB(ws)
-			<-hc.closeCh
+			_ = hc.AttachServerStrand(strand, ws)
 			return
 		}
 
@@ -116,6 +115,7 @@ func TestHelixDualStrandQoSAndWireCloaking(t *testing.T) {
 		Name:      "test-helix",
 		URL:       wsURL,
 		Transport: "helix",
+		ALPNMode:  "h2", // Regression test: Helix MUST force http/1.1 WS upgrade and never break on ALPNMode="h2"!
 		PSK:       psk,
 	}, 4*time.Second)
 	if err != nil {

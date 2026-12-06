@@ -22,8 +22,8 @@ func TestTOTPPathDeterministicAndClockSkewTolerance(t *testing.T) {
 		if r := MatchTOTPPath(psk, p+"/h3", now.Add(4*time.Minute)); r != "h2" {
 			t.Fatalf("slot %d path %q/h3 should match within +1 epoch skew, got %q", slot, p, r)
 		}
-		if r := MatchTOTPPath(psk, p+"/media", now.Add(-4*time.Minute)); r != "media" {
-			t.Fatalf("slot %d path %q/media should match within -1 epoch skew, got %q", slot, p, r)
+		if r := MatchTOTPPath(psk, p+"/prism", now.Add(-4*time.Minute)); r != "prism" {
+			t.Fatalf("slot %d path %q/prism should match within -1 epoch skew, got %q", slot, p, r)
 		}
 		// Expired epoch (>2 epochs away) or wrong PSK must NEVER match
 		if r := MatchTOTPPath(psk, p, now.Add(16*time.Minute)); r != "" {

@@ -2,9 +2,7 @@ package com.aether.vpn
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -87,7 +85,6 @@ object AetherUpdateManager {
     private const val PREFS_NAME = "aether_update_prefs"
     private const val KEY_LAST_CHECK_MS = "last_check_ms"
     private const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L // 6 hours
-    const val RELEASE_CERT_SHA256 = "20aa3222070c8349eca1882166d43d6cc838d9b1a701dd8605d2e18360b540d0"
 
     fun cleanupOldApks(context: Context) {
         runCatching {
@@ -132,34 +129,6 @@ object AetherUpdateManager {
             if (rv != cv) return rv > cv
         }
         return false
-    }
-
-    fun readSigningCertSha256(context: Context): String {
-        return try {
-            val pm = context.packageManager
-            val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val pi = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-                val info = pi.signingInfo
-                val sigs = if (info != null) {
-                    if (info.hasMultipleSigners()) info.apkContentsSigners else info.signingCertificateHistory
-                } else null
-                sigs?.firstOrNull()?.toByteArray()
-            } else {
-                @Suppress("DEPRECATION")
-                val pi = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
-                @Suppress("DEPRECATION")
-                pi.signatures?.firstOrNull()?.toByteArray()
-            }
-            if (certBytes == null) return ""
-            val digest = MessageDigest.getInstance("SHA-256").digest(certBytes)
-            digest.joinToString("") { "%02x".format(it) }
-        } catch (_: Throwable) {
-            ""
-        }
-    }
-
-    fun isReleaseSigned(context: Context): Boolean {
-        return readSigningCertSha256(context).equals(RELEASE_CERT_SHA256, ignoreCase = true)
     }
 
     private fun openWithRedirects(

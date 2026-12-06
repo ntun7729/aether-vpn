@@ -81,6 +81,16 @@ func (ps PaddingShaper) PlanChunks(data []byte, cellIdx uint32, maxChunk int) (c
 	return chunks, pads
 }
 
+// PadForOpen returns normalized AnyTLS opening-cell padding for CellOpen frames.
+func (ps PaddingShaper) PadForOpen(payloadLen int) int {
+	padMode := strings.ToLower(strings.TrimSpace(ps.PaddingMode))
+	morph := strings.ToLower(strings.TrimSpace(ps.MorphMode))
+	if padMode == "" {
+		padMode = "balanced"
+	}
+	return ps.padForCell(payloadLen, 0, padMode, morph)
+}
+
 func (ps PaddingShaper) padForCell(payloadLen int, cellIdx uint32, padMode, morph string) int {
 	if padMode == "off" && (morph == "" || morph == "off") {
 		return 0

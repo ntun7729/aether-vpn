@@ -3,17 +3,17 @@ package main
 import (
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/aether-vpn/aether/core/carrier"
 )
 
-// serveHelixRoute serves Aether-Helix Dual-Strand Asymmetric Full-Duplex carriers on /helix (and TOTP /helix).
+// serveHelixRoute serves Aether-Helix v2 Auto-Adaptive Multi-Strand Full-Duplex carriers on /helix (and TOTP /helix).
 //   - Non-WebSocket probes receive the stealth decoy HTML (200 OK) with zero VPN info leak.
 //   - Strand A (?h=<id>&s=a) creates the HelixCarrier and binds it into the session handshake path.
-//   - Strand B (?h=<id>&s=b&sig=<hmac>) verifies HMAC(PSK, id) and attaches as the dedicated Bulk TCP socket.
+//   - Bulk Strands B0..B2 (?h=<id>&s=b|b1|b2&sig=<hmac>) verify per-strand HMAC(PSK, id, strand) and attach
+//     to the existing HelixCarrier; handler returns immediately after Upgrade hijack (zero parked goroutine leak!).
 func (s *Server) serveHelixRoute(w http.ResponseWriter, r *http.Request) {
 	if !websocket.IsWebSocketUpgrade(r) {
 		s.serveDecoy(w, r)
@@ -26,9 +26,9 @@ func (s *Server) serveHelixRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strand == "b" {
+	if carrier.HelixBulkSlotIndex(strand) >= 0 {
 		sig := strings.TrimSpace(r.URL.Query().Get("sig"))
-		if !carrier.VerifyHelixBindMAC(s.psk, hid, sig) {
+		if !carrier.VerifyHelixBindMACForStrand(s.psk, hid, strand, sig) {
 			s.serveDecoy(w, r)
 			return
 		}
@@ -43,23 +43,11 @@ func (s *Server) serveHelixRoute(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		if err := hc.AttachServerStrandB(conn); err != nil {
+		// gorilla/websocket hijacks the underlying TCP conn; readStrandLoop now owns conn's lifecycle cleanly!
+		if err := hc.AttachServerStrand(strand, conn); err != nil {
 			_ = conn.Close()
-			return
 		}
-		// Keep HTTP handler goroutine alive cleanly until Strand B or Helix carrier closes
-		t := time.NewTicker(5 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-r.Context().Done():
-				return
-			case <-t.C:
-				if hc.IsClosed() {
-					return
-				}
-			}
-		}
+		return
 	}
 
 	conn, err := s.upgrader.Upgrade(w, r, nil)

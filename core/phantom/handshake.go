@@ -127,7 +127,8 @@ func BuildClientPrologue(
 
 	if mode != ModeAttachLane {
 		switch pqLvl {
-		case "1024":
+		case "1024", "mlkem1024", "ml-kem-1024", "max", "ultra":
+			pqLvl = "1024"
 			dk, err := mlkem.GenerateKey1024()
 			if err != nil {
 				return nil, nil, err
@@ -135,7 +136,7 @@ func BuildClientPrologue(
 			dk1024 = dk
 			pqEncap = dk.EncapsulationKey().Bytes()
 			pqFlags |= HSFlagPQ1024
-		case "off", "none", "":
+		case "off", "none", "false", "0", "":
 			pqLvl = "off"
 		default:
 			pqLvl = "768"
@@ -605,17 +606,33 @@ func deriveSessionKeys(
 // DeriveRatchetStep mixes a fresh DH shared secret into the current RatchetRoot to produce
 // next-epoch directional secrets and next RatchetRoot with full forward secrecy.
 func DeriveRatchetStep(root [32]byte, dhShared []byte, epoch uint32) (c2s, s2c, nextRoot [32]byte) {
+	return DerivePQRatchetStep(root, dhShared, nil, epoch)
+}
+
+// DerivePQRatchetStep mixes fresh ephemeral X25519 + optional Post-Quantum ML-KEM shared secrets
+// into the current RatchetRoot for Hybrid Post-Quantum Double-Ratchet forward secrecy + PCS.
+// When len(pqShared) == 0, output is byte-for-byte identical to DeriveRatchetStep.
+func DerivePQRatchetStep(root [32]byte, dhShared, pqShared []byte, epoch uint32) (c2s, s2c, nextRoot [32]byte) {
 	var epBuf [4]byte
 	binary.BigEndian.PutUint32(epBuf[:], epoch)
-	ikm := make([]byte, 0, 32+len(dhShared))
+	ikm := make([]byte, 0, 32+len(dhShared)+len(pqShared))
 	ikm = append(ikm, root[:]...)
 	ikm = append(ikm, dhShared...)
-	r := hkdf.New(sha256.New, ikm, epBuf[:], []byte("phantom-v2-ratchet"))
+	if len(pqShared) > 0 {
+		ikm = append(ikm, pqShared...)
+	}
+	defer clear(ikm)
+	info := "phantom-v2-ratchet"
+	if len(pqShared) > 0 {
+		info = "phantom-v2-pq-ratchet"
+	}
+	r := hkdf.New(sha256.New, ikm, epBuf[:], []byte(info))
 	var out [96]byte
 	_, _ = io.ReadFull(r, out[:])
 	copy(c2s[:], out[0:32])
 	copy(s2c[:], out[32:64])
 	copy(nextRoot[:], out[64:96])
+	clear(out[:])
 	return
 }
 
@@ -651,26 +668,30 @@ func (rc *ReplayCache) CheckAndAdd(salt [24]byte) bool {
 	return true
 }
 
-// TicketVault seals and opens server-issued 0-RTT resumption tickets.
+// TicketVault seals and opens deterministic PSK-derived server 0-RTT resumption tickets
+// (surviving server restarts & multi-replica failover) with bounded single-use replay protection.
 type TicketVault struct {
-	mu     sync.RWMutex
+	mu     sync.Mutex
 	secret [32]byte
+	used   map[[24]byte]int64
+	lastGC int64
 }
 
 func NewTicketVault(psk []byte) *TicketVault {
-	tv := &TicketVault{}
-	var rnd [16]byte
-	_, _ = rand.Read(rnd[:])
-	r := hkdf.New(sha256.New, psk, rnd[:], []byte("phantom-v2-ticket-vault"))
+	tv := &TicketVault{
+		used: make(map[[24]byte]int64, 128),
+	}
+	// Deterministic PSK-derived vault key so 0-RTT tickets survive Railway redeploys & multi-replica failover!
+	r := hkdf.New(sha256.New, psk, []byte("aether-phantom-vault-salt-v2"), []byte("phantom-v2-ticket-vault"))
 	_, _ = io.ReadFull(r, tv.secret[:])
 	return tv
 }
 
 // Issue seals a session's RatchetRoot with an expiration timestamp into a compact opaque ticket.
 func (tv *TicketVault) Issue(root [32]byte) []byte {
-	tv.mu.RLock()
+	tv.mu.Lock()
 	key := tv.secret
-	tv.mu.RUnlock()
+	tv.mu.Unlock()
 	aead, err := chacha20poly1305.NewX(key[:])
 	if err != nil {
 		return nil
@@ -686,15 +707,19 @@ func (tv *TicketVault) Issue(root [32]byte) []byte {
 	return out
 }
 
-// Open verifies and unseals a 0-RTT ticket, returning the stored RatchetRoot if unexpired.
+// Open verifies, unseals, and burns (single-use) a 0-RTT ticket, returning the stored RatchetRoot if unexpired.
 func (tv *TicketVault) Open(blob []byte) ([32]byte, bool) {
 	var zero [32]byte
 	if len(blob) != 24+40+chacha20poly1305.Overhead {
 		return zero, false
 	}
-	tv.mu.RLock()
+	var nonceKey [24]byte
+	copy(nonceKey[:], blob[:24])
+
+	tv.mu.Lock()
 	key := tv.secret
-	tv.mu.RUnlock()
+	tv.mu.Unlock()
+
 	aead, err := chacha20poly1305.NewX(key[:])
 	if err != nil {
 		return zero, false
@@ -703,10 +728,42 @@ func (tv *TicketVault) Open(blob []byte) ([32]byte, bool) {
 	if err != nil || len(pt) != 40 {
 		return zero, false
 	}
+	now := time.Now().Unix()
 	exp := int64(binary.BigEndian.Uint64(pt[:8]))
-	if time.Now().Unix() > exp {
+	if now > exp {
 		return zero, false
 	}
+
+	// Single-use anti-replay check (bounded with expired/oldest eviction)
+	tv.mu.Lock()
+	if tv.used == nil {
+		tv.used = make(map[[24]byte]int64, 128)
+	}
+	if _, dup := tv.used[nonceKey]; dup {
+		tv.mu.Unlock()
+		return zero, false
+	}
+	if len(tv.used) >= 4096 || now-tv.lastGC > 300 {
+		for k, e := range tv.used {
+			if now > e {
+				delete(tv.used, k)
+			}
+		}
+		if len(tv.used) >= 8192 {
+			evict := 2048
+			for k := range tv.used {
+				delete(tv.used, k)
+				evict--
+				if evict <= 0 {
+					break
+				}
+			}
+		}
+		tv.lastGC = now
+	}
+	tv.used[nonceKey] = exp
+	tv.mu.Unlock()
+
 	var root [32]byte
 	copy(root[:], pt[8:40])
 	return root, true

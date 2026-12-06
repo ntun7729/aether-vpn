@@ -39,11 +39,13 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 
+	"github.com/aether-vpn/aether/core/adblock"
 	"github.com/aether-vpn/aether/core/carrier"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
 	adns "github.com/aether-vpn/aether/core/dns"
 	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
+	"github.com/aether-vpn/aether/core/routing"
 	"github.com/aether-vpn/aether/core/session"
 )
 
@@ -94,6 +96,15 @@ type MobileConfig struct {
 	FakeIP            *bool              `json:"fake_ip,omitempty"`
 	FilterAAAA        *bool              `json:"filter_aaaa,omitempty"`
 	BlockDoT          *bool              `json:"block_dot,omitempty"`
+	AdblockSNI        bool               `json:"adblock_sni"`
+	AdblockBlock      []string           `json:"adblock_block,omitempty"`
+	AdblockAllow      []string           `json:"adblock_allow,omitempty"`
+	DirectDomains     []string           `json:"direct_domains,omitempty"`
+	ProxyDomains      []string           `json:"proxy_domains,omitempty"`
+	BlockDomains      []string           `json:"block_domains,omitempty"`
+	DirectCIDRs       []string           `json:"direct_cidrs,omitempty"`
+	ProxyCIDRs        []string           `json:"proxy_cidrs,omitempty"`
+	BlockCIDRs        []string           `json:"block_cidrs,omitempty"`
 	IdlePower         bool               `json:"idle_power"`
 	AutoSync          *bool              `json:"auto_sync,omitempty"`
 	Endpoints         []carrier.Endpoint `json:"endpoints"`
@@ -121,6 +132,13 @@ type vpnInstance struct {
 	filterAAAA    atomic.Bool
 	fakeIPEnabled atomic.Bool
 	blockDoT      atomic.Bool
+	adblockSNI    atomic.Bool
+	blocker       atomic.Pointer[adblock.Blocker]
+	router        atomic.Pointer[routing.Router]
+	rulesMu       sync.Mutex
+	adblockBlock  []string
+	adblockAllow  []string
+	routingCfg    routing.Config
 	tunDNSQueries atomic.Uint64
 	autoSync      atomic.Bool
 	syncMu        sync.RWMutex
@@ -198,6 +216,23 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	inst.fakeIPEnabled.Store(cfg.FakeIP == nil || *cfg.FakeIP)
 	inst.blockDoT.Store(cfg.BlockDoT == nil || *cfg.BlockDoT)
 	inst.autoSync.Store(cfg.AutoSync == nil || *cfg.AutoSync)
+	inst.adblockSNI.Store(cfg.AdblockSNI)
+	inst.adblockBlock = adblock.ParseDomainList(cfg.AdblockBlock)
+	inst.adblockAllow = adblock.ParseDomainList(cfg.AdblockAllow)
+	if cfg.AdblockSNI || len(inst.adblockBlock) > 0 {
+		inst.blocker.Store(adblock.NewWithRules(cfg.AdblockSNI, inst.adblockBlock, inst.adblockAllow))
+	}
+	inst.routingCfg = routing.Config{
+		DirectDomains: routing.ParseRuleList(cfg.DirectDomains),
+		ProxyDomains:  routing.ParseRuleList(cfg.ProxyDomains),
+		BlockDomains:  routing.ParseRuleList(cfg.BlockDomains),
+		DirectCIDRs:   routing.ParseRuleList(cfg.DirectCIDRs),
+		ProxyCIDRs:    routing.ParseRuleList(cfg.ProxyCIDRs),
+		BlockCIDRs:    routing.ParseRuleList(cfg.BlockCIDRs),
+	}
+	if rtr := routing.New(inst.routingCfg); rtr != nil {
+		inst.router.Store(rtr)
+	}
 
 	var mgrPtr atomic.Pointer[session.ClientManager]
 	mgr, err := session.NewClientManager(session.ClientConfig{
@@ -343,6 +378,25 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				return
 			}
 		}
+		// Local split-routing & 0-latency AdBlock evaluation (BLOCK > PROXY > DIRECT > DEFAULT)
+		routeAct := routing.ActionDefault
+		if rtr := inst.router.Load(); rtr != nil {
+			matchIP := dstIP
+			if adns.IsFakeIP(matchIP) {
+				matchIP = ""
+			}
+			routeAct = rtr.Match(dstHost, matchIP)
+		}
+		if routeAct == routing.ActionBlock {
+			r.Complete(true)
+			return
+		}
+		if routeAct != routing.ActionDirect && dstHost != dstIP {
+			if blk := inst.blocker.Load(); blk != nil && blk.IsBlocked(dstHost) {
+				r.Complete(true)
+				return
+			}
+		}
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
@@ -354,6 +408,34 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		localConn := gonet.NewTCPConn(&wq, ep)
 		go func() {
 			defer localConn.Close()
+			if routeAct == routing.ActionDirect {
+				dialer := &net.Dialer{Timeout: 10 * time.Second}
+				directConn, derr := dialer.DialContext(inst.ctx, "tcp", net.JoinHostPort(dstHost, strconv.Itoa(int(id.LocalPort))))
+				if derr != nil {
+					return
+				}
+				defer directConn.Close()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					bufPtr := session.CopyBufPool.Get().(*[]byte)
+					defer session.CopyBufPool.Put(bufPtr)
+					_, _ = io.CopyBuffer(directConn, localConn, *bufPtr)
+					if tc, ok := directConn.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					bufPtr := session.CopyBufPool.Get().(*[]byte)
+					defer session.CopyBufPool.Put(bufPtr)
+					_, _ = io.CopyBuffer(localConn, directConn, *bufPtr)
+					_ = localConn.CloseWrite()
+				}()
+				wg.Wait()
+				return
+			}
 			openCtx, openCancel := context.WithTimeout(inst.ctx, 15*time.Second)
 			st, err := mgr.OpenStream(openCtx, dstHost, id.LocalPort)
 			openCancel()
@@ -389,6 +471,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		dstIP := id.LocalAddress.String()
 		dstHost := dstIP
 
+		routeAct := routing.ActionDefault
 		if !isDNS {
 			// Locally drop DoQ/DoT over UDP/853 when BlockDoT is enabled, and drop non-53 UDP aimed at virtual TUN DNS IP
 			if (id.LocalPort == 853 && (inst.blockDoT.Load() || dstIP == "198.18.0.1")) || dstIP == "198.18.0.1" {
@@ -401,9 +484,26 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					return false // drop stale FakeIP UDP cleanly
 				}
 			}
-			qm, _ := inst.quicMode.Load().(string)
-			if qm == "dns_only" || (qm == "force_tcp" && id.LocalPort == 443) {
+			if rtr := inst.router.Load(); rtr != nil {
+				matchIP := dstIP
+				if adns.IsFakeIP(matchIP) {
+					matchIP = ""
+				}
+				routeAct = rtr.Match(dstHost, matchIP)
+			}
+			if routeAct == routing.ActionBlock {
 				return false
+			}
+			if routeAct != routing.ActionDirect && dstHost != dstIP {
+				if blk := inst.blocker.Load(); blk != nil && blk.IsBlocked(dstHost) {
+					return false
+				}
+			}
+			if routeAct != routing.ActionDirect {
+				qm, _ := inst.quicMode.Load().(string)
+				if qm == "dns_only" || (qm == "force_tcp" && id.LocalPort == 443) {
+					return false
+				}
 			}
 			inst.udpMu.RLock()
 			count := len(inst.udpFlows)
@@ -419,6 +519,55 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			return false
 		}
 		localUDP := gonet.NewUDPConn(&wq, ep)
+		if !isDNS && routeAct == routing.ActionDirect {
+			go func() {
+				defer localUDP.Close()
+				dialer := &net.Dialer{Timeout: 5 * time.Second}
+				directUDP, derr := dialer.DialContext(inst.ctx, "udp", net.JoinHostPort(dstHost, strconv.Itoa(int(id.LocalPort))))
+				if derr != nil {
+					return
+				}
+				defer directUDP.Close()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					bPtr := udpBufPool.Get().(*[]byte)
+					defer udpBufPool.Put(bPtr)
+					b := *bPtr
+					for {
+						_ = localUDP.SetReadDeadline(time.Now().Add(udpIdleTTL))
+						n, rerr := localUDP.Read(b)
+						if rerr != nil {
+							_ = directUDP.Close()
+							return
+						}
+						if _, werr := directUDP.Write(b[:n]); werr != nil {
+							return
+						}
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					bPtr := udpBufPool.Get().(*[]byte)
+					defer udpBufPool.Put(bPtr)
+					b := *bPtr
+					for {
+						_ = directUDP.SetReadDeadline(time.Now().Add(udpIdleTTL))
+						n, rerr := directUDP.Read(b)
+						if rerr != nil {
+							_ = localUDP.Close()
+							return
+						}
+						if _, werr := localUDP.Write(b[:n]); werr != nil {
+							return
+						}
+					}
+				}()
+				wg.Wait()
+			}()
+			return true
+		}
 		flowID := inst.nextFlow.Add(1)
 		entry := &udpFlowEntry{conn: localUDP, isDNS: isDNS}
 		if isDNS {
@@ -453,6 +602,32 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				pkt := buf[:n]
 				if isDNS {
 					inst.tunDNSQueries.Add(1)
+					// 0-latency local Split-Route Block & AdBlock check BEFORE FakeIP allocation!
+					if qname, ok := adblock.ExtractDNSQueryName(pkt); ok {
+						blocked := false
+						if rtr := inst.router.Load(); rtr != nil && rtr.MatchDomain(qname) == routing.ActionBlock {
+							blocked = true
+						}
+						if !blocked {
+							if blk := inst.blocker.Load(); blk != nil && blk.IsBlocked(qname) {
+								blocked = true
+							}
+						}
+						if blocked {
+							if nx := adblock.BuildNXDomain(pkt); nx != nil {
+								_, _ = localUDP.Write(nx)
+							}
+							continue
+						}
+					}
+					// Suppress DNS HTTPS/SVCB (QTYPE=64/65) locally in <0.1ms when FakeIP or AAAA-filter is active
+					// so Chrome/Android don't stall waiting for Singapore RTT or bypass FakeIP via ipv4hint/ipv6hint!
+					if (inst.fakeIPEnabled.Load() || inst.filterAAAA.Load()) && adns.IsHTTPSOrSVCBQuery(pkt) {
+						if empty := adns.BuildEmptyNoError(pkt); empty != nil {
+							_, _ = localUDP.Write(empty)
+						}
+						continue
+					}
 					// Answer AAAA locally in 0.1ms when AAAA filtering is enabled (Railway is IPv4-only)
 					if inst.filterAAAA.Load() && adns.IsAAAAQuery(pkt) {
 						if empty := adns.BuildEmptyNoError(pkt); empty != nil {
@@ -721,27 +896,38 @@ func PushConfigJSON(configJSON string) error {
 		return errors.New("vpn is not running")
 	}
 	var p struct {
-		PaddingMode       string `json:"padding_mode"`
-		WindowProfile     string `json:"window_profile"`
-		StripedMode       string `json:"striped_mode"`
-		MorphMode         string `json:"morph_mode"`
-		RedundantCtrl     *bool  `json:"redundant_ctrl"`
-		FECMode           string `json:"fec_mode"`
-		AsymmetricSwarm   *bool  `json:"asymmetric_swarm"`
-		ChaffMode         string `json:"chaff_mode"`
-		QUICMode          string `json:"quic_mode"`
-		DNSPreset         string `json:"dns_preset"`
-		CustomDNS         string `json:"custom_dns"`
-		FilterAAAA        *bool  `json:"filter_aaaa"`
-		FakeIP            *bool  `json:"fake_ip"`
-		BlockDoT          *bool  `json:"block_dot"`
-		ConnRotateSec     *int   `json:"conn_rotate_sec"`
-		PingIntervalSec   *int   `json:"ping_interval_sec"`
-		RekeyIntervalMin  *int   `json:"rekey_interval_min"`
-		AutoReturnPrimary *bool  `json:"auto_return_primary"`
-		IdlePower         *bool  `json:"idle_power"`
-		AutoSync          *bool  `json:"auto_sync"`
+		PaddingMode       string   `json:"padding_mode"`
+		WindowProfile     string   `json:"window_profile"`
+		StripedMode       string   `json:"striped_mode"`
+		MorphMode         string   `json:"morph_mode"`
+		RedundantCtrl     *bool    `json:"redundant_ctrl"`
+		FECMode           string   `json:"fec_mode"`
+		AsymmetricSwarm   *bool    `json:"asymmetric_swarm"`
+		ChaffMode         string   `json:"chaff_mode"`
+		QUICMode          string   `json:"quic_mode"`
+		DNSPreset         string   `json:"dns_preset"`
+		CustomDNS         string   `json:"custom_dns"`
+		FilterAAAA        *bool    `json:"filter_aaaa"`
+		FakeIP            *bool    `json:"fake_ip"`
+		BlockDoT          *bool    `json:"block_dot"`
+		AdblockSNI        *bool    `json:"adblock_sni"`
+		AdblockBlock      []string `json:"adblock_block"`
+		AdblockAllow      []string `json:"adblock_allow"`
+		DirectDomains     []string `json:"direct_domains"`
+		ProxyDomains      []string `json:"proxy_domains"`
+		BlockDomains      []string `json:"block_domains"`
+		DirectCIDRs       []string `json:"direct_cidrs"`
+		ProxyCIDRs        []string `json:"proxy_cidrs"`
+		BlockCIDRs        []string `json:"block_cidrs"`
+		ConnRotateSec     *int     `json:"conn_rotate_sec"`
+		PingIntervalSec   *int     `json:"ping_interval_sec"`
+		RekeyIntervalMin  *int     `json:"rekey_interval_min"`
+		AutoReturnPrimary *bool    `json:"auto_return_primary"`
+		IdlePower         *bool    `json:"idle_power"`
+		AutoSync          *bool    `json:"auto_sync"`
 	}
+	var rawKeys map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(configJSON), &rawKeys)
 	if err := json.Unmarshal([]byte(configJSON), &p); err == nil {
 		if p.PaddingMode != "" {
 			inst.mgr.SetPaddingMode(p.PaddingMode)
@@ -783,6 +969,57 @@ func PushConfigJSON(configJSON string) error {
 		if p.DNSPreset != "" || p.CustomDNS != "" {
 			inst.dnsCache.Flush()
 		}
+		_, hasAdbBlk := rawKeys["adblock_block"]
+		_, hasAdbAlw := rawKeys["adblock_allow"]
+		if p.AdblockSNI != nil || hasAdbBlk || hasAdbAlw {
+			inst.rulesMu.Lock()
+			if p.AdblockSNI != nil {
+				inst.adblockSNI.Store(*p.AdblockSNI)
+			}
+			if hasAdbBlk {
+				inst.adblockBlock = adblock.ParseDomainList(p.AdblockBlock)
+			}
+			if hasAdbAlw {
+				inst.adblockAllow = adblock.ParseDomainList(p.AdblockAllow)
+			}
+			if inst.adblockSNI.Load() || len(inst.adblockBlock) > 0 {
+				inst.blocker.Store(adblock.NewWithRules(inst.adblockSNI.Load(), inst.adblockBlock, inst.adblockAllow))
+			} else {
+				inst.blocker.Store(nil)
+			}
+			inst.rulesMu.Unlock()
+			inst.dnsCache.Flush()
+		}
+		_, hasDD := rawKeys["direct_domains"]
+		_, hasPD := rawKeys["proxy_domains"]
+		_, hasBD := rawKeys["block_domains"]
+		_, hasDC := rawKeys["direct_cidrs"]
+		_, hasPC := rawKeys["proxy_cidrs"]
+		_, hasBC := rawKeys["block_cidrs"]
+		if hasDD || hasPD || hasBD || hasDC || hasPC || hasBC {
+			inst.rulesMu.Lock()
+			if hasDD {
+				inst.routingCfg.DirectDomains = routing.ParseRuleList(p.DirectDomains)
+			}
+			if hasPD {
+				inst.routingCfg.ProxyDomains = routing.ParseRuleList(p.ProxyDomains)
+			}
+			if hasBD {
+				inst.routingCfg.BlockDomains = routing.ParseRuleList(p.BlockDomains)
+			}
+			if hasDC {
+				inst.routingCfg.DirectCIDRs = routing.ParseRuleList(p.DirectCIDRs)
+			}
+			if hasPC {
+				inst.routingCfg.ProxyCIDRs = routing.ParseRuleList(p.ProxyCIDRs)
+			}
+			if hasBC {
+				inst.routingCfg.BlockCIDRs = routing.ParseRuleList(p.BlockCIDRs)
+			}
+			inst.router.Store(routing.New(inst.routingCfg))
+			inst.rulesMu.Unlock()
+			inst.dnsCache.Flush()
+		}
 		if p.ConnRotateSec != nil {
 			inst.mgr.SetConnRotateSec(*p.ConnRotateSec)
 		}
@@ -802,34 +1039,54 @@ func PushConfigJSON(configJSON string) error {
 			inst.autoSync.Store(*p.AutoSync)
 		}
 	}
+	// Do not transmit client-only keys (auto_sync, local split-routing rules) to Railway when no server field changed.
+	if len(rawKeys) > 0 {
+		hasServerField := false
+		for k := range rawKeys {
+			switch k {
+			case "auto_sync", "direct_domains", "proxy_domains", "block_domains", "direct_cidrs", "proxy_cidrs", "block_cidrs":
+				continue
+			default:
+				hasServerField = true
+			}
+		}
+		if !hasServerField {
+			return nil
+		}
+	}
 	return inst.mgr.SendConfigSync([]byte(configJSON))
 }
 
 func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload []byte) {
 	var p struct {
-		PaddingMode       string `json:"padding_mode"`
-		WindowProfile     string `json:"window_profile"`
-		StripedMode       string `json:"striped_mode"`
-		MorphMode         string `json:"morph_mode"`
-		RedundantCtrl     *bool  `json:"redundant_ctrl"`
-		FECMode           string `json:"fec_mode"`
-		AsymmetricSwarm   *bool  `json:"asymmetric_swarm"`
-		ChaffMode         string `json:"chaff_mode"`
-		QUICMode          string `json:"quic_mode"`
-		DNSPreset         string `json:"dns_preset"`
-		CustomDNS         string `json:"custom_dns"`
-		FilterAAAA        *bool  `json:"filter_aaaa"`
-		FakeIP            *bool  `json:"fake_ip"`
-		BlockDoT          *bool  `json:"block_dot"`
-		ConnRotateSec     *int   `json:"conn_rotate_sec"`
-		PingIntervalSec   *int   `json:"ping_interval_sec"`
-		RekeyIntervalMin  *int   `json:"rekey_interval_min"`
-		AutoReturnPrimary *bool  `json:"auto_return_primary"`
-		IdlePower         *bool  `json:"idle_power"`
+		PaddingMode       string   `json:"padding_mode"`
+		WindowProfile     string   `json:"window_profile"`
+		StripedMode       string   `json:"striped_mode"`
+		MorphMode         string   `json:"morph_mode"`
+		RedundantCtrl     *bool    `json:"redundant_ctrl"`
+		FECMode           string   `json:"fec_mode"`
+		AsymmetricSwarm   *bool    `json:"asymmetric_swarm"`
+		ChaffMode         string   `json:"chaff_mode"`
+		QUICMode          string   `json:"quic_mode"`
+		DNSPreset         string   `json:"dns_preset"`
+		CustomDNS         string   `json:"custom_dns"`
+		FilterAAAA        *bool    `json:"filter_aaaa"`
+		FakeIP            *bool    `json:"fake_ip"`
+		BlockDoT          *bool    `json:"block_dot"`
+		AdblockSNI        *bool    `json:"adblock_sni"`
+		AdblockBlock      []string `json:"adblock_block"`
+		AdblockAllow      []string `json:"adblock_allow"`
+		ConnRotateSec     *int     `json:"conn_rotate_sec"`
+		PingIntervalSec   *int     `json:"ping_interval_sec"`
+		RekeyIntervalMin  *int     `json:"rekey_interval_min"`
+		AutoReturnPrimary *bool    `json:"auto_return_primary"`
+		IdlePower         *bool    `json:"idle_power"`
 	}
 	if json.Unmarshal(payload, &p) != nil {
 		return
 	}
+	var rawKeys map[string]json.RawMessage
+	_ = json.Unmarshal(payload, &rawKeys)
 	if p.QUICMode != "" {
 		inst.quicMode.Store(p.QUICMode)
 	}
@@ -842,6 +1099,27 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 	}
 	if p.BlockDoT != nil {
 		inst.blockDoT.Store(*p.BlockDoT)
+	}
+	_, hasAdbBlk := rawKeys["adblock_block"]
+	_, hasAdbAlw := rawKeys["adblock_allow"]
+	if p.AdblockSNI != nil || hasAdbBlk || hasAdbAlw {
+		inst.rulesMu.Lock()
+		if p.AdblockSNI != nil {
+			inst.adblockSNI.Store(*p.AdblockSNI)
+		}
+		if hasAdbBlk {
+			inst.adblockBlock = adblock.ParseDomainList(p.AdblockBlock)
+		}
+		if hasAdbAlw {
+			inst.adblockAllow = adblock.ParseDomainList(p.AdblockAllow)
+		}
+		if inst.adblockSNI.Load() || len(inst.adblockBlock) > 0 {
+			inst.blocker.Store(adblock.NewWithRules(inst.adblockSNI.Load(), inst.adblockBlock, inst.adblockAllow))
+		} else {
+			inst.blocker.Store(nil)
+		}
+		inst.rulesMu.Unlock()
+		inst.dnsCache.Flush()
 	}
 	if p.DNSPreset != "" || p.CustomDNS != "" {
 		inst.dnsCache.Flush()
@@ -983,9 +1261,15 @@ func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
 		if !strings.HasPrefix(basePath, "/") {
 			basePath = "/" + basePath
 		}
-		candidatePaths := []string{basePath}
+		candidateFullPaths := make([]string, 0, 3)
+		if cfg.TOTPPaths {
+			if tp := carrier.BuildTOTPPath([]byte(psk), "cfg", time.Now(), 0); tp != "" {
+				candidateFullPaths = append(candidateFullPaths, tp)
+			}
+		}
+		candidateFullPaths = append(candidateFullPaths, basePath+"/cfg")
 		if basePath != "/ws/sync" {
-			candidatePaths = append(candidatePaths, "/ws/sync")
+			candidateFullPaths = append(candidateFullPaths, "/ws/sync/cfg")
 		}
 
 		dialPort := u.Port()
@@ -1001,14 +1285,16 @@ func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
 			sni = u.Hostname()
 		}
 		resolveIP := strings.TrimSpace(ep.ResolveIP)
-		for _, candPath := range candidatePaths {
-			syncURL := u.Scheme + "://" + u.Host + candPath + "/cfg"
+		stealthEp := ep
+		if stealthEp.Fingerprint == "" {
+			stealthEp.Fingerprint = "chrome"
+		}
+		stealthEp.ALPNMode = "http/1.1"
+		for _, fullPath := range candidateFullPaths {
+			syncURL := u.Scheme + "://" + u.Host + fullPath
 			tr := &http.Transport{
-				DisableKeepAlives: true,
-				TLSClientConfig: &tls.Config{
-					ServerName: sni,
-					MinVersion: tls.VersionTLS12,
-				},
+				DisableKeepAlives:  true,
+				DisableCompression: true,
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 					d := &net.Dialer{Timeout: 4500 * time.Millisecond}
 					if resolveIP != "" {
@@ -1017,6 +1303,9 @@ func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
 						}
 					}
 					return d.DialContext(ctx, network, addr)
+				},
+				DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return carrier.DialStealthTLS(ctx, stealthEp, network, addr, sni, dialPort, []string{"http/1.1"}, 4500*time.Millisecond)
 				},
 			}
 			hc := &http.Client{Timeout: 6500 * time.Millisecond, Transport: tr}
@@ -1057,7 +1346,7 @@ func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 && (strings.Contains(ct, "json") || (len(trimmed) > 0 && trimmed[0] == '{')) {
 				return string(trimmed), nil
 			}
-			lastErr = fmt.Errorf("sync rejected (HTTP %d) on %s%s/cfg", resp.StatusCode, u.Host, candPath)
+			lastErr = fmt.Errorf("sync rejected (HTTP %d) on %s%s", resp.StatusCode, u.Host, fullPath)
 		}
 	}
 	if lastErr == nil {
@@ -1801,7 +2090,7 @@ func BenchmarkProtocols(configJSON string) string {
 	pqWanted := cfg.PQEnabled == nil || *cfg.PQEnabled
 	pqLevel := acrypto.NormalizePQLevel(cfg.PQLevel, pqWanted)
 
-	allTransports := []string{"phantom", "helix", "ws", "h3", "xhttp", "media"}
+	allTransports := []string{"prism", "phantom", "helix", "ws", "h3", "xhttp"}
 	results := make([]protoRes, len(allTransports))
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -1820,7 +2109,7 @@ func BenchmarkProtocols(configJSON string) string {
 			if tr != "h3" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
 				ep.ALPNMode = ""
 			}
-			if (tr == "ws" || tr == "helix" || tr == "phantom") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
+			if (tr == "ws" || tr == "helix" || tr == "phantom" || tr == "prism") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
 				ep.ALPNMode = ""
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -1913,7 +2202,7 @@ func BenchmarkProtocols(configJSON string) string {
 					host = u.Hostname()
 				}
 			}
-			pqOK := len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize || len(sh.PQCiphertext) == acrypto.MLKEM1024CiphertextSize
+			pqOK := len(sh.PQCiphertext) == acrypto.MLKEM768CiphertextSize || len(sh.PQCiphertext) == acrypto.MLKEM1024CiphertextSize || (sh.Status == carrier.StatusUnknownSession && len(pqEncap) > 0)
 			results[idx] = protoRes{
 				Transport: tr,
 				OK:        true,

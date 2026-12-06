@@ -106,12 +106,12 @@ fun normalizeTransport(raw: String, allowBlank: Boolean = false): String {
     if (t.isEmpty()) return if (allowBlank) "" else "auto"
     return when (t) {
         "auto" -> "auto"
+        "prism", "multi_alpn", "multialpn", "media", "video", "stream" -> "prism"
         "phantom", "hybrid" -> "phantom"
         "helix", "range", "sse", "pulse", "doh" -> "helix"
         "ws" -> "ws"
         "h3", "http3", "http/3", "quic", "quic_multi" -> "h3"
         "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "xhttp"
-        "media", "video", "stream" -> "media"
         else -> if (allowBlank) "" else "auto"
     }
 }
@@ -121,15 +121,13 @@ data class AetherConfig(
     val primaryUrl: String = "",
     val fallbackUrl: String = "",
     val cfCleanIp: String = "",
-    val protocolProfile: String = "mux", // mux | fast | ghost | custom
-    val transport: String = "auto", // phantom | auto | helix | ws | h3 | xhttp | media
-    val mediaProfile: String = "cdn_video", // cdn_video | google_video | video_call | live_stream
+    val protocolProfile: String = "mux", // prism | phantom | mux | fast | ghost | custom
+    val transport: String = "auto", // prism | phantom | auto | helix | ws | h3 | xhttp
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
     val echDomain: String = "auto", // Third-party public ECH domain (auto | cloudflare-ech.com | steamdb.info | ...)
     val pqEnabled: Boolean = true, // Post-Quantum Hybrid handshake (X25519 + ML-KEM-768/1024, NIST FIPS 203)
     val pqLevel: String = "768", // 768 | 1024 | off
     val fakeIp: Boolean = true, // FakeIP zero-latency local DNS (<0.5ms -> 1-RTT stream open)
-    val killSwitch: Boolean = false, // Strict Kill Switch (VpnService.Builder.setBlocking(true))
     val autoConnectBoot: Boolean = false, // Auto-connect VPN on device boot
     val autoFastestNode: Boolean = false, // Auto-select lowest-latency healthy saved node on connect
     val cipher: String = "xchacha20-poly1305", // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
@@ -149,8 +147,8 @@ data class AetherConfig(
     val customReferer: String = "",
     val alpnMode: String = "auto", // auto | http/1.1 | h2 | h3
     val quicMode: String = "full", // full | force_tcp | dns_only
-    val windowProfile: String = "max", // max | auto | balanced | gaming
-    val stripedMode: String = "pinned", // pinned | smart | striped
+    val windowProfile: String = "auto", // auto | max | balanced | gaming
+    val stripedMode: String = "smart", // smart | pinned | striped
     val customPath: String = "/ws/sync", // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
     val sniHost: String = "", // optional custom TLS SNI hostname
     val hostHeader: String = "", // optional custom HTTP Host header
@@ -166,7 +164,7 @@ data class AetherConfig(
     val decoyUrl: String = "",
     val idlePower: Boolean = false,
     val carriers: Int = 4, // 1..8
-    val dnsPreset: String = "adguard", // adguard | cloudflare | google | adguard_doh | cloudflare_doh | quad9_doh | custom
+    val dnsPreset: String = "adguard", // adguard | cloudflare | google | adguard_doh | cloudflare_doh | quad9_doh | adguard_doq | custom
     val customDns: String = "",
     val blockDot: Boolean = true,
     val adblockSni: Boolean = false,
@@ -175,16 +173,42 @@ data class AetherConfig(
     val autoSync: Boolean = true,
     val configUpdatedAt: Long = 0L,
     val bypassLan: Boolean = true,
+    val splitAppMode: String = "exclude", // exclude | include
     val bypassApps: String = "", // comma-separated Android package names
+    val directDomains: String = "", // comma/newline-separated domains routed DIRECT
+    val proxyDomains: String = "", // comma/newline-separated domains forced PROXY
+    val blockDomains: String = "", // comma/newline-separated domains BLOCKED locally (0ms)
+    val directCidrs: String = "", // comma/newline-separated IP/CIDRs routed DIRECT
+    val proxyCidrs: String = "", // comma/newline-separated IP/CIDRs forced PROXY
+    val blockCidrs: String = "", // comma/newline-separated IP/CIDRs BLOCKED locally
     val savedNodes: List<ServerNode> = emptyList(),
     val cfScanCidrs: String = "", // optional custom CIDRs for CF scanner (blank = all 14 official CF CIDRs)
     val cfScanCount: Int = 50,    // number of IPs to sample across CIDRs (10..500)
     val accentTheme: String = "emerald", // emerald | cyan | amber | violet | crimson | titanium | dynamic | monochrome
     val amoledBlack: Boolean = false,
-    val reducedMotion: Boolean = false,
-    val heroStyle: String = "dial" // dial | globe
+    val reducedMotion: Boolean = false
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
+        "prism" -> copy(
+            protocolProfile = "prism",
+            cipher = "xchacha20-poly1305",
+            transport = "prism",
+            pqEnabled = true,
+            pqLevel = "1024",
+            fingerprint = "chrome",
+            paddingMode = "balanced",
+            fragmentMode = "off",
+            recordSplit = false,
+            wireMask = true,
+            morphMode = "off",
+            fecMode = "auto",
+            totpPaths = false,
+            zeroRtt = true,
+            asymmetricSwarm = true,
+            windowProfile = "auto",
+            stripedMode = "smart",
+            carriers = 4
+        )
         "phantom" -> copy(
             protocolProfile = "phantom",
             cipher = "xchacha20-poly1305",
@@ -201,7 +225,7 @@ data class AetherConfig(
             totpPaths = true,
             zeroRtt = true,
             asymmetricSwarm = true,
-            windowProfile = "max",
+            windowProfile = "auto",
             stripedMode = "smart",
             carriers = 4
         )
@@ -234,7 +258,7 @@ data class AetherConfig(
             fecMode = "auto",
             totpPaths = false,
             windowProfile = "balanced",
-            stripedMode = "pinned",
+            stripedMode = "smart",
             carriers = 4
         )
         "mux" -> copy(
@@ -249,8 +273,8 @@ data class AetherConfig(
             morphMode = "off",
             fecMode = "auto",
             totpPaths = false,
-            windowProfile = "max",
-            stripedMode = "pinned",
+            windowProfile = "auto",
+            stripedMode = "smart",
             carriers = 4
         )
         else -> copy(protocolProfile = "custom")
@@ -303,7 +327,6 @@ data class AetherConfig(
                 if (effectiveSni.isNotBlank()) put("sni_host", effectiveSni)
                 if (effectiveHost.isNotBlank()) put("host_header", effectiveHost)
                 put("transport", effectiveTr)
-                put("media_profile", mediaProfile.trim().ifBlank { "cdn_video" })
                 if (echEnabled) {
                     put("ech_enabled", true)
                     put("ech_domain", echDomain.trim().ifBlank { "auto" })
@@ -327,13 +350,16 @@ data class AetherConfig(
         if (fallbackUrl.isNotBlank() && !fallbackUrl.trim().equals(primaryUrl.trim(), ignoreCase = true)) {
             endpoints.put(buildEndpoint(fallbackUrl, "fallback", 1))
         }
+        fun splitRules(raw: String): JSONArray =
+            JSONArray(raw.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() })
+
         return JSONObject().apply {
             put("psk", psk.trim())
             put("carriers", carriers.coerceIn(1, 8))
             put("cipher", cipher.trim().ifBlank { "xchacha20-poly1305" })
             put("padding_mode", paddingMode.trim().ifBlank { "balanced" })
-            put("window_profile", windowProfile.trim().ifBlank { "max" })
-            put("striped_mode", stripedMode.trim().ifBlank { "pinned" })
+            put("window_profile", windowProfile.trim().ifBlank { "auto" })
+            put("striped_mode", stripedMode.trim().ifBlank { "smart" })
             put("morph_mode", morphMode.trim().ifBlank { "off" })
             put("redundant_ctrl", redundantCtrl)
             put("fec_mode", fecMode.trim().ifBlank { "auto" })
@@ -353,6 +379,15 @@ data class AetherConfig(
             put("fake_ip", fakeIp)
             put("filter_aaaa", filterAaaa)
             put("block_dot", blockDot)
+            put("adblock_sni", adblockSni)
+            put("adblock_block", splitRules(adblockBlock))
+            put("adblock_allow", splitRules(adblockAllow))
+            put("direct_domains", splitRules(directDomains))
+            put("proxy_domains", splitRules(proxyDomains))
+            put("block_domains", splitRules(blockDomains))
+            put("direct_cidrs", splitRules(directCidrs))
+            put("proxy_cidrs", splitRules(proxyCidrs))
+            put("block_cidrs", splitRules(blockCidrs))
             put("idle_power", idlePower)
             put("auto_sync", autoSync)
             put("endpoints", endpoints)
@@ -370,7 +405,6 @@ data class AetherConfig(
         put("filter_aaaa", filterAaaa)
         put("cipher", cipher.ifBlank { "xchacha20-poly1305" })
         put("transport", transport.ifBlank { "auto" })
-        put("media_profile", mediaProfile.ifBlank { "cdn_video" })
         put("ech_enabled", echEnabled)
         put("ech_domain", echDomain.trim().ifBlank { "auto" })
         put("pq_enabled", pqEnabled)
@@ -392,8 +426,8 @@ data class AetherConfig(
         put("custom_referer", customReferer.trim())
         put("alpn_mode", alpnMode.ifBlank { "auto" })
         put("quic_mode", quicMode.ifBlank { "full" })
-        put("window_profile", windowProfile.ifBlank { "max" })
-        put("striped_mode", stripedMode.ifBlank { "pinned" })
+        put("window_profile", windowProfile.ifBlank { "auto" })
+        put("striped_mode", stripedMode.ifBlank { "smart" })
         val cleanPath = customPath.trim().trimEnd('/').let { if (it.isBlank() || it == "/health") "/ws/sync" else if (it.startsWith("/")) it else "/$it" }
         put("custom_path", cleanPath)
         put("sni_host", sniHost.trim())
@@ -406,9 +440,7 @@ data class AetherConfig(
         put("dial_timeout_sec", dialTimeoutSec.coerceIn(3, 30))
         put("auto_return_primary", autoReturnPrimary)
         put("session_ttl_sec", sessionTtlSec.coerceIn(30, 600))
-        put("decoy_url", decoyUrl.trim())
         put("idle_power", idlePower)
-        put("auto_sync", autoSync)
         put("carriers", carriers.coerceIn(1, 8))
         if (includeFallback && fallbackUrl.isNotBlank() && !fallbackUrl.contains("railway.app", ignoreCase = true)) {
             put("fallback_url", fallbackUrl.trim())
@@ -419,7 +451,6 @@ data class AetherConfig(
         protocolProfile == other.protocolProfile &&
             cipher == other.cipher &&
             transport == other.transport &&
-            mediaProfile == other.mediaProfile &&
             echEnabled == other.echEnabled &&
             echDomain == other.echDomain &&
             pqEnabled == other.pqEnabled &&
@@ -477,7 +508,6 @@ data class AetherConfig(
             val nextCipher = j.optString("cipher", cipher).ifBlank { cipher }
             val rawTransport = j.optString("transport", transport).ifBlank { transport }
             val nextTransport = normalizeTransport(rawTransport)
-            val nextMediaProfile = j.optString("media_profile", mediaProfile).ifBlank { mediaProfile }
             val nextEchEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", echEnabled) else echEnabled
             val nextEchDomain = if (j.has("ech_domain")) j.optString("ech_domain", echDomain).trim().ifBlank { "auto" } else echDomain
             val nextPqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", pqEnabled) else pqEnabled
@@ -505,7 +535,13 @@ data class AetherConfig(
             val nextQuic = j.optString("quic_mode", quicMode).ifBlank { quicMode }
             val nextWindow = j.optString("window_profile", windowProfile).ifBlank { windowProfile }
             val nextStriped = j.optString("striped_mode", stripedMode).ifBlank { stripedMode }
-            val nextPath = j.optString("custom_path", customPath).trim().trimEnd('/').ifBlank { customPath }
+            val nextPath = j.optString("custom_path", customPath).trim().trimEnd('/').let {
+                when {
+                    it.isBlank() || it == "/health" -> customPath
+                    it.startsWith("/") -> it
+                    else -> "/$it"
+                }
+            }
             val nextSni = if (j.has("sni_host")) j.optString("sni_host", sniHost).trim() else sniHost
             val nextHostHeader = if (j.has("host_header")) j.optString("host_header", hostHeader).trim() else hostHeader
             val nextRotatePaths = if (j.has("rotate_paths")) j.optBoolean("rotate_paths", rotatePaths) else rotatePaths
@@ -547,7 +583,7 @@ data class AetherConfig(
             val nextFallback = if (j.has("fallback_url")) {
                 val rawFb = j.optString("fallback_url").trim()
                 when {
-                    rawFb.isBlank() -> if (force) "" else fallbackUrl
+                    rawFb.isBlank() -> fallbackUrl
                     !rawFb.equals(primaryUrl.trim(), ignoreCase = true) -> rawFb
                     else -> fallbackUrl
                 }
@@ -568,7 +604,6 @@ data class AetherConfig(
             val nextPathNorm = nextPath.trim().trimEnd('/').ifBlank { "/ws/sync" }
             val needsReconnect = nextCipher != cipher ||
                 nextTransport != transport ||
-                nextMediaProfile != mediaProfile ||
                 nextEchEnabled != echEnabled ||
                 nextEchDomain != echDomain ||
                 nextPqEnabled != pqEnabled ||
@@ -595,7 +630,6 @@ data class AetherConfig(
                 protocolProfile = nextProfile,
                 cipher = nextCipher,
                 transport = nextTransport,
-                mediaProfile = nextMediaProfile,
                 echEnabled = nextEchEnabled,
                 echDomain = nextEchDomain,
                 pqEnabled = nextPqEnabled,
@@ -685,7 +719,6 @@ data class AetherConfig(
             if (cfCleanIp.isNotBlank()) put("cf_clean_ip", cfCleanIp.trim())
             put("protocol_profile", protocolProfile)
             put("transport", transport)
-            put("media_profile", mediaProfile)
             put("ech_enabled", echEnabled)
             put("ech_domain", echDomain.trim().ifBlank { "auto" })
             put("pq_enabled", pqEnabled)
@@ -729,6 +762,12 @@ data class AetherConfig(
             put("auto_return_primary", autoReturnPrimary)
             put("idle_power", idlePower)
             put("carriers", carriers)
+            if (directDomains.isNotBlank()) put("direct_domains", directDomains.trim())
+            if (proxyDomains.isNotBlank()) put("proxy_domains", proxyDomains.trim())
+            if (blockDomains.isNotBlank()) put("block_domains", blockDomains.trim())
+            if (directCidrs.isNotBlank()) put("direct_cidrs", directCidrs.trim())
+            if (proxyCidrs.isNotBlank()) put("proxy_cidrs", proxyCidrs.trim())
+            if (blockCidrs.isNotBlank()) put("block_cidrs", blockCidrs.trim())
         }.toString()
         val encoded = Base64.encodeToString(
             j.toByteArray(Charsets.UTF_8),
@@ -854,7 +893,6 @@ data class AetherConfig(
                     cfCleanIp = importedCleanIp,
                     protocolProfile = j.optString("protocol_profile", current.protocolProfile).ifBlank { current.protocolProfile },
                     transport = normalizeTransport(j.optString("transport", current.transport).ifBlank { current.transport }),
-                    mediaProfile = j.optString("media_profile", current.mediaProfile).ifBlank { current.mediaProfile },
                     echEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", current.echEnabled) else current.echEnabled,
                     echDomain = if (j.has("ech_domain")) j.optString("ech_domain", current.echDomain).trim().ifBlank { "auto" } else current.echDomain,
                     pqEnabled = parsedPqEnabled,
@@ -898,6 +936,12 @@ data class AetherConfig(
                     autoReturnPrimary = j.optBoolean("auto_return_primary", current.autoReturnPrimary),
                     idlePower = j.optBoolean("idle_power", current.idlePower),
                     carriers = j.optInt("carriers", current.carriers).coerceIn(1, 8),
+                    directDomains = if (j.has("direct_domains")) j.optString("direct_domains", "").trim() else current.directDomains,
+                    proxyDomains = if (j.has("proxy_domains")) j.optString("proxy_domains", "").trim() else current.proxyDomains,
+                    blockDomains = if (j.has("block_domains")) j.optString("block_domains", "").trim() else current.blockDomains,
+                    directCidrs = if (j.has("direct_cidrs")) j.optString("direct_cidrs", "").trim() else current.directCidrs,
+                    proxyCidrs = if (j.has("proxy_cidrs")) j.optString("proxy_cidrs", "").trim() else current.proxyCidrs,
+                    blockCidrs = if (j.has("block_cidrs")) j.optString("block_cidrs", "").trim() else current.blockCidrs,
                     configUpdatedAt = System.currentTimeMillis()
                 )
             } catch (_: Exception) {
@@ -924,13 +968,11 @@ object ConfigStore {
             cfCleanIp = cleanIp,
             protocolProfile = p.getString("protocol_profile", "mux") ?: "mux",
             transport = normalizeTransport(p.getString("transport", "auto") ?: "auto"),
-            mediaProfile = p.getString("media_profile", "cdn_video") ?: "cdn_video",
             echEnabled = p.getBoolean("ech_enabled", false),
             echDomain = p.getString("ech_domain", "auto") ?: "auto",
             pqEnabled = p.getBoolean("pq_enabled", true),
             pqLevel = p.getString("pq_level", "768") ?: "768",
             fakeIp = p.getBoolean("fake_ip", true),
-            killSwitch = p.getBoolean("kill_switch", false),
             autoConnectBoot = p.getBoolean("auto_connect_boot", false),
             autoFastestNode = p.getBoolean("auto_fastest_node", false),
             cipher = p.getString("cipher", "xchacha20-poly1305") ?: "xchacha20-poly1305",
@@ -950,8 +992,8 @@ object ConfigStore {
             customReferer = p.getString("custom_referer", "") ?: "",
             alpnMode = p.getString("alpn_mode", "auto") ?: "auto",
             quicMode = p.getString("quic_mode", "full") ?: "full",
-            windowProfile = p.getString("window_profile", "max") ?: "max",
-            stripedMode = p.getString("striped_mode", "pinned") ?: "pinned",
+            windowProfile = p.getString("window_profile", "auto") ?: "auto",
+            stripedMode = p.getString("striped_mode", "smart") ?: "smart",
             customPath = p.getString("custom_path", "/ws/sync") ?: "/ws/sync",
             sniHost = p.getString("sni_host", "") ?: "",
             hostHeader = p.getString("host_header", "") ?: "",
@@ -976,14 +1018,20 @@ object ConfigStore {
             autoSync = p.getBoolean("auto_sync", true),
             configUpdatedAt = p.getLong("config_updated_at", 0L),
             bypassLan = p.getBoolean("bypass_lan", true),
+            splitAppMode = (p.getString("split_app_mode", "exclude") ?: "exclude").let { if (it == "include") "include" else "exclude" },
             bypassApps = p.getString("bypass_apps", "") ?: "",
+            directDomains = p.getString("direct_domains", "") ?: "",
+            proxyDomains = p.getString("proxy_domains", "") ?: "",
+            blockDomains = p.getString("block_domains", "") ?: "",
+            directCidrs = p.getString("direct_cidrs", "") ?: "",
+            proxyCidrs = p.getString("proxy_cidrs", "") ?: "",
+            blockCidrs = p.getString("block_cidrs", "") ?: "",
             savedNodes = savedNodes,
             cfScanCidrs = p.getString("cf_scan_cidrs", "") ?: "",
             cfScanCount = p.getInt("cf_scan_count", 50).coerceIn(10, 500),
             accentTheme = p.getString("accent_theme", "emerald") ?: "emerald",
             amoledBlack = p.getBoolean("amoled_black", false),
-            reducedMotion = p.getBoolean("reduced_motion", false),
-            heroStyle = p.getString("hero_style", "dial") ?: "dial"
+            reducedMotion = p.getBoolean("reduced_motion", false)
         )
     }
 
@@ -995,13 +1043,11 @@ object ConfigStore {
             .putString("cf_clean_ip", cfg.cfCleanIp)
             .putString("protocol_profile", cfg.protocolProfile)
             .putString("transport", cfg.transport)
-            .putString("media_profile", cfg.mediaProfile)
             .putBoolean("ech_enabled", cfg.echEnabled)
             .putString("ech_domain", cfg.echDomain.trim().ifBlank { "auto" })
             .putBoolean("pq_enabled", cfg.pqEnabled)
             .putString("pq_level", cfg.pqLevel)
             .putBoolean("fake_ip", cfg.fakeIp)
-            .putBoolean("kill_switch", cfg.killSwitch)
             .putBoolean("auto_connect_boot", cfg.autoConnectBoot)
             .putBoolean("auto_fastest_node", cfg.autoFastestNode)
             .putString("cipher", cfg.cipher)
@@ -1047,14 +1093,20 @@ object ConfigStore {
             .putBoolean("auto_sync", cfg.autoSync)
             .putLong("config_updated_at", cfg.configUpdatedAt)
             .putBoolean("bypass_lan", cfg.bypassLan)
+            .putString("split_app_mode", if (cfg.splitAppMode == "include") "include" else "exclude")
             .putString("bypass_apps", cfg.bypassApps)
+            .putString("direct_domains", cfg.directDomains)
+            .putString("proxy_domains", cfg.proxyDomains)
+            .putString("block_domains", cfg.blockDomains)
+            .putString("direct_cidrs", cfg.directCidrs)
+            .putString("proxy_cidrs", cfg.proxyCidrs)
+            .putString("block_cidrs", cfg.blockCidrs)
             .putString("saved_nodes_json", encodeSavedNodes(cfg.savedNodes))
             .putString("cf_scan_cidrs", cfg.cfScanCidrs)
             .putInt("cf_scan_count", cfg.cfScanCount.coerceIn(10, 500))
             .putString("accent_theme", cfg.accentTheme)
             .putBoolean("amoled_black", cfg.amoledBlack)
             .putBoolean("reduced_motion", cfg.reducedMotion)
-            .putString("hero_style", cfg.heroStyle)
             .apply()
     }
 }

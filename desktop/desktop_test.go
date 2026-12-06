@@ -89,7 +89,7 @@ func TestECHDisableAndAetherURIRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("importAetherURI failed: %v", err)
 	}
-	if parsed.PSK != cfg.PSK || parsed.ALPNMode != "h3" || parsed.Transport != "quic" || len(parsed.Endpoints) != 2 {
+	if parsed.PSK != cfg.PSK || parsed.ALPNMode != "h3" || parsed.Transport != "h3" || len(parsed.Endpoints) != 2 {
 		t.Fatalf("round-trip mismatch: %+v", parsed)
 	}
 
@@ -317,5 +317,106 @@ func TestDesktopPerNodeOverridesAndSignedHTTPSync(t *testing.T) {
 	}
 	if pushed.DNSPreset != "google" || serverDNS != "google" {
 		t.Fatalf("PushToServer mismatch: pushed=%q serverDNS=%q", pushed.DNSPreset, serverDNS)
+	}
+}
+
+func TestV14ParityQRAndProxySplitRouting(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("LOCALAPPDATA", tmp)
+
+	// 1. Legacy "media" normalizes to "prism", and all v14 fields + split-routing rules round-trip via aether:// URI.
+	cfg := defaultDesktopConfig()
+	cfg.PSK = "v14-prism-secret-key"
+	cfg.Transport = "media"
+	cfg.ProtocolProfile = "prism"
+	cfg.DNSPreset = "adguard_doq"
+	cfg.PQEnabled = true
+	cfg.PQLevel = "1024"
+	cfg.RecordSplit = true
+	cfg.WireMask = true
+	cfg.MorphMode = "video"
+	cfg.RedundantCtrl = true
+	cfg.FECMode = "always"
+	cfg.TOTPPaths = true
+	cfg.ZeroRTT = true
+	cfg.AsymmetricSwarm = true
+	cfg.AdblockSNI = true
+	cfg.AdblockBlock = []string{"ads.bad.example"}
+	cfg.AdblockAllow = []string{"ok.good.example"}
+	cfg.DirectDomains = []string{"bank.local"}
+	cfg.ProxyDomains = []string{"openai.com"}
+	cfg.BlockDomains = []string{"blocked.test"}
+	cfg.DirectCIDRs = []string{"10.0.0.0/8"}
+	cfg.Endpoints = []carrier.Endpoint{{Name: "Prism Edge", URL: "wss://edge.example/ws/sync", ResolveIP: "saas.sin.fan"}}
+	normalizeConfig(&cfg)
+
+	if cfg.Transport != "prism" {
+		t.Fatalf("expected legacy media -> prism, got %q", cfg.Transport)
+	}
+	if tunMTUForConfig(cfg) != 1360 {
+		t.Fatalf("expected 1360 MTU for prism, got %d", tunMTUForConfig(cfg))
+	}
+
+	uri := exportAetherURI(cfg)
+	imp, err := importAetherURI(uri, defaultDesktopConfig())
+	if err != nil {
+		t.Fatalf("importAetherURI v14: %v", err)
+	}
+	if imp.Transport != "prism" || imp.DNSPreset != "adguard_doq" || imp.PQLevel != "1024" || !imp.PQEnabled ||
+		!imp.RecordSplit || !imp.WireMask || imp.MorphMode != "video" || !imp.RedundantCtrl ||
+		imp.FECMode != "always" || !imp.TOTPPaths || !imp.ZeroRTT || !imp.AsymmetricSwarm ||
+		len(imp.BlockDomains) != 1 || imp.BlockDomains[0] != "blocked.test" ||
+		len(imp.DirectCIDRs) != 1 || imp.DirectCIDRs[0] != "10.0.0.0/8" {
+		t.Fatalf("v14 URI round-trip mismatch: %+v", imp)
+	}
+
+	// 2. Pure-Go QR encoder + /api/export-qr endpoint produce valid CSP-safe SVG data URI.
+	eng := NewDesktopEngine(imp)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := startUIServerOnListener(ln, eng, nil)
+	defer srv.Close()
+
+	reqQR, _ := http.NewRequest(http.MethodGet, srv.URL()+"/api/export-qr", nil)
+	reqQR.Header.Set("X-Aether-Token", srv.Token())
+	respQR, err := http.DefaultClient.Do(reqQR)
+	if err != nil {
+		t.Fatalf("GET /api/export-qr: %v", err)
+	}
+	var qrOut struct {
+		OK         bool   `json:"ok"`
+		URI        string `json:"uri"`
+		SVGDataURI string `json:"svg_data_uri"`
+	}
+	_ = json.NewDecoder(respQR.Body).Decode(&qrOut)
+	respQR.Body.Close()
+	if respQR.StatusCode != http.StatusOK || !qrOut.OK || !strings.HasPrefix(qrOut.SVGDataURI, "data:image/svg+xml;base64,") {
+		t.Fatalf("invalid /api/export-qr response: status=%d out=%+v", respQR.StatusCode, qrOut)
+	}
+	svgBytes, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(qrOut.SVGDataURI, "data:image/svg+xml;base64,"))
+	if err != nil || !bytes.Contains(svgBytes, []byte("<svg")) || !bytes.Contains(svgBytes, []byte("</svg>")) {
+		t.Fatalf("decoded QR SVG invalid: err=%v len=%d", err, len(svgBytes))
+	}
+
+	// 3. LocalProxy enforces BLOCK split-routing rule with HTTP 403 Forbidden locally.
+	lp, err := StartLocalProxy("127.0.0.1:0", nil, imp, "")
+	if err != nil {
+		t.Fatalf("StartLocalProxy: %v", err)
+	}
+	defer lp.Close()
+
+	conn, err := net.Dial("tcp", lp.Addr())
+	if err != nil {
+		t.Fatalf("dial local proxy: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("CONNECT blocked.test:443 HTTP/1.1\r\nHost: blocked.test:443\r\n\r\n"))
+	reply := make([]byte, 256)
+	n, _ := conn.Read(reply)
+	if !strings.Contains(string(reply[:n]), "403 Forbidden") {
+		t.Fatalf("expected 403 Forbidden for blocked.test, got %q", string(reply[:n]))
 	}
 }

@@ -31,6 +31,28 @@ func (s *Server) initPhantomServer() {
 			return time.Duration(sec) * time.Second
 		},
 	)
+	s.phantomSrv.SetOnSessionStart(func(sess *phantom.Session) {
+		cfg := s.getSyncConfig()
+		sess.SetPaddingMode(cfg.PaddingMode)
+		sess.SetMorphMode(cfg.MorphMode)
+		sess.SetWindowProfile(cfg.WindowProfile)
+		sess.SetStripedMode(cfg.StripedMode)
+		sess.SetFECMode(cfg.FECMode)
+		sess.SetRedundantCtrl(cfg.RedundantCtrl)
+		sess.SetAsymmetricSwarm(cfg.AsymmetricSwarm)
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			s.cfgMu.RLock()
+			modified := s.cfgModified
+			s.cfgMu.RUnlock()
+			if !modified {
+				return
+			}
+			if raw, err := json.Marshal(s.getSyncConfig()); err == nil {
+				_ = sess.SendConfigSync(raw)
+			}
+		}()
+	})
 }
 
 func (s *Server) handlePhantomStream(ctx context.Context, _ *phantom.Session, st *phantom.Stream, addr phantom.Address, initData []byte) {
@@ -296,5 +318,10 @@ func (s *Server) handlePhantomSync(sess *phantom.Session, payload []byte) {
 	if err := json.Unmarshal(payload, &patch); err != nil {
 		return
 	}
-	_, _ = s.applySyncPatch(patch, sess.ID(), true, false)
+	updated, err := s.applySyncPatch(patch, sess.ID(), true, false)
+	if err == nil {
+		if raw, merr := json.Marshal(updated); merr == nil {
+			_ = sess.SendConfigSync(raw)
+		}
+	}
 }

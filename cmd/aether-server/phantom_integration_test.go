@@ -128,7 +128,7 @@ func TestStandalonePhantomServerIntegration(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 	}
 	st0 := mgr.Stats()
-	if st0.ActiveTransport != "phantom" || !st0.PQActive || st0.PQLevel != "1024" {
+	if st0.ActiveTransport != "phantom" || !st0.PQActive || st0.PQLevel != "mlkem1024" {
 		t.Fatalf("unexpected PHANTOM client stats: %+v", st0)
 	}
 

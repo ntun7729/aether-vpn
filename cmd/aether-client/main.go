@@ -367,8 +367,7 @@ func main() {
 	serverURL := flag.String("server", "", "Primary server URL (e.g. wss://app.up.railway.app/ws/sync)")
 	fallbackURL := flag.String("fallback", "", "Optional fallback URL (e.g. Render or CF Worker)")
 	cleanIP := flag.String("clean-ip", "", "Optional Cloudflare Clean IP or Clean Domain (e.g. 104.16.x.x or saas.sin.fan)")
-	transport := flag.String("transport", "auto", "Carrier transport: phantom (standalone), auto, helix (dual-strand), ws, h3, xhttp, or media")
-	mediaProfile := flag.String("media-profile", "cdn_video", "Aether-Media persona: cdn_video, google_video, video_call, or live_stream")
+	transport := flag.String("transport", "auto", "Carrier transport: prism (multi-ALPN hybrid), phantom (standalone), auto, helix (v2 multi-strand), ws, h3, or xhttp")
 	echEnabled := flag.Bool("ech", false, "Enable genuine TLS 1.3 Encrypted Client Hello (ECH)")
 	echDomain := flag.String("ech-domain", "auto", "Third-party public ECH domain (auto, cloudflare-ech.com, steamdb.info, etc.)")
 	cipherName := flag.String("cipher", "xchacha20-poly1305", "AEAD cipher: xchacha20-poly1305, aes-256-gcm, aes-128-gcm, chacha20-poly1305, or none")
@@ -379,8 +378,8 @@ func main() {
 	customReferer := flag.String("referer", "", "Optional custom HTTP Referer / Origin header")
 	alpnMode := flag.String("alpn", "auto", "TLS ALPN override: auto, http/1.1, h2, or h3")
 	paddingMode := flag.String("padding", "balanced", "Anti-DPI padding: balanced, stealth, or off")
-	windowProfile := flag.String("window", "max", "Chunk/window profile: max, balanced, or gaming")
-	stripedMode := flag.String("striped", "pinned", "Single-stream carrier striping: pinned, smart, or striped")
+	windowProfile := flag.String("window", "auto", "Chunk/window profile: auto (adaptive), max, balanced, or gaming")
+	stripedMode := flag.String("striped", "smart", "Single-stream carrier striping: smart (auto-adaptive), pinned, or striped")
 	customPath := flag.String("path", "", "Optional custom camouflage tunnel path (e.g. /api/v2/events)")
 	sniHost := flag.String("sni", "", "Optional custom TLS SNI hostname")
 	hostHeader := flag.String("host", "", "Optional custom HTTP Host header")
@@ -456,10 +455,10 @@ func main() {
 			IdlePower:         *idlePower,
 		}
 		if *serverURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, RecordSplit: *recordSplit, WireMask: *wireMask, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "primary", URL: *serverURL, Transport: *transport, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, RecordSplit: *recordSplit, WireMask: *wireMask, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 0})
 		}
 		if *fallbackURL != "" {
-			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, MediaProfile: *mediaProfile, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, RecordSplit: *recordSplit, WireMask: *wireMask, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
+			cfg.Endpoints = append(cfg.Endpoints, carrier.Endpoint{Name: "fallback", URL: *fallbackURL, Transport: *transport, ECHEnabled: *echEnabled, ECHDomain: *echDomain, Fingerprint: *fingerprint, FragmentMode: *fragmentMode, FragDelayMs: *fragDelayMs, RecordSplit: *recordSplit, WireMask: *wireMask, UAProfile: *uaProfile, CustomReferer: *customReferer, ALPNMode: *alpnMode, CustomPath: *customPath, SNIHost: *sniHost, HostHeader: *hostHeader, Priority: 1})
 		}
 	}
 	if cip := strings.TrimSpace(*cleanIP); cip != "" {
@@ -553,7 +552,6 @@ func main() {
 			"wire_mask":           *wireMask,
 			"idle_power":          cfg.IdlePower,
 			"transport":           *transport,
-			"media_profile":       *mediaProfile,
 			"ech_enabled":         *echEnabled,
 			"ech_domain":          *echDomain,
 			"fingerprint":         *fingerprint,
@@ -582,9 +580,6 @@ func main() {
 			}
 			if ep0.Transport != "" {
 				shareObj["transport"] = ep0.Transport
-			}
-			if ep0.MediaProfile != "" {
-				shareObj["media_profile"] = ep0.MediaProfile
 			}
 			if ep0.ECHEnabled {
 				shareObj["ech_enabled"] = true
@@ -791,7 +786,6 @@ func parseAetherURI(rawURI string) (Config, error) {
 		Carriers          int                `json:"carriers"`
 		Cipher            string             `json:"cipher"`
 		Transport         string             `json:"transport"`
-		MediaProfile      string             `json:"media_profile"`
 		ECHEnabled        bool               `json:"ech_enabled"`
 		ECHDomain         string             `json:"ech_domain"`
 		Fingerprint       string             `json:"fingerprint"`
@@ -862,9 +856,6 @@ func parseAetherURI(rawURI string) (Config, error) {
 	fillEp := func(ep carrier.Endpoint, idx int) carrier.Endpoint {
 		if ep.Transport == "" {
 			ep.Transport = obj.Transport
-		}
-		if ep.MediaProfile == "" {
-			ep.MediaProfile = obj.MediaProfile
 		}
 		if !ep.ECHEnabled && obj.ECHEnabled {
 			ep.ECHEnabled = true

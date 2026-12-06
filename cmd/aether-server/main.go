@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,7 +78,7 @@ type udpRelay struct {
 
 type SyncConfig struct {
 	UpdatedAt         int64    `json:"updated_at"`
-	ProtocolProfile   string   `json:"protocol_profile"` // mux | fast | ghost | custom
+	ProtocolProfile   string   `json:"protocol_profile"` // prism | phantom | mux | fast | ghost | custom
 	DNSPreset         string   `json:"dns_preset"`
 	UpstreamDNS       []string `json:"upstream_dns"`
 	CustomDNS         string   `json:"custom_dns,omitempty"`
@@ -88,7 +89,6 @@ type SyncConfig struct {
 	FilterAAAA        bool     `json:"filter_aaaa"`
 	Cipher            string   `json:"cipher"`
 	Transport         string   `json:"transport"`
-	MediaProfile      string   `json:"media_profile"`   // cdn_video | google_video | video_call | live_stream
 	ECHEnabled        bool     `json:"ech_enabled"`     // Genuine TLS 1.3 ECH
 	ECHDomain         string   `json:"ech_domain"`      // auto | cloudflare-ech.com | steamdb.info | ...
 	PQEnabled         bool     `json:"pq_enabled"`      // Post-Quantum Hybrid X25519 + ML-KEM-768/1024
@@ -161,7 +161,6 @@ type SyncPatch struct {
 	FilterAAAA        *bool     `json:"filter_aaaa"`
 	Cipher            string    `json:"cipher"`
 	Transport         string    `json:"transport"`
-	MediaProfile      string    `json:"media_profile"`
 	ECHEnabled        *bool     `json:"ech_enabled"`
 	ECHDomain         *string   `json:"ech_domain"`
 	PQEnabled         *bool     `json:"pq_enabled"`
@@ -234,7 +233,6 @@ type Server struct {
 	protocolProfile   string
 	cipherName        string
 	transport         string
-	mediaProfile      string
 	echEnabled        bool
 	echDomain         string
 	pqEnabled         bool
@@ -275,6 +273,8 @@ type Server struct {
 	fallbackURL       string
 	cfgUpdated        int64
 	cfgModified       bool
+	statePath         string
+	stateMu           sync.Mutex
 
 	// Smooth 3-second rolling throughput meter (eliminates Envoy burst & browser poll jitter!)
 	rateMu       sync.RWMutex
@@ -282,12 +282,12 @@ type Server struct {
 	liveDownBps  float64
 	liveUpBps    float64
 
-	// Active Turbo-Duplex (H2/H3/QUIC/XHTTP/gRPC/RPC/WS-H2/Asset), Media, Burst, and Aether-Helix carriers
+	// Active Turbo-Duplex (H2/H3/QUIC/XHTTP/gRPC/RPC/WS-H2/Asset), Burst, Aether-Helix v2, and Aether-Prism carriers
 	xhttpMu      sync.Mutex
 	turboMap     map[string]*carrier.TurboServerCarrier
-	mediaMap     map[string]*carrier.MediaServerCarrier
 	burstMap     map[string]*carrier.BurstServerCarrier
 	helixMap     map[string]*carrier.HelixCarrier
+	prismMap     map[string]*carrier.PrismCarrier
 	replayGuard  *carrier.ReplayGuard
 	ticketReplay *acrypto.TicketReplayGuard
 
@@ -389,7 +389,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 	preset := "adguard"
 	customDNS := ""
 	if len(upstreamDNS) > 0 {
-		first := upstreamDNS[0]
+		first := strings.ToLower(strings.TrimSpace(upstreamDNS[0]))
 		switch {
 		case strings.HasPrefix(first, "94.140.14.14"):
 			preset = "adguard"
@@ -397,11 +397,20 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 			preset = "cloudflare"
 		case strings.HasPrefix(first, "8.8.8.8"):
 			preset = "google"
+		case strings.Contains(first, "dns.adguard-dns.com/dns-query"):
+			preset = "adguard_doh"
+		case strings.HasPrefix(first, "https://1.1.1.1/dns-query") || strings.Contains(first, "cloudflare-dns.com/dns-query"):
+			preset = "cloudflare_doh"
+		case strings.Contains(first, "dns.quad9.net/dns-query") || strings.HasPrefix(first, "https://9.9.9.9"):
+			preset = "quad9_doh"
+		case strings.HasPrefix(first, "quic://dns.adguard-dns.com"):
+			preset = "adguard_doq"
 		default:
 			preset = "custom"
 			customDNS = strings.Join(upstreamDNS, ",")
 		}
 	}
+	statePath := resolveStatePath()
 	fallback := strings.TrimSpace(os.Getenv("FALLBACK_URL"))
 	s := &Server{
 		psk:               []byte(strings.TrimSpace(psk)),
@@ -424,7 +433,6 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		protocolProfile:   "mux",
 		cipherName:        "xchacha20-poly1305",
 		transport:         "auto",
-		mediaProfile:      "cdn_video",
 		echEnabled:        false,
 		echDomain:         "auto",
 		pqEnabled:         true,
@@ -445,8 +453,8 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		uaProfile:         "auto",
 		alpnMode:          "auto",
 		quicMode:          "full",
-		windowProfile:     "max",
-		stripedMode:       "pinned",
+		windowProfile:     "auto",
+		stripedMode:       "smart",
 		customPath:        tunnelPath,
 		chaffMode:         "off",
 		connRotateSec:     0,
@@ -460,6 +468,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		carriers:          4,
 		fallbackURL:       fallback,
 		cfgUpdated:        time.Now().UnixMilli(),
+		statePath:         statePath,
 		decoyProxy:        proxy,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:    128 * 1024,
@@ -470,17 +479,79 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 			CheckOrigin:       func(r *http.Request) bool { return true },
 		},
 		turboMap:     make(map[string]*carrier.TurboServerCarrier),
-		mediaMap:     make(map[string]*carrier.MediaServerCarrier),
 		burstMap:     make(map[string]*carrier.BurstServerCarrier),
 		helixMap:     make(map[string]*carrier.HelixCarrier),
+		prismMap:     make(map[string]*carrier.PrismCarrier),
 		replayGuard:  carrier.NewReplayGuard(carrier.MaxClockSkew * 2),
 		ticketReplay: acrypto.NewTicketReplayGuard(),
 		sessions:     make(map[[16]byte]*serverSession),
 	}
+	s.loadPersistedConfig()
 	s.initPhantomServer()
 	go s.gcLoop()
 	go s.rateLoop()
 	return s
+}
+
+func resolveStatePath() string {
+	if p := strings.TrimSpace(os.Getenv("STATE_PATH")); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(os.Getenv("CONFIG_FILE")); p != "" {
+		return p
+	}
+	if info, err := os.Stat("/data"); err == nil && info.IsDir() {
+		return "/data/aether-config.json"
+	}
+	return ""
+}
+
+func (s *Server) loadPersistedConfig() {
+	if s.statePath == "" {
+		return
+	}
+	raw, err := os.ReadFile(s.statePath)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var patch SyncPatch
+	if err := json.Unmarshal(raw, &patch); err != nil {
+		return
+	}
+	// Apply loaded state silently without broadcasting or re-writing to disk.
+	savedPath := s.statePath
+	s.statePath = ""
+	_, _ = s.applySyncPatch(patch, [16]byte{}, false, true)
+	s.statePath = savedPath
+}
+
+func (s *Server) savePersistedConfig(cfg SyncConfig) {
+	if s.statePath == "" {
+		return
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	dir := filepath.Dir(s.statePath)
+	if dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	tmpPath := s.statePath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return
+	}
+	_, werr := f.Write(raw)
+	serr := f.Sync()
+	cerr := f.Close()
+	if werr != nil || serr != nil || cerr != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	_ = os.Rename(tmpPath, s.statePath)
 }
 
 func (s *Server) closeServerSession(ss *serverSession) {
@@ -519,10 +590,6 @@ func (s *Server) CloseAll() {
 		_ = c.Close()
 		delete(s.turboMap, k)
 	}
-	for k, c := range s.mediaMap {
-		_ = c.Close()
-		delete(s.mediaMap, k)
-	}
 	for k, c := range s.burstMap {
 		_ = c.Close()
 		delete(s.burstMap, k)
@@ -530,6 +597,10 @@ func (s *Server) CloseAll() {
 	for k, c := range s.helixMap {
 		_ = c.Close()
 		delete(s.helixMap, k)
+	}
+	for k, c := range s.prismMap {
+		_ = c.Close()
+		delete(s.prismMap, k)
 	}
 	s.xhttpMu.Unlock()
 
@@ -626,7 +697,6 @@ func (s *Server) getSyncConfig() SyncConfig {
 		FilterAAAA:        s.filterAAAA,
 		Cipher:            s.cipherName,
 		Transport:         s.transport,
-		MediaProfile:      s.mediaProfile,
 		ECHEnabled:        s.echEnabled,
 		ECHDomain:         s.echDomain,
 		PQEnabled:         s.pqEnabled,
@@ -703,6 +773,7 @@ func (s *Server) broadcastSyncConfig(excludeID [16]byte, hasExclude bool) {
 		}(sess)
 	}
 	if s.phantomSrv != nil {
+		s.phantomSrv.ApplyRuntimeConfig(cfg.PaddingMode, cfg.MorphMode, cfg.WindowProfile, cfg.StripedMode, cfg.FECMode, cfg.RedundantCtrl, cfg.AsymmetricSwarm)
 		go s.phantomSrv.BroadcastSync(raw, excludeID, hasExclude)
 	}
 }
@@ -763,6 +834,25 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	// Apply 1-tap Aether Protocol Profile presets first (individual fields below can still override)
 	if patch.ProtocolProfile != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.ProtocolProfile)) {
+		case "prism":
+			s.protocolProfile = "prism"
+			s.cipherName = "xchacha20-poly1305"
+			s.transport = "prism"
+			s.pqEnabled = true
+			s.pqLevel = "1024"
+			s.fingerprint = "chrome"
+			s.paddingMode = "balanced"
+			s.fragmentMode = "off"
+			s.recordSplit = false
+			s.wireMask = true
+			s.morphMode = "off"
+			s.fecMode = "auto"
+			s.totpPaths = false
+			s.zeroRTT = true
+			s.asymmetricSwarm = true
+			s.windowProfile = "auto"
+			s.stripedMode = "smart"
+			s.carriers = 4
 		case "phantom":
 			s.protocolProfile = "phantom"
 			s.cipherName = "xchacha20-poly1305"
@@ -779,7 +869,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.totpPaths = true
 			s.zeroRTT = true
 			s.asymmetricSwarm = true
-			s.windowProfile = "max"
+			s.windowProfile = "auto"
 			s.stripedMode = "smart"
 			s.carriers = 4
 		case "fast":
@@ -810,7 +900,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.fecMode = "auto"
 			s.totpPaths = false
 			s.windowProfile = "balanced"
-			s.stripedMode = "pinned"
+			s.stripedMode = "smart"
 			s.carriers = 4
 		case "mux":
 			s.protocolProfile = "mux"
@@ -824,8 +914,8 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 			s.morphMode = "off"
 			s.fecMode = "auto"
 			s.totpPaths = false
-			s.windowProfile = "max"
-			s.stripedMode = "pinned"
+			s.windowProfile = "auto"
+			s.stripedMode = "smart"
 			s.carriers = 4
 		case "custom":
 			s.protocolProfile = "custom"
@@ -837,27 +927,38 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 		switch strings.ToLower(strings.TrimSpace(patch.DNSPreset)) {
 		case "adguard":
 			s.dnsPreset = "adguard"
+			s.customDNS = ""
 			s.upstreamDNS = []string{"94.140.14.14:53", "94.140.15.15:53"}
 			dnsChanged = true
 		case "cloudflare":
 			s.dnsPreset = "cloudflare"
+			s.customDNS = ""
 			s.upstreamDNS = []string{"1.1.1.1:53", "1.0.0.1:53"}
 			dnsChanged = true
 		case "google":
 			s.dnsPreset = "google"
+			s.customDNS = ""
 			s.upstreamDNS = []string{"8.8.8.8:53", "8.8.4.4:53"}
 			dnsChanged = true
 		case "adguard_doh":
 			s.dnsPreset = "adguard_doh"
+			s.customDNS = ""
 			s.upstreamDNS = []string{"https://dns.adguard-dns.com/dns-query"}
 			dnsChanged = true
 		case "cloudflare_doh":
 			s.dnsPreset = "cloudflare_doh"
+			s.customDNS = ""
 			s.upstreamDNS = []string{"https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query"}
 			dnsChanged = true
 		case "quad9_doh":
 			s.dnsPreset = "quad9_doh"
-			s.upstreamDNS = []string{"https://9.9.9.9:5053/dns-query"}
+			s.customDNS = ""
+			s.upstreamDNS = []string{"https://dns.quad9.net/dns-query"}
+			dnsChanged = true
+		case "adguard_doq":
+			s.dnsPreset = "adguard_doq"
+			s.customDNS = ""
+			s.upstreamDNS = []string{"quic://dns.adguard-dns.com:853"}
 			dnsChanged = true
 		case "custom":
 			if strings.TrimSpace(patch.CustomDNS) != "" {
@@ -907,12 +1008,9 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	if patch.Transport != "" {
 		tr := carrier.NormalizeTransport(patch.Transport)
 		switch tr {
-		case "auto", "phantom", "helix", "ws", "h3", "xhttp", "media":
+		case "auto", "phantom", "prism", "helix", "ws", "h3", "xhttp":
 			s.transport = tr
 		}
-	}
-	if patch.MediaProfile != "" {
-		s.mediaProfile = carrier.NormalizeMediaProfile(patch.MediaProfile)
 	}
 	if patch.ECHEnabled != nil {
 		s.echEnabled = *patch.ECHEnabled
@@ -1029,6 +1127,8 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 		switch strings.ToLower(strings.TrimSpace(patch.StripedMode)) {
 		case "pinned", "smart", "striped":
 			s.stripedMode = strings.ToLower(strings.TrimSpace(patch.StripedMode))
+		case "auto":
+			s.stripedMode = "smart"
 		}
 	}
 	if patch.CustomPath != nil {
@@ -1126,13 +1226,15 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	// Always recompute effective protocol_profile after applying any field overrides
 	switch {
+	case s.cipherName == "xchacha20-poly1305" && s.transport == "prism" && s.pqLevel == "1024" && s.wireMask && s.carriers == 4:
+		s.protocolProfile = "prism"
 	case s.cipherName == "xchacha20-poly1305" && s.transport == "phantom" && s.pqLevel == "1024" && s.morphMode == "phantom" && s.totpPaths && s.carriers == 4:
 		s.protocolProfile = "phantom"
 	case s.cipherName == "none" && s.transport == "ws" && s.paddingMode == "off" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
 		s.protocolProfile = "fast"
 	case s.cipherName == "xchacha20-poly1305" && s.transport == "xhttp" && s.fingerprint == "randomized" && s.paddingMode == "stealth" && s.fragmentMode == "strict" && s.windowProfile == "balanced" && s.carriers == 4:
 		s.protocolProfile = "ghost"
-	case s.cipherName == "xchacha20-poly1305" && s.transport == "auto" && s.fingerprint == "chrome" && s.paddingMode == "balanced" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
+	case s.cipherName == "xchacha20-poly1305" && s.transport == "auto" && s.fingerprint == "chrome" && s.paddingMode == "balanced" && s.fragmentMode == "off" && (s.windowProfile == "auto" || s.windowProfile == "max") && s.carriers == 4:
 		s.protocolProfile = "mux"
 	default:
 		s.protocolProfile = "custom"
@@ -1145,8 +1247,12 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	s.cfgModified = true
 	s.cfgMu.Unlock()
 
+	updated := s.getSyncConfig()
+	if s.statePath != "" {
+		go s.savePersistedConfig(updated)
+	}
 	s.broadcastSyncConfig(excludeID, hasExclude)
-	return s.getSyncConfig(), nil
+	return updated, nil
 }
 
 func (s *Server) matchTunnelRoute(reqPath string) string {
@@ -1185,6 +1291,8 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 			return "phantom"
 		case b + "/helix":
 			return "helix"
+		case b + "/prism":
+			return "prism"
 		case b + "/h2", b + "/h3", b + "/quic":
 			return "h2"
 		case b + "/xhttp":
@@ -1197,8 +1305,6 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 			return "wsh2"
 		case b + "/asset":
 			return "asset"
-		case b + "/media":
-			return "media"
 		case b + "/range":
 			return "range"
 		case b + "/doh":
@@ -1272,6 +1378,14 @@ func (s *Server) serveClientSyncRoute(w http.ResponseWriter, r *http.Request) {
 	if !hmac.Equal(sigBytes, expected) {
 		s.serveDecoy(w, r)
 		return
+	}
+	if r.Method == http.MethodPost {
+		var replayTag [32]byte
+		copy(replayTag[:], sigBytes)
+		if !s.replayGuard.CheckAndRecord(replayTag) {
+			s.serveDecoy(w, r)
+			return
+		}
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
@@ -1482,13 +1596,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveHelixRoute(w, r)
 		return
 
+	case route == "prism":
+		s.servePrismRoute(w, r)
+		return
+
 	case route == "ws" && websocket.IsWebSocketUpgrade(r):
-		conn, err := s.upgrader.Upgrade(w, r, nil)
+		xm := strings.TrimSpace(r.URL.Query().Get("xm"))
+		var respHdr http.Header
+		if len(xm) >= 12 && len(xm) <= 64 {
+			respHdr = http.Header{"X-Wire-Mask": []string{"1"}}
+		}
+		conn, err := s.upgrader.Upgrade(w, r, respHdr)
 		if err != nil {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-		s.serveCarrier(carrier.WrapConn(conn, carrier.Endpoint{Name: r.RemoteAddr, Transport: "ws"}))
+		ep := carrier.Endpoint{Name: r.RemoteAddr, Transport: "ws"}
+		if respHdr != nil {
+			s.serveCarrier(carrier.WrapConnWithWireMask(conn, ep, s.psk, xm, false))
+		} else {
+			s.serveCarrier(carrier.WrapConn(conn, ep))
+		}
 		return
 
 	case route == "h2":
@@ -1525,98 +1653,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case route == "pulse":
 		s.serveBurstRoute(w, r, carrier.ProfilePulseBurst)
-		return
-
-	case route == "media" && r.Method == http.MethodGet:
-		id := r.URL.Query().Get("id")
-		if len(id) < 8 || len(id) > 64 {
-			s.serveDecoy(w, r)
-			return
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		if r.URL.Query().Get("lane") != "" {
-			s.xhttpMu.Lock()
-			mc, exists := s.mediaMap[id]
-			s.xhttpMu.Unlock()
-			if !exists {
-				w.WriteHeader(http.StatusGone)
-				return
-			}
-			spec := mc.Spec()
-			w.Header().Set("Content-Type", spec.ContentType)
-			w.Header().Set("Accept-Ranges", "bytes")
-			w.Header().Set("Cache-Control", "no-cache, no-transform")
-			w.Header().Set("X-Accel-Buffering", "no")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(spec.Preamble[:])
-			flusher.Flush()
-			mc.ServeExtraDownlink(r.Context(), w, flusher)
-			return
-		}
-
-		profile := r.URL.Query().Get("p")
-		if profile == "" {
-			profile = r.URL.Query().Get("fmt")
-		}
-		spec := carrier.GetMediaProfileSpec(profile)
-		mc := carrier.NewMediaServerCarrier(r.Context(), w, flusher, carrier.Endpoint{Name: r.RemoteAddr, Transport: "media"}, profile)
-		s.xhttpMu.Lock()
-		if _, dup := s.mediaMap[id]; !dup && len(s.mediaMap) >= maxActiveCarriers {
-			s.xhttpMu.Unlock()
-			_ = mc.Close()
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		prev := s.mediaMap[id]
-		s.mediaMap[id] = mc
-		s.xhttpMu.Unlock()
-		if prev != nil {
-			_ = prev.Close()
-		}
-		defer func() {
-			s.xhttpMu.Lock()
-			if s.mediaMap[id] == mc {
-				delete(s.mediaMap, id)
-			}
-			s.xhttpMu.Unlock()
-			mc.WaitWriter()
-		}()
-
-		w.Header().Set("Content-Type", spec.ContentType)
-		w.Header().Set("Accept-Ranges", "bytes")
-		w.Header().Set("Cache-Control", "no-cache, no-transform")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(spec.Preamble[:])
-		flusher.Flush()
-		mc.StartDownlink()
-		s.serveCarrier(mc)
-		return
-
-	case route == "media" && r.Method == http.MethodPost:
-		id := r.URL.Query().Get("id")
-		if len(id) < 8 || len(id) > 64 {
-			s.serveDecoy(w, r)
-			return
-		}
-		s.xhttpMu.Lock()
-		mc, ok := s.mediaMap[id]
-		s.xhttpMu.Unlock()
-		if !ok {
-			w.WriteHeader(http.StatusGone)
-			return
-		}
-		batchSeq, _ := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
-		if err := mc.FeedPostBodyContext(r.Context(), r.Body, batchSeq); err != nil {
-			w.WriteHeader(http.StatusGone)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusNoContent)
 		return
 
 	case route == "cfg":
@@ -1959,9 +1995,14 @@ func (s *Server) resolveUDP53Reply(query []byte, upstreams []string, onBlocked f
 		return
 	}
 
-	if cached, ok := s.udpDNSCache.Get(query); ok {
+	if cached, ok, needsRefresh := s.udpDNSCache.GetSWR(query); ok {
 		s.dnsCacheHits.Add(1)
 		sendReply(cached)
+		if needsRefresh {
+			qCopy := append([]byte(nil), query...)
+			ups := append([]string(nil), upstreams...)
+			go s.refreshUDP53Background(qCopy, ups)
+		}
 		return
 	}
 	cacheGen := s.udpDNSCache.Gen()
@@ -2039,6 +2080,50 @@ func (s *Server) resolveUDP53Reply(query []byte, upstreams []string, onBlocked f
 		}
 		sendReply(resp)
 	case <-qctx.Done():
+	}
+}
+
+// refreshUDP53Background asynchronously refreshes a stale-while-revalidate UDP DNS cache entry
+// using singleflight deduplication and the bounded DNS semaphore.
+func (s *Server) refreshUDP53Background(query []byte, upstreams []string) {
+	if len(query) <= 12 || len(upstreams) == 0 {
+		return
+	}
+	sfKey := string(query[2:])
+	s.dnsInflightMu.Lock()
+	if _, ok := s.dnsInflight[sfKey]; ok {
+		s.dnsInflightMu.Unlock()
+		return
+	}
+	call := &dnsInflight{done: make(chan struct{})}
+	s.dnsInflight[sfKey] = call
+	s.dnsInflightMu.Unlock()
+	defer func() {
+		close(call.done)
+		s.dnsInflightMu.Lock()
+		delete(s.dnsInflight, sfKey)
+		s.dnsInflightMu.Unlock()
+	}()
+
+	select {
+	case s.dnsSem <- struct{}{}:
+		defer func() { <-s.dnsSem }()
+	default:
+		return
+	}
+
+	cacheGen := s.udpDNSCache.Gen()
+	qctx, qcancel := context.WithTimeout(context.Background(), 2000*time.Millisecond)
+	defer qcancel()
+	for _, upstream := range upstreams {
+		resp, err := adns.QueryUpstream(qctx, upstream, query)
+		if err == nil && len(resp) >= 12 && (resp[2]&0x80) != 0 {
+			s.udpDNSCache.PutIfGen(cacheGen, query, resp)
+			s.dnsInflightMu.Lock()
+			call.resp = resp
+			s.dnsInflightMu.Unlock()
+			return
+		}
 	}
 }
 

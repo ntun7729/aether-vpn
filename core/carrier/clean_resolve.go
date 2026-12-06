@@ -1,8 +1,13 @@
 package carrier
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -99,6 +104,12 @@ func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolved
 	return ips[idx%uint64(len(ips))], port
 }
 
+// BindDialerInterface pins a net.Dialer to the specified physical interface name (Linux) or
+// numeric interface index (Windows IP_UNICAST_IF) so direct bypasses never loop back into TUN.
+func BindDialerInterface(d *net.Dialer, iface string) {
+	setDialerInterface(d, iface)
+}
+
 // ResolveCleanDialAddr returns the "ip:port" (or "host:port") dial target for a Cloudflare Clean IP or Domain.
 func ResolveCleanDialAddr(ctx context.Context, rawClean, defaultPort, bindIface string) string {
 	host, explicitPort := ResolveCleanHost(ctx, rawClean, bindIface)
@@ -118,6 +129,12 @@ func ResolveCleanDialAddr(ctx context.Context, rawClean, defaultPort, bindIface 
 func lookupCleanDomainIPs(ctx context.Context, domain, bindIface string) []string {
 	qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
+
+	// 1. Prefer encrypted DoH over direct bootstrap IPs (1.1.1.1 / 8.8.8.8) so censored ISPs
+	// cannot observe or poison Clean Domain lookups over plaintext UDP:53!
+	if ips := lookupCleanDomainDoH(qctx, domain, bindIface); len(ips) > 0 {
+		return ips
+	}
 
 	var addrs []net.IPAddr
 	var err error
@@ -161,6 +178,159 @@ func lookupCleanDomainIPs(ctx context.Context, domain, bindIface string) []strin
 		} else {
 			v6 = append(v6, s)
 		}
+	}
+	if len(v4) > 0 {
+		return v4
+	}
+	return v6
+}
+
+// lookupCleanDomainDoH resolves A (and fallback AAAA) records for a Clean Domain over encrypted DoH
+// using direct bootstrap IP endpoints (zero plaintext DNS leak and zero import cycle with core/dns).
+func lookupCleanDomainDoH(ctx context.Context, domain, bindIface string) []string {
+	qA := buildMinimalDNSQuery(domain, 1)
+	if len(qA) == 0 {
+		return nil
+	}
+	type dohBoot struct {
+		url        string
+		serverName string
+	}
+	boots := []dohBoot{
+		{url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
+		{url: "https://8.8.8.8/dns-query", serverName: "dns.google"},
+	}
+	for _, b := range boots {
+		dctx, cancel := context.WithTimeout(ctx, 1600*time.Millisecond)
+		tr := &http.Transport{
+			DisableKeepAlives: true,
+			ForceAttemptHTTP2: true,
+			TLSClientConfig: &tls.Config{
+				ServerName: b.serverName,
+				MinVersion: tls.VersionTLS12,
+			},
+			DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
+				d := &net.Dialer{Timeout: 1200 * time.Millisecond}
+				setDialerInterface(d, bindIface)
+				return d.DialContext(c, network, addr)
+			},
+		}
+		req, err := http.NewRequestWithContext(dctx, http.MethodPost, b.url, bytes.NewReader(qA))
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("Content-Type", "application/dns-message")
+		req.Header.Set("Accept", "application/dns-message")
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			tr.CloseIdleConnections()
+			cancel()
+			continue
+		}
+		wire, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		tr.CloseIdleConnections()
+		cancel()
+		if rerr != nil || resp.StatusCode != http.StatusOK {
+			continue
+		}
+		if ips := parseMinimalDNSAnswerIPs(wire); len(ips) > 0 {
+			return ips
+		}
+	}
+	return nil
+}
+
+func buildMinimalDNSQuery(domain string, qtype uint16) []byte {
+	dom := strings.TrimSuffix(strings.TrimSpace(domain), ".")
+	if dom == "" || len(dom) > 253 {
+		return nil
+	}
+	labels := strings.Split(dom, ".")
+	buf := make([]byte, 12, 12+len(dom)+6)
+	buf[0] = 0x1a
+	buf[1] = 0x4e
+	buf[2] = 0x01 // RD=1
+	buf[5] = 0x01 // QDCOUNT=1
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return nil
+		}
+		buf = append(buf, byte(len(lbl)))
+		buf = append(buf, []byte(lbl)...)
+	}
+	buf = append(buf, 0x00, byte(qtype>>8), byte(qtype), 0x00, 0x01)
+	return buf
+}
+
+func parseMinimalDNSAnswerIPs(wire []byte) []string {
+	if len(wire) < 12 || (wire[2]&0x80) == 0 || (wire[3]&0x0F) != 0 {
+		return nil
+	}
+	qdCount := int(binary.BigEndian.Uint16(wire[4:6]))
+	anCount := int(binary.BigEndian.Uint16(wire[6:8]))
+	if anCount == 0 {
+		return nil
+	}
+	pos := 12
+	skipName := func(p int) (int, bool) {
+		for jumps := 0; jumps < 64 && p < len(wire); jumps++ {
+			l := int(wire[p])
+			if l == 0 {
+				return p + 1, true
+			}
+			if l&0xC0 == 0xC0 {
+				if p+2 > len(wire) {
+					return 0, false
+				}
+				return p + 2, true
+			}
+			p += 1 + l
+		}
+		return 0, false
+	}
+	for i := 0; i < qdCount; i++ {
+		next, ok := skipName(pos)
+		if !ok || next+4 > len(wire) {
+			return nil
+		}
+		pos = next + 4
+	}
+	var v4, v6 []string
+	seen := make(map[string]struct{}, anCount)
+	for i := 0; i < anCount && pos < len(wire); i++ {
+		next, ok := skipName(pos)
+		if !ok || next+10 > len(wire) {
+			break
+		}
+		rtype := binary.BigEndian.Uint16(wire[next : next+2])
+		rclass := binary.BigEndian.Uint16(wire[next+2 : next+4])
+		rdlen := int(binary.BigEndian.Uint16(wire[next+8 : next+10]))
+		rdataStart := next + 10
+		if rdataStart+rdlen > len(wire) {
+			break
+		}
+		if rclass == 1 {
+			var ip net.IP
+			if rtype == 1 && rdlen == 4 {
+				ip = net.IP(wire[rdataStart : rdataStart+4])
+			} else if rtype == 28 && rdlen == 16 {
+				ip = net.IP(wire[rdataStart : rdataStart+16])
+			}
+			if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsLinkLocalUnicast() {
+				s := ip.String()
+				if _, dup := seen[s]; !dup {
+					seen[s] = struct{}{}
+					if ip.To4() != nil {
+						v4 = append(v4, s)
+					} else {
+						v6 = append(v6, s)
+					}
+				}
+			}
+		}
+		pos = rdataStart + rdlen
 	}
 	if len(v4) > 0 {
 		return v4

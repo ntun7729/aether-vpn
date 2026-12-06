@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,9 +15,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aether-vpn/aether/core/adblock"
+	"github.com/aether-vpn/aether/core/carrier"
 	"github.com/aether-vpn/aether/core/proto"
+	"github.com/aether-vpn/aether/core/routing"
 	"github.com/aether-vpn/aether/core/session"
 )
+
+var errBlockedByPolicy = errors.New("blocked by local routing/adblock policy")
 
 type udpAssociation struct {
 	flowID     uint32
@@ -24,28 +30,42 @@ type udpAssociation struct {
 	udpConn    *net.UDPConn
 }
 
-// LocalProxy runs a hybrid SOCKS5 (TCP + UDP ASSOCIATE) + HTTP CONNECT proxy on 127.0.0.1.
+// LocalProxy runs a hybrid SOCKS5 (TCP + UDP ASSOCIATE) + HTTP CONNECT proxy on 127.0.0.1
+// with local Domain/CIDR Split-Routing (BLOCK > PROXY > DIRECT > DEFAULT) and 0ms AdBlock.
 type LocalProxy struct {
-	mgr      *session.ClientManager
-	ln       net.Listener
-	udpMu    sync.RWMutex
-	udpMap   map[uint32]*udpAssociation
-	nextFlow atomic.Uint32
-	closed   atomic.Bool
+	mgr       *session.ClientManager
+	bindIface string
+	ln        net.Listener
+	blocker   atomic.Pointer[adblock.Blocker]
+	router    atomic.Pointer[routing.Router]
+	udpMu     sync.RWMutex
+	udpMap    map[uint32]*udpAssociation
+	nextFlow  atomic.Uint32
+	closed    atomic.Bool
 }
 
-func StartLocalProxy(listenAddr string, mgr *session.ClientManager) (*LocalProxy, error) {
+func StartLocalProxy(listenAddr string, mgr *session.ClientManager, cfg DesktopConfig, bindIface string) (*LocalProxy, error) {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, err
 	}
 	p := &LocalProxy{
-		mgr:    mgr,
-		ln:     ln,
-		udpMap: make(map[uint32]*udpAssociation),
+		mgr:       mgr,
+		bindIface: bindIface,
+		ln:        ln,
+		udpMap:    make(map[uint32]*udpAssociation),
 	}
+	p.SetPolicy(buildBlocker(cfg), buildRouter(cfg))
 	go p.acceptLoop()
 	return p, nil
+}
+
+func (p *LocalProxy) SetPolicy(blk *adblock.Blocker, rtr *routing.Router) {
+	if p == nil {
+		return
+	}
+	p.blocker.Store(blk)
+	p.router.Store(rtr)
 }
 
 func (p *LocalProxy) Addr() string {
@@ -72,6 +92,36 @@ func (p *LocalProxy) Close() error {
 		return p.ln.Close()
 	}
 	return nil
+}
+
+func (p *LocalProxy) evaluateRoute(host string) routing.Action {
+	if rtr := p.router.Load(); rtr != nil {
+		if act := rtr.Match(host, ""); act != routing.ActionDefault {
+			return act
+		}
+	}
+	if blk := p.blocker.Load(); blk != nil && blk.IsBlocked(host) {
+		return routing.ActionBlock
+	}
+	return routing.ActionDefault
+}
+
+func (p *LocalProxy) openTarget(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	act := p.evaluateRoute(host)
+	if act == routing.ActionBlock {
+		return nil, errBlockedByPolicy
+	}
+	if act == routing.ActionDirect {
+		d := &net.Dialer{Timeout: 8 * time.Second}
+		if p.bindIface != "" {
+			carrier.BindDialerInterface(d, p.bindIface)
+		}
+		return d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	}
+	if p.mgr == nil {
+		return nil, errors.New("tunnel manager not connected")
+	}
+	return p.mgr.OpenStream(ctx, host, port)
 }
 
 func (p *LocalProxy) acceptLoop() {
@@ -164,16 +214,20 @@ func (p *LocalProxy) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 	switch cmd {
 	case 0x01: // TCP CONNECT
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		st, err := p.mgr.OpenStream(ctx, host, port)
+		remote, err := p.openTarget(ctx, host, port)
 		cancel()
 		if err != nil {
-			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			code := byte(0x05)
+			if errors.Is(err, errBlockedByPolicy) {
+				code = 0x02 // Connection not allowed by ruleset (RFC 1928)
+			}
+			_, _ = conn.Write([]byte{0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
 		}
-		defer st.Close()
+		defer remote.Close()
 		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		_ = conn.SetDeadline(time.Time{})
-		spliceStream(conn, br, st)
+		spliceStream(conn, br, remote)
 
 	case 0x03: // UDP ASSOCIATE
 		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
@@ -218,7 +272,12 @@ func (p *LocalProxy) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 				if err != nil {
 					continue
 				}
-				_ = p.mgr.SendUDP(flowID, dHost, dPort, buf[3+hdrLen:n])
+				if p.evaluateRoute(dHost) == routing.ActionBlock {
+					continue
+				}
+				if p.mgr != nil {
+					_ = p.mgr.SendUDP(flowID, dHost, dPort, buf[3+hdrLen:n])
+				}
 			}
 		}()
 		_, _ = io.Copy(io.Discard, br)
@@ -255,18 +314,22 @@ func (p *LocalProxy) handleHTTP(conn net.Conn, br *bufio.Reader) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	st, err := p.mgr.OpenStream(ctx, h, uint16(portNum))
+	remote, err := p.openTarget(ctx, h, uint16(portNum))
 	cancel()
 	if err != nil {
-		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		if errors.Is(err, errBlockedByPolicy) {
+			_, _ = conn.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		} else {
+			_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		}
 		return
 	}
-	defer st.Close()
+	defer remote.Close()
 
 	if req.Method == http.MethodConnect {
 		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		_ = conn.SetDeadline(time.Time{})
-		spliceStream(conn, br, st)
+		spliceStream(conn, br, remote)
 		return
 	}
 
@@ -277,14 +340,18 @@ func (p *LocalProxy) handleHTTP(conn net.Conn, br *bufio.Reader) {
 	req.Header.Del("Proxy-Authorization")
 	req.Header.Set("Connection", "close")
 	req.Close = true
-	if err := req.Write(st); err != nil {
+	if err := req.Write(remote); err != nil {
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
-	spliceStream(conn, br, st)
+	spliceStream(conn, br, remote)
 }
 
-func spliceStream(local net.Conn, localReader io.Reader, remote *session.Stream) {
+type closeWriter interface {
+	CloseWrite() error
+}
+
+func spliceStream(local net.Conn, localReader io.Reader, remote net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -292,15 +359,17 @@ func spliceStream(local net.Conn, localReader io.Reader, remote *session.Stream)
 		bufPtr := session.CopyBufPool.Get().(*[]byte)
 		defer session.CopyBufPool.Put(bufPtr)
 		_, _ = io.CopyBuffer(remote, localReader, *bufPtr)
-		_ = remote.CloseWrite()
+		if cw, ok := remote.(closeWriter); ok {
+			_ = cw.CloseWrite()
+		}
 	}()
 	go func() {
 		defer wg.Done()
 		bufPtr := session.CopyBufPool.Get().(*[]byte)
 		defer session.CopyBufPool.Put(bufPtr)
 		_, _ = io.CopyBuffer(local, remote, *bufPtr)
-		if tc, ok := local.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if cw, ok := local.(closeWriter); ok {
+			_ = cw.CloseWrite()
 		}
 	}()
 	wg.Wait()

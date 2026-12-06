@@ -17,6 +17,6 @@ func preTUNDetect() (string, *physicalRoute, error) {
 	return "", nil, errors.New("Windows Wintun TUN mode is only available on Windows")
 }
 
-func openPlatformTUN(_ *physicalRoute, _ []string, _ func(string, ...any)) (tunDevice, int, error) {
+func openPlatformTUN(_ *physicalRoute, _ []string, _ int, _ func(string, ...any)) (tunDevice, int, error) {
 	return nil, 0, errors.New("Windows Wintun TUN mode is only available on Windows")
 }

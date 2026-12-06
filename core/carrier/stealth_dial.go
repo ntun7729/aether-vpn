@@ -10,20 +10,22 @@ import (
 	"time"
 )
 
-// NormalizeTransport maps legacy/redundant transport names onto AetherVPN v13's clean 7-protocol lineup:
+// NormalizeTransport maps legacy/redundant transport names onto AetherVPN v14's clean 7-protocol lineup:
 //   - "phantom" (Flagship standalone Zero-Magic Cell + Noise PQ + AnyTLS protocol)
-//   - "auto"    (Smart cascade: phantom -> helix -> ws -> h3 -> xhttp -> media)
-//   - "helix"   (Aether-Helix Dual-Strand Asymmetric Full-Duplex; replaces legacy "range"/"pulse"/"doh"/"sse")
-//   - "ws"      (WebSocket Turbo + AnyTLS opening split)
+//   - "prism"   (Aether-Prism Unified Multi-ALPN Hybrid: simultaneous h1.1/WS + h3/QUIC + h2 adaptive planes)
+//   - "auto"    (Smart cascade: phantom -> prism -> helix -> ws -> h3 -> xhttp)
+//   - "helix"   (Aether-Helix v2 Auto-Adaptive Multi-Strand Full-Duplex; replaces legacy "range"/"pulse"/"doh"/"sse")
+//   - "ws"      (WebSocket Turbo + optional WireMask + AnyTLS opening split)
 //   - "h3"      (HTTP/3 QUIC UDP-443 + Zero-HoL Express; absorbs legacy "quic"/"quic_multi")
 //   - "xhttp"   (Polymorphic H2/H1.1 + Zero-HoL Express; absorbs legacy "h2"/"grpc"/"rpc"/"wsh2"/"asset")
-//   - "media"   (Video CDN disguise + Zero-HoL Express: fMP4/DASH/WebM/HLS)
 func NormalizeTransport(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "auto":
 		return "auto"
 	case "phantom", "hybrid":
 		return "phantom"
+	case "prism", "multi_alpn", "multialpn", "media", "video", "stream":
+		return "prism"
 	case "helix", "range", "sse", "pulse", "doh":
 		return "helix"
 	case "ws":
@@ -32,8 +34,6 @@ func NormalizeTransport(name string) string {
 		return "h3"
 	case "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset":
 		return "xhttp"
-	case "media", "video", "stream":
-		return "media"
 	default:
 		return "auto"
 	}

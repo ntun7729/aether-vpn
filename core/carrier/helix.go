@@ -23,41 +23,75 @@ import (
 
 const (
 	// HelixExpressMaxBytes routes interactive/manhua-GET bursts (<=4KB) onto Strand A (Express TCP socket),
-	// while larger bulk data (>4KB) flows on Strand B (Bulk TCP socket) to physically eliminate TCP bufferbloat!
+	// while larger bulk data (>4KB) flows on Auto-Adaptive Multi-Strand Bulk sockets (B0/B1/B2) to physically
+	// eliminate TCP bufferbloat and multiply aggregate speed!
 	HelixExpressMaxBytes = 4096
+	helixMaxBulkStrands  = 3 // B0 (always-on), B1 & B2 (auto-adaptive scale-up under load, scale-down when idle)
 	helixMaxPacketBytes  = 512 * 1024
 	helixWriteTimeout    = 25 * time.Second
 	helixReadTimeout     = 90 * time.Second
-	helixHandshakeSlack  = 12 * time.Second
 )
 
-// HelixBindMAC computes the 16-hex HMAC authentication token binding Strand B to a Helix carrier ID.
+var helixBulkStrandNames = [helixMaxBulkStrands]string{"b", "b1", "b2"}
+
+// HelixBindMAC computes the 24-hex HMAC authentication token binding Strand B0 ("b") to a Helix carrier ID.
 func HelixBindMAC(psk []byte, helixID string) string {
+	return HelixBindMACForStrand(psk, helixID, "b")
+}
+
+// HelixBindMACForStrand computes the 24-hex HMAC authentication token binding a named bulk strand ("b", "b1", "b2").
+// For strand=="b", output is byte-for-byte identical to v13 HelixBindMAC for seamless rolling-upgrade compatibility.
+func HelixBindMACForStrand(psk []byte, helixID, strand string) string {
 	mac := hmac.New(sha256.New, psk)
-	mac.Write([]byte("aether-helix-v1:" + helixID + ":strand-b"))
+	tag := "strand-b"
+	if s := strings.ToLower(strings.TrimSpace(strand)); s != "" && s != "b" {
+		tag = "strand-" + s
+	}
+	mac.Write([]byte("aether-helix-v1:" + helixID + ":" + tag))
 	return hex.EncodeToString(mac.Sum(nil)[:12])
 }
 
-// VerifyHelixBindMAC performs constant-time verification of a Strand B binding token.
+// VerifyHelixBindMAC performs constant-time verification of a Strand B0 binding token.
 func VerifyHelixBindMAC(psk []byte, helixID, got string) bool {
+	return VerifyHelixBindMACForStrand(psk, helixID, "b", got)
+}
+
+// VerifyHelixBindMACForStrand performs constant-time verification of a named bulk strand ("b", "b1", "b2") token.
+func VerifyHelixBindMACForStrand(psk []byte, helixID, strand, got string) bool {
 	if len(psk) == 0 || len(helixID) < 16 || len(got) != 24 {
 		return false
 	}
-	want := HelixBindMAC(psk, helixID)
+	want := HelixBindMACForStrand(psk, helixID, strand)
 	return hmac.Equal([]byte(want), []byte(strings.ToLower(strings.TrimSpace(got))))
 }
 
-// helixStrand wraps one full-duplex binary WebSocket socket with directional ChaCha20 wire cloaking.
+// HelixBulkSlotIndex maps a strand name ("b", "b1", "b2") to its slot index (0..2), or -1 if invalid.
+func HelixBulkSlotIndex(strand string) int {
+	switch strings.ToLower(strings.TrimSpace(strand)) {
+	case "b", "b0":
+		return 0
+	case "b1":
+		return 1
+	case "b2":
+		return 2
+	default:
+		return -1
+	}
+}
+
+// helixStrand wraps one full-duplex binary WebSocket socket with directional ChaCha20 wire cloaking
+// and live EWMA write-latency tracking for EDT multi-strand scheduling.
 type helixStrand struct {
-	ws               *websocket.Conn
-	sendMask         *acrypto.WireMask
-	recvMask         *acrypto.WireMask
-	writeMu          sync.Mutex
-	lastWriteDeadNs  int64
-	lastReadDeadNs   int64
-	closed           atomic.Bool
-	closeOnce        sync.Once
-	degraded         atomic.Bool
+	ws              *websocket.Conn
+	sendMask        *acrypto.WireMask
+	recvMask        *acrypto.WireMask
+	writeMu         sync.Mutex
+	lastWriteDeadNs int64
+	lastReadDeadNs  int64
+	writeEwmaNs     atomic.Int64
+	closed          atomic.Bool
+	closeOnce       sync.Once
+	degraded        atomic.Bool
 }
 
 func newHelixStrand(ws *websocket.Conn, psk []byte, helixID, strandTag string, isClient bool) (*helixStrand, error) {
@@ -119,7 +153,14 @@ func (st *helixStrand) writePacket(data []byte) error {
 		st.close()
 		return err
 	}
-	st.degraded.Store(time.Since(t0) > 120*time.Millisecond)
+	dur := time.Since(t0)
+	durNs := dur.Nanoseconds()
+	if prev := st.writeEwmaNs.Load(); prev <= 0 {
+		st.writeEwmaNs.Store(durNs)
+	} else {
+		st.writeEwmaNs.Store((prev*3 + durNs) / 4)
+	}
+	st.degraded.Store(dur > 120*time.Millisecond)
 	return nil
 }
 
@@ -160,30 +201,41 @@ func (st *helixStrand) close() {
 	})
 }
 
-// HelixCarrier implements Aether-Helix: a Dual-Strand Asymmetric Full-Duplex Stealth protocol.
-//   - Strand A (Express Socket): carries ONLY high-priority control (Ping/DNS/StreamOpen/WindowUpdate)
-//     and small interactive bursts (<=4KB, e.g., Manhua HTTP GETs & TLS handshakes), keeping its
-//     kernel TCP send buffer permanently free of bulk download bufferbloat.
-//   - Strand B (Bulk Socket): carries bulk payloads (>4KB) with independent TCP congestion control
-//     and automatic self-healing if Strand B resets — Strand A keeps the session alive uninterrupted!
-//   - Both strands apply per-strand PSK-derived ChaCha20 wire cloaking over GraphQL-WS camouflage.
+// HelixCarrier implements Aether-Helix v2: an Auto-Adaptive Multi-Strand Full-Duplex Stealth protocol.
+//   - Strand A (Express Socket, laneTag=0): carries ONLY high-priority control (Ping/DNS/StreamOpen/WindowUpdate)
+//     and small interactive bursts (<=4KB, dynamically up to 6KB when uncongested), keeping its kernel TCP send
+//     buffer permanently free of bulk download bufferbloat!
+//   - Strands B0..B2 (Auto-Adaptive Bulk Pool, laneTag=1..3):
+//     * B0 attaches immediately in parallel after Strand A (100% compatible with v13 servers).
+//     * Under sustained bulk load (>400 KB/s or queue backup), Helix v2 automatically scales up B1 and B2
+//       to multiply TCP congestion windows and maximize aggregate download/upload speed!
+//     * When idle (>35s), B1/B2 gracefully wind down to save mobile battery & sockets.
+//     * Each bulk slot runs its own independent writer goroutine + EDT latency-weighted scheduler,
+//       and implements LaneAwareConn so session SACK experiences ZERO cross-strand false fast-retransmits!
 type HelixCarrier struct {
-	id        uint64
-	helixID   string
-	endpoint  Endpoint
-	psk       []byte
-	isClient  bool
-	dialURLB  string
-	dialTO    time.Duration
+	id       uint64
+	helixID  string
+	endpoint Endpoint
+	psk      []byte
+	isClient bool
+	dialHost string
+	dialPort string
+	dialTO   time.Duration
 
 	strandA   *helixStrand
-	strandB   atomic.Pointer[helixStrand]
-	bHealing  atomic.Bool
+	bSlots    [helixMaxBulkStrands]atomic.Pointer[helixStrand]
+	bHealing  [helixMaxBulkStrands]atomic.Bool
+	bWriteCh  [helixMaxBulkStrands]chan []byte
+	bPickRR   atomic.Uint64
 
 	expressCh     chan []byte
-	bulkCh        chan []byte
 	expressReadCh chan []byte
 	bulkReadCh    chan []byte
+
+	// Auto-adaptive scaling telemetry
+	bulkBytesWin  atomic.Uint64
+	lastBulkAtNs  atomic.Int64
+	b1Unsupported atomic.Bool
 
 	onWritten atomic.Value // func(int)
 	closeOnce sync.Once
@@ -197,6 +249,9 @@ type HelixCarrier struct {
 
 func buildHelixURL(ep Endpoint, helixID, strand, sig string) (string, string, string, error) {
 	dialURL := resolveEndpointURL(ep.URL, ep.CustomPath)
+	if ep.TOTPEnabled && strings.TrimSpace(ep.PSK) != "" {
+		dialURL = RefreshTOTPURL(dialURL, ep, "/helix")
+	}
 	u, err := url.Parse(dialURL)
 	if err != nil {
 		return "", "", "", err
@@ -231,6 +286,9 @@ func buildHelixURL(ep Endpoint, helixID, strand, sig string) (string, string, st
 }
 
 func dialHelixWS(ctx context.Context, ep Endpoint, wsURL, host, port string, timeout time.Duration) (*websocket.Conn, error) {
+	// CRITICAL: WebSocket RFC 6455 Upgrade requires HTTP/1.1; override ALPNMode so alpn_mode="h2" never breaks Helix!
+	epWS := ep
+	epWS.ALPNMode = "http/1.1"
 	dialer := &websocket.Dialer{
 		HandshakeTimeout:  timeout,
 		ReadBufferSize:    256 * 1024,
@@ -239,15 +297,15 @@ func dialHelixWS(ctx context.Context, ep Endpoint, wsURL, host, port string, tim
 		EnableCompression: false,
 		Subprotocols:      []string{"graphql-transport-ws"},
 		NetDialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			return DialStealthTCP(dctx, ep, network, addr, port, timeout)
+			return DialStealthTCP(dctx, epWS, network, addr, port, timeout)
 		},
 		NetDialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			return DialStealthTLS(dctx, ep, network, addr, host, port, []string{"http/1.1"}, timeout)
+			return DialStealthTLS(dctx, epWS, network, addr, host, port, []string{"http/1.1"}, timeout)
 		},
 	}
 	headers := http.Header{}
-	applyStealthHeaders(headers, ep)
-	if hh := strings.TrimSpace(ep.HostHeader); hh != "" {
+	applyStealthHeaders(headers, epWS)
+	if hh := strings.TrimSpace(epWS.HostHeader); hh != "" {
 		headers.Set("Host", hh)
 	}
 	wsConn, resp, err := dialer.DialContext(ctx, wsURL, headers)
@@ -264,9 +322,10 @@ func dialHelixWS(ctx context.Context, ep Endpoint, wsURL, host, port string, tim
 	return wsConn, nil
 }
 
-// DialHelix opens a client-side Aether-Helix Dual-Strand carrier:
+// DialHelix opens a client-side Aether-Helix v2 Auto-Adaptive Multi-Strand carrier:
 //   - Strand A connects synchronously in 1 RTT for immediate handshake & Express traffic.
-//   - Strand B attaches asynchronously in parallel right after Strand A connects.
+//   - Strand B0 attaches asynchronously in parallel right after Strand A connects.
+//   - Strands B1 & B2 scale up automatically under sustained bulk traffic and wind down when idle!
 func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixCarrier, error) {
 	ep = ResolveEndpointPersona(ep)
 	ep.Transport = "helix"
@@ -283,11 +342,6 @@ func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixC
 	if err != nil {
 		return nil, err
 	}
-	sigB := HelixBindMAC(psk, helixID)
-	urlB, _, _, err := buildHelixURL(ep, helixID, "b", sigB)
-	if err != nil {
-		return nil, err
-	}
 
 	wsA, err := dialHelixWS(ctx, ep, urlA, host, port, timeout)
 	if err != nil {
@@ -300,29 +354,35 @@ func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixC
 	}
 
 	hc := &HelixCarrier{
-		id:        nextCarrierID.Add(1),
-		helixID:   helixID,
-		endpoint:  ep,
-		psk:       psk,
-		isClient:  true,
-		dialURLB:  urlB,
-		dialTO:    timeout,
+		id:            nextCarrierID.Add(1),
+		helixID:       helixID,
+		endpoint:      ep,
+		psk:           psk,
+		isClient:      true,
+		dialHost:      host,
+		dialPort:      port,
+		dialTO:        timeout,
 		strandA:       stA,
 		expressCh:     make(chan []byte, 256),
-		bulkCh:        make(chan []byte, 16),
 		expressReadCh: make(chan []byte, 256),
-		bulkReadCh:    make(chan []byte, 256),
+		bulkReadCh:    make(chan []byte, 512),
 		closeCh:       make(chan struct{}),
 	}
+	for i := 0; i < helixMaxBulkStrands; i++ {
+		hc.bWriteCh[i] = make(chan []byte, 12)
+	}
 
-	go hc.readStrandLoop(stA, true)
+	go hc.readStrandLoop(stA, -1)
 	go hc.expressWriterLoop()
-	go hc.bulkWriterLoop()
-	go hc.attachStrandB(host, port)
+	for i := 0; i < helixMaxBulkStrands; i++ {
+		go hc.bulkSlotWriterLoop(i)
+	}
+	go hc.attachBulkSlot(0)
+	go hc.scaleControllerLoop()
 	return hc, nil
 }
 
-// NewServerHelixCarrier wraps Strand A on the server side; Strand B can be bound dynamically via AttachServerStrandB.
+// NewServerHelixCarrier wraps Strand A on the server side; Bulk Strands B0..B2 bind dynamically via AttachServerStrand.
 func NewServerHelixCarrier(wsA *websocket.Conn, psk []byte, helixID string, ep Endpoint) (*HelixCarrier, error) {
 	ep.Transport = "helix"
 	stA, err := newHelixStrand(wsA, psk, helixID, "a", false)
@@ -330,53 +390,78 @@ func NewServerHelixCarrier(wsA *websocket.Conn, psk []byte, helixID string, ep E
 		return nil, err
 	}
 	hc := &HelixCarrier{
-		id:        nextCarrierID.Add(1),
-		helixID:   helixID,
-		endpoint:  ep,
-		psk:       append([]byte(nil), psk...),
-		isClient:  false,
+		id:            nextCarrierID.Add(1),
+		helixID:       helixID,
+		endpoint:      ep,
+		psk:           append([]byte(nil), psk...),
+		isClient:      false,
 		strandA:       stA,
 		expressCh:     make(chan []byte, 256),
-		bulkCh:        make(chan []byte, 16),
 		expressReadCh: make(chan []byte, 256),
-		bulkReadCh:    make(chan []byte, 256),
+		bulkReadCh:    make(chan []byte, 512),
 		closeCh:       make(chan struct{}),
 	}
-	go hc.readStrandLoop(stA, true)
+	for i := 0; i < helixMaxBulkStrands; i++ {
+		hc.bWriteCh[i] = make(chan []byte, 12)
+	}
+	go hc.readStrandLoop(stA, -1)
 	go hc.expressWriterLoop()
-	go hc.bulkWriterLoop()
+	for i := 0; i < helixMaxBulkStrands; i++ {
+		go hc.bulkSlotWriterLoop(i)
+	}
 	return hc, nil
 }
 
-// AttachServerStrandB binds an authenticated Strand B WebSocket onto an existing server HelixCarrier.
+// AttachServerStrandB binds an authenticated Strand B0 ("b") WebSocket onto an existing server HelixCarrier.
 func (c *HelixCarrier) AttachServerStrandB(wsB *websocket.Conn) error {
+	return c.AttachServerStrand("b", wsB)
+}
+
+// AttachServerStrand binds an authenticated bulk strand ("b", "b1", or "b2") onto a server HelixCarrier.
+func (c *HelixCarrier) AttachServerStrand(strand string, wsB *websocket.Conn) error {
 	if c.closed.Load() {
 		_ = wsB.Close()
 		return net.ErrClosed
 	}
-	stB, err := newHelixStrand(wsB, c.psk, c.helixID, "b", false)
+	slot := HelixBulkSlotIndex(strand)
+	if slot < 0 || slot >= helixMaxBulkStrands {
+		_ = wsB.Close()
+		return ErrHelixAuth
+	}
+	tag := helixBulkStrandNames[slot]
+	stB, err := newHelixStrand(wsB, c.psk, c.helixID, tag, false)
 	if err != nil {
 		_ = wsB.Close()
 		return err
 	}
-	prev := c.strandB.Swap(stB)
+	prev := c.bSlots[slot].Swap(stB)
 	if prev != nil {
 		prev.close()
 	}
-	go c.readStrandLoop(stB, false)
+	go c.readStrandLoop(stB, slot)
 	return nil
 }
 
-func (c *HelixCarrier) attachStrandB(host, port string) {
-	if !c.isClient || c.closed.Load() {
+func (c *HelixCarrier) attachBulkSlot(slot int) {
+	if !c.isClient || c.closed.Load() || slot < 0 || slot >= helixMaxBulkStrands {
 		return
 	}
-	if !c.bHealing.CompareAndSwap(false, true) {
+	if slot > 0 && c.b1Unsupported.Load() {
 		return
 	}
-	defer c.bHealing.Store(false)
+	if !c.bHealing[slot].CompareAndSwap(false, true) {
+		return
+	}
+	defer c.bHealing[slot].Store(false)
 
-	for attempt := 0; attempt < 4 && !c.closed.Load(); attempt++ {
+	strandTag := helixBulkStrandNames[slot]
+	sig := HelixBindMACForStrand(c.psk, c.helixID, strandTag)
+	maxAttempts := 4
+	if slot > 0 {
+		maxAttempts = 2
+	}
+
+	for attempt := 0; attempt < maxAttempts && !c.closed.Load(); attempt++ {
 		if attempt > 0 {
 			timer := time.NewTimer(time.Duration(attempt) * 400 * time.Millisecond)
 			select {
@@ -386,52 +471,115 @@ func (c *HelixCarrier) attachStrandB(host, port string) {
 				return
 			}
 		}
+		urlB, host, port, err := buildHelixURL(c.endpoint, c.helixID, strandTag, sig)
+		if err != nil {
+			return
+		}
 		dctx, cancel := context.WithTimeout(context.Background(), c.dialTO)
-		stopClose := context.AfterFunc(dctx, func() {})
-		wsB, err := dialHelixWS(dctx, c.endpoint, c.dialURLB, host, port, c.dialTO)
-		stopClose()
+		wsB, err := dialHelixWS(dctx, c.endpoint, urlB, host, port, c.dialTO)
 		cancel()
 		if err != nil {
+			// If an older v13 server rejects b1/b2 with decoy HTML (non-WS upgrade), stop probing extra slots cleanly!
+			if slot > 0 && attempt == maxAttempts-1 {
+				c.b1Unsupported.Store(true)
+			}
 			continue
 		}
 		if c.closed.Load() {
 			_ = wsB.Close()
 			return
 		}
-		stB, err := newHelixStrand(wsB, c.psk, c.helixID, "b", true)
+		stB, err := newHelixStrand(wsB, c.psk, c.helixID, strandTag, true)
 		if err != nil {
 			_ = wsB.Close()
 			continue
 		}
-		prev := c.strandB.Swap(stB)
+		prev := c.bSlots[slot].Swap(stB)
 		if prev != nil {
 			prev.close()
 		}
-		go c.readStrandLoop(stB, false)
+		go c.readStrandLoop(stB, slot)
 		return
 	}
 }
 
-func (c *HelixCarrier) readStrandLoop(st *helixStrand, isPrimary bool) {
+// scaleControllerLoop dynamically scales Bulk Strands (1 -> 2 -> 3) under sustained load
+// and winds extra strands (B2/B1) down after 35s idle to save battery & server sockets.
+func (c *HelixCarrier) scaleControllerLoop() {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	highLoadTicks := 0
+	ultraLoadTicks := 0
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case now := <-ticker.C:
+			if c.b1Unsupported.Load() {
+				continue
+			}
+			winBytes := c.bulkBytesWin.Swap(0)
+			bps := winBytes * 2 // 500ms window -> bytes/sec
+			qLen := c.QueueLen()
+
+			if bps >= 400*1024 || qLen >= 4 {
+				highLoadTicks++
+			} else {
+				highLoadTicks = 0
+			}
+			if bps >= 1200*1024 || qLen >= 8 {
+				ultraLoadTicks++
+			} else {
+				ultraLoadTicks = 0
+			}
+
+			// Scale up B1 when sustained > 400 KB/s or queue backing up for >= 500ms
+			if highLoadTicks >= 1 && c.slotStrand(1) == nil && !c.bHealing[1].Load() {
+				go c.attachBulkSlot(1)
+			}
+			// Scale up B2 when sustained > 1.2 MB/s or heavy queue backup while B1 is active
+			if ultraLoadTicks >= 2 && c.slotStrand(1) != nil && c.slotStrand(2) == nil && !c.bHealing[2].Load() {
+				go c.attachBulkSlot(2)
+			}
+
+			// Scale down B2/B1 after 35s of low/idle bulk traffic
+			lastNs := c.lastBulkAtNs.Load()
+			if lastNs > 0 && now.UnixNano()-lastNs > int64(35*time.Second) {
+				if st2 := c.bSlots[2].Swap(nil); st2 != nil {
+					st2.close()
+				}
+				if now.UnixNano()-lastNs > int64(45*time.Second) {
+					if st1 := c.bSlots[1].Swap(nil); st1 != nil {
+						st1.close()
+					}
+				}
+			}
+		}
+	}
+}
+
+func (c *HelixCarrier) slotStrand(slot int) *helixStrand {
+	if slot < 0 || slot >= helixMaxBulkStrands {
+		return nil
+	}
+	st := c.bSlots[slot].Load()
+	if st != nil && !st.closed.Load() {
+		return st
+	}
+	return nil
+}
+
+func (c *HelixCarrier) readStrandLoop(st *helixStrand, slot int) {
+	isPrimary := slot < 0
 	defer func() {
 		st.close()
 		if isPrimary {
 			_ = c.Close()
 		} else {
-			c.strandB.CompareAndSwap(st, nil)
-			if c.isClient && !c.closed.Load() {
-				if u, err := url.Parse(c.dialURLB); err == nil {
-					h := u.Hostname()
-					p := u.Port()
-					if p == "" {
-						if u.Scheme == "ws" {
-							p = "80"
-						} else {
-							p = "443"
-						}
-					}
-					go c.attachStrandB(h, p)
-				}
+			c.bSlots[slot].CompareAndSwap(st, nil)
+			// Always self-heal primary bulk strand B0; B1/B2 re-attach on demand via scaleControllerLoop.
+			if slot == 0 && c.isClient && !c.closed.Load() {
+				go c.attachBulkSlot(0)
 			}
 		}
 	}()
@@ -478,32 +626,47 @@ func (c *HelixCarrier) expressWriterLoop() {
 	}
 }
 
-func (c *HelixCarrier) bulkWriterLoop() {
+func (c *HelixCarrier) writeFallbackBulk(failedSlot int, pkt []byte) error {
+	// Try any surviving bulk strand first so Strand A stays 100% bloat-free!
+	for i := 0; i < helixMaxBulkStrands; i++ {
+		if i == failedSlot {
+			continue
+		}
+		if sib := c.slotStrand(i); sib != nil {
+			if err := sib.writePacket(pkt); err == nil {
+				c.strandBWrites.Add(1)
+				return nil
+			}
+			c.bSlots[i].CompareAndSwap(sib, nil)
+		}
+	}
+	err := c.strandA.writePacket(pkt)
+	if err == nil {
+		c.strandAWrites.Add(1)
+	}
+	return err
+}
+
+func (c *HelixCarrier) bulkSlotWriterLoop(slot int) {
+	ch := c.bWriteCh[slot]
 	for {
 		select {
 		case <-c.closeCh:
 			return
-		case pkt := <-c.bulkCh:
+		case pkt := <-ch:
 			n := len(pkt)
-			target := c.strandB.Load()
+			target := c.slotStrand(slot)
 			var err error
-			if target != nil && !target.closed.Load() {
+			if target != nil {
 				err = target.writePacket(pkt)
 				if err != nil {
-					// Strand B dropped mid-write: clear it and seamlessly deliver on Strand A so zero frames drop!
-					c.strandB.CompareAndSwap(target, nil)
-					err = c.strandA.writePacket(pkt)
-					if err == nil {
-						c.strandAWrites.Add(1)
-					}
+					c.bSlots[slot].CompareAndSwap(target, nil)
+					err = c.writeFallbackBulk(slot, pkt)
 				} else {
 					c.strandBWrites.Add(1)
 				}
 			} else {
-				err = c.strandA.writePacket(pkt)
-				if err == nil {
-					c.strandAWrites.Add(1)
-				}
+				err = c.writeFallbackBulk(slot, pkt)
 			}
 			ReleaseFrameBuf(pkt)
 			if err != nil {
@@ -515,36 +678,81 @@ func (c *HelixCarrier) bulkWriterLoop() {
 	}
 }
 
+// pickBulkSlot chooses the fastest uncongested active bulk strand (B0..B2) using EDT scoring.
+// Returns -1 when no bulk strand is currently attached (caller falls back to Strand A).
+func (c *HelixCarrier) pickBulkSlot() int {
+	bestSlot := -1
+	bestScore := int64(1 << 60)
+	start := int(c.bPickRR.Add(1) % helixMaxBulkStrands)
+	for off := 0; off < helixMaxBulkStrands; off++ {
+		i := (start + off) % helixMaxBulkStrands
+		st := c.slotStrand(i)
+		if st == nil {
+			continue
+		}
+		q := int64(len(c.bWriteCh[i]))
+		ewmaMs := st.writeEwmaNs.Load() / int64(time.Millisecond)
+		score := q*18 + ewmaMs
+		if st.degraded.Load() {
+			score += 200
+		}
+		if score < bestScore {
+			bestScore = score
+			bestSlot = i
+		}
+	}
+	return bestSlot
+}
+
 func (c *HelixCarrier) WritePacket(data []byte) error {
 	return c.WritePacketPriority(data, true)
 }
 
 func (c *HelixCarrier) WritePacketPriority(data []byte, high bool) error {
+	_, err := c.WritePacketLane(data, high)
+	return err
+}
+
+// WritePacketLane implements LaneAwareConn, returning the exact physical strand laneTag
+// (0 = Strand A Express, 1..3 = Bulk Strands B0..B2) so V5 SACK never triggers cross-strand false retransmits!
+func (c *HelixCarrier) WritePacketLane(data []byte, high bool) (uint8, error) {
 	if c.closed.Load() {
-		return net.ErrClosed
+		return 0, net.ErrClosed
 	}
 
-	// Physical Dual-Strand QoS Routing (zero-copy ownership matching WS/Turbo/Media/H3):
-	// Express/Control AND small interactive bursts (<=4KB: Manhua GETs, TLS ClientHello, DNS, Ping)
-	// go to Strand A (empty TCP buffer). Large bulk chunks (>4KB) go to Strand B!
-	if high || len(data) <= HelixExpressMaxBytes {
+	// Auto-adaptive Express threshold: 4 KB baseline, expands to 6 KB when Strand A is completely empty & fast!
+	expressMax := HelixExpressMaxBytes
+	if len(c.expressCh) < 4 && c.strandA != nil && !c.strandA.degraded.Load() && c.strandA.writeEwmaNs.Load() < int64(25*time.Millisecond) {
+		expressMax = 6144
+	}
+
+	if high || len(data) <= expressMax {
 		select {
 		case c.expressCh <- data:
-			return nil
+			return 0, nil
 		case <-c.closeCh:
-			return net.ErrClosed
+			return 0, net.ErrClosed
 		}
 	}
+
+	c.bulkBytesWin.Add(uint64(len(data)))
+	c.lastBulkAtNs.Store(time.Now().UnixNano())
+
+	slot := c.pickBulkSlot()
+	if slot < 0 {
+		// No bulk strand attached yet — queue on Slot 0 (falls back cleanly to Strand A until B0 finishes handshake)
+		slot = 0
+	}
 	select {
-	case c.bulkCh <- data:
-		return nil
+	case c.bWriteCh[slot] <- data:
+		return uint8(slot + 1), nil
 	case <-c.closeCh:
-		return net.ErrClosed
+		return 0, net.ErrClosed
 	}
 }
 
 func (c *HelixCarrier) ReadPacket() ([]byte, error) {
-	// Strict Strand-A priority: always deliver Express packets before queued Strand-B bulk packets!
+	// Strict Strand-A priority: always deliver Express packets before queued Bulk packets!
 	select {
 	case pkt := <-c.expressReadCh:
 		return pkt, nil
@@ -567,8 +775,10 @@ func (c *HelixCarrier) Close() error {
 		if c.strandA != nil {
 			c.strandA.close()
 		}
-		if stB := c.strandB.Swap(nil); stB != nil {
-			stB.close()
+		for i := 0; i < helixMaxBulkStrands; i++ {
+			if st := c.bSlots[i].Swap(nil); st != nil {
+				st.close()
+			}
 		}
 	})
 	return nil
@@ -577,19 +787,40 @@ func (c *HelixCarrier) Close() error {
 func (c *HelixCarrier) CarrierID() uint64     { return c.id }
 func (c *HelixCarrier) GetEndpoint() Endpoint { return c.endpoint }
 func (c *HelixCarrier) IsClosed() bool        { return c.closed.Load() }
-func (c *HelixCarrier) QueueLen() int         { return len(c.bulkCh) }
+func (c *HelixCarrier) QueueLen() int {
+	total := 0
+	for i := 0; i < helixMaxBulkStrands; i++ {
+		total += len(c.bWriteCh[i])
+	}
+	return total
+}
+func (c *HelixCarrier) ActiveBulkStrands() int {
+	n := 0
+	for i := 0; i < helixMaxBulkStrands; i++ {
+		if c.slotStrand(i) != nil {
+			n++
+		}
+	}
+	return n
+}
 func (c *HelixCarrier) HasStrandB() bool {
-	stB := c.strandB.Load()
-	return stB != nil && !stB.closed.Load()
+	return c.ActiveBulkStrands() > 0
 }
 func (c *HelixCarrier) Degraded() bool {
 	if c.strandA != nil && c.strandA.degraded.Load() {
 		return true
 	}
-	if stB := c.strandB.Load(); stB != nil && stB.degraded.Load() {
-		return true
+	active := 0
+	degraded := 0
+	for i := 0; i < helixMaxBulkStrands; i++ {
+		if st := c.slotStrand(i); st != nil {
+			active++
+			if st.degraded.Load() {
+				degraded++
+			}
+		}
 	}
-	return false
+	return active > 0 && degraded == active
 }
 func (c *HelixCarrier) SetOnWritten(fn func(int)) {
 	if fn != nil {
@@ -597,8 +828,8 @@ func (c *HelixCarrier) SetOnWritten(fn func(int)) {
 	}
 }
 
-// HelixID returns the carrier's unique Dual-Strand binding ID.
+// HelixID returns the carrier's unique Multi-Strand binding ID.
 func (c *HelixCarrier) HelixID() string { return c.helixID }
 
-// ErrHelixAuth is returned when a Strand B binding fails HMAC verification.
-var ErrHelixAuth = errors.New("aether/helix: invalid strand-b auth")
+// ErrHelixAuth is returned when a Bulk Strand binding fails HMAC verification.
+var ErrHelixAuth = errors.New("aether/helix: invalid bulk strand auth")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	mathrand "math/rand/v2"
@@ -51,7 +52,7 @@ var (
 	ErrHandshakeFail  = errors.New("aether/carrier: handshake failed")
 )
 
-// Conn is the transport-agnostic interface implemented by WebSocket, XHTTP, gRPC, and HTTP/2 carriers.
+// Conn is the transport-agnostic interface implemented by WebSocket, Prism, Helix, XHTTP, H3, and HTTP/2 carriers.
 type Conn interface {
 	CarrierID() uint64
 	GetEndpoint() Endpoint
@@ -65,29 +66,64 @@ type Conn interface {
 	SetOnWritten(fn func(int))
 }
 
+// LaneAwareConn is optionally implemented by multi-strand / multi-ALPN carriers (Helix v2, Prism)
+// to report the physical sub-lane tag used for a write so SACK avoids cross-lane false fast-retransmits.
+type LaneAwareConn interface {
+	WritePacketLane(data []byte, high bool) (laneTag uint8, err error)
+}
+
 // Endpoint describes a server URL (Railway, Render, or Cloudflare Worker relay).
 type Endpoint struct {
 	Name          string `json:"name"`
 	URL           string `json:"url"`                       // e.g. wss://my-app.up.railway.app/ws/sync
-	ResolveIP     string `json:"resolve_ip,omitempty"`      // Optional Cloudflare clean IP override
+	ResolveIP     string `json:"resolve_ip,omitempty"`      // Optional Cloudflare clean IP or Clean Domain override
 	SNIHost       string `json:"sni_host,omitempty"`        // Optional custom TLS ClientHello SNI override
 	HostHeader    string `json:"host_header,omitempty"`     // Optional custom HTTP Host header override
-	Transport     string `json:"transport,omitempty"`       // "auto", "ws", "xhttp", "grpc", "h2", "h3", "sse", "pulse", "media", "hybrid"
-	MediaProfile  string `json:"media_profile,omitempty"`   // "cdn_video" (default), "google_video", "video_call", "live_stream"
+	Transport     string `json:"transport,omitempty"`       // "auto", "phantom", "prism", "helix", "ws", "h3", "xhttp"
 	ECHEnabled    bool   `json:"ech_enabled,omitempty"`     // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
 	ECHDomain     string `json:"ech_domain,omitempty"`      // Third-party public ECH domain ("auto" or e.g. "cloudflare-ech.com", "steamdb.info")
 	Fingerprint   string `json:"fingerprint,omitempty"`     // "chrome" (default), "firefox", "safari", "ios", "randomized"
-	FragmentMode  string `json:"fragment_mode,omitempty"`   // "off" (default), "balanced", "strict"
+	FragmentMode  string `json:"fragment_mode,omitempty"`   // "off" (default), "record", "balanced", "strict"
 	FragDelayMs   int    `json:"frag_delay_ms,omitempty"`   // Optional micro-delay (0/5/20ms) between TLS fragment chunks
 	UAProfile     string `json:"ua_profile,omitempty"`      // "auto" (match uTLS), "chrome", "firefox", "safari", "ios", "api_sdk", "random"
 	CustomReferer string `json:"custom_referer,omitempty"`  // Optional custom Referer / Origin disguise header
-	ALPNMode      string `json:"alpn_mode,omitempty"`       // "auto" (default), "h2", "http/1.1"
+	ALPNMode      string `json:"alpn_mode,omitempty"`       // "auto" (default), "h3", "h2", "http/1.1"
 	CustomPath    string `json:"custom_path,omitempty"`     // Optional custom camouflage path (e.g. "/api/v2/events")
 	Priority      int    `json:"priority,omitempty"`        // Lower = preferred (0=primary, 1=fallback)
 	BindInterface string `json:"bind_interface,omitempty"`  // Optional Linux interface (e.g. "eth0") to bypass local TUN
 	RecordSplit   bool   `json:"record_split,omitempty"`    // SNI-targeted TLS ClientHello record splitting
-	WireMask      bool   `json:"wire_mask,omitempty"`       // PSK-derived ChaCha20 outer frame masking (Turbo/Media/Burst)
-	PSK           string `json:"-"`                         // Internal runtime PSK for wire masking (never serialized!)
+	WireMask      bool   `json:"wire_mask,omitempty"`       // PSK-derived ChaCha20 outer frame masking (all protocols)
+	TOTPEnabled   bool   `json:"totp_enabled,omitempty"`    // Dynamic 5-min HMAC-TOTP path refresh on HTTP-POST / strand heal
+	TOTPSlot      int    `json:"-"`                         // Internal TOTP path slot (0..3)
+	PSK           string `json:"-"`                         // Internal runtime PSK for wire masking & TOTP (never serialized!)
+}
+
+// IsHTMLDecoyResponse reports whether an HTTP response is a Honey-Trap decoy HTML page
+// (prevents HTTP-POST uplinks from silently treating 200 OK decoy HTML as a successful write!).
+func IsHTMLDecoyResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html")
+}
+
+// RefreshTOTPURL updates rawURL's base path to the live 5-minute HMAC-TOTP path + suffix
+// whenever ep.TOTPEnabled is true, eliminating the 5-10 minute uplink blackhole on HTTP-POST transports!
+func RefreshTOTPURL(rawURL string, ep Endpoint, suffix string) string {
+	if !ep.TOTPEnabled || strings.TrimSpace(ep.PSK) == "" {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	base := TOTPPathForSlot([]byte(ep.PSK), time.Now(), ep.TOTPSlot)
+	if suffix != "" && !strings.HasSuffix(base, suffix) {
+		u.Path = strings.TrimSuffix(base, "/") + suffix
+	} else {
+		u.Path = base
+	}
+	return u.String()
 }
 
 func effectiveSNI(ep Endpoint, fallbackHost string) string {
@@ -540,6 +576,8 @@ type Carrier struct {
 	ID             uint64
 	Endpoint       Endpoint
 	conn           *websocket.Conn
+	sendMask       *acrypto.WireMask
+	recvMask       *acrypto.WireMask
 	highCh         chan []byte
 	bulkCh         chan []byte
 	pongCh         chan struct{}
@@ -567,14 +605,33 @@ func (c *Carrier) SetOnWritten(fn func(int)) {
 
 // WrapConn creates a Carrier with high-throughput async priority write lanes.
 func WrapConn(conn *websocket.Conn, ep Endpoint) *Carrier {
+	return WrapConnWithWireMask(conn, ep, nil, "", false)
+}
+
+// WrapConnWithWireMask creates a WebSocket Carrier with optional directional PSK ChaCha20 outer frame masking.
+func WrapConnWithWireMask(conn *websocket.Conn, ep Endpoint, psk []byte, maskID string, isClient bool) *Carrier {
 	conn.SetReadLimit(256 * 1024)
 	if tc, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
+	}
+	var sendMask, recvMask *acrypto.WireMask
+	if len(psk) > 0 && len(maskID) >= 12 {
+		c2s, err1 := acrypto.NewWireMask(psk, maskID, "ws-c2s")
+		s2c, err2 := acrypto.NewWireMask(psk, maskID, "ws-s2c")
+		if err1 == nil && err2 == nil {
+			if isClient {
+				sendMask, recvMask = c2s, s2c
+			} else {
+				sendMask, recvMask = s2c, c2s
+			}
+		}
 	}
 	c := &Carrier{
 		ID:       nextCarrierID.Add(1),
 		Endpoint: ep,
 		conn:     conn,
+		sendMask: sendMask,
+		recvMask: recvMask,
 		highCh:   make(chan []byte, 256),
 		bulkCh:   make(chan []byte, 16),
 		pongCh:   make(chan struct{}, 1),
@@ -602,7 +659,17 @@ func (c *Carrier) writerLoop() {
 			_ = c.conn.SetWriteDeadline(t0.Add(30 * time.Second))
 			lastDeadline = t0
 		}
-		err := c.conn.WriteMessage(websocket.BinaryMessage, data)
+		out := data
+		var pooled []byte
+		if c.sendMask != nil {
+			pooled = AcquireFrameBuf(len(data))[:len(data)]
+			c.sendMask.XORKeyStream(pooled, data)
+			out = pooled
+		}
+		err := c.conn.WriteMessage(websocket.BinaryMessage, out)
+		if pooled != nil {
+			ReleaseFrameBuf(pooled)
+		}
 		n := len(data)
 		ReleaseFrameBuf(data)
 		if err != nil {
@@ -715,7 +782,7 @@ func dialUTLSWithOptions(ctx context.Context, rawConn net.Conn, serverName, fing
 
 var wsWritePool = &sync.Pool{}
 
-// Dial connects a carrier using Endpoint.Transport ("auto", "ws", "media", "range", "h3", "quic", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "pulse", "doh", or "hybrid").
+// Dial connects a carrier using Endpoint.Transport ("auto", "prism", "helix", "ws", "h3", "xhttp", "grpc", "h2", "rpc", "wsh2", "asset", "range", "pulse", "doh").
 func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
 	wrap := func(c Conn, err error) (Conn, error) {
 		if err != nil {
@@ -725,10 +792,6 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 	}
 	trMode := strings.ToLower(strings.TrimSpace(ep.Transport))
 	alpnMode := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
-	// When user explicitly forces ALPN=h3 on any HTTP transport, upgrade directly to genuine UDP/443 HTTP/3 QUIC!
-	if (alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3") && trMode != "ws" && trMode != "helix" && trMode != "" && trMode != "auto" && trMode != "phantom" && trMode != "h3" && trMode != "quic" && trMode != "quic_multi" {
-		return DialH3(ctx, ep, timeout)
-	}
 	switch trMode {
 	case "helix":
 		return wrap(DialHelix(ctx, ep, timeout))
@@ -754,8 +817,8 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		return wrap(DialAsset(ctx, ep, timeout))
 	case "pulse":
 		return wrap(DialPulse(ctx, ep, timeout))
-	case "media", "video", "stream":
-		return wrap(DialMedia(ctx, ep, timeout))
+	case "prism", "multi_alpn", "multialpn", "media", "video", "stream":
+		return wrap(DialPrism(ctx, ep, timeout))
 	case "ws":
 		return wrap(DialWS(ctx, ep, timeout))
 	default: // "auto": Happy-Eyeballs staggered parallel racer (wins in <300ms even if primary transport is blocked!)
@@ -828,17 +891,13 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 			return nil, lastErr
 		}
 
-		// Wave 1: Top upgraded non-PHANTOM transports (WS -> Helix -> H3 -> XHTTP, staggered 180ms).
-		// When ALPN explicitly requests HTTP/3 or QUIC, prioritize H3 first so TCP doesn't preempt it.
-		wave1 := []string{"ws", "helix", "h3", "xhttp"}
+		// Wave 1: Top upgraded non-PHANTOM transports (Prism -> Helix -> WS -> H3 -> XHTTP, staggered 180ms).
+		// When ALPN explicitly requests HTTP/3 or QUIC, prioritize Prism (WS+H3) & H3 first!
+		wave1 := []string{"prism", "helix", "ws", "h3", "xhttp"}
 		if alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3" || alpnMode == "quic" {
-			wave1 = []string{"h3", "ws", "helix", "xhttp"}
+			wave1 = []string{"prism", "h3", "helix", "ws", "xhttp"}
 		}
-		if c, err := raceWave(wave1, 180*time.Millisecond); err == nil {
-			return c, nil
-		}
-		// Wave 2: Deep video CDN camouflage fallback
-		c, err := raceWave([]string{"media"}, 180*time.Millisecond)
+		c, err := raceWave(wave1, 180*time.Millisecond)
 		if err == nil {
 			return c, nil
 		}
@@ -858,11 +917,19 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 	switch strings.ToLower(u.Scheme) {
 	case "https", "":
 		u.Scheme = "wss"
-		dialURL = u.String()
 	case "http":
 		u.Scheme = "ws"
-		dialURL = u.String()
 	}
+	var wsMaskID string
+	if ep.WireMask && strings.TrimSpace(ep.PSK) != "" {
+		var rid [12]byte
+		_, _ = rand.Read(rid[:])
+		wsMaskID = hex.EncodeToString(rid[:])
+		q := u.Query()
+		q.Set("xm", wsMaskID)
+		u.RawQuery = q.Encode()
+	}
+	dialURL = u.String()
 	host := u.Hostname()
 	port := u.Port()
 	if port == "" {
@@ -925,6 +992,9 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 		}
 		return nil, fmt.Errorf("ws dial %s failed: %w", ep.URL, err)
 	}
+	if wsMaskID != "" && resp != nil && resp.Header.Get("X-Wire-Mask") == "1" {
+		return WrapConnWithWireMask(conn, ep, []byte(ep.PSK), wsMaskID, true), nil
+	}
 	return WrapConn(conn, ep), nil
 }
 
@@ -977,6 +1047,9 @@ func (c *Carrier) ReadPacket() ([]byte, error) {
 				t := time.Now()
 				_ = c.conn.SetReadDeadline(t.Add(90 * time.Second))
 				c.lastReadDeadNs.Store(t.UnixNano())
+			}
+			if c.recvMask != nil && len(data) > 0 {
+				c.recvMask.XORKeyStream(data, data)
 			}
 			return data, nil
 		}

@@ -69,6 +69,12 @@ var (
 	echNegCache = make(map[string]time.Time) // host -> expiry where ECH is known unsupported
 )
 
+// IsECHNegCached reports whether host is currently negative-cached as not supporting ECH.
+func IsECHNegCached(host string) bool { return isECHNegCached(host) }
+
+// MarkECHNegCached records that host failed ECH negotiation so subsequent dials skip ECH cleanly.
+func MarkECHNegCached(host string) { markECHNegCached(host) }
+
 func isECHNegCached(host string) bool {
 	k := strings.ToLower(strings.TrimSpace(host))
 	if k == "" {

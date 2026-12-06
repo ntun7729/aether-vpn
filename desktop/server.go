@@ -80,10 +80,13 @@ func startUIServerOnListener(ln net.Listener, engine *DesktopEngine, onQuit func
 	mux.HandleFunc("/api/sync-pull", u.guardAPI(u.handleSyncPull))
 	mux.HandleFunc("/api/import-uri", u.guardAPI(u.handleImportURI))
 	mux.HandleFunc("/api/export-uri", u.guardAPI(u.handleExportURI))
+	mux.HandleFunc("/api/export-qr", u.guardAPI(u.handleExportQR))
 	mux.HandleFunc("/api/ping", u.guardAPI(u.handlePing))
 	mux.HandleFunc("/api/bench", u.guardAPI(u.handleBench))
 	mux.HandleFunc("/api/speedtest", u.guardAPI(u.handleSpeedtest))
+	mux.HandleFunc("/api/security-check", u.guardAPI(u.handleSecurityCheck))
 	mux.HandleFunc("/api/cf-scan", u.guardAPI(u.handleCFScan))
+	mux.HandleFunc("/api/cf-domains", u.guardAPI(u.handleCFDomains))
 	mux.HandleFunc("/api/ech-probe", u.guardAPI(u.handleECHProbe))
 	mux.HandleFunc("/api/connections", u.guardAPI(u.handleConnections))
 	mux.HandleFunc("/api/logs", u.guardAPI(u.handleLogs))
@@ -283,6 +286,16 @@ func (u *UIServer) handleExportURI(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"uri": exportAetherURI(u.engine.Config())})
 }
 
+func (u *UIServer) handleExportQR(w http.ResponseWriter, _ *http.Request) {
+	uri := exportAetherURI(u.engine.Config())
+	dataURI, err := encodeQRCodeDataURI(uri)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "uri": uri})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uri": uri, "svg_data_uri": dataURI})
+}
+
 func (u *UIServer) handlePing(w http.ResponseWriter, _ *http.Request) {
 	cfg := u.engine.Config()
 	type pingRes struct {
@@ -333,29 +346,51 @@ func (u *UIServer) handleSpeedtest(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, u.engine.RunSpeedtest())
 }
 
-func (u *UIServer) handleCFScan(w http.ResponseWriter, r *http.Request) {
+func (u *UIServer) handleSecurityCheck(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, u.engine.RunSecurityCheck())
+}
+
+func (u *UIServer) pickScanTargetURL(r *http.Request) string {
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
-	if rawURL == "" {
-		cfg := u.engine.Config()
-		for _, ep := range cfg.Endpoints {
-			if strings.Contains(strings.ToLower(ep.Name), "cloudflare") || strings.Contains(strings.ToLower(ep.Name), "edge") {
-				rawURL = ep.URL
-				break
-			}
-		}
-		if rawURL == "" && len(cfg.Endpoints) > 0 {
-			idx := cfg.ActiveNodeIdx
-			if idx < 0 || idx >= len(cfg.Endpoints) {
-				idx = 0
-			}
-			rawURL = cfg.Endpoints[idx].URL
+	if rawURL != "" {
+		return rawURL
+	}
+	cfg := u.engine.Config()
+	for _, ep := range cfg.Endpoints {
+		if strings.Contains(strings.ToLower(ep.Name), "cloudflare") || strings.Contains(strings.ToLower(ep.Name), "edge") {
+			return ep.URL
 		}
 	}
+	if len(cfg.Endpoints) > 0 {
+		idx := cfg.ActiveNodeIdx
+		if idx < 0 || idx >= len(cfg.Endpoints) {
+			idx = 0
+		}
+		return cfg.Endpoints[idx].URL
+	}
+	return ""
+}
+
+func (u *UIServer) handleCFScan(w http.ResponseWriter, r *http.Request) {
+	rawURL := u.pickScanTargetURL(r)
 	if rawURL == "" {
 		writeJSON(w, http.StatusOK, []CFScanEntry{})
 		return
 	}
 	res := ScanCloudflareCleanIPs(rawURL, 24)
+	if res == nil {
+		res = []CFScanEntry{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (u *UIServer) handleCFDomains(w http.ResponseWriter, r *http.Request) {
+	rawURL := u.pickScanTargetURL(r)
+	if rawURL == "" {
+		writeJSON(w, http.StatusOK, []CFScanEntry{})
+		return
+	}
+	res := ScanCloudflareCleanDomains(rawURL)
 	if res == nil {
 		res = []CFScanEntry{}
 	}

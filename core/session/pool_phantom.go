@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -19,9 +20,17 @@ func (m *ClientManager) phantomEndpointForLane(ep carrier.Endpoint) carrier.Endp
 	if m.cfg.TOTPPaths {
 		slot := int(m.pathSeq.Add(1)-1) % carrier.TOTPSlotCount
 		ep.CustomPath = carrier.TOTPPathForSlot(m.psk, time.Now(), slot)
+		ep.TOTPEnabled = true
+		ep.TOTPSlot = slot
 	} else if m.cfg.RotatePaths {
 		idx := int(m.pathSeq.Add(1)-1) % len(rotatePathsList)
 		ep.CustomPath = rotatePathsList[idx]
+		ep.TOTPEnabled = false
+	} else {
+		ep.TOTPEnabled = false
+	}
+	if ep.PSK == "" {
+		ep.PSK = m.cfg.PSK
 	}
 	return ep
 }
@@ -53,7 +62,7 @@ func (m *ClientManager) applyPhantomRuntimeKnobs(ps *phantom.Session) {
 	ps.SetMorphMode(mm)
 	wp := strings.TrimSpace(m.cfg.WindowProfile)
 	if wp == "" {
-		wp = "max"
+		wp = "auto"
 	}
 	ps.SetWindowProfile(wp)
 	sm := strings.TrimSpace(m.cfg.StripedMode)
@@ -88,9 +97,14 @@ func (m *ClientManager) dialNewPhantomSession(ctx context.Context, ep carrier.En
 		PQLevel:  m.effectivePhantomPQLevel(),
 	}
 
-	// Lane 0 always uses uTLS full-duplex binary (/p) for instant connect and full line rate;
-	// extra parallel lanes mix uTLS binary + UDP-443 HTTP/3 QUIC on Cloudflare Edge!
-	ps, err := phantom.DialSession(ctx, dialEp, hsCfg, false, m.cfg.DialTimeout, ticket, root, func() {
+	// Honor explicit ALPN=h3 on Lane 0 when endpoint supports UDP/443 (with instant TCP /p fallback inside DialSession);
+	// otherwise use uTLS full-duplex binary (/p) for instant 1-RTT connect and flat ping!
+	lowURL := strings.ToLower(dialEp.URL)
+	isTCPOnly := strings.Contains(lowURL, "railway.app") || strings.Contains(lowURL, "onrender.com") ||
+		strings.HasPrefix(lowURL, "ws://") || strings.HasPrefix(lowURL, "http://")
+	alpn := strings.ToLower(strings.TrimSpace(dialEp.ALPNMode))
+	useH3Lane0 := !isTCPOnly && (alpn == "h3" || alpn == "http/3" || alpn == "http3" || alpn == "quic")
+	ps, err := phantom.DialSession(ctx, dialEp, hsCfg, useH3Lane0, m.cfg.DialTimeout, ticket, root, func() {
 		m.onPhantomLaneClosed()
 	})
 	if err != nil {
@@ -201,7 +215,18 @@ func (m *ClientManager) phantomStatsSnapshot(ps *phantom.Session) Stats {
 			RxBytes:   l.RxBytes,
 		})
 	}
+	echAcc, echOuter := ps.ECHInfo()
+	sid := ps.ID()
+	pqLvl := es.PQLevel
+	if es.PQActive {
+		if pqLvl == "1024" {
+			pqLvl = "mlkem1024"
+		} else if pqLvl == "768" {
+			pqLvl = "mlkem768"
+		}
+	}
 	return Stats{
+		SessionID:       fmt.Sprintf("%x", sid[:6]),
 		ActiveCarriers:  es.ActiveLanes,
 		ActiveStreams:   es.ActiveStreams,
 		TxBytes:         es.TxBytes,
@@ -213,8 +238,10 @@ func (m *ClientManager) phantomStatsSnapshot(ps *phantom.Session) Stats {
 		Cipher:          es.Cipher,
 		ActiveTransport: "phantom",
 		PQActive:        es.PQActive,
-		PQLevel:         es.PQLevel,
+		PQLevel:         pqLvl,
 		TranscriptBound: true,
+		ECHAccepted:     echAcc,
+		ECHOuterSNI:     echOuter,
 		HandshakeMs:     es.HandshakeMs,
 		ProtocolVersion: phantom.ProtocolVersion,
 		RatchetEpoch:    uint64(es.RatchetEpoch),

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -214,13 +215,15 @@ func newH3LenMask(psk []byte, token string, dir string) (*chacha20.Cipher, error
 
 type h3ClientLane struct {
 	ep        carrier.Endpoint
+	psk       []byte
+	token     string
 	postURL   string
 	tr        *http3.Transport
 	qtr       *quic.Transport
 	udpConn   *net.UDPConn
 	dlBody    io.ReadCloser
 	dlMask    *chacha20.Cipher
-	ulMask    *chacha20.Cipher
+	ulSeq     atomic.Uint64
 	ulCh      chan []byte
 	dlMu      sync.Mutex
 	closed    atomic.Bool
@@ -262,29 +265,25 @@ func (l *h3ClientLane) uplinkLoop() {
 	}
 	defer coalesce.Stop()
 
-	appendMasked := func(frame []byte) {
-		var hdr [4]byte
-		binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
-		l.ulMask.XORKeyStream(hdr[:], hdr[:])
-		body.Write(hdr[:])
-		body.Write(frame)
-	}
-
+	var batch [][]byte
 	firstSent := false
 	for {
-		body.Reset()
+		batch = batch[:0]
+		totalBytes := 0
 		select {
 		case <-l.closeCh:
 			return
 		case first := <-l.ulCh:
-			appendMasked(first)
+			batch = append(batch, first)
+			totalBytes += 4 + len(first)
 		}
 
 		// Drain any immediately queued frames without waiting
-		for body.Len() < 128*1024 {
+		for totalBytes < 128*1024 {
 			select {
 			case next := <-l.ulCh:
-				appendMasked(next)
+				batch = append(batch, next)
+				totalBytes += 4 + len(next)
 				continue
 			default:
 			}
@@ -292,15 +291,16 @@ func (l *h3ClientLane) uplinkLoop() {
 		}
 
 		// After prologue (firstSent == true), micro-coalesce 1ms under burst to pack multiple cells per H3 POST
-		if firstSent && body.Len() < 64*1024 && len(l.ulCh) > 0 {
+		if firstSent && totalBytes < 64*1024 && len(l.ulCh) > 0 {
 			coalesce.Reset(1000 * time.Microsecond)
 		drainLoop:
-			for body.Len() < 128*1024 {
+			for totalBytes < 128*1024 {
 				select {
 				case <-l.closeCh:
 					return
 				case next := <-l.ulCh:
-					appendMasked(next)
+					batch = append(batch, next)
+					totalBytes += 4 + len(next)
 				case <-coalesce.C:
 					break drainLoop
 				}
@@ -314,16 +314,32 @@ func (l *h3ClientLane) uplinkLoop() {
 		}
 		firstSent = true
 
+		// Stateless per-POST sequence-keyed length masking: retries NEVER desync server keystream!
+		seq := l.ulSeq.Add(1)
+		ulMask, merr := newH3LenMask(l.psk, l.token, "c2s-"+strconv.FormatUint(seq, 10))
+		if merr != nil {
+			_ = l.Close()
+			return
+		}
+		body.Reset()
+		for _, frame := range batch {
+			var hdr [4]byte
+			binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
+			ulMask.XORKeyStream(hdr[:], hdr[:])
+			body.Write(hdr[:])
+			body.Write(frame)
+		}
 		payload := make([]byte, body.Len())
 		copy(payload, body.Bytes())
 
+		postURL := carrier.RefreshTOTPURL(l.postURL, l.ep, PhantomPathSuffix) + "&seq=" + strconv.FormatUint(seq, 10)
 		ok := false
 		for attempt := 0; attempt < 2 && !l.closed.Load(); attempt++ {
 			if attempt > 0 {
 				time.Sleep(40 * time.Millisecond)
 			}
 			pctx, cancel := context.WithTimeout(l.runCtx, h3WriteTimeout)
-			req, err := http.NewRequestWithContext(pctx, http.MethodPost, l.postURL, bytes.NewReader(payload))
+			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(payload))
 			if err != nil {
 				cancel()
 				break
@@ -338,14 +354,15 @@ func (l *h3ClientLane) uplinkLoop() {
 				cancel()
 				continue
 			}
+			isDecoy := carrier.IsHTMLDecoyResponse(resp)
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			cancel()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 && !isDecoy {
 				ok = true
 				break
 			}
-			if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+			if isDecoy || resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
 				break
 			}
 		}
@@ -429,9 +446,11 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		NextProtos:         []string{http3.NextProtoH3},
 		ClientSessionCache: phantomQUICCache,
 	}
-	if ep.ECHEnabled {
-		if cfgList, _, eerr := carrier.GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(cfgList) >= 16 {
+	var echPubName string
+	if ep.ECHEnabled && !carrier.IsECHNegCached(sni) {
+		if cfgList, pubName, eerr := carrier.GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(cfgList) >= 16 {
 			tlsCfg.EncryptedClientHelloConfigList = cfgList
+			echPubName = pubName
 		}
 	}
 
@@ -440,12 +459,16 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		if resolved := carrier.ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
 			targetAddr = resolved
 		}
+	} else if ep.BindInterface != "" {
+		if resolved := carrier.ResolveCleanDialAddr(ctx, host, port, ep.BindInterface); resolved != "" {
+			targetAddr = resolved
+		}
 	}
 
 	quicCfg := &quic.Config{
-		HandshakeIdleTimeout:  timeout,
-		MaxIdleTimeout:        75 * time.Second,
-		KeepAlivePeriod:       15 * time.Second,
+		HandshakeIdleTimeout:           timeout,
+		MaxIdleTimeout:                 75 * time.Second,
+		KeepAlivePeriod:                15 * time.Second,
 		InitialStreamReceiveWindow:     2 * 1024 * 1024,
 		MaxStreamReceiveWindow:         16 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
@@ -461,17 +484,26 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 				return nil, rerr
 			}
 			qc, derr := qtr.DialEarly(dctx, rAddr, tcfg, qcfg)
-			if derr != nil {
+			if derr != nil && len(tcfg.EncryptedClientHelloConfigList) > 0 {
 				var rej *tls.ECHRejectionError
 				if errors.As(derr, &rej) && len(rej.RetryConfigList) > 0 {
 					carrier.UpdateECHCache(ep.ECHDomain, rej.RetryConfigList)
 					retryTLS := tcfg.Clone()
 					retryTLS.EncryptedClientHelloConfigList = rej.RetryConfigList
-					return qtr.DialEarly(dctx, rAddr, retryTLS, qcfg)
+					qc, derr = qtr.DialEarly(dctx, rAddr, retryTLS, qcfg)
 				}
-				return nil, derr
+				if derr != nil && dctx.Err() == nil {
+					// Graceful non-ECH QUIC fallback before dropping to TCP!
+					carrier.MarkECHNegCached(sni)
+					plainTLS := tcfg.Clone()
+					plainTLS.EncryptedClientHelloConfigList = nil
+					qc, derr = qtr.DialEarly(dctx, rAddr, plainTLS, qcfg)
+				}
 			}
-			return qc, nil
+			if derr == nil && qc != nil {
+				carrier.RecordECHResult(sni, qc.ConnectionState().TLS.ECHAccepted, echPubName, ep.ECHDomain)
+			}
+			return qc, derr
 		},
 	}
 
@@ -481,13 +513,6 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	laneURL := baseURL + "?s=" + token
 
 	dlMask, err := newH3LenMask(psk, token, "s2c")
-	if err != nil {
-		_ = tr.Close()
-		_ = qtr.Close()
-		_ = udpConn.Close()
-		return nil, err
-	}
-	ulMask, err := newH3LenMask(psk, token, "c2s")
 	if err != nil {
 		_ = tr.Close()
 		_ = qtr.Close()
@@ -538,7 +563,7 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		return nil, dlCtx.Err()
 	}
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
 		_ = resp.Body.Close()
 		runCancel()
 		_ = tr.Close()
@@ -549,13 +574,14 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 
 	lane := &h3ClientLane{
 		ep:        ep,
+		psk:       append([]byte(nil), psk...),
+		token:     token,
 		postURL:   laneURL,
 		tr:        tr,
 		qtr:       qtr,
 		udpConn:   udpConn,
 		dlBody:    resp.Body,
 		dlMask:    dlMask,
-		ulMask:    ulMask,
 		ulCh:      make(chan []byte, 256),
 		closeCh:   make(chan struct{}),
 		runCtx:    runCtx,
@@ -571,6 +597,7 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 
 type h3ServerLane struct {
 	token     string
+	psk       []byte
 	w         http.ResponseWriter
 	flusher   http.Flusher
 	dlMask    *chacha20.Cipher
@@ -594,6 +621,7 @@ func newH3ServerLane(token string, psk []byte, w http.ResponseWriter, flusher ht
 	}
 	return &h3ServerLane{
 		token:   token,
+		psk:     append([]byte(nil), psk...),
 		w:       w,
 		flusher: flusher,
 		dlMask:  dlMask,
@@ -630,9 +658,19 @@ func (l *h3ServerLane) WriteFrame(data []byte) error {
 	return nil
 }
 
-func (l *h3ServerLane) ingestPost(r io.Reader) error {
-	l.ulMu.Lock()
-	defer l.ulMu.Unlock()
+func (l *h3ServerLane) ingestPost(r io.Reader, seq uint64) error {
+	var mask *chacha20.Cipher
+	if seq > 0 {
+		var err error
+		mask, err = newH3LenMask(l.psk, l.token, "c2s-"+strconv.FormatUint(seq, 10))
+		if err != nil {
+			return err
+		}
+	} else {
+		l.ulMu.Lock()
+		defer l.ulMu.Unlock()
+		mask = l.ulMask
+	}
 	for {
 		var hdr [4]byte
 		_, err := io.ReadFull(r, hdr[:])
@@ -642,7 +680,7 @@ func (l *h3ServerLane) ingestPost(r io.Reader) error {
 		if err != nil {
 			return err
 		}
-		l.ulMask.XORKeyStream(hdr[:], hdr[:])
+		mask.XORKeyStream(hdr[:], hdr[:])
 		n := binary.BigEndian.Uint32(hdr[:])
 		if n == 0 || n > maxWireFrameSize {
 			return ErrCellCorrupt

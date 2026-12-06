@@ -33,10 +33,10 @@ var rotatePathsList = []string{
 }
 
 var (
-	hybridTCPTransports   = []string{"ws", "media", "range", "rpc"}
-	hybridQUICTransports  = []string{"ws", "h3", "media", "range"}
-	phantomTCPTransports  = []string{"h2", "ws", "media", "xhttp"}
-	phantomQUICTransports = []string{"h3", "ws", "media", "xhttp"}
+	hybridTCPTransports   = []string{"prism", "helix", "ws", "xhttp"}
+	hybridQUICTransports  = []string{"prism", "helix", "ws", "h3"}
+	phantomTCPTransports  = []string{"helix", "ws", "xhttp", "h2"}
+	phantomQUICTransports = []string{"prism", "h3", "ws", "xhttp"}
 )
 
 // ClientConfig configures the multi-endpoint Aether client manager.
@@ -169,7 +169,7 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 		wantQUIC := func(e carrier.Endpoint) bool {
 			tr := strings.ToLower(strings.TrimSpace(e.Transport))
 			al := strings.ToLower(strings.TrimSpace(e.ALPNMode))
-			return tr == "phantom" || tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
+			return tr == "prism" || tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
 		}
 		isTCPOnly := func(e carrier.Endpoint) bool {
 			low := strings.ToLower(e.URL)
@@ -206,7 +206,7 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 	if rekeyMin == 0 {
 		rekeyMin = 10
 	} else if rekeyMin < 0 {
-		rekeyMin = 0
+		rekeyMin = -1
 	}
 	cm.rekeyIntervalMin.Store(int64(rekeyMin))
 	cm.chaffMode.Store(normalizeChaffMode(cfg.ChaffMode))
@@ -337,12 +337,19 @@ func (m *ClientManager) SetPingIntervalSec(sec int) {
 	m.pingIntervalSec.Store(int64(sec))
 }
 
-// SetRekeyIntervalMin updates live AEAD forward-secret rotation interval (<=0 disables, else minutes).
+// SetRekeyIntervalMin updates live AEAD/PQ forward-secret rotation interval (<=0 disables, else minutes).
 func (m *ClientManager) SetRekeyIntervalMin(min int) {
-	if min < 0 {
-		min = 0
+	v := min
+	if v <= 0 {
+		v = -1
 	}
-	m.rekeyIntervalMin.Store(int64(min))
+	m.rekeyIntervalMin.Store(int64(v))
+	m.mu.RLock()
+	s := m.sess
+	m.mu.RUnlock()
+	if s != nil {
+		s.SetRekeyIntervalMin(v)
+	}
 }
 
 // SetAutoReturnPrimary toggles automatic switchback to primary endpoint after failover recovery.
@@ -384,12 +391,17 @@ func (m *ClientManager) endpointForDial(ep carrier.Endpoint) carrier.Endpoint {
 		ep.Transport = pool[idx]
 	}
 
-	if m.cfg.TOTPPaths || trLow == "phantom" {
+	if m.cfg.TOTPPaths {
 		slot := int(m.pathSeq.Add(1)-1) % carrier.TOTPSlotCount
 		ep.CustomPath = carrier.TOTPPathForSlot(m.psk, time.Now(), slot)
+		ep.TOTPEnabled = true
+		ep.TOTPSlot = slot
 	} else if m.cfg.RotatePaths {
 		idx := int(m.pathSeq.Add(1)-1) % len(rotatePathsList)
 		ep.CustomPath = rotatePathsList[idx]
+		ep.TOTPEnabled = false
+	} else {
+		ep.TOTPEnabled = false
 	}
 	if ep.PSK == "" {
 		ep.PSK = m.cfg.PSK
@@ -968,11 +980,18 @@ func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.En
 	s := New(sessID, cipher, false, nil, m.onUDP)
 	s.SetHandshakeMs(time.Since(t0).Milliseconds())
 	s.SetMaxPad(paddingBytesForMode(padMode, m.cfg.MaxPad))
+	if strings.TrimSpace(winProf) == "" {
+		winProf = "auto"
+	}
 	s.SetWindowProfile(winProf)
+	if strings.TrimSpace(stripeMode) == "" {
+		stripeMode = "smart"
+	}
 	s.SetStripedMode(stripeMode)
 	s.SetMorphMode(morphMode)
 	s.SetRedundantCtrl(redCtrl)
 	s.SetFECMode(fecMode)
+	s.SetRekeyIntervalMin(int(m.rekeyIntervalMin.Load()))
 	s.SetAsymmetricSwarm(asym && strings.EqualFold(strings.TrimSpace(ep.Transport), "phantom"))
 	s.SetZeroRTTUsed(sh.EarlyAccepted)
 	s.SetTicketHandler(func(blob []byte) {
@@ -986,7 +1005,7 @@ func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.En
 	if strings.EqualFold(strings.TrimSpace(ep.Transport), "phantom") && asym {
 		role := RoleBoth
 		switch dialEp.Transport {
-		case "h3", "media", "h2":
+		case "prism", "h3", "h2":
 			role = RoleDL
 		case "ws", "xhttp":
 			role = RoleUL
@@ -1071,7 +1090,7 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 	if s.asymmetricSwarm.Load() && s.PathBrain() != nil {
 		role := RoleBoth
 		switch dialEp.Transport {
-		case "h3", "media", "h2":
+		case "prism", "h3", "h2":
 			role = RoleDL
 		case "ws", "xhttp":
 			role = RoleUL
@@ -1228,23 +1247,38 @@ func (m *ClientManager) watchdogLoop() {
 			targetCarriers := m.cfg.Carriers
 			m.mu.RUnlock()
 
-			// 1. Live configurable forward-secret AEAD key rotation
+			// 1. Live configurable forward-secret key rotation (Hybrid PQ Double-Ratchet on V5 & PHANTOM!)
 			if rekeyMin := m.rekeyIntervalMin.Load(); rekeyMin > 0 && tickNow.Sub(lastRekeyAt) >= time.Duration(rekeyMin)*time.Minute {
 				lastRekeyAt = tickNow
 				if ps != nil {
-					_ = ps.TriggerRekey()
+					go func(target *phantom.Session) { _ = target.TriggerRekey() }(ps)
 				} else if s != nil {
-					_ = s.RotateKeys()
+					if s.Cipher != nil && s.Cipher.IsV5() {
+						go func(target *Session) { _ = target.TriggerPQRatchet() }(s)
+					} else {
+						go func(target *Session) { _ = target.RotateKeys() }(s)
+					}
 				}
 			}
 
-			// 2. Seamless zero-drop connection rotation (applies to ALL stateful protocols when connRotateSec > 0)
+			// 2. Seamless Make-Before-Break connection rotation (applies to ALL stateful protocols when connRotateSec > 0)
 			if ps != nil && epIdx < len(m.cfg.Endpoints) {
 				ep := m.cfg.Endpoints[epIdx]
 				rotSec := m.connRotateSec.Load()
 				if rotSec > 0 && tickNow.Sub(lastRotateAt) >= time.Duration(rotSec)*time.Second {
 					lastRotateAt = tickNow
-					go m.attachExtraPhantomLane(ps, ep, 0)
+					go func(targetPS *phantom.Session, targetEp carrier.Endpoint) {
+						newID, err := m.attachExtraPhantomLaneWithID(targetPS, targetEp, 0)
+						if err != nil {
+							return
+						}
+						if _, perr := targetPS.PingLane(newID, 1500*time.Millisecond); perr != nil {
+							targetPS.RetireLane(newID)
+							return
+						}
+						// Retire oldest previous lane so conn_rotate_sec never leaks lanes unboundedly!
+						targetPS.RetireOldestLane(newID)
+					}(ps, ep)
 				}
 			}
 			if s != nil && epIdx < len(m.cfg.Endpoints) {
