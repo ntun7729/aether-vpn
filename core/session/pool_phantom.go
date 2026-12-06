@@ -95,6 +95,7 @@ func (m *ClientManager) dialNewPhantomSession(ctx context.Context, ep carrier.En
 		PSK:      m.psk,
 		CipherID: phantom.ParseCipherID(m.cfg.Cipher),
 		PQLevel:  m.effectivePhantomPQLevel(),
+		Tuning:   m.runtimeTuning(),
 	}
 
 	// Honor explicit ALPN=h3 on Lane 0 when endpoint supports UDP/443 (with instant TCP /p fallback inside DialSession);
@@ -246,6 +247,10 @@ func (m *ClientManager) phantomStatsSnapshot(ps *phantom.Session) Stats {
 		ProtocolVersion: phantom.ProtocolVersion,
 		RatchetEpoch:    uint64(es.RatchetEpoch),
 		ZeroRTTUsed:     es.ZeroRTTUsed,
+		FECRecovered:    es.FECRecovered,
+		FECActiveK:      es.FECActiveK,
+		WindowProfile:   es.WindowProfile,
+		WindowBDPBytes:  es.WindowBDPBytes,
 		WFQActive:       true,
 		Carriers:        cList,
 	}

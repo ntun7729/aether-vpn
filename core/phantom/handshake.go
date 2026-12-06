@@ -14,6 +14,8 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
+
+	"github.com/aether-vpn/aether/core/carrier"
 )
 
 const (
@@ -42,11 +44,12 @@ var (
 	ErrUnknownSession = errors.New("phantom: unknown session on attach")
 )
 
-// HandshakeConfig controls cipher, Post-Quantum level, and 0-RTT ticket preferences.
+// HandshakeConfig controls cipher, Post-Quantum level, 0-RTT ticket, and per-session runtime tuning.
 type HandshakeConfig struct {
 	PSK      []byte
 	CipherID byte
-	PQLevel  string // "1024", "768", or "off"
+	PQLevel  string                // "1024", "768", or "off"
+	Tuning   carrier.RuntimeTuning // Optional v15 authenticated per-session runtime tuning
 }
 
 // SessionKeys holds transcript-bound directional keys and the forward-secret ratchet root.
@@ -89,6 +92,7 @@ type DecodedPrologue struct {
 	PQEncapKey   []byte
 	Ticket       []byte
 	TimestampSec int64
+	Tuning       carrier.RuntimeTuning
 }
 
 func derivePrologueKeyAndMask(psk, salt []byte, label string) (aeadKey [32]byte, lenMask [2]byte) {
@@ -201,6 +205,10 @@ func BuildClientPrologue(
 	inner[off] = byte(padLen)
 	off++
 	_, _ = rand.Read(inner[off : off+padLen])
+	if cfg.Tuning.Present && padLen >= 12 {
+		slot := carrier.SealTuningSlot(cfg.PSK, inner[:64], cfg.Tuning)
+		copy(inner[off:off+12], slot[:])
+	}
 
 	var salt [24]byte
 	_, _ = rand.Read(salt[:])
@@ -317,6 +325,12 @@ func ParseClientPrologue(wire, psk []byte, replay *ReplayCache) (DecodedPrologue
 	if off+padLen != len(inner) {
 		return DecodedPrologue{}, ErrAuthFailed
 	}
+	var tuning carrier.RuntimeTuning
+	if padLen >= 12 {
+		if rt, ok := carrier.OpenTuningSlot(psk, inner[:64], inner[off:off+12]); ok {
+			tuning = rt
+		}
+	}
 
 	pqLevel := "off"
 	if flags&HSFlagPQ1024 != 0 && len(pqKey) == mlkem.EncapsulationKeySize1024 {
@@ -339,6 +353,7 @@ func ParseClientPrologue(wire, psk []byte, replay *ReplayCache) (DecodedPrologue
 		PQEncapKey:   pqKey,
 		Ticket:       ticket,
 		TimestampSec: ts,
+		Tuning:       tuning,
 	}, nil
 }
 

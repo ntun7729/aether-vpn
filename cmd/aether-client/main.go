@@ -367,7 +367,7 @@ func main() {
 	serverURL := flag.String("server", "", "Primary server URL (e.g. wss://app.up.railway.app/ws/sync)")
 	fallbackURL := flag.String("fallback", "", "Optional fallback URL (e.g. Render or CF Worker)")
 	cleanIP := flag.String("clean-ip", "", "Optional Cloudflare Clean IP or Clean Domain (e.g. 104.16.x.x or saas.sin.fan)")
-	transport := flag.String("transport", "auto", "Carrier transport: prism (multi-ALPN hybrid), phantom (standalone), auto, helix (v2 multi-strand), ws, h3, or xhttp")
+	transport := flag.String("transport", "auto", "Carrier transport: strata (multi-ALPN swarm), phantom (standalone), auto, vortex (H2/H3 adaptive), helix (v2.1 multi-strand), ws, or h3")
 	echEnabled := flag.Bool("ech", false, "Enable genuine TLS 1.3 Encrypted Client Hello (ECH)")
 	echDomain := flag.String("ech-domain", "auto", "Third-party public ECH domain (auto, cloudflare-ech.com, steamdb.info, etc.)")
 	cipherName := flag.String("cipher", "xchacha20-poly1305", "AEAD cipher: xchacha20-poly1305, aes-256-gcm, aes-128-gcm, chacha20-poly1305, or none")

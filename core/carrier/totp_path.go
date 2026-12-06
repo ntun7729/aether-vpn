@@ -80,8 +80,8 @@ func MatchTOTPPath(psk []byte, reqPath string, now time.Time) string {
 				switch reqPath[len(base):] {
 				case "/p":
 					return "phantom"
-				case "/prism":
-					return "prism"
+				case "/vortex":
+					return "vortex"
 				case "/helix":
 					return "helix"
 				case "/h2", "/h3", "/quic":

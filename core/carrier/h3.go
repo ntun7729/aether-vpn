@@ -138,15 +138,15 @@ func (c *H3Carrier) trackBody(rc io.ReadCloser) {
 	c.bodiesMu.Unlock()
 }
 
-// DialH3 establishes an upgraded Aether-H3 Turbo-Duplex HTTP/3 QUIC carrier.
+// DialH3 establishes an upgraded Aether-H3 QUIC carrier powered by Aether-Vortex's
+// self-probing QUIC/H3 streaming engine (zero legacy 6-worker ordered POST HoL lockups!).
 func DialH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
-	return dialH3Internal(ctx, ep, timeout, "/h3", false)
+	return DialVortexH3(ctx, ep, timeout)
 }
 
-// DialQUICMulti establishes Aether-QUIC-Multi: 4x independent QUIC streams + 6x pipelined uplinks +
-// aggressive 10s mobile keepalive & 0-RTT session resumption for unstable 4G/5G networks.
+// DialQUICMulti establishes an upgraded mobile HTTP/3 QUIC carrier via Aether-Vortex H3.
 func DialQUICMulti(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
-	return dialH3Internal(ctx, ep, timeout, "/quic", true)
+	return DialVortexH3(ctx, ep, timeout)
 }
 
 func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suffix string, mobileTurbo bool) (Conn, error) {

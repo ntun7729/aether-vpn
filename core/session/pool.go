@@ -33,11 +33,75 @@ var rotatePathsList = []string{
 }
 
 var (
-	hybridTCPTransports   = []string{"prism", "helix", "ws", "xhttp"}
-	hybridQUICTransports  = []string{"prism", "helix", "ws", "h3"}
-	phantomTCPTransports  = []string{"helix", "ws", "xhttp", "h2"}
-	phantomQUICTransports = []string{"prism", "h3", "ws", "xhttp"}
+	strataTCPPool  = []string{"ws", "vortex", "ws", "ws"}
+	strataQUICPool = []string{"h3", "vortex", "ws", "ws"}
 )
+
+func isTCPOnlyURL(raw string) bool {
+	low := strings.ToLower(raw)
+	return strings.Contains(low, ".railway.app") || strings.Contains(low, ".onrender.com") ||
+		strings.HasPrefix(low, "ws://") || strings.HasPrefix(low, "http://") ||
+		strings.Contains(low, "127.0.0.1") || strings.Contains(low, "localhost")
+}
+
+// strataPlanForSlot maps a Strata carrier slot index to its (transport, plane, asymmetricRole).
+// Total sockets ALWAYS equal targetCarriers (never 4xN socket explosion!) and strictly honor ALPNMode.
+func strataPlanForSlot(ep carrier.Endpoint, slotIdx, totalCarriers int, asym bool) (transport, plane, role string) {
+	alpn := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
+	tcpOnly := isTCPOnlyURL(ep.URL)
+
+	switch {
+	case totalCarriers <= 1:
+		plane = "bulk"
+	case slotIdx == 0:
+		plane = "express"
+	case slotIdx == 1 && totalCarriers >= 3:
+		plane = "media"
+	default:
+		plane = "bulk"
+	}
+
+	switch alpn {
+	case "h2":
+		transport = "vortex"
+	case "h3", "http/3", "http3", "quic":
+		if tcpOnly {
+			transport = "vortex"
+		} else {
+			transport = "h3"
+		}
+	case "http/1.1", "http1", "h1":
+		transport = "ws"
+	default: // "auto": full heterogeneous Multi-ALPN Swarm!
+		if totalCarriers <= 1 {
+			transport = "vortex"
+		} else {
+			switch plane {
+			case "express":
+				if tcpOnly {
+					transport = "ws"
+				} else {
+					transport = "h3"
+				}
+			case "media":
+				transport = "vortex"
+			default:
+				transport = "ws"
+			}
+		}
+	}
+
+	role = RoleBoth
+	if asym && totalCarriers >= 3 {
+		switch plane {
+		case "media":
+			role = RoleUL
+		case "bulk":
+			role = RoleDL
+		}
+	}
+	return transport, plane, role
+}
 
 // ClientConfig configures the multi-endpoint Aether client manager.
 type ClientConfig struct {
@@ -169,15 +233,11 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 		wantQUIC := func(e carrier.Endpoint) bool {
 			tr := strings.ToLower(strings.TrimSpace(e.Transport))
 			al := strings.ToLower(strings.TrimSpace(e.ALPNMode))
-			return tr == "prism" || tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
-		}
-		isTCPOnly := func(e carrier.Endpoint) bool {
-			low := strings.ToLower(e.URL)
-			return strings.Contains(low, ".railway.app") || strings.Contains(low, ".onrender.com") || strings.HasPrefix(low, "ws://") || strings.HasPrefix(low, "http://")
+			return tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
 		}
 		if wantQUIC(eps[0]) {
 			sort.SliceStable(eps, func(i, j int) bool {
-				return !isTCPOnly(eps[i]) && isTCPOnly(eps[j])
+				return !isTCPOnlyURL(eps[i].URL) && isTCPOnlyURL(eps[j].URL)
 			})
 		}
 	}
@@ -357,38 +417,106 @@ func (m *ClientManager) SetAutoReturnPrimary(enabled bool) {
 	m.autoReturnPrimary.Store(enabled)
 }
 
-func (m *ClientManager) endpointForDial(ep carrier.Endpoint) carrier.Endpoint {
-	trLow := strings.ToLower(strings.TrimSpace(ep.Transport))
-	lowURL := strings.ToLower(ep.URL)
-	isTCPOnly := strings.Contains(lowURL, "railway.app") || strings.Contains(lowURL, "onrender.com") || strings.HasPrefix(lowURL, "ws://") || strings.HasPrefix(lowURL, "http://")
+// runtimeTuning builds the authenticated per-session ClientHello/ClientInit tuning TLV from ClientConfig.
+func (m *ClientManager) runtimeTuning() carrier.RuntimeTuning {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	wp := strings.TrimSpace(m.cfg.WindowProfile)
+	if wp == "" {
+		wp = "auto"
+	}
+	sm := strings.TrimSpace(m.cfg.StripedMode)
+	if sm == "" {
+		sm = "smart"
+	}
+	pm := strings.TrimSpace(m.cfg.PaddingMode)
+	if pm == "" {
+		pm = "balanced"
+	}
+	mm := strings.TrimSpace(m.cfg.MorphMode)
+	if mm == "" {
+		mm = "off"
+	}
+	fm := strings.TrimSpace(m.cfg.FECMode)
+	if fm == "" {
+		fm = "auto"
+	}
+	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
+	return carrier.RuntimeTuning{
+		Present:         true,
+		WindowProfile:   wp,
+		StripedMode:     sm,
+		PaddingMode:     pm,
+		MorphMode:       mm,
+		FECMode:         fm,
+		RedundantCtrl:   m.cfg.RedundantCtrl,
+		AsymmetricSwarm: asym,
+	}
+}
 
-	switch trLow {
-	case "phantom":
-		pool := phantomQUICTransports
-		if isTCPOnly {
-			pool = phantomTCPTransports
+func (m *ClientManager) endpointForDial(ep carrier.Endpoint) (carrier.Endpoint, string, string) {
+	normTr := carrier.NormalizeTransport(ep.Transport)
+	tcpOnly := isTCPOnlyURL(ep.URL)
+	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
+
+	plane := ""
+	role := RoleBoth
+
+	if normTr == "strata" {
+		seq := int(m.hybridSeq.Add(1) - 1)
+		total := m.cfg.Carriers
+		if total < 1 {
+			total = 1
 		}
-		seq := m.hybridSeq.Add(1)
-		// Initial carrier slots cover all 4 heterogeneous transports; later rotations use PathBrain bandit!
-		if seq <= uint64(len(pool)) {
-			ep.Transport = pool[int(seq-1)%len(pool)]
+		if seq < total {
+			tr, pl, rl := strataPlanForSlot(ep, seq, total, asym)
+			ep.Transport = tr
+			plane = pl
+			role = rl
 		} else {
-			m.mu.RLock()
-			s := m.sess
-			m.mu.RUnlock()
-			if s != nil && s.PathBrain() != nil {
-				ep.Transport = s.PathBrain().PickBestTransport(pool)
-			} else {
-				ep.Transport = pool[int(seq-1)%len(pool)]
+			// Rotation / self-heal: let PathBrain UCB pick the highest-reward healthy ALPN!
+			slot := seq % total
+			_, pl, rl := strataPlanForSlot(ep, slot, total, asym)
+			plane = pl
+			role = rl
+			pool := strataQUICPool
+			if tcpOnly {
+				pool = strataTCPPool
+			}
+			alpn := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
+			switch alpn {
+			case "h2":
+				ep.Transport = "vortex"
+			case "h3", "http/3", "http3", "quic":
+				if tcpOnly {
+					ep.Transport = "vortex"
+				} else {
+					ep.Transport = "h3"
+				}
+			case "http/1.1", "http1", "h1":
+				ep.Transport = "ws"
+			default:
+				m.mu.RLock()
+				s := m.sess
+				m.mu.RUnlock()
+				if s != nil && s.PathBrain() != nil {
+					ep.Transport = s.PathBrain().PickBestTransport(pool)
+				} else {
+					ep.Transport = pool[slot%len(pool)]
+				}
 			}
 		}
-	case "hybrid":
-		pool := hybridQUICTransports
-		if isTCPOnly {
-			pool = hybridTCPTransports
+	} else {
+		if asym && m.cfg.Carriers >= 3 {
+			slot := int(m.hybridSeq.Add(1)-1) % m.cfg.Carriers
+			if slot == 0 {
+				role = RoleBoth
+			} else if slot%2 == 1 {
+				role = RoleUL
+			} else {
+				role = RoleDL
+			}
 		}
-		idx := int(m.hybridSeq.Add(1)-1) % len(pool)
-		ep.Transport = pool[idx]
 	}
 
 	if m.cfg.TOTPPaths {
@@ -406,7 +534,7 @@ func (m *ClientManager) endpointForDial(ep carrier.Endpoint) carrier.Endpoint {
 	if ep.PSK == "" {
 		ep.PSK = m.cfg.PSK
 	}
-	return ep
+	return ep, plane, role
 }
 
 func randBetween(minVal, maxVal int) int {
@@ -845,8 +973,15 @@ func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.En
 	hsCtx, hsCancel := context.WithTimeout(ctx, m.cfg.DialTimeout)
 	defer hsCancel()
 
-	dialEp := m.endpointForDial(ep)
+	m.hybridSeq.Store(0)
+	dialEp, plane, role := m.endpointForDial(ep)
 	c, err := carrier.Dial(hsCtx, dialEp, m.cfg.DialTimeout)
+	if err != nil && carrier.NormalizeTransport(ep.Transport) == "strata" && dialEp.Transport != "ws" {
+		// Graceful Strata fallback: if Express H3 or Media Vortex fails on Slot 0, dial WS cleanly so session never fails!
+		fbEp := dialEp
+		fbEp.Transport = "ws"
+		c, err = carrier.Dial(hsCtx, fbEp, m.cfg.DialTimeout)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -902,6 +1037,7 @@ func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.En
 		Ticket:       ticket,
 		BlindedSID:   protoVer == proto.VersionV5,
 		TranscriptV4: true,
+		Tuning:       m.runtimeTuning(),
 	}, m.psk)
 
 	if err := c.WritePacket(hello); err != nil {
@@ -992,7 +1128,9 @@ func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.En
 	s.SetRedundantCtrl(redCtrl)
 	s.SetFECMode(fecMode)
 	s.SetRekeyIntervalMin(int(m.rekeyIntervalMin.Load()))
-	s.SetAsymmetricSwarm(asym && strings.EqualFold(strings.TrimSpace(ep.Transport), "phantom"))
+	isStrata := carrier.NormalizeTransport(ep.Transport) == "strata"
+	s.SetStrataMode(isStrata)
+	s.SetAsymmetricSwarm(asym && m.cfg.Carriers >= 3)
 	s.SetZeroRTTUsed(sh.EarlyAccepted)
 	s.SetTicketHandler(func(blob []byte) {
 		m.ticketMu.Lock()
@@ -1002,17 +1140,16 @@ func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.En
 	if m.cfg.OnConfigSync != nil {
 		s.SetConfigSyncHandler(m.cfg.OnConfigSync)
 	}
-	if strings.EqualFold(strings.TrimSpace(ep.Transport), "phantom") && asym {
-		role := RoleBoth
-		switch dialEp.Transport {
-		case "prism", "h3", "h2":
-			role = RoleDL
-		case "ws", "xhttp":
-			role = RoleUL
-		}
+	if plane != "" {
+		s.SetCarrierPlane(c.CarrierID(), plane)
+	}
+	if role != "" && role != RoleBoth && s.PathBrain() != nil {
 		s.PathBrain().AssignRole(c.CarrierID(), role)
 	}
 	s.AttachCarrier(c, m.onCarrierDetach(s, ep))
+	if isStrata {
+		s.activeTransport.Store("strata")
+	}
 	return s, nil
 }
 
@@ -1031,8 +1168,13 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 	defer cancel()
 
-	dialEp := m.endpointForDial(ep)
+	dialEp, plane, role := m.endpointForDial(ep)
 	c, err := carrier.Dial(ctx, dialEp, m.cfg.DialTimeout)
+	if err != nil && carrier.NormalizeTransport(ep.Transport) == "strata" && dialEp.Transport != "ws" {
+		fbEp := dialEp
+		fbEp.Transport = "ws"
+		c, err = carrier.Dial(ctx, fbEp, m.cfg.DialTimeout)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1087,17 +1229,16 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 		return 0, fmt.Errorf("attach rejected (status=%d)", sh.Status)
 	}
 
-	if s.asymmetricSwarm.Load() && s.PathBrain() != nil {
-		role := RoleBoth
-		switch dialEp.Transport {
-		case "prism", "h3", "h2":
-			role = RoleDL
-		case "ws", "xhttp":
-			role = RoleUL
-		}
+	if plane != "" {
+		s.SetCarrierPlane(c.CarrierID(), plane)
+	}
+	if s.asymmetricSwarm.Load() && s.PathBrain() != nil && role != "" {
 		s.PathBrain().AssignRole(c.CarrierID(), role)
 	}
 	s.AttachCarrier(c, m.onCarrierDetach(s, ep))
+	if carrier.NormalizeTransport(ep.Transport) == "strata" {
+		s.activeTransport.Store("strata")
+	}
 	if s.asymmetricSwarm.Load() && s.Cipher != nil && s.Cipher.IsV5() {
 		var dlIDs []uint64
 		for _, cs := range s.Stats().Carriers {

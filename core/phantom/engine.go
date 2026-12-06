@@ -58,21 +58,25 @@ type ConnRecord struct {
 
 // EngineStats is the live telemetry snapshot returned by a PHANTOM Session/Client.
 type EngineStats struct {
-	Endpoint      string      `json:"endpoint"`
-	Transport     string      `json:"active_transport"`
-	Cipher        string      `json:"cipher"`
-	PQActive      bool        `json:"pq_active"`
-	PQLevel       string      `json:"pq_level"`
-	ZeroRTTUsed   bool        `json:"zero_rtt_used"`
-	RatchetEpoch  uint32      `json:"ratchet_epoch"`
-	HandshakeMs   int64       `json:"handshake_ms"`
-	ActiveLanes   int         `json:"carriers"`
-	ActiveStreams int         `json:"streams"`
-	RTTMs         int64       `json:"rtt_ms"`
-	TxBytes       uint64      `json:"tx_bytes"`
-	RxBytes       uint64      `json:"rx_bytes"`
-	Failovers     uint64      `json:"failovers"`
-	Lanes         []LaneStats `json:"carrier_list"`
+	Endpoint       string      `json:"endpoint"`
+	Transport      string      `json:"active_transport"`
+	Cipher         string      `json:"cipher"`
+	PQActive       bool        `json:"pq_active"`
+	PQLevel        string      `json:"pq_level"`
+	ZeroRTTUsed    bool        `json:"zero_rtt_used"`
+	RatchetEpoch   uint32      `json:"ratchet_epoch"`
+	HandshakeMs    int64       `json:"handshake_ms"`
+	ActiveLanes    int         `json:"carriers"`
+	ActiveStreams  int         `json:"streams"`
+	RTTMs          int64       `json:"rtt_ms"`
+	TxBytes        uint64      `json:"tx_bytes"`
+	RxBytes        uint64      `json:"rx_bytes"`
+	Failovers      uint64      `json:"failovers"`
+	FECRecovered   uint64      `json:"fec_recovered"`
+	FECActiveK     int         `json:"fec_active_k"`
+	WindowProfile  string      `json:"window_profile,omitempty"`
+	WindowBDPBytes int64       `json:"window_bdp_bytes,omitempty"`
+	Lanes          []LaneStats `json:"carrier_list"`
 }
 
 // ---------------------------------------------------------------------------
@@ -104,16 +108,21 @@ type laneConn struct {
 	p1Ch chan outboundCell // Interactive: Data <= 2KB
 	p2Ch chan outboundCell // Bulk: Data > 2KB & FIN
 
+	pacer         *lanePacer
 	rttNs         atomic.Int64
+	baseRTTNs     atomic.Int64
 	jitterNs      atomic.Int64
+	rateBps       atomic.Int64
+	winBytes      atomic.Uint64
+	winStartNs    atomic.Int64
 	activeStreams atomic.Int32
 	txBytes       atomic.Uint64
 	rxBytes       atomic.Uint64
 	degraded      atomic.Bool
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeCh   chan struct{}
-	onClose   func(*laneConn)
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	closeCh       chan struct{}
+	onClose       func(*laneConn)
 }
 
 func deriveLaneCiphers(keys SessionKeys, laneID uint32, isClient bool) (sendC, recvC *CellCipher, laneRoot [32]byte, err error) {
@@ -166,9 +175,11 @@ func newLaneConn(laneID uint32, raw RawLane, sendC, recvC *CellCipher, laneRoot 
 		p0Ch:        make(chan outboundCell, 256),
 		p1Ch:        make(chan outboundCell, 128),
 		p2Ch:        make(chan outboundCell, 24),
+		pacer:       newLanePacer(),
 		closeCh:     make(chan struct{}),
 		onClose:     onClose,
 	}
+	lc.winStartNs.Store(time.Now().UnixNano())
 	go lc.writerLoop()
 	return lc
 }
@@ -219,6 +230,18 @@ func (lc *laneConn) writerLoop() {
 			return false
 		}
 		lc.txBytes.Add(uint64(len(frame)))
+		wb := lc.winBytes.Add(uint64(len(frame)))
+		nowNs := time.Now().UnixNano()
+		prevStart := lc.winStartNs.Load()
+		if elapsed := nowNs - prevStart; elapsed >= int64(300*time.Millisecond) && lc.winStartNs.CompareAndSwap(prevStart, nowNs) {
+			lc.winBytes.Store(0)
+			instBps := int64(float64(wb) * 1e9 / float64(elapsed))
+			if prev := lc.rateBps.Load(); prev <= 0 {
+				lc.rateBps.Store(instBps)
+			} else {
+				lc.rateBps.Store((prev*2 + instBps) / 3)
+			}
+		}
 		lc.degraded.Store(time.Since(t0) > 150*time.Millisecond)
 		if len(oc.rekey) > 0 {
 			dir := "s2c"
@@ -304,21 +327,31 @@ type Stream struct {
 	txBytes  atomic.Uint64
 	rxBytes  atomic.Uint64
 
-	readMu      sync.Mutex
-	readCond    *sync.Cond
-	readBuf     bytes.Buffer
-	remoteEOF   bool
-	resetErr    error
-	consumed    int
-	recvWindow  int
-	readDead    time.Time
+	readMu       sync.Mutex
+	readCond     *sync.Cond
+	readBuf      bytes.Buffer
+	nextRecvSeq  uint32
+	finSeq       uint32
+	reorderBuf   map[uint32][]byte
+	reorderBytes int
+	remoteEOF    bool
+	resetErr     error
+	consumed     int
+	recvWindow   int
+	readDead     time.Time
 
-	writeMu      sync.Mutex
-	writeCond    *sync.Cond
-	sendWindow   int
-	localFinSent bool
-	writeClosed  bool
-	writeDead    time.Time
+	writeMu       sync.Mutex
+	writeCond     *sync.Cond
+	sendWindow    int
+	nextSendSeq   uint32
+	seqDecided    bool
+	seqEnabled    atomic.Bool
+	stripedActive atomic.Bool
+	activeLane    atomic.Pointer[laneConn]
+	burstCells    int
+	localFinSent  bool
+	writeClosed   bool
+	writeDead     time.Time
 
 	// True 0-RTT CellOpen.InitialData piggybacking (first Write within 3ms coalesces with CellOpen!)
 	openMu          sync.Mutex
@@ -332,15 +365,17 @@ type Stream struct {
 
 func newStream(id uint32, sess *Session, lane *laneConn, recvWin, sendWin int, host string, port uint16) *Stream {
 	st := &Stream{
-		id:         id,
-		sess:       sess,
-		host:       host,
-		port:       port,
-		recvWindow: recvWin,
-		sendWindow: sendWin,
+		id:          id,
+		sess:        sess,
+		host:        host,
+		port:        port,
+		recvWindow:  recvWin,
+		sendWindow:  sendWin,
+		nextRecvSeq: 1,
 	}
 	if lane != nil {
 		st.pinned.Store(lane)
+		st.activeLane.Store(lane)
 		lane.activeStreams.Add(1)
 	}
 	st.readCond = sync.NewCond(&st.readMu)
@@ -368,6 +403,80 @@ func (s *Stream) deliverData(data []byte, fin bool) {
 	}
 	s.readCond.Broadcast()
 	s.readMu.Unlock()
+}
+
+// deliverSeqData reorders multi-lane FlagSeq data cells cleanly into strict FIFO order.
+func (s *Stream) deliverSeqData(seq uint32, data []byte, fin bool) {
+	if seq == 0 {
+		s.deliverData(data, fin)
+		return
+	}
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	if s.resetErr != nil || s.remoteEOF {
+		return
+	}
+	if seq < s.nextRecvSeq {
+		return
+	}
+	if seq == s.nextRecvSeq {
+		if len(data) > 0 {
+			if s.readBuf.Len()+len(data) > maxPhantomStreamBuf {
+				s.resetErr = errors.New("phantom: stream receive buffer overflow")
+				s.remoteEOF = true
+				s.readCond.Broadcast()
+				return
+			}
+			s.readBuf.Write(data)
+			s.rxBytes.Add(uint64(len(data)))
+		}
+		s.nextRecvSeq++
+		if fin {
+			s.finSeq = seq
+		}
+		for len(s.reorderBuf) > 0 {
+			next, ok := s.reorderBuf[s.nextRecvSeq]
+			if !ok {
+				break
+			}
+			delete(s.reorderBuf, s.nextRecvSeq)
+			s.reorderBytes -= len(next)
+			if len(next) > 0 {
+				if s.readBuf.Len()+len(next) > maxPhantomStreamBuf {
+					s.resetErr = errors.New("phantom: stream receive buffer overflow")
+					s.remoteEOF = true
+					s.readCond.Broadcast()
+					return
+				}
+				s.readBuf.Write(next)
+				s.rxBytes.Add(uint64(len(next)))
+			}
+			s.nextRecvSeq++
+		}
+		if s.finSeq > 0 && s.nextRecvSeq > s.finSeq {
+			s.remoteEOF = true
+		}
+		s.readCond.Broadcast()
+		return
+	}
+	if s.readBuf.Len()+s.reorderBytes+len(data) > maxPhantomStreamBuf {
+		s.resetErr = errors.New("phantom: stream reorder buffer overflow")
+		s.remoteEOF = true
+		s.readCond.Broadcast()
+		return
+	}
+	if s.reorderBuf == nil {
+		s.reorderBuf = make(map[uint32][]byte, 8)
+	}
+	if _, dup := s.reorderBuf[seq]; !dup {
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		s.reorderBuf[seq] = cp
+		s.reorderBytes += len(cp)
+	}
+	if fin {
+		s.finSeq = seq
+	}
 }
 
 func (s *Stream) addSendCredit(delta int) {
@@ -440,8 +549,10 @@ func (s *Stream) Read(p []byte) (int, error) {
 	s.consumed += n
 	sendCredit := 0
 	thresh := s.recvWindow / 4
-	if thresh < 64*1024 {
-		thresh = 64 * 1024
+	if thresh < 32*1024 {
+		thresh = 32 * 1024
+	} else if thresh > 256*1024 {
+		thresh = 256 * 1024
 	}
 	if s.consumed >= thresh && !s.remoteEOF && s.resetErr == nil {
 		sendCredit = s.consumed
@@ -505,6 +616,9 @@ func (s *Stream) Write(p []byte) (int, error) {
 
 	shaper := s.sess.getShaper()
 	maxChunk := s.sess.adaptiveChunkSize(s.txBytes.Load())
+	if s.sess.activeFECK() >= 2 && maxChunk > phantomFECMaxPayload-16 {
+		maxChunk = phantomFECMaxPayload - 16
+	}
 	written := 0
 
 	chunks, pads := shaper.PlanChunks(p, s.txCells.Load(), maxChunk)
@@ -568,21 +682,52 @@ func (s *Stream) Write(p []byte) (int, error) {
 		}
 
 		// Keep per-stream strict FIFO ordering: priority can only monotonically step down (P0 -> P1 -> P2).
-		// Once a stream ever sends a cell on P2, bulkMode latches true so subsequent small writes NEVER
-		// jump ahead of queued P2 cells via P1!
 		prio := 2
 		if !s.bulkMode.Load() && len(chunk) <= interactiveMaxBytes && s.txCells.Load() < 8 && s.txBytes.Load() < 16*1024 {
 			prio = 1
 		} else {
 			s.bulkMode.Store(true)
 		}
-		payloadCopy := make([]byte, len(chunk))
-		copy(payloadCopy, chunk)
-		err := s.sess.sendOnStreamLane(s, prio, Cell{
+
+		// Assign contiguous FlagSeq from CellData #1 whenever stripedMode != "pinned" so transitioning
+		// from pinned -> multi-lane mid-stream NEVER has sequence gaps or out-of-order byte corruption!
+		s.writeMu.Lock()
+		if s.writeClosed {
+			s.writeMu.Unlock()
+			return written, net.ErrClosed
+		}
+		if !s.seqDecided {
+			mode, _ := s.sess.stripedMode.Load().(string)
+			s.seqEnabled.Store(mode != "pinned")
+			s.seqDecided = true
+		}
+		useSeq := s.seqEnabled.Load()
+		var cellSeq uint32
+		if useSeq {
+			s.nextSendSeq++
+			cellSeq = s.nextSendSeq
+		}
+		s.writeMu.Unlock()
+
+		multiLane := useSeq && s.shouldUseMultiLaneStripe()
+		var cellFlags byte
+		var payloadCopy []byte
+		if useSeq {
+			cellFlags |= FlagSeq
+			payloadCopy = make([]byte, 4+len(chunk))
+			binary.BigEndian.PutUint32(payloadCopy[:4], cellSeq)
+			copy(payloadCopy[4:], chunk)
+		} else {
+			payloadCopy = make([]byte, len(chunk))
+			copy(payloadCopy, chunk)
+		}
+
+		err := s.sess.sendDataCell(s, prio, Cell{
 			Type:     CellData,
+			Flags:    cellFlags,
 			StreamID: s.id,
 			Payload:  payloadCopy,
-		}, pads[i])
+		}, pads[i], multiLane)
 		if err != nil {
 			return written, err
 		}
@@ -602,9 +747,21 @@ func (s *Stream) CloseWrite() error {
 	}
 	s.localFinSent = true
 	s.writeClosed = true
+	useSeq := s.seqEnabled.Load()
+	var finSeq uint32
+	if useSeq {
+		s.nextSendSeq++
+		finSeq = s.nextSendSeq
+	}
 	s.writeCond.Broadcast()
 	s.writeMu.Unlock()
 
+	if useSeq {
+		var seqB [4]byte
+		binary.BigEndian.PutUint32(seqB[:], finSeq)
+		_ = s.sess.sendOnStreamLane(s, 2, Cell{Type: CellData, Flags: FlagFIN | FlagSeq, StreamID: s.id, Payload: seqB[:]}, 0)
+		return nil
+	}
 	// Enqueue FIN on P2 so it ALWAYS drains strictly after all queued P1/P2 CellData of this stream!
 	_ = s.sess.sendOnStreamLane(s, 2, Cell{Type: CellData, Flags: FlagFIN, StreamID: s.id}, 0)
 	return nil
@@ -719,7 +876,10 @@ type Session struct {
 	stripedMode     atomic.Value // string
 	redundantCtrl   atomic.Bool
 	asymmetricSwarm atomic.Bool
+	hasClientTuning atomic.Bool
 	fecMode         atomic.Value // string
+	fecEnc          *phantomFECEncoder
+	fecDec          *phantomFECDecoder
 
 	// Forward-secret ratchet state
 	ratchetMu   sync.Mutex
@@ -778,6 +938,8 @@ func NewSession(
 		createdAt:   time.Now(),
 		streams:     make(map[uint32]*Stream, 32),
 		ratchetRoot: keys.RatchetRoot,
+		fecEnc:      newPhantomFECEncoder("auto"),
+		fecDec:      newPhantomFECDecoder(),
 		ctx:         ctx,
 		cancel:      cancel,
 	}
@@ -828,7 +990,105 @@ func (s *Session) SetWindowProfile(m string)                         { s.windowP
 func (s *Session) SetStripedMode(m string)                           { s.stripedMode.Store(m) }
 func (s *Session) SetRedundantCtrl(v bool)                           { s.redundantCtrl.Store(v) }
 func (s *Session) SetAsymmetricSwarm(v bool)                         { s.asymmetricSwarm.Store(v) }
-func (s *Session) SetFECMode(m string)                               { s.fecMode.Store(m) }
+func (s *Session) SetFECMode(m string) {
+	s.fecMode.Store(m)
+	if s.fecEnc != nil {
+		s.fecEnc.SetMode(strings.ToLower(strings.TrimSpace(m)))
+	}
+}
+
+// ApplyRuntimeTuning applies authenticated per-session handshake tuning knobs immediately on connect.
+func (s *Session) ApplyRuntimeTuning(rt carrier.RuntimeTuning) {
+	if !rt.Present {
+		return
+	}
+	s.hasClientTuning.Store(true)
+	if rt.PaddingMode != "" {
+		s.SetPaddingMode(rt.PaddingMode)
+	}
+	if rt.MorphMode != "" {
+		s.SetMorphMode(rt.MorphMode)
+	}
+	if rt.WindowProfile != "" {
+		s.SetWindowProfile(rt.WindowProfile)
+	}
+	if rt.StripedMode != "" {
+		s.SetStripedMode(rt.StripedMode)
+	}
+	if rt.FECMode != "" {
+		s.SetFECMode(rt.FECMode)
+	}
+	s.SetRedundantCtrl(rt.RedundantCtrl)
+	s.SetAsymmetricSwarm(rt.AsymmetricSwarm)
+}
+
+// HasClientTuning reports whether the client supplied authenticated per-session handshake tuning.
+func (s *Session) HasClientTuning() bool {
+	return s.hasClientTuning.Load()
+}
+
+func (s *Session) activeFECK() int {
+	if s.fecEnc == nil {
+		return 0
+	}
+	s.lanesMu.RLock()
+	degraded := 0
+	var maxJ int64
+	for _, lc := range s.lanes {
+		if lc.closed.Load() {
+			continue
+		}
+		if lc.degraded.Load() {
+			degraded++
+		}
+		if j := lc.jitterNs.Load() / int64(time.Millisecond); j > maxJ {
+			maxJ = j
+		}
+	}
+	s.lanesMu.RUnlock()
+	return s.fecEnc.ActiveK(degraded, maxJ)
+}
+
+func (s *Session) targetBloatMs() int64 {
+	wp, _ := s.windowProfile.Load().(string)
+	switch strings.ToLower(strings.TrimSpace(wp)) {
+	case "gaming", "low_latency":
+		return 15
+	case "balanced":
+		return 50
+	case "max":
+		return 120
+	default:
+		return 35
+	}
+}
+
+func (s *Session) measureSessionBDP() (bdpBytes int64, totalBps int64, minRTTMs int64) {
+	s.lanesMu.RLock()
+	for _, lc := range s.lanes {
+		if lc.closed.Load() {
+			continue
+		}
+		if bps := lc.rateBps.Load(); bps > 0 {
+			totalBps += bps
+		}
+		br := lc.baseRTTNs.Load()
+		if br <= 0 {
+			br = lc.rttNs.Load()
+		}
+		if br > 0 {
+			ms := br / int64(time.Millisecond)
+			if ms > 0 && (minRTTMs == 0 || ms < minRTTMs) {
+				minRTTMs = ms
+			}
+		}
+	}
+	s.lanesMu.RUnlock()
+	if totalBps > 0 && minRTTMs > 0 {
+		bdpBytes = (totalBps * minRTTMs) / 1000
+	}
+	return bdpBytes, totalBps, minRTTMs
+}
 
 func (s *Session) getShaper() PaddingShaper {
 	pm, _ := s.paddingMode.Load().(string)
@@ -852,26 +1112,41 @@ func (s *Session) windowSizes() (recvWin, chunk int) {
 	wp, _ := s.windowProfile.Load().(string)
 	switch strings.ToLower(strings.TrimSpace(wp)) {
 	case "gaming", "low_latency":
-		return 1 * 1024 * 1024, 16 * 1024
+		return 256 * 1024, 16 * 1024
 	case "balanced":
-		return 8 * 1024 * 1024, 32 * 1024
+		return 1 * 1024 * 1024, 32 * 1024
 	case "auto", "adaptive":
-		rtt := s.bestRTTMs()
+		bdp, totalBps, rtt := s.measureSessionBDP()
 		jit := s.maxJitterMs()
-		if rtt > 150 || jit > 40 {
-			return 4 * 1024 * 1024, 16 * 1024
+		win := 512 * 1024
+		if bdp > 0 {
+			w := int(bdp * 3)
+			if w < 256*1024 {
+				w = 256 * 1024
+			} else if w > 12*1024*1024 {
+				w = 12 * 1024 * 1024
+			}
+			win = w
 		}
-		if rtt > 70 || jit > 20 {
-			return 8 * 1024 * 1024, 32 * 1024
+		switch {
+		case rtt > 180 || jit > 38:
+			return win, 16 * 1024
+		case rtt > 120 || jit > 22:
+			return win, 24 * 1024
+		case totalBps >= 5*1024*1024:
+			return win, 60 * 1024
+		case totalBps >= 3*1024*1024:
+			return win, 44 * 1024
+		default:
+			return win, 32 * 1024
 		}
-		return 16 * 1024 * 1024, 60 * 1024
 	default: // "max"
 		return defaultStreamWindow, defaultChunkSize
 	}
 }
 
 // adaptiveChunkSize dynamically scales per-cell chunk size based on stream lifecycle,
-// active stream concurrency (manhua/web burst interleaving!), and live RTT/jitter.
+// active stream concurrency (manhua/web burst interleaving!), and live BDP/RTT/jitter.
 func (s *Session) adaptiveChunkSize(streamTxBytes uint64) int {
 	wp, _ := s.windowProfile.Load().(string)
 	norm := strings.ToLower(strings.TrimSpace(wp))
@@ -883,21 +1158,18 @@ func (s *Session) adaptiveChunkSize(streamTxBytes uint64) int {
 	activeStreams := len(s.streams)
 	s.streamsMu.RUnlock()
 
-	// Interactive / small-image burst phase: keep chunks nimble (12-16 KB) so parallel images interleave cleanly!
-	if streamTxBytes < 128*1024 {
+	if streamTxBytes < 64*1024 {
 		if activeStreams >= 6 {
 			return 12 * 1024
 		}
 		return 16 * 1024
 	}
-	// Medium ramp phase (128 KB .. 512 KB)
-	if streamTxBytes < 512*1024 {
+	if streamTxBytes < 256*1024 {
 		if base > 32*1024 {
 			return 32 * 1024
 		}
 		return base
 	}
-	// High-concurrency steady state keeps chunks moderate to prevent HoL stalls
 	if activeStreams >= 10 && base > 32*1024 {
 		return 32 * 1024
 	}
@@ -1029,8 +1301,17 @@ func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *
 		if lc.degraded.Load() {
 			score += 250_000_000
 		}
-		if preferFullDuplex && lc.raw.LaneKind() != "p-ws" {
+		if preferFullDuplex && lc.raw.LaneKind() != "p-ws" && lc.raw.LaneKind() != "p-h2" {
 			score += 60_000_000
+		}
+		// Asymmetric UL/DL lane separation when >= 3 healthy lanes exist:
+		// Client biases odd laneIDs for UL-heavy flows, server biases even laneIDs for DL-heavy flows!
+		if !forControl && s.asymmetricSwarm.Load() && healthyCount >= 3 {
+			if s.isClient && (lc.laneID%2 == 0) {
+				score += 22_000_000
+			} else if !s.isClient && (lc.laneID%2 == 1) {
+				score += 22_000_000
+			}
 		}
 		if mode == "pinned" && !forControl && i > 0 {
 			score += 4_000_000
@@ -1044,6 +1325,183 @@ func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *
 		}
 	}
 	return best, second
+}
+
+func (st *Stream) shouldUseMultiLaneStripe() bool {
+	if st.stripedActive.Load() {
+		return true
+	}
+	mode, _ := st.sess.stripedMode.Load().(string)
+	if mode == "pinned" || st.sess.LaneCount() < 2 {
+		return false
+	}
+	if mode == "striped" {
+		if st.txBytes.Load() >= 32*1024 {
+			st.stripedActive.Store(true)
+			return true
+		}
+		return false
+	}
+	// "smart": stay strictly pinned on clean links (e.g. 16 Mbps Wi-Fi); engage only if pinned lane actually queues up!
+	if st.txBytes.Load() >= 256*1024 {
+		if lc := st.pinned.Load(); lc != nil && (lc.queueLen() >= 8 || lc.degraded.Load()) {
+			st.stripedActive.Store(true)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) pickStripedLane(cur *laneConn, smart bool) *laneConn {
+	s.lanesMu.RLock()
+	defer s.lanesMu.RUnlock()
+	if len(s.lanes) <= 1 {
+		return cur
+	}
+	var best *laneConn
+	bestScore := int64(1 << 60)
+	for _, lc := range s.lanes {
+		if lc.closed.Load() || lc.degraded.Load() {
+			continue
+		}
+		rttMs := lc.rttNs.Load() / int64(time.Millisecond)
+		if rttMs <= 0 {
+			rttMs = 50
+		}
+		frameMs := int64(10)
+		if bps := lc.rateBps.Load(); bps >= 64*1024 {
+			frameMs = (32 * 1024 * 1000) / bps
+			if frameMs < 2 {
+				frameMs = 2
+			} else if frameMs > 120 {
+				frameMs = 120
+			}
+		}
+		// EDT estimated arrival time in ms
+		sc := rttMs + int64(lc.queueLen()+1)*frameMs
+		if !smart && cur != nil && lc == cur {
+			sc += 8
+		}
+		if sc < bestScore {
+			bestScore = sc
+			best = lc
+		}
+	}
+	if best != nil {
+		return best
+	}
+	return cur
+}
+
+func (s *Session) pickBackupLane(primaryID uint64) *laneConn {
+	s.lanesMu.RLock()
+	defer s.lanesMu.RUnlock()
+	var best *laneConn
+	bestQ := 1 << 30
+	for _, lc := range s.lanes {
+		if lc.closed.Load() || lc.id == primaryID || lc.degraded.Load() {
+			continue
+		}
+		if q := lc.queueLen(); q < bestQ {
+			bestQ = q
+			best = lc
+		}
+	}
+	return best
+}
+
+func (s *Session) paceLaneBulk(lc *laneConn, payloadLen int) error {
+	if lc == nil || lc.pacer == nil || payloadLen <= 0 {
+		return nil
+	}
+	rttNs := lc.rttNs.Load()
+	baseNs := lc.baseRTTNs.Load()
+	var bloatMs int64
+	if rttNs > 0 && baseNs > 0 && rttNs > baseNs {
+		bloatMs = (rttNs - baseNs) / int64(time.Millisecond)
+	}
+	rateBps := lc.rateBps.Load()
+	var laneBDP int64
+	if rateBps > 0 && baseNs > 0 {
+		laneBDP = (rateBps * baseNs) / int64(time.Second)
+	}
+	if wait := lc.pacer.PaceBulk(payloadLen, rateBps, lc.queueLen(), bloatMs, s.targetBloatMs(), laneBDP); wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-s.ctx.Done():
+			t.Stop()
+			return net.ErrClosed
+		}
+	}
+	return nil
+}
+
+// sendDataCell paces bulk writes via Copa, optionally stripes across healthy lanes (FlagSeq),
+// and optionally attaches cross-lane XOR-FEC parity (CellFEC = 0x0C) when fec_mode is active.
+func (s *Session) sendDataCell(st *Stream, prio int, cell Cell, padLen int, striped bool) error {
+	s.lastActiveNs.Store(time.Now().UnixNano())
+	var lc *laneConn
+	if striped {
+		cur := st.activeLane.Load()
+		if cur == nil || cur.closed.Load() {
+			cur = st.pinned.Load()
+		}
+		mode, _ := s.stripedMode.Load().(string)
+		smart := mode != "striped"
+		burstLim := 4
+		if smart {
+			burstLim = 8
+		}
+		if cur == nil || cur.closed.Load() || cur.degraded.Load() || st.burstCells >= burstLim || cur.queueLen() >= 6 {
+			next := s.pickStripedLane(cur, smart)
+			if next != nil {
+				cur = next
+				st.activeLane.Store(cur)
+				st.burstCells = 0
+			}
+		}
+		st.burstCells++
+		lc = cur
+	}
+	if lc == nil || lc.closed.Load() {
+		return s.sendOnStreamLane(st, prio, cell, padLen)
+	}
+	if prio >= 2 {
+		if err := s.paceLaneBulk(lc, len(cell.Payload)); err != nil {
+			return err
+		}
+	}
+
+	// Optional cross-lane XOR-FEC (0% overhead on clean links in "auto" mode!)
+	if k := s.activeFECK(); k >= 2 && s.fecEnc != nil && len(cell.Payload)+6 <= phantomFECMaxPayload {
+		rawRec := make([]byte, 6+len(cell.Payload))
+		rawRec[0] = cell.Type
+		rawRec[1] = cell.Flags
+		binary.BigEndian.PutUint32(rawRec[2:6], cell.StreamID)
+		copy(rawRec[6:], cell.Payload)
+		if gid, idx, parity := s.fecEnc.AddCell(k, rawRec); gid > 0 {
+			tagged := make([]byte, 6+len(cell.Payload))
+			binary.BigEndian.PutUint32(tagged[0:4], gid)
+			tagged[4] = byte(k)
+			tagged[5] = idx
+			copy(tagged[6:], cell.Payload)
+			cell.Flags |= FlagFEC
+			cell.Payload = tagged
+			if err := lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen}); err != nil {
+				return err
+			}
+			if len(parity) > 0 {
+				backup := s.pickBackupLane(lc.id)
+				if backup == nil {
+					backup = lc
+				}
+				_ = backup.enqueue(2, outboundCell{cell: Cell{Type: CellFEC, Payload: parity}})
+			}
+			return nil
+		}
+	}
+	return lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen})
 }
 
 func (s *Session) sendOnStreamLane(st *Stream, prio int, cell Cell, padLen int) error {
@@ -1065,6 +1523,11 @@ func (s *Session) sendOnStreamLane(st *Stream, prio int, cell Cell, padLen int) 
 			}
 			next.activeStreams.Add(1)
 			lc = next
+		}
+	}
+	if prio >= 2 && cell.Type == CellData && len(cell.Payload) > 0 {
+		if err := s.paceLaneBulk(lc, len(cell.Payload)); err != nil {
+			return err
 		}
 	}
 	return lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen})
@@ -1096,7 +1559,7 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 	}
 	sid := s.nextSID.Add(2)
 	recvWin, _ := s.windowSizes()
-	st := newStream(sid, s, lc, recvWin, defaultStreamWindow, host, port)
+	st := newStream(sid, s, lc, recvWin, recvWin, host, port)
 	st.pendingOpenAddr = EncodeAddress(host, port)
 
 	s.streamsMu.Lock()
@@ -1360,7 +1823,7 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 			return
 		}
 		recvWin, _ := s.windowSizes()
-		st := newStream(cell.StreamID, s, lc, recvWin, defaultStreamWindow, addr.Host, addr.Port)
+		st := newStream(cell.StreamID, s, lc, recvWin, recvWin, addr.Host, addr.Port)
 		st.openSent.Store(true)
 		s.streamsMu.Lock()
 		if _, dup := s.streams[cell.StreamID]; dup {
@@ -1383,11 +1846,38 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 		}
 
 	case CellData:
+		payload := cell.Payload
+		flags := cell.Flags
+		if (flags&FlagFEC) != 0 && len(payload) >= 6 {
+			gid := binary.BigEndian.Uint32(payload[0:4])
+			k := int(payload[4])
+			idx := payload[5]
+			inner := payload[6:]
+			origFlags := flags &^ FlagFEC
+			if s.fecDec != nil {
+				recBuf := make([]byte, 6+len(inner))
+				recBuf[0] = CellData
+				recBuf[1] = origFlags
+				binary.BigEndian.PutUint32(recBuf[2:6], cell.StreamID)
+				copy(recBuf[6:], inner)
+				if rec, ok := s.fecDec.RecordData(gid, k, idx, recBuf); ok {
+					s.dispatchRecoveredFECCell(lc, rec)
+				}
+			}
+			payload = inner
+			flags = origFlags
+		}
 		s.streamsMu.RLock()
 		st := s.streams[cell.StreamID]
 		s.streamsMu.RUnlock()
 		if st != nil {
-			st.deliverData(cell.Payload, (cell.Flags&FlagFIN) != 0)
+			fin := (flags & FlagFIN) != 0
+			if (flags&FlagSeq) != 0 && len(payload) >= 4 {
+				seq := binary.BigEndian.Uint32(payload[:4])
+				st.deliverSeqData(seq, payload[4:], fin)
+			} else {
+				st.deliverData(payload, fin)
+			}
 		}
 
 	case CellFlow:
@@ -1442,6 +1932,12 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 			sentNs := int64(binary.BigEndian.Uint64(cell.Payload[:8]))
 			rtt := time.Now().UnixNano() - sentNs
 			if rtt > 0 && rtt < int64(30*time.Second) {
+				if base := lc.baseRTTNs.Load(); base <= 0 || rtt < base {
+					lc.baseRTTNs.Store(rtt)
+				} else {
+					// Gently decay minRTT upward over time so network path shifts adapt smoothly
+					lc.baseRTTNs.Store(base + (rtt-base)/64)
+				}
 				prev := lc.rttNs.Load()
 				if prev > 0 {
 					diff := rtt - prev
@@ -1609,8 +2105,27 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 			onSync(cell.Payload)
 		}
 
-	case CellChaff, CellFEC:
-		// Cover traffic / FEC silently absorbed
+	case CellFEC:
+		if s.fecDec != nil && len(cell.Payload) >= 10 {
+			if rec, ok := s.fecDec.RecordParity(cell.Payload); ok {
+				s.dispatchRecoveredFECCell(lc, rec)
+			}
+		}
+
+	case CellChaff:
+		// Cover traffic silently absorbed
+	}
+}
+
+func (s *Session) dispatchRecoveredFECCell(lc *laneConn, raw []byte) {
+	if len(raw) < 6 {
+		return
+	}
+	cType := raw[0]
+	cFlags := raw[1] &^ FlagFEC
+	sid := binary.BigEndian.Uint32(raw[2:6])
+	if cType == CellData {
+		s.handleCell(lc, Cell{Type: cType, Flags: cFlags, StreamID: sid, Payload: raw[6:]})
 	}
 }
 
@@ -1738,22 +2253,37 @@ func (s *Session) Stats(failovers uint64) EngineStats {
 	activeStreams := len(s.streams)
 	s.streamsMu.RUnlock()
 
+	var fecRec uint64
+	if s.fecDec != nil {
+		fecRec = s.fecDec.RecoveredCount()
+	}
+	fecK := 0
+	if s.fecEnc != nil {
+		fecK = s.fecEnc.CurrentK()
+	}
+	wp, _ := s.windowProfile.Load().(string)
+	winBytes, _ := s.windowSizes()
+
 	return EngineStats{
-		Endpoint:      s.endpoint,
-		Transport:     "phantom",
-		Cipher:        CipherName(s.keys.CipherID),
-		PQActive:      s.keys.PQActive,
-		PQLevel:       s.keys.PQLevel,
-		ZeroRTTUsed:   s.keys.ZeroRTTUsed,
-		RatchetEpoch:  s.ratchetEp.Load(),
-		HandshakeMs:   s.hsMs,
-		ActiveLanes:   len(laneList),
-		ActiveStreams: activeStreams,
-		RTTMs:         bestRTT,
-		TxBytes:       txSum,
-		RxBytes:       rxSum,
-		Failovers:     failovers,
-		Lanes:         laneList,
+		Endpoint:       s.endpoint,
+		Transport:      "phantom",
+		Cipher:         CipherName(s.keys.CipherID),
+		PQActive:       s.keys.PQActive,
+		PQLevel:        s.keys.PQLevel,
+		ZeroRTTUsed:    s.keys.ZeroRTTUsed,
+		RatchetEpoch:   s.ratchetEp.Load(),
+		HandshakeMs:    s.hsMs,
+		ActiveLanes:    len(laneList),
+		ActiveStreams:  activeStreams,
+		RTTMs:          bestRTT,
+		TxBytes:        txSum,
+		RxBytes:        rxSum,
+		Failovers:      failovers,
+		FECRecovered:   fecRec,
+		FECActiveK:     fecK,
+		WindowProfile:  wp,
+		WindowBDPBytes: int64(winBytes),
+		Lanes:          laneList,
 	}
 }
 
@@ -2096,14 +2626,25 @@ func (sv *Server) ArchivedBytes() (uint64, uint64) {
 	return sv.archivedTx.Load(), sv.archivedRx.Load()
 }
 
-// ServeHTTP handles both full-duplex WebSocket (/p) and HTTP/3/H2 split-stream (/p?s=<token>) PHANTOM lanes.
+// ServeHTTP handles full-duplex WebSocket (/p), HTTP/2 stream-one (/p?s=<token>&m=one),
+// and HTTP/3/H2 split-stream (/p?s=<token>) PHANTOM lanes.
 func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if websocket.IsWebSocketUpgrade(r) {
-		conn, err := sv.upgrader.Upgrade(w, r, nil)
+		xm := strings.TrimSpace(r.URL.Query().Get("xm"))
+		var respHdr http.Header
+		if len(xm) >= 12 && len(xm) <= 64 {
+			respHdr = http.Header{"X-Wire-Mask": []string{"1"}}
+		}
+		conn, err := sv.upgrader.Upgrade(w, r, respHdr)
 		if err != nil {
 			return
 		}
-		lane := wrapBinaryLane(conn)
+		var lane RawLane
+		if respHdr != nil {
+			lane = wrapBinaryLaneWithMask(conn, sv.psk, xm, false)
+		} else {
+			lane = wrapBinaryLane(conn)
+		}
 		sv.handleRawLane(lane, r.RemoteAddr)
 		return
 	}
@@ -2165,6 +2706,31 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case http.MethodPost:
+		if r.URL.Query().Get("m") == "one" {
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			lane, err := newH3ServerLane(token, sv.psk, w, flusher)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			defer func() { _ = lane.Close() }()
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Cache-Control", "no-store, no-transform")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+			flusher.Flush()
+
+			go func() {
+				_ = lane.ingestPost(r.Body, 0)
+				_ = lane.Close()
+			}()
+			sv.handleRawLane(lane, r.RemoteAddr)
+			return
+		}
 		sv.mu.RLock()
 		lane := sv.h3Lanes[token]
 		sv.mu.RUnlock()
@@ -2260,6 +2826,9 @@ func (sv *Server) handleRawLane(lane RawLane, remoteAddr string) {
 	}
 
 	sess := NewSession(dp.SessionID, false, keys, remoteAddr, 0)
+	if dp.Tuning.Present {
+		sess.ApplyRuntimeTuning(dp.Tuning)
+	}
 	sess.SetHandlers(
 		func(ctx context.Context, st *Stream, addr Address, initData []byte) {
 			if sv.onStream != nil {
@@ -2323,10 +2892,16 @@ func DialSession(
 	t0 := time.Now()
 	var lane RawLane
 	var err error
+	alpn := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
 	if useH3 {
 		lane, err = DialH3Lane(ctx, ep, hsCfg.PSK, timeout)
 		if err != nil {
 			// Clean fallback to uTLS full-duplex binary if UDP-443 is blocked on current network
+			lane, err = DialBinaryLane(ctx, ep, timeout)
+		}
+	} else if alpn == "h2" {
+		lane, err = DialH2Lane(ctx, ep, hsCfg.PSK, timeout)
+		if err != nil {
 			lane, err = DialBinaryLane(ctx, ep, timeout)
 		}
 	} else {
@@ -2394,8 +2969,14 @@ func AttachLane(
 ) error {
 	var lane RawLane
 	var err error
+	alpn := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
 	if useH3 {
 		lane, err = DialH3Lane(ctx, ep, psk, timeout)
+		if err != nil {
+			lane, err = DialBinaryLane(ctx, ep, timeout)
+		}
+	} else if alpn == "h2" {
+		lane, err = DialH2Lane(ctx, ep, psk, timeout)
 		if err != nil {
 			lane, err = DialBinaryLane(ctx, ep, timeout)
 		}

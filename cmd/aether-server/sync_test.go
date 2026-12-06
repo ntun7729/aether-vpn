@@ -372,9 +372,9 @@ func TestSyncClearAdblockEmitsEmptyArraysAndMonotonicTimestamp(t *testing.T) {
 	}
 }
 
-func TestV14PrismWSWireMaskAdminHardeningReplayAndPersistence(t *testing.T) {
-	const psk = "v14-prism-hardening-psk-secret-999"
-	const adminKey = "v14-admin-key-secret-777"
+func TestV15StrataVortexWSWireMaskAdminHardeningReplayAndPersistence(t *testing.T) {
+	const psk = "v15-strata-hardening-psk-secret-999"
+	const adminKey = "v15-admin-key-secret-777"
 
 	// Local TCP echo server
 	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -402,10 +402,10 @@ func TestV14PrismWSWireMaskAdminHardeningReplayAndPersistence(t *testing.T) {
 	t.Setenv("STATE_PATH", stateFile)
 
 	srv1 := NewServer(psk, adminKey, "/ws/sync", true, true, true, []string{"94.140.14.14:53"}, "")
-	_, err = srv1.applySyncPatch(SyncPatch{ProtocolProfile: "prism", DNSPreset: "adguard_doq"}, [16]byte{}, false, true)
+	_, err = srv1.applySyncPatch(SyncPatch{ProtocolProfile: "strata", DNSPreset: "adguard_doq"}, [16]byte{}, false, true)
 	if err != nil {
 		srv1.CloseAll()
-		t.Fatalf("applySyncPatch prism: %v", err)
+		t.Fatalf("applySyncPatch strata: %v", err)
 	}
 	// Wait briefly for async savePersistedConfig
 	deadline := time.Now().Add(2 * time.Second)
@@ -420,7 +420,7 @@ func TestV14PrismWSWireMaskAdminHardeningReplayAndPersistence(t *testing.T) {
 	srv := NewServer(psk, adminKey, "/ws/sync", true, false, false, []string{"1.1.1.1:53"}, "")
 	defer srv.CloseAll()
 	loaded := srv.getSyncConfig()
-	if loaded.Transport != "prism" || loaded.DNSPreset != "adguard_doq" || loaded.WindowProfile != "auto" || loaded.StripedMode != "smart" {
+	if loaded.Transport != "strata" || loaded.ProtocolProfile != "strata" || loaded.DNSPreset != "adguard_doq" || loaded.WindowProfile != "auto" || loaded.StripedMode != "smart" {
 		t.Fatalf("persisted config not restored on restart: %+v", loaded)
 	}
 
@@ -512,34 +512,58 @@ func TestV14PrismWSWireMaskAdminHardeningReplayAndPersistence(t *testing.T) {
 		t.Fatalf("expected stealth HTML decoy on replayed POST /cfg, got ct=%q", r2.Header.Get("Content-Type"))
 	}
 
-	// 4. End-to-end Aether-Prism stream proxy through ClientManager -> aether-server -> echo server
+	// 4. End-to-end Aether-Strata swarm stream proxy + SyncAckSeq verification
 	wsURL := "ws" + strings.TrimPrefix(tsrv.URL, "http") + "/ws/sync"
-	prismMgr, err := session.NewClientManager(session.ClientConfig{
-		PSK:         psk,
-		Carriers:    2,
-		StripedMode: "smart",
+	ackCh := make(chan int64, 4)
+	strataMgr, err := session.NewClientManager(session.ClientConfig{
+		PSK:           psk,
+		Carriers:      3,
+		StripedMode:   "smart",
+		WindowProfile: "auto",
 		Endpoints: []carrier.Endpoint{
-			{Name: "prism-test", URL: wsURL, Transport: "prism", WireMask: true, Priority: 0},
+			{Name: "strata-test", URL: wsURL, Transport: "strata", WireMask: true, Priority: 0},
+		},
+		OnConfigSync: func(payload []byte) {
+			var sc SyncConfig
+			if json.Unmarshal(payload, &sc) == nil && sc.SyncAckSeq > 0 {
+				select {
+				case ackCh <- sc.SyncAckSeq:
+				default:
+				}
+			}
 		},
 	}, nil)
 	if err != nil {
-		t.Fatalf("NewClientManager(prism): %v", err)
+		t.Fatalf("NewClientManager(strata): %v", err)
 	}
-	defer prismMgr.Close()
+	defer strataMgr.Close()
 	sctx, scancel := context.WithTimeout(context.Background(), 6*time.Second)
-	if err := prismMgr.Start(sctx); err != nil {
+	if err := strataMgr.Start(sctx); err != nil {
 		scancel()
-		t.Fatalf("prismMgr.Start: %v", err)
+		t.Fatalf("strataMgr.Start: %v", err)
 	}
 	scancel()
 
+	// Verify SyncAckSeq echo on live patch
+	if err := strataMgr.SendConfigSync([]byte(`{"window_profile":"balanced","sync_seq":42}`)); err != nil {
+		t.Fatalf("strata SendConfigSync: %v", err)
+	}
+	select {
+	case gotAck := <-ackCh:
+		if gotAck != 42 {
+			t.Fatalf("expected SyncAckSeq 42, got %d", gotAck)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SyncAckSeq=42")
+	}
+
 	octx, ocancel := context.WithTimeout(context.Background(), 5*time.Second)
-	st, err := prismMgr.OpenStream(octx, echoHost, uint16(echoPort))
+	st, err := strataMgr.OpenStream(octx, echoHost, uint16(echoPort))
 	ocancel()
 	if err != nil {
-		t.Fatalf("prism OpenStream: %v", err)
+		t.Fatalf("strata OpenStream: %v", err)
 	}
-	payload := bytes.Repeat([]byte("AETHER-PRISM-V14-MULTI-ALPN!"), 3000)
+	payload := bytes.Repeat([]byte("AETHER-STRATA-V15-MULTI-ALPN!"), 3000)
 	wErrCh := make(chan error, 1)
 	go func() {
 		if _, werr := st.Write(payload); werr != nil {
@@ -551,7 +575,46 @@ func TestV14PrismWSWireMaskAdminHardeningReplayAndPersistence(t *testing.T) {
 	echoed, err := io.ReadAll(st)
 	st.Close()
 	if err != nil || <-wErrCh != nil || !bytes.Equal(echoed, payload) {
-		t.Fatalf("prism echo failed: err=%v len=%d/%d", err, len(echoed), len(payload))
+		t.Fatalf("strata echo failed: err=%v len=%d/%d", err, len(echoed), len(payload))
+	}
+
+	// 4b. End-to-end Aether-Vortex stream proxy with WireMask
+	vortexMgr, err := session.NewClientManager(session.ClientConfig{
+		PSK:      psk,
+		Carriers: 2,
+		Endpoints: []carrier.Endpoint{
+			{Name: "vortex-test", URL: wsURL, Transport: "vortex", WireMask: true, Priority: 0},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewClientManager(vortex): %v", err)
+	}
+	defer vortexMgr.Close()
+	vctx, vcancel := context.WithTimeout(context.Background(), 6*time.Second)
+	if err := vortexMgr.Start(vctx); err != nil {
+		vcancel()
+		t.Fatalf("vortexMgr.Start: %v", err)
+	}
+	vcancel()
+	octxV, ocancelV := context.WithTimeout(context.Background(), 5*time.Second)
+	stV, err := vortexMgr.OpenStream(octxV, echoHost, uint16(echoPort))
+	ocancelV()
+	if err != nil {
+		t.Fatalf("vortex OpenStream: %v", err)
+	}
+	vPayload := bytes.Repeat([]byte("AETHER-VORTEX-V15-STREAMING!"), 2000)
+	vErrCh := make(chan error, 1)
+	go func() {
+		if _, werr := stV.Write(vPayload); werr != nil {
+			vErrCh <- werr
+			return
+		}
+		vErrCh <- stV.CloseWrite()
+	}()
+	vEchoed, err := io.ReadAll(stV)
+	stV.Close()
+	if err != nil || <-vErrCh != nil || !bytes.Equal(vEchoed, vPayload) {
+		t.Fatalf("vortex echo failed: err=%v len=%d/%d", err, len(vEchoed), len(vPayload))
 	}
 
 	// 5. End-to-end WebSocket WireMask stream proxy

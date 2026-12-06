@@ -91,7 +91,7 @@ func TestPhase3TelemetryMorphAdaptiveAndRedundantCtrl(t *testing.T) {
 		}
 	}
 
-	// 4. Adaptive chunk sizing responds to high RTT/jitter
+	// 4. Adaptive chunk sizing responds to high RTT/jitter AND scales 32KB (<=30 Mbps Wi-Fi) -> 60KB (fiber)
 	client.rttMs.Store(180)
 	client.SetMorphMode("off")
 	if gotChunk := client.getChunkSize(); gotChunk != 16*1024 {
@@ -99,8 +99,18 @@ func TestPhase3TelemetryMorphAdaptiveAndRedundantCtrl(t *testing.T) {
 	}
 	client.rttMs.Store(20)
 	client.jitterMs.Store(3)
+	if gotChunk := client.getChunkSize(); gotChunk != 32*1024 {
+		t.Fatalf("auto window profile at 20ms RTT (baseline Wi-Fi) expected 32KB chunk, got %d", gotChunk)
+	}
+	client.carrierMu.RLock()
+	for _, c := range client.carriers {
+		if rt := client.carrierRateBps[c.CarrierID()]; rt != nil {
+			rt.Store(6 * 1024 * 1024) // Simulate 48+ Mbps fiber link
+		}
+	}
+	client.carrierMu.RUnlock()
 	if gotChunk := client.getChunkSize(); gotChunk != StreamChunkSize {
-		t.Fatalf("auto window profile at 20ms RTT expected 60KB chunk, got %d", gotChunk)
+		t.Fatalf("auto window profile on clean 48+ Mbps fiber expected 60KB chunk, got %d", gotChunk)
 	}
 }
 

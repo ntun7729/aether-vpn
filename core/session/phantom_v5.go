@@ -31,10 +31,18 @@ type pendingPQRatchet struct {
 	createdAt time.Time
 }
 
-// useV5Wire returns true when this session uses encrypted PHANTOM v5 wire framing
-// (CipherNone / Aether-Fast intentionally stays on zero-overhead v1 pass-through framing).
+// useV5Wire returns true whenever this session negotiated V5 framing — including CipherNone so
+// V5 SACK, Copa delay-gradient pacing, BDP windowing, bundling, and FEC stay active for fair speed comparisons!
 func (s *Session) useV5Wire() bool {
-	return s.Cipher != nil && s.Cipher.IsV5() && s.Cipher.CipherID != acrypto.CipherNone
+	return s.Cipher != nil && s.Cipher.IsV5()
+}
+
+// ActiveFECK returns the current live XOR-FEC block size K (0 = disabled / 0% overhead).
+func (s *Session) ActiveFECK() int {
+	if s.fecEnc == nil {
+		return 0
+	}
+	return s.fecEnc.CurrentK()
 }
 
 // SetFECMode sets the adaptive XOR-FEC mode ("auto" | "off" | "always") live.
@@ -200,23 +208,40 @@ func (s *Session) sendOnCarrierV5(c carrier.Conn, f *proto.Frame, pad int, highP
 		}
 	}
 
-	// BDP delivery-rate pacing applies ONLY to bulk Tier 3 traffic when carrier starts queueing!
+	// Copa delay-gradient + delivery-rate pacing applies ONLY to bulk Tier 3 traffic!
 	if !highPriority && f.Type == proto.FrameStreamData {
+		cid := c.CarrierID()
 		s.carrierMu.RLock()
-		pacer := s.carrierPacer[c.CarrierID()]
+		pacer := s.carrierPacer[cid]
 		var rateBps int64
-		if rt := s.carrierRateBps[c.CarrierID()]; rt != nil {
+		if rt := s.carrierRateBps[cid]; rt != nil {
 			rateBps = rt.Load()
 		}
+		rttNs := s.carrierRTTNs[cid]
+		baseRTTNs := s.carrierBaseRTTNs[cid]
 		s.carrierMu.RUnlock()
 		if s.retransRing != nil {
 			if peerRate := int64(s.retransRing.peerRxBps.Load()); peerRate > rateBps {
 				rateBps = peerRate
 			}
 		}
+		var bloatMs int64
+		if rttNs > 0 && baseRTTNs > 0 && rttNs > baseRTTNs {
+			bloatMs = (rttNs - baseRTTNs) / int64(time.Millisecond)
+		}
+		var carrierBDP int64
+		if rateBps > 0 && baseRTTNs > 0 {
+			carrierBDP = (rateBps * baseRTTNs) / int64(time.Second)
+		}
 		if pacer != nil {
-			if wait := pacer.PaceBulk(len(f.Payload), rateBps, c.QueueLen()); wait > 0 {
-				time.Sleep(wait)
+			if wait := pacer.PaceBulkCopa(len(f.Payload), rateBps, c.QueueLen(), bloatMs, s.targetBloatMs(), carrierBDP); wait > 0 {
+				t := time.NewTimer(wait)
+				select {
+				case <-t.C:
+				case <-s.ctx.Done():
+					t.Stop()
+					return ErrSessionClosed
+				}
 			}
 		}
 	}
@@ -316,20 +341,12 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 	}
 
 	hdrOverhead := acrypto.V5HeaderSize
-	if s.Cipher.CipherID == acrypto.CipherNone {
-		hdrOverhead = 8
-	}
 	need := hdrOverhead + len(wirePlain) + acrypto.TagSize
 	raw := carrier.AcquireFrameBuf(need)
 	buf := raw[:hdrOverhead+len(wirePlain)]
 	copy(buf[hdrOverhead:], wirePlain)
 
-	var wire []byte
-	if s.Cipher.CipherID == acrypto.CipherNone {
-		wire = s.Cipher.SealInPlace(buf, len(wirePlain))
-	} else {
-		wire = s.Cipher.SealV5InPlace(buf, wireFlags, len(wirePlain))
-	}
+	wire := s.Cipher.SealV5InPlace(buf, wireFlags, len(wirePlain))
 	if wire == nil {
 		carrier.ReleaseFrameBuf(raw)
 		return ErrPayloadTooLarge
@@ -344,11 +361,7 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 			raw = carrier.AcquireFrameBuf(need)
 			buf = raw[:hdrOverhead+len(wirePlain)]
 			copy(buf[hdrOverhead:], wirePlain)
-			if s.Cipher.CipherID == acrypto.CipherNone {
-				wire = s.Cipher.SealInPlace(buf, len(wirePlain))
-			} else {
-				wire = s.Cipher.SealV5InPlace(buf, wireFlags, len(wirePlain))
-			}
+			wire = s.Cipher.SealV5InPlace(buf, wireFlags, len(wirePlain))
 			if wire == nil {
 				carrier.ReleaseFrameBuf(raw)
 				return ErrPayloadTooLarge
@@ -393,15 +406,6 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 // handleV5Payload processes a decrypted PHANTOM v5 payload: unwraps optional FEC header,
 // deduplicates reliableSeq & triggers SACKs, unpacks optional FrameBundle, and dispatches frames.
 func (s *Session) handleV5Payload(src carrier.Conn, flags byte, plain []byte, wireLen int) error {
-	if s.Cipher.CipherID == acrypto.CipherNone {
-		frame, err := proto.DecodeFrameZeroCopy(plain)
-		if err != nil {
-			return err
-		}
-		s.handleFrame(src, &frame)
-		return nil
-	}
-
 	// 1. Unwrap FEC-tagged data packet if packet class == V5ClassFEC
 	if (flags & 0x03) == acrypto.V5ClassFEC {
 		if len(plain) < FECHeaderSize {

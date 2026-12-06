@@ -68,6 +68,9 @@ private data class SpeedTestState(
     val upMbps: Double = 0.0,
     val pingMs: Long = 0,
     val jitterMs: Long = 0,
+    val loadedPingMs: Long = 0,
+    val bloatMs: Long = 0,
+    val bloatGrade: String = "",
     val burstOk: Int = 0,
     val burstTotal: Int = 24,
     val burstMs: Long = 0,
@@ -77,7 +80,19 @@ private data class SpeedTestState(
     val transport: String = "",
     val pqActive: Boolean = false,
     val echAccepted: Boolean = false,
-    val fakeIpActive: Boolean = false
+    val fakeIpActive: Boolean = false,
+    val cipher: String = "",
+    val pqLevel: String = "",
+    val carriersActive: Int = 0,
+    val carriersTarget: Int = 0,
+    val windowProfile: String = "",
+    val windowBdpKb: Long = 0,
+    val stripedMode: String = "",
+    val paddingMode: String = "",
+    val morphMode: String = "",
+    val fecMode: String = "",
+    val fecActiveK: Int = 0,
+    val serverSynced: Boolean = true
 )
 
 private data class ProtoRankItem(
@@ -432,14 +447,14 @@ fun DiagnosticsSubScreen(
             }
         }
 
-        // 1. IN-APP TUNNEL SPEEDTEST & 24-IMAGE MANHUA BURST TESTER
+        // 1. SCIENTIFIC TUNNEL SPEEDTEST v2 & 24-IMAGE MANHUA BURST TESTER
         DiagCard(
-            title = "IN-APP SPEEDTEST & MANHUA BURST",
+            title = "SPEEDTEST v2, BUFFERBLOAT & MANHUA BURST",
             badge = if (isRunning) "TUNNEL LIVE" else "DISCONNECTED",
             palette = palette
         ) {
             Text(
-                text = "Tests your active encrypted tunnel: Download (4 MB), Upload (1.5 MB), Ping/Jitter, 24 simultaneous image burst, external IP, PQ ML-KEM-768, and TLS 1.3 ECH status.",
+                text = "Waits for carrier convergence, discards cold TLS warmup, measures sustained Download + Loaded Ping Bufferbloat Grade (A+–F), wire-flushed Upload, 6-conn 24-image Manhua burst, and verifies active tunnel settings.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = palette.textSecondary
@@ -459,6 +474,9 @@ fun DiagnosticsSubScreen(
                                     upMbps = j.optDouble("up_mbps", 0.0),
                                     pingMs = j.optLong("ping_ms", 0L),
                                     jitterMs = j.optLong("jitter_ms", 0L),
+                                    loadedPingMs = j.optLong("loaded_ping_ms", 0L),
+                                    bloatMs = j.optLong("bloat_ms", 0L),
+                                    bloatGrade = j.optString("bloat_grade", ""),
                                     burstOk = j.optInt("burst_ok", 0),
                                     burstTotal = j.optInt("burst_total", 24),
                                     burstMs = j.optLong("burst_ms", 0L),
@@ -468,7 +486,19 @@ fun DiagnosticsSubScreen(
                                     transport = j.optString("transport", ""),
                                     pqActive = j.optBoolean("pq_active", false),
                                     echAccepted = j.optBoolean("ech_accepted", false),
-                                    fakeIpActive = j.optBoolean("fake_ip_active", false)
+                                    fakeIpActive = j.optBoolean("fake_ip_active", false),
+                                    cipher = j.optString("cipher", ""),
+                                    pqLevel = j.optString("pq_level", ""),
+                                    carriersActive = j.optInt("carriers_active", 0),
+                                    carriersTarget = j.optInt("carriers_target", 0),
+                                    windowProfile = j.optString("window_profile", ""),
+                                    windowBdpKb = j.optLong("window_bdp_kb", 0L),
+                                    stripedMode = j.optString("striped_mode", ""),
+                                    paddingMode = j.optString("padding_mode", ""),
+                                    morphMode = j.optString("morph_mode", ""),
+                                    fecMode = j.optString("fec_mode", ""),
+                                    fecActiveK = j.optInt("fec_active_k", 0),
+                                    serverSynced = j.optBoolean("server_synced", true)
                                 )
                             } catch (t: Throwable) {
                                 SpeedTestState(ok = false, error = t.message ?: "Speedtest failed")
@@ -496,14 +526,14 @@ fun DiagnosticsSubScreen(
                         color = palette.accentBright
                     )
                     Text(
-                        text = "  Running DL + UL + 24-Image Burst...",
+                        text = "  Measuring DL + Bloat + UL + 24-Img...",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.textPrimary
                     )
                 } else {
                     Text(
-                        text = if (isRunning) "Run Tunnel Speedtest" else "Connect VPN First",
+                        text = if (isRunning) "Run Speedtest v2" else "Connect VPN First",
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -518,6 +548,11 @@ fun DiagnosticsSubScreen(
                         color = palette.rose
                     )
                 } else {
+                    val bloatColor = when (sr.bloatGrade) {
+                        "A+", "A" -> palette.accentBright
+                        "B", "C" -> palette.amber
+                        else -> palette.rose
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -529,39 +564,80 @@ fun DiagnosticsSubScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        MetricMiniTile("PING / JITTER", "${sr.pingMs}ms / ±${sr.jitterMs}ms", palette.textPrimary, palette, Modifier.weight(1f))
-                        MetricMiniTile("24-IMG BURST", "${sr.burstOk}/${sr.burstTotal} (${sr.burstMs}ms)", palette.accentBright, palette, Modifier.weight(1f))
+                        MetricMiniTile("IDLE PING / JITTER", "${sr.pingMs}ms / ±${sr.jitterMs}ms", palette.textPrimary, palette, Modifier.weight(1f))
+                        MetricMiniTile("LOADED / BLOAT", "${sr.loadedPingMs}ms (+${sr.bloatMs}ms · ${sr.bloatGrade.ifBlank { "A+" }})", bloatColor, palette, Modifier.weight(1f))
                     }
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MetricMiniTile("24-IMG BURST (6-CONN)", "${sr.burstOk}/${sr.burstTotal} (${sr.burstMs}ms)", palette.accentBright, palette, Modifier.weight(1f))
+                        val winSummary = buildString {
+                            append("${sr.carriersActive}/${sr.carriersTarget.coerceAtLeast(1)}")
+                            if (sr.windowProfile.isNotBlank()) append(" · ${sr.windowProfile.replaceFirstChar { it.uppercase() }}")
+                            if (sr.windowBdpKb > 0) append(" (${sr.windowBdpKb}K)")
+                        }
+                        MetricMiniTile("SWARM / WINDOW", winSummary, palette.textPrimary, palette, Modifier.weight(1f))
+                    }
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(palette.recessed)
                             .border(1.dp, palette.border, RoundedCornerShape(10.dp))
                             .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "IP ${sr.externalIp.ifBlank { "-" }} (${sr.country}/${sr.colo})",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = buildString {
+                                    append(sr.transport.uppercase(Locale.US).ifBlank { "AUTO" })
+                                    if (sr.pqActive) append(" · PQ-${sr.pqLevel.ifBlank { "768" }}")
+                                    if (sr.echAccepted) append(" · ECH✓")
+                                    if (sr.fakeIpActive) append(" · 0msDNS")
+                                },
+                                fontSize = 9.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.accentBright
+                            )
+                        }
+                        val shortCip = when (sr.cipher.lowercase(Locale.US)) {
+                            "aes-256-gcm" -> "AES-256"
+                            "aes-128-gcm" -> "AES-128"
+                            "chacha20-poly1305" -> "ChaCha20"
+                            "none" -> "TLS-Only"
+                            else -> "XChaCha20"
+                        }
+                        val fecLabel = if (sr.fecActiveK > 0) "${sr.fecMode}(1:${sr.fecActiveK})" else "${sr.fecMode.ifBlank { "auto" }}(0%)"
+                        val receipt = buildString {
+                            append(shortCip)
+                            if (sr.stripedMode.isNotBlank()) append(" · Strip:${sr.stripedMode}")
+                            if (sr.paddingMode.isNotBlank()) append(" · Pad:${sr.paddingMode}")
+                            if (sr.morphMode.isNotBlank() && sr.morphMode != "off") append(" · Morph:${sr.morphMode}")
+                            append(" · FEC:$fecLabel")
+                            append(if (sr.serverSynced) " · Synced ✓" else " · Sync Pending")
+                        }
                         Text(
-                            text = "IP ${sr.externalIp.ifBlank { "-" }} (${sr.country}/${sr.colo})",
-                            fontSize = 10.sp,
+                            text = receipt,
+                            fontSize = 9.sp,
                             fontFamily = FontFamily.Monospace,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = buildString {
-                                append(sr.transport.uppercase(Locale.US).ifBlank { "AUTO" })
-                                if (sr.pqActive) append(" · PQ✓")
-                                if (sr.echAccepted) append(" · ECH✓")
-                                if (sr.fakeIpActive) append(" · 0msDNS")
-                            },
-                            fontSize = 9.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.accentBright
+                            color = if (sr.serverSynced) palette.textSecondary else palette.amber,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -576,7 +652,7 @@ fun DiagnosticsSubScreen(
             palette = palette
         ) {
             Text(
-                text = "Dials and handshakes all $protoTotal Aether protocols (Prism, PHANTOM, Helix v2, WS, H3, XHTTP) against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
+                text = "Dials and handshakes all $protoTotal Aether protocols (Strata, PHANTOM v2.1, Vortex, Helix v2.1, WS, H3) against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = palette.textSecondary

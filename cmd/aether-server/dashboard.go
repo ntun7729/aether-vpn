@@ -17,7 +17,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "14.0.0"
+const serverVersion = "15.0.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -2316,7 +2316,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-6">
             <legend class="field-label">Aether Protocol Profile (1-Tap)</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Aether protocol profile">
-              <label class="seg-pill"><input type="radio" name="protocol_profile" value="prism" data-label="Aether-Prism">Aether-Prism</label>
+              <label class="seg-pill"><input type="radio" name="protocol_profile" value="strata" data-label="Aether-Strata">Aether-Strata</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="phantom" data-label="PHANTOM">PHANTOM</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="mux" data-label="Aether-Mux" checked>Aether-Mux</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="fast" data-label="Aether-Fast">Aether-Fast</label>
@@ -2339,13 +2339,13 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-3">
             <legend class="field-label">Transport Mode</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Transport mode">
-              <label class="seg-pill"><input type="radio" name="transport" value="prism" data-label="Aether-Prism Multi-ALPN">Prism</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="strata" data-label="Aether-Strata Swarm">Strata</label>
               <label class="seg-pill"><input type="radio" name="transport" value="phantom" data-label="PHANTOM Standalone">PHANTOM</label>
               <label class="seg-pill"><input type="radio" name="transport" value="auto" data-label="Auto" checked>Auto</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="helix" data-label="Aether-Helix v2">Helix v2</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="vortex" data-label="Aether-Vortex H2/H3">Vortex</label>
+              <label class="seg-pill"><input type="radio" name="transport" value="helix" data-label="Aether-Helix v2.1">Helix v2.1</label>
               <label class="seg-pill"><input type="radio" name="transport" value="ws" data-label="WebSocket">WebSocket</label>
               <label class="seg-pill"><input type="radio" name="transport" value="h3" data-label="HTTP/3 QUIC">H3 QUIC</label>
-              <label class="seg-pill"><input type="radio" name="transport" value="xhttp" data-label="XHTTP Dual">XHTTP</label>
             </div>
           </fieldset>
 

@@ -106,12 +106,12 @@ fun normalizeTransport(raw: String, allowBlank: Boolean = false): String {
     if (t.isEmpty()) return if (allowBlank) "" else "auto"
     return when (t) {
         "auto" -> "auto"
-        "prism", "multi_alpn", "multialpn", "media", "video", "stream" -> "prism"
+        "strata", "prism", "multi_alpn", "multialpn", "media", "video", "stream" -> "strata"
         "phantom", "hybrid" -> "phantom"
+        "vortex", "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "vortex"
         "helix", "range", "sse", "pulse", "doh" -> "helix"
         "ws" -> "ws"
         "h3", "http3", "http/3", "quic", "quic_multi" -> "h3"
-        "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "xhttp"
         else -> if (allowBlank) "" else "auto"
     }
 }
@@ -121,8 +121,8 @@ data class AetherConfig(
     val primaryUrl: String = "",
     val fallbackUrl: String = "",
     val cfCleanIp: String = "",
-    val protocolProfile: String = "mux", // prism | phantom | mux | fast | ghost | custom
-    val transport: String = "auto", // prism | phantom | auto | helix | ws | h3 | xhttp
+    val protocolProfile: String = "mux", // strata | phantom | mux | fast | ghost | custom
+    val transport: String = "auto", // strata | phantom | auto | vortex | helix | ws | h3
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
     val echDomain: String = "auto", // Third-party public ECH domain (auto | cloudflare-ech.com | steamdb.info | ...)
     val pqEnabled: Boolean = true, // Post-Quantum Hybrid handshake (X25519 + ML-KEM-768/1024, NIST FIPS 203)
@@ -189,10 +189,10 @@ data class AetherConfig(
     val reducedMotion: Boolean = false
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
-        "prism" -> copy(
-            protocolProfile = "prism",
+        "strata", "prism" -> copy(
+            protocolProfile = "strata",
             cipher = "xchacha20-poly1305",
-            transport = "prism",
+            transport = "strata",
             pqEnabled = true,
             pqLevel = "1024",
             fingerprint = "chrome",
@@ -248,7 +248,7 @@ data class AetherConfig(
         "ghost" -> copy(
             protocolProfile = "ghost",
             cipher = "xchacha20-poly1305",
-            transport = "xhttp",
+            transport = "vortex",
             fingerprint = "randomized",
             paddingMode = "stealth",
             fragmentMode = "strict",
@@ -505,6 +505,7 @@ data class AetherConfig(
                 return this to false
             }
             val nextProfile = j.optString("protocol_profile", protocolProfile).ifBlank { protocolProfile }
+                .let { if (it.equals("prism", ignoreCase = true)) "strata" else it }
             val nextCipher = j.optString("cipher", cipher).ifBlank { cipher }
             val rawTransport = j.optString("transport", transport).ifBlank { transport }
             val nextTransport = normalizeTransport(rawTransport)

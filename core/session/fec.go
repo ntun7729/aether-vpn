@@ -21,6 +21,7 @@ const (
 type fecEncoder struct {
 	mu       sync.Mutex
 	mode     string // "auto" | "off" | "always"
+	lastK    atomic.Int32
 	groupID  uint32
 	k        int
 	count    int
@@ -44,7 +45,21 @@ func (e *fecEncoder) SetMode(mode string) {
 	default:
 		e.mode = "auto"
 	}
+	if e.mode == "off" {
+		e.lastK.Store(0)
+	}
 	e.mu.Unlock()
+}
+
+func (e *fecEncoder) Mode() string {
+	e.mu.Lock()
+	m := e.mode
+	e.mu.Unlock()
+	return m
+}
+
+func (e *fecEncoder) CurrentK() int {
+	return int(e.lastK.Load())
 }
 
 // ActiveK returns the current FEC block size K (0 = FEC disabled / 0% overhead).
@@ -52,23 +67,27 @@ func (e *fecEncoder) ActiveK(lossRate float64, jitterMs int64) int {
 	e.mu.Lock()
 	mode := e.mode
 	e.mu.Unlock()
+	var k int
 	switch mode {
 	case "off":
-		return 0
+		k = 0
 	case "always":
 		if lossRate >= 0.05 || jitterMs >= 80 {
-			return 4
+			k = 4
+		} else {
+			k = 8
 		}
-		return 8
-	default: // "auto": true 0% overhead on clean links; activates only under real packet loss
+	default: // "auto": true 0% overhead on clean links; activates only under genuine packet loss
 		if lossRate >= 0.06 {
-			return 4
+			k = 4
+		} else if lossRate >= 0.015 || (lossRate >= 0.005 && jitterMs >= 120) {
+			k = 8
+		} else {
+			k = 0
 		}
-		if lossRate >= 0.02 || (lossRate >= 0.005 && jitterMs >= 120) {
-			return 8
-		}
-		return 0
 	}
+	e.lastK.Store(int32(k))
+	return k
 }
 
 // AddDataPacket feeds a plaintext payload into the current XOR-FEC block.

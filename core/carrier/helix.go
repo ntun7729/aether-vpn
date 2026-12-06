@@ -32,7 +32,10 @@ const (
 	helixReadTimeout     = 90 * time.Second
 )
 
-var helixBulkStrandNames = [helixMaxBulkStrands]string{"b", "b1", "b2"}
+var (
+	helixBulkStrandNames = [helixMaxBulkStrands]string{"b", "b1", "b2"}
+	activeClientHelix    atomic.Int32 // Session-budget counter so 4 carriers on 16 Mbps Wi-Fi never over-spawn 16 strands!
+)
 
 // HelixBindMAC computes the 24-hex HMAC authentication token binding Strand B0 ("b") to a Helix carrier ID.
 func HelixBindMAC(psk []byte, helixID string) string {
@@ -377,6 +380,7 @@ func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixC
 	for i := 0; i < helixMaxBulkStrands; i++ {
 		go hc.bulkSlotWriterLoop(i)
 	}
+	activeClientHelix.Add(1)
 	go hc.attachBulkSlot(0)
 	go hc.scaleControllerLoop()
 	return hc, nil
@@ -522,12 +526,27 @@ func (c *HelixCarrier) scaleControllerLoop() {
 			bps := winBytes * 2 // 500ms window -> bytes/sec
 			qLen := c.QueueLen()
 
-			if bps >= 400*1024 || qLen >= 4 {
+			// Helix v2.1 Socket-Budget Cap: when >= 3 parallel Helix carriers are already open
+			// (e.g. Carriers=4 on 16 Mbps Wi-Fi -> 8 sockets already), only scale up B1/B2 on
+			// high-bandwidth (>30 Mbps) fiber links with genuine per-carrier queue buildup!
+			parallelHelix := int(activeClientHelix.Load())
+			b1ThreshBps := uint64(400 * 1024)
+			b2ThreshBps := uint64(1200 * 1024)
+			b1ThreshQ := 4
+			b2ThreshQ := 8
+			if parallelHelix >= 3 {
+				b1ThreshBps = 1800 * 1024 // Require >14.4 Mbps on THIS carrier alone (>30-50 Mbps link!)
+				b2ThreshBps = 3600 * 1024
+				b1ThreshQ = 8
+				b2ThreshQ = 10
+			}
+
+			if bps >= b1ThreshBps || qLen >= b1ThreshQ {
 				highLoadTicks++
 			} else {
 				highLoadTicks = 0
 			}
-			if bps >= 1200*1024 || qLen >= 8 {
+			if bps >= b2ThreshBps || qLen >= b2ThreshQ {
 				ultraLoadTicks++
 			} else {
 				ultraLoadTicks = 0
@@ -771,6 +790,9 @@ func (c *HelixCarrier) ReadPacket() ([]byte, error) {
 func (c *HelixCarrier) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
+		if c.isClient {
+			activeClientHelix.Add(-1)
+		}
 		close(c.closeCh)
 		if c.strandA != nil {
 			c.strandA.close()

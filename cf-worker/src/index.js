@@ -2,7 +2,7 @@
 
 const TURBO_SUFFIXES = [
   "/p",
-  "/prism",
+  "/vortex",
   "/helix",
   "/h2",
   "/h3",
@@ -57,7 +57,7 @@ function orderOriginsByHealth(origins) {
 }
 
 const TOTP_ROUTE_RE =
-  /^\/(?:v3\/cdn\/[0-9a-f]{12}\/chunk|api\/v2\/metrics\/[0-9a-f]{12}|assets\/js\/[0-9a-f]{12}\.mjs|static\/media\/[0-9a-f]{12}\.m4s)(?:\/(?:p|prism|helix|h2|h3|quic|xhttp|grpc|rpc|wsh2|asset|range|pulse|doh|cfg))?$/;
+  /^\/(?:v3\/cdn\/[0-9a-f]{12}\/chunk|api\/v2\/metrics\/[0-9a-f]{12}|assets\/js\/[0-9a-f]{12}\.mjs|static\/media\/[0-9a-f]{12}\.m4s)(?:\/(?:p|vortex|helix|h2|h3|quic|xhttp|grpc|rpc|wsh2|asset|range|pulse|doh|cfg))?$/;
 
 function isAllowedRoute(pathname, env) {
   if (pathname === "/aether.v1.SyncService/Tunnel" || pathname === "/telemetry.v2.EventIngest/Stream") return true;
@@ -144,8 +144,12 @@ export default {
       const origins = orderOriginsByHealth(rawOrigins);
 
       const isCfgPost = request.method === "POST" && url.pathname.endsWith("/cfg");
+      const isVortexStream =
+        request.method === "POST" &&
+        url.pathname.endsWith("/vortex") &&
+        (url.searchParams.get("m") === "ul" || url.searchParams.get("m") === "one");
       let bufferedBody;
-      if (request.method === "POST") {
+      if (request.method === "POST" && !isVortexStream) {
         const clHeader = request.headers.get("Content-Length");
         const cl = clHeader ? parseInt(clHeader, 10) : NaN;
         if (Number.isFinite(cl) && cl > MAX_POST_BYTES) {
@@ -217,14 +221,19 @@ export default {
           const target = new URL(url.pathname + url.search, originBase);
           const headers = new Headers(request.headers);
           headers.set("Host", target.host);
-          const resp = await fetch(target.toString(), {
+          const fetchInit = {
             method: request.method,
             headers,
             body: request.method === "POST" ? (bufferedBody ?? request.body) : undefined,
             redirect: "manual",
             cf: { cacheEverything: false, cacheTtl: -1 },
-            signal: ac.signal,
-          });
+          };
+          if (!isVortexStream) {
+            fetchInit.signal = ac.signal;
+          } else {
+            clearTimeout(timer);
+          }
+          const resp = await fetch(target.toString(), fetchInit);
           clearTimeout(timer);
 
           if (isRealtime && resp.status === 101 && resp.webSocket) {

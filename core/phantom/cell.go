@@ -36,6 +36,8 @@ const (
 
 	FlagFIN  byte = 0x01
 	FlagHigh byte = 0x02
+	FlagSeq  byte = 0x04 // Payload starts with 4-byte big-endian per-stream seq (for multi-lane striping!)
+	FlagFEC  byte = 0x08 // Payload starts with 6-byte [groupID(4)|k(1)|idx(1)] XOR-FEC tag
 
 	AddrIPv4   byte = 0x01
 	AddrDomain byte = 0x03

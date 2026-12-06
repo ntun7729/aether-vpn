@@ -78,7 +78,8 @@ type udpRelay struct {
 
 type SyncConfig struct {
 	UpdatedAt         int64    `json:"updated_at"`
-	ProtocolProfile   string   `json:"protocol_profile"` // prism | phantom | mux | fast | ghost | custom
+	SyncAckSeq        int64    `json:"sync_ack_seq,omitempty"`
+	ProtocolProfile   string   `json:"protocol_profile"` // strata | phantom | mux | fast | ghost | custom
 	DNSPreset         string   `json:"dns_preset"`
 	UpstreamDNS       []string `json:"upstream_dns"`
 	CustomDNS         string   `json:"custom_dns,omitempty"`
@@ -200,6 +201,7 @@ type SyncPatch struct {
 	Carriers          *int    `json:"carriers"`
 	FallbackURL       *string `json:"fallback_url"`
 	Pull              bool    `json:"pull,omitempty"`
+	SyncSeq           int64   `json:"sync_seq,omitempty"`
 }
 
 type rateSample struct {
@@ -282,12 +284,12 @@ type Server struct {
 	liveDownBps  float64
 	liveUpBps    float64
 
-	// Active Turbo-Duplex (H2/H3/QUIC/XHTTP/gRPC/RPC/WS-H2/Asset), Burst, Aether-Helix v2, and Aether-Prism carriers
+	// Active Turbo-Duplex (H2/H3/QUIC/XHTTP/gRPC/RPC/WS-H2/Asset), Burst, Aether-Helix v2.1, and Aether-Vortex carriers
 	xhttpMu      sync.Mutex
 	turboMap     map[string]*carrier.TurboServerCarrier
 	burstMap     map[string]*carrier.BurstServerCarrier
 	helixMap     map[string]*carrier.HelixCarrier
-	prismMap     map[string]*carrier.PrismCarrier
+	vortexMap    map[string]*carrier.VortexServerCarrier
 	replayGuard  *carrier.ReplayGuard
 	ticketReplay *acrypto.TicketReplayGuard
 
@@ -481,7 +483,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		turboMap:     make(map[string]*carrier.TurboServerCarrier),
 		burstMap:     make(map[string]*carrier.BurstServerCarrier),
 		helixMap:     make(map[string]*carrier.HelixCarrier),
-		prismMap:     make(map[string]*carrier.PrismCarrier),
+		vortexMap:    make(map[string]*carrier.VortexServerCarrier),
 		replayGuard:  carrier.NewReplayGuard(carrier.MaxClockSkew * 2),
 		ticketReplay: acrypto.NewTicketReplayGuard(),
 		sessions:     make(map[[16]byte]*serverSession),
@@ -598,9 +600,9 @@ func (s *Server) CloseAll() {
 		_ = c.Close()
 		delete(s.helixMap, k)
 	}
-	for k, c := range s.prismMap {
+	for k, c := range s.vortexMap {
 		_ = c.Close()
-		delete(s.prismMap, k)
+		delete(s.vortexMap, k)
 	}
 	s.xhttpMu.Unlock()
 
@@ -834,10 +836,10 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	// Apply 1-tap Aether Protocol Profile presets first (individual fields below can still override)
 	if patch.ProtocolProfile != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.ProtocolProfile)) {
-		case "prism":
-			s.protocolProfile = "prism"
+		case "strata", "prism":
+			s.protocolProfile = "strata"
 			s.cipherName = "xchacha20-poly1305"
-			s.transport = "prism"
+			s.transport = "strata"
 			s.pqEnabled = true
 			s.pqLevel = "1024"
 			s.fingerprint = "chrome"
@@ -890,7 +892,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 		case "ghost":
 			s.protocolProfile = "ghost"
 			s.cipherName = "xchacha20-poly1305"
-			s.transport = "xhttp"
+			s.transport = "vortex"
 			s.fingerprint = "randomized"
 			s.paddingMode = "stealth"
 			s.fragmentMode = "strict"
@@ -1008,7 +1010,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	if patch.Transport != "" {
 		tr := carrier.NormalizeTransport(patch.Transport)
 		switch tr {
-		case "auto", "phantom", "prism", "helix", "ws", "h3", "xhttp":
+		case "auto", "phantom", "strata", "vortex", "helix", "ws", "h3":
 			s.transport = tr
 		}
 	}
@@ -1226,13 +1228,13 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	// Always recompute effective protocol_profile after applying any field overrides
 	switch {
-	case s.cipherName == "xchacha20-poly1305" && s.transport == "prism" && s.pqLevel == "1024" && s.wireMask && s.carriers == 4:
-		s.protocolProfile = "prism"
+	case s.cipherName == "xchacha20-poly1305" && s.transport == "strata" && s.pqLevel == "1024" && s.wireMask && s.carriers == 4:
+		s.protocolProfile = "strata"
 	case s.cipherName == "xchacha20-poly1305" && s.transport == "phantom" && s.pqLevel == "1024" && s.morphMode == "phantom" && s.totpPaths && s.carriers == 4:
 		s.protocolProfile = "phantom"
 	case s.cipherName == "none" && s.transport == "ws" && s.paddingMode == "off" && s.fragmentMode == "off" && s.windowProfile == "max" && s.carriers == 4:
 		s.protocolProfile = "fast"
-	case s.cipherName == "xchacha20-poly1305" && s.transport == "xhttp" && s.fingerprint == "randomized" && s.paddingMode == "stealth" && s.fragmentMode == "strict" && s.windowProfile == "balanced" && s.carriers == 4:
+	case s.cipherName == "xchacha20-poly1305" && s.transport == "vortex" && s.fingerprint == "randomized" && s.paddingMode == "stealth" && s.fragmentMode == "strict" && s.windowProfile == "balanced" && s.carriers == 4:
 		s.protocolProfile = "ghost"
 	case s.cipherName == "xchacha20-poly1305" && s.transport == "auto" && s.fingerprint == "chrome" && s.paddingMode == "balanced" && s.fragmentMode == "off" && (s.windowProfile == "auto" || s.windowProfile == "max") && s.carriers == 4:
 		s.protocolProfile = "mux"
@@ -1291,8 +1293,8 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 			return "phantom"
 		case b + "/helix":
 			return "helix"
-		case b + "/prism":
-			return "prism"
+		case b + "/vortex":
+			return "vortex"
 		case b + "/h2", b + "/h3", b + "/quic":
 			return "h2"
 		case b + "/xhttp":
@@ -1596,8 +1598,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveHelixRoute(w, r)
 		return
 
-	case route == "prism":
-		s.servePrismRoute(w, r)
+	case route == "vortex":
+		s.serveVortexRoute(w, r)
 		return
 
 	case route == "ws" && websocket.IsWebSocketUpgrade(r):
@@ -1816,6 +1818,10 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 	sess.SetRedundantCtrl(curCfg.RedundantCtrl)
 	sess.SetFECMode(curCfg.FECMode)
 	sess.SetAsymmetricSwarm(curCfg.AsymmetricSwarm)
+	// Per-session authenticated ClientHello tuning TLV always wins over server defaults from packet 0!
+	if ch.Tuning.Present {
+		sess.ApplyRuntimeTuning(ch.Tuning)
+	}
 	sess.SetZeroRTTUsed(earlyAccepted)
 	if cipher.IsV5() && curCfg.ZeroRTT {
 		if blob, _, terr := acrypto.SealTicket(s.psk, cipher.MasterSecret(), ch.CipherID, pqLevel); terr == nil {
@@ -1836,6 +1842,7 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 			}
 			updated, err := s.applySyncPatch(patch, ch.SessionID, true, false)
 			if err == nil {
+				updated.SyncAckSeq = patch.SyncSeq
 				if raw, merr := json.Marshal(updated); merr == nil {
 					_ = sess.SendConfigSync(raw)
 				}
@@ -1857,20 +1864,22 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 		s.touchSession(ch.SessionID)
 		close(done)
 	})
-	// Push Railway settings down to newly connected client ONLY if settings were explicitly modified
-	// (prevents a cold Railway restart from overwriting the client's saved settings with boot defaults!).
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		s.cfgMu.RLock()
-		modified := s.cfgModified
-		s.cfgMu.RUnlock()
-		if !modified {
-			return
-		}
-		if raw, err := json.Marshal(s.getSyncConfig()); err == nil {
-			_ = sess.SendConfigSync(raw)
-		}
-	}()
+	// Push Railway settings down to legacy clients ONLY if settings were explicitly modified
+	// and the client did not supply per-session handshake tuning (prevents overwriting client settings on connect!).
+	if !ch.Tuning.Present {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			s.cfgMu.RLock()
+			modified := s.cfgModified
+			s.cfgMu.RUnlock()
+			if !modified {
+				return
+			}
+			if raw, err := json.Marshal(s.getSyncConfig()); err == nil {
+				_ = sess.SendConfigSync(raw)
+			}
+		}()
+	}
 	<-done
 }
 

@@ -25,8 +25,10 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/hkdf"
+	"golang.org/x/net/http2"
 
 	"github.com/aether-vpn/aether/core/carrier"
+	acrypto "github.com/aether-vpn/aether/core/crypto"
 )
 
 const (
@@ -90,7 +92,9 @@ func buildPhantomURL(ep carrier.Endpoint, forWS bool) (string, error) {
 // ---------------------------------------------------------------------------
 
 type binaryLane struct {
-	conn      *websocket.Conn
+	conn            *websocket.Conn
+	sendMask        *acrypto.WireMask
+	recvMask        *acrypto.WireMask
 	writeMu         sync.Mutex
 	lastWriteDeadNs int64
 	lastReadDeadNs  int64
@@ -99,11 +103,27 @@ type binaryLane struct {
 }
 
 func wrapBinaryLane(conn *websocket.Conn) *binaryLane {
+	return wrapBinaryLaneWithMask(conn, nil, "", false)
+}
+
+func wrapBinaryLaneWithMask(conn *websocket.Conn, psk []byte, maskID string, isClient bool) *binaryLane {
 	conn.SetReadLimit(maxWireFrameSize + 1024)
 	if tc, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	return &binaryLane{conn: conn}
+	var sendMask, recvMask *acrypto.WireMask
+	if len(psk) > 0 && len(maskID) >= 12 {
+		c2s, err1 := acrypto.NewWireMask(psk, maskID, "p-ws-c2s")
+		s2c, err2 := acrypto.NewWireMask(psk, maskID, "p-ws-s2c")
+		if err1 == nil && err2 == nil {
+			if isClient {
+				sendMask, recvMask = c2s, s2c
+			} else {
+				sendMask, recvMask = s2c, c2s
+			}
+		}
+	}
+	return &binaryLane{conn: conn, sendMask: sendMask, recvMask: recvMask}
 }
 
 func (l *binaryLane) LaneKind() string { return "p-ws" }
@@ -120,7 +140,12 @@ func (l *binaryLane) WriteFrame(data []byte) error {
 		_ = l.conn.SetWriteDeadline(now.Add(binaryWriteTimeout))
 		l.lastWriteDeadNs = now.UnixNano()
 	}
-	err := l.conn.WriteMessage(websocket.BinaryMessage, data)
+	out := data
+	if l.sendMask != nil && len(data) > 0 {
+		out = make([]byte, len(data))
+		l.sendMask.XORKeyStream(out, data)
+	}
+	err := l.conn.WriteMessage(websocket.BinaryMessage, out)
 	if err != nil {
 		_ = l.Close()
 	}
@@ -140,6 +165,9 @@ func (l *binaryLane) ReadFrame() ([]byte, error) {
 			return nil, err
 		}
 		if mt == websocket.BinaryMessage {
+			if l.recvMask != nil && len(data) > 0 {
+				l.recvMask.XORKeyStream(data, data)
+			}
 			return data, nil
 		}
 	}
@@ -160,6 +188,18 @@ func DialBinaryLane(ctx context.Context, ep carrier.Endpoint, timeout time.Durat
 	dialURL, err := buildPhantomURL(ep, true)
 	if err != nil {
 		return nil, err
+	}
+	var wsMaskID string
+	if ep.WireMask && strings.TrimSpace(ep.PSK) != "" {
+		if u, uerr := url.Parse(dialURL); uerr == nil {
+			var rid [12]byte
+			_, _ = rand.Read(rid[:])
+			wsMaskID = hex.EncodeToString(rid[:])
+			q := u.Query()
+			q.Set("xm", wsMaskID)
+			u.RawQuery = q.Encode()
+			dialURL = u.String()
+		}
 	}
 	_, host, port, err := carrier.ParseTargetHostPort(dialURL)
 	if err != nil {
@@ -195,7 +235,281 @@ func DialBinaryLane(ctx context.Context, ep carrier.Endpoint, timeout time.Durat
 		}
 		return nil, fmt.Errorf("phantom binary dial: %w", err)
 	}
+	if wsMaskID != "" && resp != nil && resp.Header.Get("X-Wire-Mask") == "1" {
+		return wrapBinaryLaneWithMask(conn, []byte(strings.TrimSpace(ep.PSK)), wsMaskID, true), nil
+	}
 	return wrapBinaryLane(conn), nil
+}
+
+// ---------------------------------------------------------------------------
+// LANE TYPE C: NATIVE HTTP/2 LANE ("p-h2") — Honors ALPN=h2 on PHANTOM!
+// Uses single-stream full-duplex H2 on direct Railway/h2c origins, and clean
+// H2 split-stream GET+POST on Cloudflare Workers (zero WS Upgrade header!).
+// ---------------------------------------------------------------------------
+
+type h2OneClientLane struct {
+	tr        *http2.Transport
+	pw        *io.PipeWriter
+	dlBody    io.ReadCloser
+	ulMask    *chacha20.Cipher
+	dlMask    *chacha20.Cipher
+	writeMu   sync.Mutex
+	readMu    sync.Mutex
+	closed    atomic.Bool
+	closeOnce sync.Once
+	runCancel context.CancelFunc
+}
+
+func (l *h2OneClientLane) LaneKind() string { return "p-h2" }
+func (l *h2OneClientLane) IsClosed() bool   { return l.closed.Load() }
+
+func (l *h2OneClientLane) WriteFrame(data []byte) error {
+	if l.closed.Load() {
+		return net.ErrClosed
+	}
+	if len(data) > maxWireFrameSize {
+		return ErrCellTooLarge
+	}
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+	if l.closed.Load() {
+		return net.ErrClosed
+	}
+	buf := make([]byte, 4+len(data))
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(data)))
+	l.ulMask.XORKeyStream(buf[:4], buf[:4])
+	copy(buf[4:], data)
+	if _, err := l.pw.Write(buf); err != nil {
+		_ = l.Close()
+		return err
+	}
+	return nil
+}
+
+func (l *h2OneClientLane) ReadFrame() ([]byte, error) {
+	l.readMu.Lock()
+	defer l.readMu.Unlock()
+	if l.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(l.dlBody, hdr[:]); err != nil {
+		_ = l.Close()
+		return nil, err
+	}
+	l.dlMask.XORKeyStream(hdr[:], hdr[:])
+	n := binary.BigEndian.Uint32(hdr[:])
+	if n == 0 || n > maxWireFrameSize {
+		_ = l.Close()
+		return nil, ErrCellCorrupt
+	}
+	out := make([]byte, n)
+	if _, err := io.ReadFull(l.dlBody, out); err != nil {
+		_ = l.Close()
+		return nil, err
+	}
+	return out, nil
+}
+
+func (l *h2OneClientLane) Close() error {
+	l.closeOnce.Do(func() {
+		l.closed.Store(true)
+		if l.runCancel != nil {
+			l.runCancel()
+		}
+		if l.pw != nil {
+			_ = l.pw.Close()
+		}
+		if l.dlBody != nil {
+			_ = l.dlBody.Close()
+		}
+		if l.tr != nil {
+			l.tr.CloseIdleConnections()
+		}
+	})
+	return nil
+}
+
+// DialH2Lane opens a genuine HTTP/2 ("h2" ALPN) PHANTOM lane — honoring ALPN=h2 natively
+// on both Direct Railway (full-duplex stream-one) and Cloudflare Workers (multiplexed H2 split-stream).
+func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout time.Duration) (RawLane, error) {
+	ep = carrier.ResolveEndpointPersona(ep)
+	baseURL, err := buildPhantomURL(ep, false)
+	if err != nil {
+		return nil, err
+	}
+	u, host, port, err := carrier.ParseTargetHostPort(baseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	var h2Tr *http2.Transport
+	if strings.EqualFold(u.Scheme, "http") {
+		h2Tr = &http2.Transport{
+			AllowHTTP:          true,
+			DisableCompression: true,
+			ReadIdleTimeout:    25 * time.Second,
+			PingTimeout:        10 * time.Second,
+			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				return carrier.DialStealthTCP(dctx, ep, network, addr, port, timeout)
+			},
+		}
+	} else {
+		h2Tr = &http2.Transport{
+			DisableCompression: true,
+			ReadIdleTimeout:    25 * time.Second,
+			PingTimeout:        10 * time.Second,
+			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				epH2 := ep
+				epH2.ALPNMode = "h2"
+				return carrier.DialStealthTLS(dctx, epH2, network, addr, host, port, []string{"h2"}, timeout)
+			},
+		}
+	}
+
+	var tokBytes [16]byte
+	_, _ = rand.Read(tokBytes[:])
+	token := hex.EncodeToString(tokBytes[:])
+
+	lowHost := strings.ToLower(host)
+	isDirect := strings.EqualFold(u.Scheme, "http") ||
+		strings.HasSuffix(lowHost, ".railway.app") ||
+		strings.HasSuffix(lowHost, ".onrender.com") ||
+		lowHost == "localhost" || lowHost == "127.0.0.1"
+
+	if isDirect {
+		// Full-duplex HTTP/2 single-stream POST on Railway/h2c!
+		ulMask, err1 := newH3LenMask(psk, token, "c2s")
+		dlMask, err2 := newH3LenMask(psk, token, "s2c")
+		if err1 != nil || err2 != nil {
+			h2Tr.CloseIdleConnections()
+			return nil, ErrAuthFailed
+		}
+		runCtx, runCancel := context.WithCancel(context.Background())
+		pr, pw := io.Pipe()
+		oneURL := carrier.RefreshTOTPURL(baseURL, ep, PhantomPathSuffix) + "?s=" + token + "&m=one"
+		req, err := http.NewRequestWithContext(runCtx, http.MethodPost, oneURL, pr)
+		if err != nil {
+			runCancel()
+			_ = pw.Close()
+			h2Tr.CloseIdleConnections()
+			return nil, err
+		}
+		carrier.ApplyHostHeader(req, ep)
+		carrier.ApplyStealthHeaders(req.Header, ep)
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Accept", "application/octet-stream")
+
+		dlCtx, dlCancel := context.WithTimeout(ctx, timeout)
+		defer dlCancel()
+		type resT struct {
+			resp *http.Response
+			err  error
+		}
+		ch := make(chan resT, 1)
+		go func() {
+			r, e := h2Tr.RoundTrip(req)
+			ch <- resT{r, e}
+		}()
+		var resp *http.Response
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				runCancel()
+				_ = pw.Close()
+				h2Tr.CloseIdleConnections()
+				return nil, r.err
+			}
+			resp = r.resp
+		case <-dlCtx.Done():
+			runCancel()
+			_ = pw.Close()
+			h2Tr.CloseIdleConnections()
+			return nil, dlCtx.Err()
+		}
+		if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+			_ = resp.Body.Close()
+			runCancel()
+			_ = pw.Close()
+			h2Tr.CloseIdleConnections()
+			return nil, fmt.Errorf("phantom h2 stream-one HTTP %d", resp.StatusCode)
+		}
+		return &h2OneClientLane{
+			tr:        h2Tr,
+			pw:        pw,
+			dlBody:    resp.Body,
+			ulMask:    ulMask,
+			dlMask:    dlMask,
+			runCancel: runCancel,
+		}, nil
+	}
+
+	// Cloudflare / CDN edge: multiplexed HTTP/2 GET downlink + pipelined H2 POST uplink on 1 TCP socket!
+	laneURL := carrier.RefreshTOTPURL(baseURL, ep, PhantomPathSuffix) + "?s=" + token
+	dlMask, err := newH3LenMask(psk, token, "s2c")
+	if err != nil {
+		h2Tr.CloseIdleConnections()
+		return nil, err
+	}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(runCtx, http.MethodGet, laneURL, nil)
+	if err != nil {
+		runCancel()
+		h2Tr.CloseIdleConnections()
+		return nil, err
+	}
+	carrier.ApplyHostHeader(req, ep)
+	carrier.ApplyStealthHeaders(req.Header, ep)
+	req.Header.Set("Accept", "application/octet-stream")
+
+	dlCtx, dlCancel := context.WithTimeout(ctx, timeout)
+	defer dlCancel()
+	type resT struct {
+		resp *http.Response
+		err  error
+	}
+	ch := make(chan resT, 1)
+	go func() {
+		r, e := h2Tr.RoundTrip(req)
+		ch <- resT{r, e}
+	}()
+	var resp *http.Response
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			runCancel()
+			h2Tr.CloseIdleConnections()
+			return nil, r.err
+		}
+		resp = r.resp
+	case <-dlCtx.Done():
+		runCancel()
+		h2Tr.CloseIdleConnections()
+		return nil, dlCtx.Err()
+	}
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		_ = resp.Body.Close()
+		runCancel()
+		h2Tr.CloseIdleConnections()
+		return nil, fmt.Errorf("phantom h2 downlink HTTP %d", resp.StatusCode)
+	}
+	lane := &h3ClientLane{
+		ep:        ep,
+		psk:       append([]byte(nil), psk...),
+		token:     token,
+		postURL:   laneURL,
+		rt:        h2Tr,
+		kind:      "p-h2",
+		h2Tr:      h2Tr,
+		dlBody:    resp.Body,
+		dlMask:    dlMask,
+		ulCh:      make(chan []byte, 256),
+		closeCh:   make(chan struct{}),
+		runCtx:    runCtx,
+		runCancel: runCancel,
+	}
+	go lane.uplinkLoop()
+	return lane, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -218,7 +532,10 @@ type h3ClientLane struct {
 	psk       []byte
 	token     string
 	postURL   string
+	kind      string
+	rt        http.RoundTripper
 	tr        *http3.Transport
+	h2Tr      *http2.Transport
 	qtr       *quic.Transport
 	udpConn   *net.UDPConn
 	dlBody    io.ReadCloser
@@ -233,7 +550,12 @@ type h3ClientLane struct {
 	runCancel context.CancelFunc
 }
 
-func (l *h3ClientLane) LaneKind() string { return "p-h3" }
+func (l *h3ClientLane) LaneKind() string {
+	if l.kind != "" {
+		return l.kind
+	}
+	return "p-h3"
+}
 func (l *h3ClientLane) IsClosed() bool   { return l.closed.Load() }
 
 func (l *h3ClientLane) WriteFrame(data []byte) error {
@@ -349,7 +671,11 @@ func (l *h3ClientLane) uplinkLoop() {
 			carrier.ApplyStealthHeaders(req.Header, l.ep)
 			req.Header.Set("Content-Type", "application/octet-stream")
 
-			resp, err := l.tr.RoundTrip(req)
+			rt := l.rt
+			if rt == nil {
+				rt = l.tr
+			}
+			resp, err := rt.RoundTrip(req)
 			if err != nil {
 				cancel()
 				continue
@@ -411,6 +737,9 @@ func (l *h3ClientLane) Close() error {
 		if l.tr != nil {
 			_ = l.tr.Close()
 		}
+		if l.h2Tr != nil {
+			l.h2Tr.CloseIdleConnections()
+		}
 		if l.qtr != nil {
 			_ = l.qtr.Close()
 		}
@@ -465,10 +794,18 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		}
 	}
 
+	var initPkt uint16
+	fm := strings.ToLower(strings.TrimSpace(ep.FragmentMode))
+	if (fm != "" && fm != "off") || ep.RecordSplit {
+		var r [1]byte
+		_, _ = rand.Read(r[:])
+		initPkt = uint16(1208 + int(r[0]%140))
+	}
 	quicCfg := &quic.Config{
 		HandshakeIdleTimeout:           timeout,
 		MaxIdleTimeout:                 75 * time.Second,
 		KeepAlivePeriod:                15 * time.Second,
+		InitialPacketSize:              initPkt,
 		InitialStreamReceiveWindow:     2 * 1024 * 1024,
 		MaxStreamReceiveWindow:         16 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
@@ -577,6 +914,8 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		psk:       append([]byte(nil), psk...),
 		token:     token,
 		postURL:   laneURL,
+		kind:      "p-h3",
+		rt:        tr,
 		tr:        tr,
 		qtr:       qtr,
 		udpConn:   udpConn,

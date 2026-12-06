@@ -32,26 +32,29 @@ func (s *Server) initPhantomServer() {
 		},
 	)
 	s.phantomSrv.SetOnSessionStart(func(sess *phantom.Session) {
-		cfg := s.getSyncConfig()
-		sess.SetPaddingMode(cfg.PaddingMode)
-		sess.SetMorphMode(cfg.MorphMode)
-		sess.SetWindowProfile(cfg.WindowProfile)
-		sess.SetStripedMode(cfg.StripedMode)
-		sess.SetFECMode(cfg.FECMode)
-		sess.SetRedundantCtrl(cfg.RedundantCtrl)
-		sess.SetAsymmetricSwarm(cfg.AsymmetricSwarm)
-		go func() {
-			time.Sleep(150 * time.Millisecond)
-			s.cfgMu.RLock()
-			modified := s.cfgModified
-			s.cfgMu.RUnlock()
-			if !modified {
-				return
-			}
-			if raw, err := json.Marshal(s.getSyncConfig()); err == nil {
-				_ = sess.SendConfigSync(raw)
-			}
-		}()
+		// If client supplied authenticated per-session handshake tuning, keep it intact!
+		if !sess.HasClientTuning() {
+			cfg := s.getSyncConfig()
+			sess.SetPaddingMode(cfg.PaddingMode)
+			sess.SetMorphMode(cfg.MorphMode)
+			sess.SetWindowProfile(cfg.WindowProfile)
+			sess.SetStripedMode(cfg.StripedMode)
+			sess.SetFECMode(cfg.FECMode)
+			sess.SetRedundantCtrl(cfg.RedundantCtrl)
+			sess.SetAsymmetricSwarm(cfg.AsymmetricSwarm)
+			go func() {
+				time.Sleep(150 * time.Millisecond)
+				s.cfgMu.RLock()
+				modified := s.cfgModified
+				s.cfgMu.RUnlock()
+				if !modified {
+					return
+				}
+				if raw, err := json.Marshal(s.getSyncConfig()); err == nil {
+					_ = sess.SendConfigSync(raw)
+				}
+			}()
+		}
 	})
 }
 
@@ -320,6 +323,7 @@ func (s *Server) handlePhantomSync(sess *phantom.Session, payload []byte) {
 	}
 	updated, err := s.applySyncPatch(patch, sess.ID(), true, false)
 	if err == nil {
+		updated.SyncAckSeq = patch.SyncSeq
 		if raw, merr := json.Marshal(updated); merr == nil {
 			_ = sess.SendConfigSync(raw)
 		}

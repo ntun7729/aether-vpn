@@ -497,12 +497,12 @@ private fun extractHost(url: String): String {
 }
 
 private fun transportLabel(transport: String): String = when (transport.lowercase(Locale.US)) {
-    "prism", "multi_alpn", "multialpn", "media", "video", "stream" -> "Prism"
+    "strata", "prism", "multi_alpn", "multialpn", "media", "video", "stream" -> "Strata"
     "phantom", "hybrid" -> "PHANTOM"
-    "helix", "range", "sse", "pulse", "doh" -> "Helix v2"
+    "vortex", "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "Vortex"
+    "helix", "range", "sse", "pulse", "doh" -> "Helix v2.1"
     "ws" -> "WebSocket"
     "h3", "http3", "http/3", "quic", "quic_multi" -> "H3 QUIC"
-    "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "XHTTP"
     else -> "AUTO"
 }
 
@@ -563,7 +563,7 @@ private fun fingerprintLabel(fp: String): String = when (fp.lowercase(Locale.US)
 }
 
 private fun protocolProfileLabel(profile: String): String = when (profile.lowercase(Locale.US)) {
-    "prism" -> "Aether-Prism"
+    "strata", "prism" -> "Aether-Strata"
     "phantom" -> "PHANTOM"
     "fast" -> "Aether-Fast"
     "ghost" -> "Aether-Ghost"
@@ -593,8 +593,8 @@ private fun windowProfileShort(profile: String): String = when (profile.lowercas
 
 private fun windowProfileDetail(profile: String): String = when (profile.lowercase(Locale.US)) {
     "max" -> "60KB / 16MB"
-    "balanced" -> "32KB / 8MB"
-    "gaming" -> "16KB / 1MB"
+    "balanced" -> "32KB / 1MB"
+    "gaming" -> "16KB / 256KB"
     else -> "BDP Adaptive"
 }
 
@@ -606,10 +606,10 @@ private fun normalizedPath(path: String): String {
 
 private fun inferProtocolProfile(c: AetherConfig): String = when {
     c.cipher.equals("xchacha20-poly1305", ignoreCase = true) &&
-        c.transport.equals("prism", ignoreCase = true) &&
+        (c.transport.equals("strata", ignoreCase = true) || c.transport.equals("prism", ignoreCase = true)) &&
         c.pqLevel.equals("1024", ignoreCase = true) &&
         c.wireMask &&
-        c.carriers == 4 -> "prism"
+        c.carriers == 4 -> "strata"
     c.cipher.equals("xchacha20-poly1305", ignoreCase = true) &&
         c.transport.equals("phantom", ignoreCase = true) &&
         c.pqLevel.equals("1024", ignoreCase = true) &&
@@ -623,7 +623,7 @@ private fun inferProtocolProfile(c: AetherConfig): String = when {
         c.windowProfile.equals("max", ignoreCase = true) &&
         c.carriers == 4 -> "fast"
     c.cipher.equals("xchacha20-poly1305", ignoreCase = true) &&
-        c.transport.equals("xhttp", ignoreCase = true) &&
+        (c.transport.equals("vortex", ignoreCase = true) || c.transport.equals("xhttp", ignoreCase = true)) &&
         c.fingerprint.equals("randomized", ignoreCase = true) &&
         c.paddingMode.equals("stealth", ignoreCase = true) &&
         c.fragmentMode.equals("strict", ignoreCase = true) &&
@@ -714,11 +714,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "14.0.0"
+    val name = pi.versionName ?: "15.0.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "14.0.0" to 50L
+    "15.0.0" to 51L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -890,8 +890,9 @@ private fun AetherApp(
                     //   (never stall 20-45s on direct-ISP HTTPS /cfg which may be blocked on censored networks!).
                     // - If disconnected or in-tunnel push failed, sync over uTLS HTTPS /cfg.
                     if (pushed) {
+                        // pushConfigJSON already waited for confirmed SyncAck from Railway!
                         if (shouldReconnect) {
-                            delay(240L)
+                            delay(40L)
                         }
                         true
                     } else {
@@ -3132,29 +3133,29 @@ private fun ProtocolSubScreen(
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     val protocolModes = listOf(
-        Triple("prism", "Aether-Prism (Multi-ALPN Hybrid)", "Simultaneous H1.1 WS + H3 QUIC + H2 · Media→H3 · Bulk→WS · ML-KEM-1024 · Auto-Adaptive"),
-        Triple("phantom", "PHANTOM (Standalone)", "Zero-Magic Cells · Noise ML-KEM-1024 · True 0-RTT Open · AnyTLS · /p"),
-        Triple("mux", "Aether-Mux (Smart Auto)", "Auto Cascade (Prism → Helix v2 → WS → H3 → XHTTP · Chrome · Auto-Adaptive)"),
-        Triple("fast", "Aether-Fast", "Max speed, zero double-encrypt (TLS-Only · WS · Off pad · 60KB/16MB)"),
-        Triple("ghost", "Aether-Ghost", "Heavy anti-DPI stealth (XHTTP Express · Random Locked JA4/JA4H · Strict Split)")
+        Triple("strata", "Aether-Strata (Multi-ALPN Swarm)", "Stream-Pinned H3 + Vortex H2 + WS · Exact N Sockets · Express/Media/Bulk · ML-KEM-1024 · Copa Pacer"),
+        Triple("phantom", "PHANTOM v2.1 (Standalone)", "Zero-Magic Cells · H3/H2/WS WireMask · CellFEC · Noise ML-KEM-1024 · 0-RTT · /p"),
+        Triple("mux", "Aether-Mux (Smart Auto)", "Auto Cascade (Helix v2.1 → Vortex → WS → H3 · Chrome · BDP Adaptive)"),
+        Triple("fast", "Aether-Fast", "Max speed, zero double-encrypt (TLS-Only V5 · WS · Off pad · 60KB/16MB)"),
+        Triple("ghost", "Aether-Ghost", "Heavy anti-DPI stealth (Aether-Vortex H2/H3 · Random Locked JA4/JA4H · Strict Split)")
     )
 
     data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
-        TransportBento("prism", "Aether-Prism", "MULTI-ALPN", "WS + H3 + H2 bonded · Media→H3 · Bulk→WS"),
-        TransportBento("auto", "AUTO", "SMART", "Prism → Helix v2 → WS → H3 → XHTTP"),
-        TransportBento("phantom", "PHANTOM", "STANDALONE", "Zero-Magic Cells · 0-RTT · Noise PQ · /p"),
-        TransportBento("helix", "Aether-Helix v2", "AUTO-STRAND", "Adaptive 1–3 Bulk + Express strands · 0 bloat"),
-        TransportBento("ws", "WebSocket", "TURBO", "0-alloc pool + WireMask + Stratum swarm"),
-        TransportBento("h3", "H3 / QUIC", "UDP-443", "QUIC + Zero-HoL Express · 0-RTT · ECH"),
-        TransportBento("xhttp", "XHTTP", "EXPRESS", "Zero-HoL Express + dual-stack H2/H1.1")
+        TransportBento("strata", "Aether-Strata", "MULTI-ALPN", "H3 Express + Vortex Media + WS Bulk · Exact N sockets"),
+        TransportBento("auto", "AUTO", "SMART", "Helix v2.1 → Vortex → WS → H3"),
+        TransportBento("phantom", "PHANTOM v2.1", "STANDALONE", "Zero-Magic · H3/H2/WS · CellFEC · Noise PQ · /p"),
+        TransportBento("vortex", "Aether-Vortex", "H2 / H3", "Self-probing stream-one / stream-up / 0-HoL burst"),
+        TransportBento("helix", "Aether-Helix v2.1", "BUDGETED", "Session-budgeted Express + Bulk strands · 0 bloat"),
+        TransportBento("ws", "WebSocket", "TURBO", "0-alloc pool + WireMask + Copa pacer"),
+        TransportBento("h3", "H3 / QUIC", "UDP-443", "Vortex QUIC streaming · 0-RTT · ECH · InitRand")
     )
 
     val windows = listOf(
         Triple("auto", "Auto", "BDP Adaptive"),
         Triple("max", "Max Speed", "60KB / 16MB"),
-        Triple("balanced", "Balanced", "32KB / 8MB"),
-        Triple("gaming", "Gaming", "16KB / 1MB")
+        Triple("balanced", "Balanced", "32KB / 1MB"),
+        Triple("gaming", "Gaming", "16KB / 256KB")
     )
 
     val stripedModes = listOf(
@@ -3226,7 +3227,7 @@ private fun ProtocolSubScreen(
                 )
             }
         ) {
-            // Flagship full-width Aether-Prism Multi-ALPN tile on top, followed by 2-column Bento grid
+            // Flagship full-width Aether-Strata Multi-ALPN Swarm tile on top, followed by 2-column Bento grid
             val heroItem = transports.first()
             BentoOptionTile(
                 title = heroItem.title,
@@ -3365,7 +3366,7 @@ private fun ProtocolSubScreen(
             }
         ) {
             Text(
-                text = "Proactively rotates long-lived sockets (Prism, PHANTOM, Helix v2, WS, H3, XHTTP) with zero stream drops via make-before-break.",
+                text = "Proactively rotates long-lived sockets (Strata, PHANTOM, Vortex, Helix v2.1, WS, H3) with zero stream drops via make-before-break.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = TextSecondary
@@ -3497,7 +3498,7 @@ private fun ProtocolSubScreen(
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "Asymmetric Split-Path Swarm (UL ≠ DL)",
-                subtitle = "Separate upload and download onto different lanes in PHANTOM/Prism to break ML flow correlation",
+                subtitle = "Separate upload and download onto different lanes across Strata, PHANTOM, Vortex & WS swarms to break ML flow correlation",
                 checked = asymmetricSwarm,
                 onCheckedChange = {
                     asymmetricSwarm = it
@@ -4230,7 +4231,7 @@ private fun EncryptionSubScreen(
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "PSK Wire Masking (All Protocols)",
-                subtitle = "ChaCha20-masks outer frame headers across WS, H3, XHTTP, Helix v2 & Prism (requires reconnect)",
+                subtitle = "ChaCha20-masks outer frame headers across Strata, PHANTOM, Vortex, Helix v2.1, WS & H3 (requires reconnect)",
                 checked = wireMask,
                 onCheckedChange = { wireMask = it }
             )

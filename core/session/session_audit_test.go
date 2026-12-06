@@ -11,11 +11,19 @@ func TestSmartModeKeepsFullInitialWindow(t *testing.T) {
 	s := New(sid, &acrypto.SessionCipher{CipherID: acrypto.CipherNone}, false, nil, nil)
 	defer s.Close()
 
-	stSmart := newStream(s, 1, nil, false)
+	// Default "auto" profile uses crisp BDP-safe 512 KB initial window (preventing 16 MB Wi-Fi bufferbloat),
+	// while explicit "max" profile uses full InitialStreamWindow (16 MB) for high-BDP fiber links.
+	stAuto := newStream(s, 1, nil, false)
+	if stAuto.sendWindow != 512<<10 {
+		t.Fatalf("auto stream sendWindow = %d, want 512KB BDP initial window (%d)", stAuto.sendWindow, 512<<10)
+	}
+
+	s.SetWindowProfile("max")
+	stSmart := newStream(s, 3, nil, false)
 	stSmart.smartStriped = true
 	stSmart.mode.Store(stripeModeSmart)
 	if stSmart.sendWindow != InitialStreamWindow {
-		t.Fatalf("smart stream sendWindow = %d, want full InitialStreamWindow (%d)", stSmart.sendWindow, InitialStreamWindow)
+		t.Fatalf("max smart stream sendWindow = %d, want full InitialStreamWindow (%d)", stSmart.sendWindow, InitialStreamWindow)
 	}
 
 	stStriped := newStream(s, 2, nil, true)

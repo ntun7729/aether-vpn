@@ -10,30 +10,30 @@ import (
 	"time"
 )
 
-// NormalizeTransport maps legacy/redundant transport names onto AetherVPN v14's clean 7-protocol lineup:
-//   - "phantom" (Flagship standalone Zero-Magic Cell + Noise PQ + AnyTLS protocol)
-//   - "prism"   (Aether-Prism Unified Multi-ALPN Hybrid: simultaneous h1.1/WS + h3/QUIC + h2 adaptive planes)
-//   - "auto"    (Smart cascade: phantom -> prism -> helix -> ws -> h3 -> xhttp)
-//   - "helix"   (Aether-Helix v2 Auto-Adaptive Multi-Strand Full-Duplex; replaces legacy "range"/"pulse"/"doh"/"sse")
-//   - "ws"      (WebSocket Turbo + optional WireMask + AnyTLS opening split)
-//   - "h3"      (HTTP/3 QUIC UDP-443 + Zero-HoL Express; absorbs legacy "quic"/"quic_multi")
-//   - "xhttp"   (Polymorphic H2/H1.1 + Zero-HoL Express; absorbs legacy "h2"/"grpc"/"rpc"/"wsh2"/"asset")
+// NormalizeTransport maps legacy/redundant transport names onto AetherVPN v15's clean 6-protocol lineup:
+//   - "auto"    (Smart cascade: phantom -> strata -> helix -> vortex -> ws -> h3)
+//   - "phantom" (Flagship standalone Zero-Magic Cell + Noise PQ + AnyTLS + p-ws/p-h2/p-h3)
+//   - "strata"  (Aether-Strata Session-Level Traffic-Aware Multi-ALPN Swarm; replaces legacy "prism")
+//   - "vortex"  (Aether-Vortex Self-Probing 3-Mode Non-WebSocket H2/H3; replaces legacy "xhttp"/"h2"/"grpc"/"rpc")
+//   - "helix"   (Aether-Helix v2.1 BDP-Capped Multi-Strand Express/Bulk WS; replaces legacy "range"/"pulse"/"doh"/"sse")
+//   - "ws"      (WebSocket Binary + optional WireMask + AnyTLS opening split)
+//   - "h3"      (HTTP/3 QUIC UDP-443 powered by Vortex QUIC streaming)
 func NormalizeTransport(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "auto":
 		return "auto"
 	case "phantom", "hybrid":
 		return "phantom"
-	case "prism", "multi_alpn", "multialpn", "media", "video", "stream":
-		return "prism"
+	case "strata", "prism", "multi_alpn", "multialpn", "media", "video", "stream":
+		return "strata"
+	case "vortex", "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset":
+		return "vortex"
 	case "helix", "range", "sse", "pulse", "doh":
 		return "helix"
 	case "ws":
 		return "ws"
 	case "h3", "http3", "http/3", "quic", "quic_multi":
 		return "h3"
-	case "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset":
-		return "xhttp"
 	default:
 		return "auto"
 	}

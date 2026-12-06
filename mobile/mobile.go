@@ -144,6 +144,26 @@ type vpnInstance struct {
 	syncMu        sync.RWMutex
 	syncJSON      string
 	syncSeq       atomic.Int64
+
+	// Confirmed SyncAck tracking (eliminates blind sleeps & stale settings on speedtests!)
+	pushSeqGen     atomic.Int64
+	ackedSyncSeq   atomic.Int64
+	serverSynced   atomic.Bool
+	syncAckMu      sync.Mutex
+	syncAckWaiters map[int64]chan struct{}
+
+	// Active tuning snapshot for Speedtest v2 Active Settings Receipt
+	cfgSnapMu      sync.RWMutex
+	cfgCipher      string
+	cfgPQLevel     string
+	cfgCarriers    int
+	cfgWindowProf  string
+	cfgStripedMode string
+	cfgPaddingMode string
+	cfgMorphMode   string
+	cfgFECMode     string
+	cfgWireMask    bool
+	cfgAsymSwarm   bool
 }
 
 var (
@@ -202,11 +222,42 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 
 	runCtx, runCancel := context.WithCancel(context.Background())
 	inst := &vpnInstance{
-		udpFlows: make(map[uint32]*udpFlowEntry),
-		dnsCache: adns.NewUDPCache(60 * time.Second),
-		fakeIP:   adns.NewFakeIPPool(),
-		ctx:      runCtx,
-		cancel:   runCancel,
+		udpFlows:       make(map[uint32]*udpFlowEntry),
+		dnsCache:       adns.NewUDPCache(60 * time.Second),
+		fakeIP:         adns.NewFakeIPPool(),
+		ctx:            runCtx,
+		cancel:         runCancel,
+		syncAckWaiters: make(map[int64]chan struct{}),
+		cfgCipher:      acrypto.CipherName(acrypto.ParseCipher(cfg.Cipher)),
+		cfgPQLevel:     acrypto.NormalizePQLevel(cfg.PQLevel, cfg.PQEnabled == nil || *cfg.PQEnabled),
+		cfgCarriers:    cfg.Carriers,
+		cfgWindowProf:  cfg.WindowProfile,
+		cfgStripedMode: cfg.StripedMode,
+		cfgPaddingMode: cfg.PaddingMode,
+		cfgMorphMode:   cfg.MorphMode,
+		cfgFECMode:     cfg.FECMode,
+		cfgAsymSwarm:   cfg.AsymmetricSwarm == nil || *cfg.AsymmetricSwarm,
+	}
+	if inst.cfgCarriers <= 0 {
+		inst.cfgCarriers = 4
+	}
+	if inst.cfgWindowProf == "" {
+		inst.cfgWindowProf = "auto"
+	}
+	if inst.cfgStripedMode == "" {
+		inst.cfgStripedMode = "smart"
+	}
+	if inst.cfgPaddingMode == "" {
+		inst.cfgPaddingMode = "balanced"
+	}
+	if inst.cfgMorphMode == "" {
+		inst.cfgMorphMode = "off"
+	}
+	if inst.cfgFECMode == "" {
+		inst.cfgFECMode = "auto"
+	}
+	if len(cfg.Endpoints) > 0 {
+		inst.cfgWireMask = cfg.Endpoints[0].WireMask
 	}
 	if cfg.QUICMode == "" {
 		cfg.QUICMode = "full"
@@ -260,6 +311,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		PQLevel:           cfg.PQLevel,
 		IdlePower:         cfg.IdlePower,
 		OnConfigSync: func(payload []byte) {
+			var ackMsg struct {
+				SyncAckSeq int64 `json:"sync_ack_seq"`
+			}
+			if json.Unmarshal(payload, &ackMsg) == nil && ackMsg.SyncAckSeq > 0 {
+				inst.notifySyncAck(ackMsg.SyncAckSeq)
+			}
 			if inst.autoSync.Load() {
 				inst.applyLiveSyncPayload(mgrPtr.Load(), payload)
 			}
@@ -307,6 +364,8 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		return fmt.Errorf("connect failed: %w", err)
 	}
 	dialCancel()
+	// Authenticated per-session handshake TLV (ClientHello / PHANTOM Prologue) synced server knobs from packet 0!
+	inst.serverSynced.Store(true)
 
 	// Check if StopVPN() was called while we were connecting
 	instMu.Lock()
@@ -828,13 +887,42 @@ func GetStatsJSON() string {
 		session.Stats
 		FakeIPActive  bool `json:"fake_ip_active"`
 		FakeIPEntries int  `json:"fake_ip_entries"`
+		ServerSynced  bool `json:"server_synced"`
 	}
 	b, _ := json.Marshal(mobileStats{
 		Stats:         st,
 		FakeIPActive:  inst.fakeIPEnabled.Load(),
 		FakeIPEntries: inst.fakeIP.Size(),
+		ServerSynced:  inst.serverSynced.Load(),
 	})
 	return string(b)
+}
+
+func (inst *vpnInstance) notifySyncAck(seq int64) {
+	if seq <= 0 {
+		return
+	}
+	for {
+		cur := inst.ackedSyncSeq.Load()
+		if seq <= cur {
+			break
+		}
+		if inst.ackedSyncSeq.CompareAndSwap(cur, seq) {
+			break
+		}
+	}
+	inst.serverSynced.Store(true)
+	inst.syncAckMu.Lock()
+	for wSeq, ch := range inst.syncAckWaiters {
+		if wSeq <= seq {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+			delete(inst.syncAckWaiters, wSeq)
+		}
+	}
+	inst.syncAckMu.Unlock()
 }
 
 // GetConnectionsJSON returns the live Connection Inspector ring buffer (up to 80 recent streams) as JSON.
@@ -929,27 +1017,35 @@ func PushConfigJSON(configJSON string) error {
 	var rawKeys map[string]json.RawMessage
 	_ = json.Unmarshal([]byte(configJSON), &rawKeys)
 	if err := json.Unmarshal([]byte(configJSON), &p); err == nil {
+		inst.cfgSnapMu.Lock()
 		if p.PaddingMode != "" {
 			inst.mgr.SetPaddingMode(p.PaddingMode)
+			inst.cfgPaddingMode = p.PaddingMode
 		}
 		if p.WindowProfile != "" {
 			inst.mgr.SetWindowProfile(p.WindowProfile)
+			inst.cfgWindowProf = p.WindowProfile
 		}
 		if p.StripedMode != "" {
 			inst.mgr.SetStripedMode(p.StripedMode)
+			inst.cfgStripedMode = p.StripedMode
 		}
 		if p.MorphMode != "" {
 			inst.mgr.SetMorphMode(p.MorphMode)
+			inst.cfgMorphMode = p.MorphMode
 		}
 		if p.RedundantCtrl != nil {
 			inst.mgr.SetRedundantCtrl(*p.RedundantCtrl)
 		}
 		if p.FECMode != "" {
 			inst.mgr.SetFECMode(p.FECMode)
+			inst.cfgFECMode = p.FECMode
 		}
 		if p.AsymmetricSwarm != nil {
 			inst.mgr.SetAsymmetricSwarm(*p.AsymmetricSwarm)
+			inst.cfgAsymSwarm = *p.AsymmetricSwarm
 		}
+		inst.cfgSnapMu.Unlock()
 		if p.ChaffMode != "" {
 			inst.mgr.SetChaffMode(p.ChaffMode)
 		}
@@ -1054,7 +1150,38 @@ func PushConfigJSON(configJSON string) error {
 			return nil
 		}
 	}
-	return inst.mgr.SendConfigSync([]byte(configJSON))
+	// Attach monotonic sync_seq and wait up to 450ms for server SyncAck confirmation!
+	seq := inst.pushSeqGen.Add(1)
+	wirePayload := []byte(configJSON)
+	if len(rawKeys) > 0 {
+		rawKeys["sync_seq"] = json.RawMessage(strconv.FormatInt(seq, 10))
+		if b, merr := json.Marshal(rawKeys); merr == nil {
+			wirePayload = b
+		}
+	}
+	ackCh := make(chan struct{}, 1)
+	inst.syncAckMu.Lock()
+	inst.syncAckWaiters[seq] = ackCh
+	inst.syncAckMu.Unlock()
+	defer func() {
+		inst.syncAckMu.Lock()
+		delete(inst.syncAckWaiters, seq)
+		inst.syncAckMu.Unlock()
+	}()
+	inst.serverSynced.Store(false)
+	if err := inst.mgr.SendConfigSync(wirePayload); err != nil {
+		return err
+	}
+	timer := time.NewTimer(450 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ackCh:
+		inst.serverSynced.Store(true)
+	case <-timer.C:
+		// Server may be older (pre-v15 without sync_ack_seq); frame was delivered cleanly over reliable stream.
+	case <-inst.ctx.Done():
+	}
+	return nil
 }
 
 func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload []byte) {
@@ -1125,27 +1252,35 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 		inst.dnsCache.Flush()
 	}
 	if m != nil {
+		inst.cfgSnapMu.Lock()
 		if p.PaddingMode != "" {
 			m.SetPaddingMode(p.PaddingMode)
+			inst.cfgPaddingMode = p.PaddingMode
 		}
 		if p.WindowProfile != "" {
 			m.SetWindowProfile(p.WindowProfile)
+			inst.cfgWindowProf = p.WindowProfile
 		}
 		if p.StripedMode != "" {
 			m.SetStripedMode(p.StripedMode)
+			inst.cfgStripedMode = p.StripedMode
 		}
 		if p.MorphMode != "" {
 			m.SetMorphMode(p.MorphMode)
+			inst.cfgMorphMode = p.MorphMode
 		}
 		if p.RedundantCtrl != nil {
 			m.SetRedundantCtrl(*p.RedundantCtrl)
 		}
 		if p.FECMode != "" {
 			m.SetFECMode(p.FECMode)
+			inst.cfgFECMode = p.FECMode
 		}
 		if p.AsymmetricSwarm != nil {
 			m.SetAsymmetricSwarm(*p.AsymmetricSwarm)
+			inst.cfgAsymSwarm = *p.AsymmetricSwarm
 		}
+		inst.cfgSnapMu.Unlock()
 		if p.ChaffMode != "" {
 			m.SetChaffMode(p.ChaffMode)
 		}
@@ -2098,7 +2233,7 @@ func BenchmarkProtocols(configJSON string) string {
 	pqWanted := cfg.PQEnabled == nil || *cfg.PQEnabled
 	pqLevel := acrypto.NormalizePQLevel(cfg.PQLevel, pqWanted)
 
-	allTransports := []string{"prism", "phantom", "helix", "ws", "h3", "xhttp"}
+	allTransports := []string{"strata", "phantom", "vortex", "helix", "ws", "h3"}
 	results := make([]protoRes, len(allTransports))
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -2117,7 +2252,7 @@ func BenchmarkProtocols(configJSON string) string {
 			if tr != "h3" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
 				ep.ALPNMode = ""
 			}
-			if (tr == "ws" || tr == "helix" || tr == "phantom" || tr == "prism") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
+			if (tr == "ws" || tr == "helix") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
 				ep.ALPNMode = ""
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -2232,26 +2367,46 @@ func BenchmarkProtocols(configJSON string) string {
 	return string(b)
 }
 
-// RunSpeedTest runs a live in-app Speedtest + 24-Image Manhua Burst Test + External IP/Geo/PQ/ECH audit
-// directly through the active encrypted AetherVPN tunnel.
+// RunSpeedTest runs Scientific Speedtest v2 directly through the active encrypted AetherVPN tunnel:
+//   - Phase 0: Carrier Convergence Gate (waits up to 1.5s for multi-carrier swarm convergence)
+//   - Phase 1: True Idle Ping & Jitter (6 probes, discarding cold TLS warmup probe #0!)
+//   - Phase 2: Sustained 5s Download (0.6s slow-start ramp discarded) + Simultaneous Loaded Ping Bufferbloat Grade (A+..F)
+//   - Phase 3: Wire-Flushed Upload (right-sized non-compressible payload confirmed by server 200 OK)
+//   - Phase 4: Realistic 6-Connection Browser-Pool 24-Image Manhua Burst (24 x 45 KB across 6 HTTP/1.1 sockets)
+//   - Active Settings Receipt (cipher, PQ, active/target carriers, window BDP, striping, padding, morph, FEC, sync state)
 func RunSpeedTest() string {
 	type speedResult struct {
-		OK            bool    `json:"ok"`
-		Error         string  `json:"error,omitempty"`
-		DownMbps      float64 `json:"down_mbps"`
-		UpMbps        float64 `json:"up_mbps"`
-		PingMs        int64   `json:"ping_ms"`
-		JitterMs      int64   `json:"jitter_ms"`
-		BurstOK       int     `json:"burst_ok"`
-		BurstTotal    int     `json:"burst_total"`
-		BurstMs       int64   `json:"burst_ms"`
-		ExternalIP    string  `json:"external_ip"`
-		Country       string  `json:"country"`
-		Colo          string  `json:"colo"`
-		Transport     string  `json:"transport"`
-		PQActive      bool    `json:"pq_active"`
-		ECHAccepted   bool    `json:"ech_accepted"`
-		FakeIPActive  bool    `json:"fake_ip_active"`
+		OK             bool    `json:"ok"`
+		Error          string  `json:"error,omitempty"`
+		DownMbps       float64 `json:"down_mbps"`
+		UpMbps         float64 `json:"up_mbps"`
+		PingMs         int64   `json:"ping_ms"`
+		JitterMs       int64   `json:"jitter_ms"`
+		LoadedPingMs   int64   `json:"loaded_ping_ms"`
+		BloatMs        int64   `json:"bloat_ms"`
+		BloatGrade     string  `json:"bloat_grade"`
+		BurstOK        int     `json:"burst_ok"`
+		BurstTotal     int     `json:"burst_total"`
+		BurstMs        int64   `json:"burst_ms"`
+		ExternalIP     string  `json:"external_ip"`
+		Country        string  `json:"country"`
+		Colo           string  `json:"colo"`
+		Transport      string  `json:"transport"`
+		PQActive       bool    `json:"pq_active"`
+		ECHAccepted    bool    `json:"ech_accepted"`
+		FakeIPActive   bool    `json:"fake_ip_active"`
+		Cipher         string  `json:"cipher"`
+		PQLevel        string  `json:"pq_level"`
+		CarriersActive int     `json:"carriers_active"`
+		CarriersTarget int     `json:"carriers_target"`
+		WindowProfile  string  `json:"window_profile"`
+		WindowBDPKB    int64   `json:"window_bdp_kb"`
+		StripedMode    string  `json:"striped_mode"`
+		PaddingMode    string  `json:"padding_mode"`
+		MorphMode      string  `json:"morph_mode"`
+		FECMode        string  `json:"fec_mode"`
+		FECActiveK     int     `json:"fec_active_k"`
+		ServerSynced   bool    `json:"server_synced"`
 	}
 
 	instMu.Lock()
@@ -2262,39 +2417,82 @@ func RunSpeedTest() string {
 		return string(b)
 	}
 
+	inst.cfgSnapMu.RLock()
+	targetCarriers := inst.cfgCarriers
+	cfgCipher := inst.cfgCipher
+	cfgPQ := inst.cfgPQLevel
+	cfgWin := inst.cfgWindowProf
+	cfgStrip := inst.cfgStripedMode
+	cfgPad := inst.cfgPaddingMode
+	cfgMorph := inst.cfgMorphMode
+	cfgFEC := inst.cfgFECMode
+	inst.cfgSnapMu.RUnlock()
+
+	// Phase 0: Carrier Convergence Gate (wait up to 1.5s until multi-carrier swarm settles)
+	wantReady := targetCarriers
+	if wantReady > 2 {
+		wantReady = 2
+	}
+	if wantReady < 1 {
+		wantReady = 1
+	}
+	convDeadline := time.Now().Add(1500 * time.Millisecond)
 	st := inst.mgr.Stats()
+	for st.ActiveCarriers < wantReady && time.Now().Before(convDeadline) {
+		time.Sleep(100 * time.Millisecond)
+		st = inst.mgr.Stats()
+	}
+
 	res := speedResult{
-		OK:           true,
-		BurstTotal:   24,
-		Transport:    st.ActiveTransport,
-		PQActive:     st.PQActive,
-		ECHAccepted:  st.ECHAccepted,
-		FakeIPActive: inst.fakeIPEnabled.Load(),
+		OK:             true,
+		BurstTotal:     24,
+		Transport:      st.ActiveTransport,
+		PQActive:       st.PQActive,
+		ECHAccepted:    st.ECHAccepted,
+		FakeIPActive:   inst.fakeIPEnabled.Load(),
+		Cipher:         cfgCipher,
+		PQLevel:        cfgPQ,
+		CarriersActive: st.ActiveCarriers,
+		CarriersTarget: targetCarriers,
+		WindowProfile:  cfgWin,
+		WindowBDPKB:    st.WindowBDPBytes / 1024,
+		StripedMode:    cfgStrip,
+		PaddingMode:    cfgPad,
+		MorphMode:      cfgMorph,
+		FECMode:        cfgFEC,
+		FECActiveK:     st.FECActiveK,
+		ServerSynced:   inst.serverSynced.Load(),
+	}
+	if st.WindowProfile != "" {
+		res.WindowProfile = st.WindowProfile
 	}
 
-	// Build an http.Client dialed directly through our active encrypted Aether Session!
-	tr := &http.Transport{
-		MaxIdleConns:        32,
-		MaxIdleConnsPerHost: 32,
+	dialTunnel := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		p, _ := strconv.Atoi(portStr)
+		return inst.mgr.OpenStream(ctx, host, uint16(p))
+	}
+
+	// Dedicated keep-alive HTTP/1.1 client for Ping + Loaded Bufferbloat probing (never shares DL socket!)
+	pingTr := &http.Transport{
+		MaxIdleConns:        2,
+		MaxIdleConnsPerHost: 2,
 		DisableCompression:  true,
-		ForceAttemptHTTP2:   true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, portStr, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			p, _ := strconv.Atoi(portStr)
-			return inst.mgr.OpenStream(ctx, host, uint16(p))
-		},
+		ForceAttemptHTTP2:   false,
+		DialContext:         dialTunnel,
 	}
-	defer tr.CloseIdleConnections()
-	hc := &http.Client{Timeout: 25 * time.Second, Transport: tr}
+	defer pingTr.CloseIdleConnections()
+	pingHC := &http.Client{Timeout: 8 * time.Second, Transport: pingTr}
 
-	// 1. Ping + Jitter + External IP / Country / Colo (4 quick probes)
-	var pings []int64
-	for i := 0; i < 4; i++ {
+	// Phase 1: True Idle Ping & Jitter (6 probes; discard probe #0 cold TLS handshake!)
+	var allPings []int64
+	var warmPings []int64
+	for i := 0; i < 6; i++ {
 		t0 := time.Now()
-		resp, err := hc.Get("https://1.1.1.1/cdn-cgi/trace")
+		resp, err := pingHC.Get("https://1.1.1.1/cdn-cgi/trace")
 		if err != nil {
 			continue
 		}
@@ -2303,7 +2501,11 @@ func RunSpeedTest() string {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			continue
 		}
-		pings = append(pings, time.Since(t0).Milliseconds())
+		ms := time.Since(t0).Milliseconds()
+		allPings = append(allPings, ms)
+		if i > 0 {
+			warmPings = append(warmPings, ms)
+		}
 		if res.ExternalIP == "" {
 			for _, line := range strings.Split(string(body), "\n") {
 				if strings.HasPrefix(line, "ip=") {
@@ -2316,34 +2518,165 @@ func RunSpeedTest() string {
 			}
 		}
 	}
-	if len(pings) == 0 {
+	if len(allPings) == 0 {
 		res.OK = false
 		res.Error = "Tunnel probe failed"
 		b, _ := json.Marshal(res)
 		return string(b)
 	}
-	sort.Slice(pings, func(i, j int) bool { return pings[i] < pings[j] })
-	res.PingMs = pings[len(pings)/2]
-	if len(pings) >= 2 {
-		res.JitterMs = pings[len(pings)-1] - pings[0]
+	idleSamples := warmPings
+	if len(idleSamples) < 2 {
+		idleSamples = allPings
 	}
-
-	// 2. Download Throughput (4 MB)
-	tDL := time.Now()
-	if resp, err := hc.Get("https://speed.cloudflare.com/__down?bytes=4000000"); err == nil {
-		n, _ := io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		sec := time.Since(tDL).Seconds()
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 && sec > 0 && n > 0 {
-			res.DownMbps = float64(n) * 8.0 / (sec * 1e6)
+	sort.Slice(idleSamples, func(i, j int) bool { return idleSamples[i] < idleSamples[j] })
+	res.PingMs = idleSamples[len(idleSamples)/2]
+	if len(idleSamples) >= 2 {
+		var madSum int64
+		for _, p := range idleSamples {
+			d := p - res.PingMs
+			if d < 0 {
+				d = -d
+			}
+			madSum += d
 		}
+		res.JitterMs = madSum / int64(len(idleSamples))
 	}
 
-	// 3. Upload Throughput (1.5 MB)
-	ulPayload := make([]byte, 1500000)
-	_, _ = rand.Read(ulPayload[:4096])
+	// Phase 2: Sustained Download (5s cap, 12 MB max, 0.6s slow-start ramp discarded) + Simultaneous Loaded Ping
+	dlTr := &http.Transport{
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		DisableCompression:  true,
+		ForceAttemptHTTP2:   false,
+		DialContext:         dialTunnel,
+	}
+	defer dlTr.CloseIdleConnections()
+	dlHC := &http.Client{Transport: dlTr}
+
+	dlDone := make(chan struct{})
+	var loadedMu sync.Mutex
+	var loadedPings []int64
+	go func() {
+		// Wait 300ms for download stream to saturate the bottleneck before measuring loaded ping
+		select {
+		case <-dlDone:
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
+		tk := time.NewTicker(250 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-dlDone:
+				return
+			default:
+			}
+			pCtx, pCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			req, _ := http.NewRequestWithContext(pCtx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil)
+			t0 := time.Now()
+			resp, err := pingHC.Do(req)
+			pCancel()
+			if err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					ms := time.Since(t0).Milliseconds()
+					loadedMu.Lock()
+					loadedPings = append(loadedPings, ms)
+					loadedMu.Unlock()
+				}
+			}
+			select {
+			case <-dlDone:
+				return
+			case <-tk.C:
+			}
+		}
+	}()
+
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	dlReq, _ := http.NewRequestWithContext(dlCtx, http.MethodGet, "https://speed.cloudflare.com/__down?bytes=12000000", nil)
+	tDL := time.Now()
+	if resp, err := dlHC.Do(dlReq); err == nil {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			buf := make([]byte, 32*1024)
+			var totalBytes, steadyBytes int64
+			var steadyStart time.Time
+			for {
+				n, rerr := resp.Body.Read(buf)
+				if n > 0 {
+					totalBytes += int64(n)
+					now := time.Now()
+					if now.Sub(tDL) >= 600*time.Millisecond {
+						if steadyStart.IsZero() {
+							steadyStart = now
+						} else {
+							steadyBytes += int64(n)
+						}
+					}
+				}
+				if rerr != nil {
+					break
+				}
+			}
+			endDL := time.Now()
+			if !steadyStart.IsZero() && endDL.Sub(steadyStart) >= 500*time.Millisecond && steadyBytes > 0 {
+				res.DownMbps = float64(steadyBytes) * 8.0 / (endDL.Sub(steadyStart).Seconds() * 1e6)
+			} else if totalBytes > 0 && endDL.Sub(tDL).Seconds() > 0 {
+				res.DownMbps = float64(totalBytes) * 8.0 / (endDL.Sub(tDL).Seconds() * 1e6)
+			}
+		}
+		_ = resp.Body.Close()
+	}
+	dlCancel()
+	close(dlDone)
+
+	loadedMu.Lock()
+	lp := append([]int64(nil), loadedPings...)
+	loadedMu.Unlock()
+	if len(lp) > 0 {
+		sort.Slice(lp, func(i, j int) bool { return lp[i] < lp[j] })
+		res.LoadedPingMs = lp[len(lp)/2]
+		if res.LoadedPingMs > res.PingMs {
+			res.BloatMs = res.LoadedPingMs - res.PingMs
+		}
+		switch {
+		case res.BloatMs < 20:
+			res.BloatGrade = "A+"
+		case res.BloatMs < 40:
+			res.BloatGrade = "A"
+		case res.BloatMs < 80:
+			res.BloatGrade = "B"
+		case res.BloatMs < 150:
+			res.BloatGrade = "C"
+		case res.BloatMs < 250:
+			res.BloatGrade = "D"
+		default:
+			res.BloatGrade = "F"
+		}
+	} else {
+		res.LoadedPingMs = res.PingMs
+		res.BloatGrade = "A+"
+	}
+
+	// Phase 3: True Wire-Flushed Upload (right-sized non-compressible payload confirmed by server 200 OK)
+	ulSize := 2500000 // 2.5 MB sweet spot for 10-25 Mbps Wi-Fi (~1.5-3.5s)
+	if res.DownMbps >= 25 {
+		ulSize = 4000000
+	} else if res.DownMbps > 0 && res.DownMbps < 8 {
+		ulSize = 1500000
+	}
+	ulPayload := make([]byte, ulSize)
+	var seed [4096]byte
+	_, _ = rand.Read(seed[:])
+	for off := 0; off < len(ulPayload); off += len(seed) {
+		copy(ulPayload[off:], seed[:])
+	}
+	ulCtx, ulCancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ulReq, _ := http.NewRequestWithContext(ulCtx, http.MethodPost, "https://speed.cloudflare.com/__up", bytes.NewReader(ulPayload))
+	ulReq.Header.Set("Content-Type", "application/octet-stream")
 	tUL := time.Now()
-	if resp, err := hc.Post("https://speed.cloudflare.com/__up", "application/octet-stream", bytes.NewReader(ulPayload)); err == nil {
+	if resp, err := dlHC.Do(ulReq); err == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		sec := time.Since(tUL).Seconds()
@@ -2351,8 +2684,29 @@ func RunSpeedTest() string {
 			res.UpMbps = float64(len(ulPayload)) * 8.0 / (sec * 1e6)
 		}
 	}
+	ulCancel()
 
-	// 4. 24-Image Manhua Concurrent Burst (24 x 35 KB simultaneously)
+	// Phase 4: Realistic 6-Connection 24-Image Manhua Burst (6 independent HTTP/1.1 sockets = real browser pool!)
+	const burstConns = 6
+	burstClients := make([]*http.Client, burstConns)
+	burstTrs := make([]*http.Transport, burstConns)
+	for i := 0; i < burstConns; i++ {
+		bt := &http.Transport{
+			MaxIdleConns:        2,
+			MaxIdleConnsPerHost: 2,
+			DisableCompression:  true,
+			ForceAttemptHTTP2:   false,
+			DialContext:         dialTunnel,
+		}
+		burstTrs[i] = bt
+		burstClients[i] = &http.Client{Timeout: 15 * time.Second, Transport: bt}
+	}
+	defer func() {
+		for _, bt := range burstTrs {
+			bt.CloseIdleConnections()
+		}
+	}()
+
 	tBurst := time.Now()
 	var burstOK atomic.Int32
 	var wg sync.WaitGroup
@@ -2360,13 +2714,14 @@ func RunSpeedTest() string {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			resp, err := hc.Get("https://speed.cloudflare.com/__down?bytes=35000&img=" + strconv.Itoa(idx))
+			cli := burstClients[idx%burstConns]
+			resp, err := cli.Get("https://speed.cloudflare.com/__down?bytes=45000&img=" + strconv.Itoa(idx))
 			if err != nil {
 				return
 			}
 			n, _ := io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && n >= 35000 {
+			if resp.StatusCode == http.StatusOK && n >= 45000 {
 				burstOK.Add(1)
 			}
 		}(i)
@@ -2374,6 +2729,18 @@ func RunSpeedTest() string {
 	wg.Wait()
 	res.BurstOK = int(burstOK.Load())
 	res.BurstMs = time.Since(tBurst).Milliseconds()
+
+	// Re-snapshot live BDP / active carriers / FEC K after full load test for accurate Active Settings Receipt!
+	stAfter := inst.mgr.Stats()
+	res.CarriersActive = stAfter.ActiveCarriers
+	if stAfter.WindowBDPBytes > 0 {
+		res.WindowBDPKB = stAfter.WindowBDPBytes / 1024
+	}
+	if stAfter.WindowProfile != "" {
+		res.WindowProfile = stAfter.WindowProfile
+	}
+	res.FECActiveK = stAfter.FECActiveK
+	res.ServerSynced = inst.serverSynced.Load()
 
 	b, _ := json.Marshal(res)
 	return string(b)

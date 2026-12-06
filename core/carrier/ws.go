@@ -243,6 +243,173 @@ func resolveEndpointURL(rawURL, customPath string) string {
 	return u.String()
 }
 
+// RuntimeTuning carries per-session client tuning knobs inside an authenticated, masked
+// 12-byte handshake slot so the server applies the exact requested download settings immediately
+// on connect (even when Auto-Sync is OFF!) with 100% rolling-upgrade backwards compatibility.
+type RuntimeTuning struct {
+	Present         bool
+	WindowProfile   string // "auto" | "gaming" | "balanced" | "max"
+	StripedMode     string // "smart" | "pinned" | "striped"
+	PaddingMode     string // "balanced" | "stealth" | "off"
+	MorphMode       string // "off" | "https" | "video" | "phantom"
+	FECMode         string // "auto" | "off" | "always"
+	RedundantCtrl   bool
+	AsymmetricSwarm bool
+}
+
+const (
+	tuningSlotSize = 12 // 8B encrypted payload + 4B truncated HMAC tag inside pad[0:12]
+	tuningMagic0   = 0xAE
+	tuningMagic1   = 0x15
+)
+
+func packRuntimeTuning(rt RuntimeTuning) [8]byte {
+	var b [8]byte
+	b[0] = tuningMagic0
+	b[1] = tuningMagic1
+	switch strings.ToLower(strings.TrimSpace(rt.WindowProfile)) {
+	case "gaming", "low_latency":
+		b[2] = 1
+	case "balanced":
+		b[2] = 2
+	case "max":
+		b[2] = 3
+	default:
+		b[2] = 0 // auto
+	}
+	switch strings.ToLower(strings.TrimSpace(rt.StripedMode)) {
+	case "pinned":
+		b[3] = 1
+	case "striped", "always", "on":
+		b[3] = 2
+	default:
+		b[3] = 0 // smart
+	}
+	switch strings.ToLower(strings.TrimSpace(rt.PaddingMode)) {
+	case "off", "none":
+		b[4] = 1
+	case "stealth", "high":
+		b[4] = 2
+	default:
+		b[4] = 0 // balanced
+	}
+	switch strings.ToLower(strings.TrimSpace(rt.MorphMode)) {
+	case "https", "web":
+		b[5] = 1
+	case "video", "hls", "stream":
+		b[5] = 2
+	case "phantom", "markov":
+		b[5] = 3
+	default:
+		b[5] = 0 // off
+	}
+	switch strings.ToLower(strings.TrimSpace(rt.FECMode)) {
+	case "off", "none":
+		b[6] = 1
+	case "always", "on":
+		b[6] = 2
+	default:
+		b[6] = 0 // auto
+	}
+	var flags byte
+	if rt.RedundantCtrl {
+		flags |= 0x01
+	}
+	if rt.AsymmetricSwarm {
+		flags |= 0x02
+	}
+	b[7] = flags
+	return b
+}
+
+func unpackRuntimeTuning(b [8]byte) (RuntimeTuning, bool) {
+	if b[0] != tuningMagic0 || b[1] != tuningMagic1 {
+		return RuntimeTuning{}, false
+	}
+	rt := RuntimeTuning{Present: true}
+	switch b[2] {
+	case 1:
+		rt.WindowProfile = "gaming"
+	case 2:
+		rt.WindowProfile = "balanced"
+	case 3:
+		rt.WindowProfile = "max"
+	default:
+		rt.WindowProfile = "auto"
+	}
+	switch b[3] {
+	case 1:
+		rt.StripedMode = "pinned"
+	case 2:
+		rt.StripedMode = "striped"
+	default:
+		rt.StripedMode = "smart"
+	}
+	switch b[4] {
+	case 1:
+		rt.PaddingMode = "off"
+	case 2:
+		rt.PaddingMode = "stealth"
+	default:
+		rt.PaddingMode = "balanced"
+	}
+	switch b[5] {
+	case 1:
+		rt.MorphMode = "https"
+	case 2:
+		rt.MorphMode = "video"
+	case 3:
+		rt.MorphMode = "phantom"
+	default:
+		rt.MorphMode = "off"
+	}
+	switch b[6] {
+	case 1:
+		rt.FECMode = "off"
+	case 2:
+		rt.FECMode = "always"
+	default:
+		rt.FECMode = "auto"
+	}
+	rt.RedundantCtrl = (b[7] & 0x01) != 0
+	rt.AsymmetricSwarm = (b[7] & 0x02) != 0
+	return rt, true
+}
+
+// SealTuningSlot produces a uniform-random 12-byte masked & authenticated slot for embedding inside handshake padding.
+func SealTuningSlot(psk, contextBytes []byte, rt RuntimeTuning) [tuningSlotSize]byte {
+	var out [tuningSlotSize]byte
+	if !rt.Present || len(psk) == 0 {
+		_, _ = rand.Read(out[:])
+		return out
+	}
+	plain := packRuntimeTuning(rt)
+	mask := acrypto.ComputeAuthTag(psk, []byte("aether-tune-mask-v15"), contextBytes)
+	for i := 0; i < 8; i++ {
+		out[i] = plain[i] ^ mask[i]
+	}
+	mac := acrypto.ComputeAuthTag(psk, []byte("aether-tune-mac-v15"), contextBytes, out[:8])
+	copy(out[8:12], mac[:4])
+	return out
+}
+
+// OpenTuningSlot verifies and decodes a 12-byte handshake tuning slot (returns ok=false cleanly for legacy v14 peers).
+func OpenTuningSlot(psk, contextBytes, slot []byte) (RuntimeTuning, bool) {
+	if len(psk) == 0 || len(slot) < tuningSlotSize {
+		return RuntimeTuning{}, false
+	}
+	mac := acrypto.ComputeAuthTag(psk, []byte("aether-tune-mac-v15"), contextBytes, slot[:8])
+	if !acrypto.VerifyAuthTag(mac[:4], slot[8:12]) {
+		return RuntimeTuning{}, false
+	}
+	mask := acrypto.ComputeAuthTag(psk, []byte("aether-tune-mask-v15"), contextBytes)
+	var plain [8]byte
+	for i := 0; i < 8; i++ {
+		plain[i] = slot[i] ^ mask[i]
+	}
+	return unpackRuntimeTuning(plain)
+}
+
 // ClientHello is the first binary message sent on a newly established carrier.
 type ClientHello struct {
 	Version      byte
@@ -256,6 +423,7 @@ type ClientHello struct {
 	Ticket       []byte                 // Optional v5 0-RTT encrypted resumption ticket (ModeZeroRTT)
 	BlindedSID   bool                   // Mask SessionID on the wire so parallel carriers are unlinkable
 	TranscriptV4 bool                   // Request v4/v5 full-transcript SHA-256 HKDF key binding
+	Tuning       RuntimeTuning          // Optional v15 authenticated per-session runtime tuning (embedded in pad)
 }
 
 func randomPadLen(minLen, maxLen int) int {
@@ -331,6 +499,10 @@ func EncodeClientHello(h ClientHello, psk []byte) []byte {
 	copy(buf[58:90], tag[:])
 	buf[ClientHelloSize] = byte(padLen)
 	_, _ = rand.Read(buf[ClientHelloSize+1 : ClientHelloSize+1+padLen])
+	if h.Tuning.Present && padLen >= tuningSlotSize {
+		slot := SealTuningSlot(psk, buf[:90], h.Tuning)
+		copy(buf[ClientHelloSize+1:ClientHelloSize+1+tuningSlotSize], slot[:])
+	}
 	off := ClientHelloSize + 1 + padLen
 	if hasPQ {
 		copy(buf[off:], h.PQEncapKey)
@@ -475,6 +647,14 @@ func DecodeClientHello(data, psk []byte) (ClientHello, error) {
 	copy(h.AuthTag[:], data[58:90])
 	h.PQEncapKey = pqKey
 	h.Ticket = ticket
+	if len(data) > ClientHelloSize+1 {
+		padLen := int(data[ClientHelloSize])
+		if padLen >= tuningSlotSize && ClientHelloSize+1+padLen <= len(data) {
+			if rt, ok := OpenTuningSlot(psk, data[:90], data[ClientHelloSize+1:ClientHelloSize+1+tuningSlotSize]); ok {
+				h.Tuning = rt
+			}
+		}
+	}
 	return h, nil
 }
 
@@ -795,12 +975,10 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 	switch trMode {
 	case "helix":
 		return wrap(DialHelix(ctx, ep, timeout))
-	case "xhttp":
-		return wrap(DialXHTTP(ctx, ep, timeout))
+	case "vortex", "xhttp", "h2":
+		return DialVortex(ctx, ep, timeout)
 	case "grpc":
 		return wrap(DialGRPC(ctx, ep, timeout))
-	case "h2":
-		return wrap(DialH2(ctx, ep, timeout))
 	case "h3":
 		return DialH3(ctx, ep, timeout)
 	case "quic", "quic_multi":
@@ -817,8 +995,9 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		return wrap(DialAsset(ctx, ep, timeout))
 	case "pulse":
 		return wrap(DialPulse(ctx, ep, timeout))
-	case "prism", "multi_alpn", "multialpn", "media", "video", "stream":
-		return wrap(DialPrism(ctx, ep, timeout))
+	case "strata", "prism", "multi_alpn", "multialpn", "media", "video", "stream":
+		// Single-carrier direct dial for Strata defaults to Vortex (full Multi-ALPN Strata pool runs in session/pool.go!)
+		return DialVortex(ctx, ep, timeout)
 	case "ws":
 		return wrap(DialWS(ctx, ep, timeout))
 	default: // "auto": Happy-Eyeballs staggered parallel racer (wins in <300ms even if primary transport is blocked!)
@@ -891,11 +1070,13 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 			return nil, lastErr
 		}
 
-		// Wave 1: Top upgraded non-PHANTOM transports (Prism -> Helix -> WS -> H3 -> XHTTP, staggered 180ms).
-		// When ALPN explicitly requests HTTP/3 or QUIC, prioritize Prism (WS+H3) & H3 first!
-		wave1 := []string{"prism", "helix", "ws", "h3", "xhttp"}
+		// Wave 1: Elite non-PHANTOM transports (Helix -> Vortex -> WS -> H3, staggered 180ms).
+		// When ALPN explicitly requests h3/h2, prioritize H3/Vortex first!
+		wave1 := []string{"helix", "vortex", "ws", "h3"}
 		if alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3" || alpnMode == "quic" {
-			wave1 = []string{"prism", "h3", "helix", "ws", "xhttp"}
+			wave1 = []string{"h3", "vortex", "helix", "ws"}
+		} else if alpnMode == "h2" {
+			wave1 = []string{"vortex", "helix", "ws"}
 		}
 		c, err := raceWave(wave1, 180*time.Millisecond)
 		if err == nil {

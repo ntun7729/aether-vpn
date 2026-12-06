@@ -257,9 +257,10 @@ func unpackV5Header(hdr []byte) (flags byte, pqGenLow, symLow uint8, seq uint64,
 }
 
 // SealV5 seals plaintext with PHANTOM v5 encrypted header protection and automatic symmetric KDF ratcheting.
-// For CipherNone (tagSize == 0), uses legacy 8-byte pass-through framing (zero overhead in fast profile).
+// For CipherNone (tagSize == 0), preserves the 12-byte V5 header (unmasked, 0 AEAD overhead) so V5 SACK,
+// Copa pacing, BDP windowing, bundling, and FEC stay 100% active for apples-to-apples speed comparisons.
 func (sc *SessionCipher) SealV5(flags byte, plaintext []byte) []byte {
-	if !sc.IsV5() || sc.CipherID == CipherNone {
+	if !sc.IsV5() {
 		return sc.Seal(plaintext)
 	}
 	buf := make([]byte, V5HeaderSize+len(plaintext), V5HeaderSize+len(plaintext)+sc.tagSize)
@@ -270,17 +271,9 @@ func (sc *SessionCipher) SealV5(flags byte, plaintext []byte) []byte {
 // SealV5InPlace encrypts plaintext already positioned at buf[V5HeaderSize : V5HeaderSize+plainLen] in-place.
 // Caller must guarantee cap(buf) >= V5HeaderSize + plainLen + TagSize.
 func (sc *SessionCipher) SealV5InPlace(buf []byte, flags byte, plainLen int) []byte {
-	if !sc.IsV5() || sc.CipherID == CipherNone {
-		// Caller used V5HeaderSize offset when IsV5(); shift safely if CipherNone
-		if sc.CipherID == CipherNone {
-			seq := sc.sendSeq.Add(1)
-			copy(buf[8:8+plainLen], buf[V5HeaderSize:V5HeaderSize+plainLen])
-			binary.BigEndian.PutUint64(buf[:8], seq)
-			return buf[:8+plainLen]
-		}
+	if !sc.IsV5() {
 		return sc.SealInPlace(buf, plainLen)
 	}
-
 	if plainLen < 0 || plainLen > 65535 {
 		return nil
 	}
@@ -288,6 +281,14 @@ func (sc *SessionCipher) SealV5InPlace(buf []byte, flags byte, plainLen int) []b
 	seq := sc.sendSeq.Add(1) & 0x0000FFFFFFFFFFFF
 	if seq == 0 {
 		seq = sc.sendSeq.Add(1) & 0x0000FFFFFFFFFFFF
+	}
+
+	// CipherNone keeps full V5 header framing (flags, seq, len) without AEAD/header-mask CPU cost.
+	if sc.CipherID == CipherNone {
+		var plainHdr [V5HeaderSize]byte
+		packV5Header(plainHdr[:], flags, 0, 0, seq, [3]byte{}, plainLen)
+		copy(buf[:V5HeaderSize], plainHdr[:])
+		return buf[:V5HeaderSize+plainLen]
 	}
 
 	aead, salt, pqGen, symEpoch := sc.acquireSendKeyV5(uint64(plainLen))
@@ -312,7 +313,7 @@ func (sc *SessionCipher) SealV5InPlace(buf []byte, flags byte, plainLen int) []b
 // OpenV5 decrypts a PHANTOM v5 packet, enforcing O(1) header unmasking, AAD verification,
 // automatic symmetric/PQ ratchet synchronization, and RFC 6479 anti-replay.
 func (sc *SessionCipher) OpenV5(packet []byte) (byte, []byte, error) {
-	if !sc.IsV5() || sc.CipherID == CipherNone {
+	if !sc.IsV5() {
 		p, err := sc.Open(packet)
 		return 0, p, err
 	}
@@ -323,12 +324,23 @@ func (sc *SessionCipher) OpenV5(packet []byte) (byte, []byte, error) {
 
 // OpenV5InPlace decrypts a PHANTOM v5 packet in-place (zero steady-state allocs).
 func (sc *SessionCipher) OpenV5InPlace(packet []byte) (byte, []byte, error) {
-	if !sc.IsV5() || sc.CipherID == CipherNone {
+	if !sc.IsV5() {
 		p, err := sc.OpenInPlace(packet)
 		return 0, p, err
 	}
 	if len(packet) < V5HeaderSize+sc.tagSize {
 		return 0, nil, ErrShortMessage
+	}
+
+	if sc.CipherID == CipherNone {
+		flags, _, _, seq, payloadLen := unpackV5Header(packet[:V5HeaderSize])
+		if seq == 0 || payloadLen != len(packet)-V5HeaderSize {
+			return 0, nil, ErrDecryptFailed
+		}
+		if !sc.replay.checkAndMark(seq) {
+			return 0, nil, ErrReplayDetected
+		}
+		return flags, packet[V5HeaderSize:], nil
 	}
 
 	// 1. O(1) header unmask using session-constant recvHPKey & 12-byte AEAD tag sample

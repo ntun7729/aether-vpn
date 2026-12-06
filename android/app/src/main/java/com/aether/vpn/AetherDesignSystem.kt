@@ -54,7 +54,7 @@ private fun calmTitleCase(raw: String): String {
     val letters = t.filter { it.isLetter() }
     val mostlyUpper = letters.isNotEmpty() && letters.count { it.isUpperCase() } >= (letters.length * 3) / 4
     if (!mostlyUpper) return t
-    val acronyms = setOf("VPN", "DNS", "ECH", "SNI", "TLS", "HTTP", "ALPN", "UDP", "TCP", "IP", "IPv6", "AAAA", "FEC", "TOTP", "RTT", "0-RTT", "PSK", "AEAD", "PHANTOM", "PRISM", "HELIX", "uTLS", "DoH", "DoT", "DoQ", "PQ", "MTU", "QUIC", "H2", "H3", "WS", "ID", "URL")
+    val acronyms = setOf("VPN", "DNS", "ECH", "SNI", "TLS", "HTTP", "ALPN", "UDP", "TCP", "IP", "IPv6", "AAAA", "FEC", "TOTP", "RTT", "0-RTT", "PSK", "AEAD", "PHANTOM", "STRATA", "VORTEX", "HELIX", "uTLS", "DoH", "DoT", "DoQ", "PQ", "MTU", "QUIC", "H2", "H3", "WS", "ID", "URL")
     return t.split(" ").joinToString(" ") { w ->
         val clean = w.trim('(', ')', ',', '·', '/')
         val matched = acronyms.firstOrNull { it.equals(clean, ignoreCase = true) }
