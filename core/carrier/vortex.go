@@ -353,17 +353,19 @@ func dialVortexH3Auto(ctx context.Context, ep Endpoint, u *url.URL, host, port s
 	state := StreamOneState(host, "h3")
 	if state != -1 {
 		probeTO := timeout
-		if state == 0 && probeTO > 2600*time.Millisecond {
-			probeTO = 2600 * time.Millisecond
+		if state == 0 && probeTO > 2400*time.Millisecond {
+			probeTO = 2400 * time.Millisecond
 		}
-		if c, err := dialVortexStreamOneH3(ctx, ep, u, host, port, probeTO); err == nil {
+		c, quicOK, err := dialVortexStreamOneH3(ctx, ep, u, host, port, timeout, probeTO)
+		if err == nil {
 			RecordStreamOne(host, "h3", true)
 			return c, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if state == 0 {
+		// Only negative-cache stream-one if QUIC itself connected cleanly and the HTTP stream-one probe failed!
+		if state == 0 && quicOK {
 			RecordStreamOne(host, "h3", false)
 		}
 	}
@@ -376,8 +378,8 @@ func dialVortexH2Auto(ctx context.Context, ep Endpoint, u *url.URL, host, port s
 	state := StreamOneState(host, "h2")
 	if direct || state != -1 {
 		probeTO := timeout
-		if !direct && state == 0 && probeTO > 2600*time.Millisecond {
-			probeTO = 2600 * time.Millisecond
+		if !direct && state == 0 && probeTO > 3500*time.Millisecond {
+			probeTO = 3500 * time.Millisecond
 		}
 		if c, err := dialVortexStreamOneH2(ctx, ep, u, host, port, probeTO); err == nil {
 			if !direct {
@@ -597,11 +599,11 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 }
 
 // Mode 1 (H3): Single full-duplex HTTP/3 QUIC bidirectional gRPC stream over Shared-QUIC Pool!
-// Unlocks zero-buffering single-stream H3 over Cloudflare Tunnel (0 per-packet POSTs, 1 shared QUIC CC!).
-func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
-	lease, err := AcquireSharedH3(ctx, ep, host, port, timeout)
+// Uses full dialTimeout for QUIC+ECH handshake and streamProbeTimeout ONLY for the stream-one RoundTrip/preamble.
+func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, port string, dialTimeout, streamProbeTimeout time.Duration) (Conn, bool, error) {
+	lease, err := AcquireSharedH3(ctx, ep, host, port, dialTimeout)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	vid := newVortexID()
 	q := u.Query()
@@ -622,7 +624,7 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		runCancel()
 		_ = pw.Close()
 		lease.Release()
-		return nil, err
+		return nil, true, err
 	}
 	applyHostHeader(req, ep)
 	applyStealthHeaders(req.Header, ep)
@@ -641,7 +643,7 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		ch <- rtRes{r, e}
 	}()
 
-	dctx, dcancel := context.WithTimeout(ctx, timeout)
+	dctx, dcancel := context.WithTimeout(ctx, streamProbeTimeout)
 	defer dcancel()
 	var resp *http.Response
 	select {
@@ -650,14 +652,14 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 			runCancel()
 			_ = pw.Close()
 			lease.Release()
-			return nil, r.err
+			return nil, true, r.err
 		}
 		resp = r.resp
 	case <-dctx.Done():
 		runCancel()
 		_ = pw.Close()
 		lease.Release()
-		return nil, dctx.Err()
+		return nil, true, dctx.Err()
 	}
 
 	if resp.StatusCode != http.StatusOK || IsHTMLDecoyResponse(resp) {
@@ -665,7 +667,7 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		runCancel()
 		_ = pw.Close()
 		lease.Release()
-		return nil, fmt.Errorf("aether/vortex h3 stream-one rejected HTTP %d", resp.StatusCode)
+		return nil, true, fmt.Errorf("aether/vortex h3 stream-one rejected HTTP %d", resp.StatusCode)
 	}
 
 	br := bufio.NewReaderSize(resp.Body, 128*1024)
@@ -682,14 +684,14 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 			runCancel()
 			_ = pw.Close()
 			lease.Release()
-			return nil, errors.New("aether/vortex h3 stream-one invalid preamble")
+			return nil, true, errors.New("aether/vortex h3 stream-one invalid preamble")
 		}
 	case <-dctx.Done():
 		_ = resp.Body.Close()
 		runCancel()
 		_ = pw.Close()
 		lease.Release()
-		return nil, dctx.Err()
+		return nil, true, dctx.Err()
 	}
 
 	var ulMask, dlMask *acrypto.WireMask
@@ -727,7 +729,7 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		vc.rawDgOK.Store(true)
 	}
 	go vc.streamOneWriterLoop()
-	return vc, nil
+	return vc, true, nil
 }
 
 func (c *VortexCarrier) streamOneWriterLoop() {
