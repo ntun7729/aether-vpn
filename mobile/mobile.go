@@ -870,6 +870,7 @@ func OnNetworkChanged() {
 	inst := active
 	instMu.Unlock()
 	if inst != nil && inst.mgr != nil {
+		carrier.EvictSharedH3All()
 		inst.mgr.TriggerRoaming()
 	}
 }

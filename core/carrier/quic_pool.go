@@ -1,0 +1,412 @@
+package carrier
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+)
+
+// ---------------------------------------------------------------------------
+// SHARED-QUIC ZERO-HoL HTTP/3 CONNECTION POOL
+// Multiple Aether carriers (Strata Express+Media, Vortex, H3, PHANTOM p-h3)
+// share ONE UDP/443 QUIC connection (single congestion controller, zero Wi-Fi
+// multi-CC fighting, 0ms extra handshakes, independent zero-HoL QUIC streams!).
+// ---------------------------------------------------------------------------
+
+const (
+	maxStreamsPerSharedQUIC = 6
+	sharedQUICIdleGrace     = 30 * time.Second
+)
+
+type sharedH3Conn struct {
+	key       string
+	qc        *quic.Conn
+	cc        *http3.ClientConn
+	qtr       *quic.Transport
+	udpConn   *net.UDPConn
+	mu        sync.Mutex
+	refs      int
+	broken    bool
+	closed    bool
+	idleTimer *time.Timer
+}
+
+func (s *sharedH3Conn) isUsable() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken || s.closed || s.refs >= maxStreamsPerSharedQUIC {
+		return false
+	}
+	select {
+	case <-s.qc.Context().Done():
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *sharedH3Conn) closeNow() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+	s.mu.Unlock()
+	if s.qc != nil {
+		_ = s.qc.CloseWithError(0, "pool-close")
+	}
+	if s.qtr != nil {
+		_ = s.qtr.Close()
+	}
+	if s.udpConn != nil {
+		_ = s.udpConn.Close()
+	}
+}
+
+// SharedH3Lease is a leased reference to a pooled QUIC/HTTP3 connection.
+// Implements http.RoundTripper so carriers can open independent zero-HoL H3 streams.
+type SharedH3Lease struct {
+	conn     *sharedH3Conn
+	released atomic.Bool
+}
+
+func (l *SharedH3Lease) RoundTrip(req *http.Request) (*http.Response, error) {
+	if l == nil || l.conn == nil || l.released.Load() {
+		return nil, net.ErrClosed
+	}
+	resp, err := l.conn.cc.RoundTrip(req)
+	if err != nil {
+		select {
+		case <-l.conn.qc.Context().Done():
+			l.MarkBroken()
+		default:
+		}
+	}
+	return resp, err
+}
+
+// QUICConn returns the underlying pooled *quic.Conn (for datagram/state checks).
+func (l *SharedH3Lease) QUICConn() *quic.Conn {
+	if l == nil || l.conn == nil {
+		return nil
+	}
+	return l.conn.qc
+}
+
+// MarkBroken evicts the pooled QUIC connection so subsequent dials open a fresh connection.
+func (l *SharedH3Lease) MarkBroken() {
+	if l == nil || l.conn == nil {
+		return
+	}
+	c := l.conn
+	c.mu.Lock()
+	c.broken = true
+	c.mu.Unlock()
+	evictSharedH3Conn(c)
+}
+
+// Release returns this stream lease to the pool.
+func (l *SharedH3Lease) Release() {
+	if l == nil || l.conn == nil || !l.released.CompareAndSwap(false, true) {
+		return
+	}
+	c := l.conn
+	var shouldClose bool
+	c.mu.Lock()
+	c.refs--
+	if c.refs < 0 {
+		c.refs = 0
+	}
+	if c.refs == 0 {
+		if c.broken || c.qc.Context().Err() != nil {
+			shouldClose = true
+		} else {
+			if c.idleTimer != nil {
+				c.idleTimer.Stop()
+			}
+			c.idleTimer = time.AfterFunc(sharedQUICIdleGrace, func() {
+				c.mu.Lock()
+				idle := c.refs == 0 && !c.closed
+				c.mu.Unlock()
+				if idle {
+					evictSharedH3Conn(c)
+					c.closeNow()
+				}
+			})
+		}
+	}
+	c.mu.Unlock()
+	if shouldClose {
+		evictSharedH3Conn(c)
+		c.closeNow()
+	}
+}
+
+type sharedH3Waiter struct {
+	done chan struct{}
+	conn *sharedH3Conn
+	err  error
+}
+
+var (
+	sharedH3Mu      sync.Mutex
+	sharedH3Conns   = make(map[string][]*sharedH3Conn)
+	sharedH3Dialing = make(map[string]*sharedH3Waiter)
+)
+
+func evictSharedH3Conn(target *sharedH3Conn) {
+	sharedH3Mu.Lock()
+	list := sharedH3Conns[target.key]
+	out := list[:0]
+	for _, item := range list {
+		if item != target {
+			out = append(out, item)
+		}
+	}
+	if len(out) == 0 {
+		delete(sharedH3Conns, target.key)
+	} else {
+		sharedH3Conns[target.key] = out
+	}
+	sharedH3Mu.Unlock()
+}
+
+// EvictSharedH3All closes and removes all cached QUIC connections (e.g. on network change).
+func EvictSharedH3All() {
+	sharedH3Mu.Lock()
+	var all []*sharedH3Conn
+	for k, list := range sharedH3Conns {
+		all = append(all, list...)
+		delete(sharedH3Conns, k)
+	}
+	sharedH3Mu.Unlock()
+	for _, c := range all {
+		c.closeNow()
+	}
+}
+
+func sharedH3Key(ep Endpoint, host, port string) string {
+	sni := effectiveSNI(ep, host)
+	fragOn := (strings.TrimSpace(ep.FragmentMode) != "" && strings.ToLower(strings.TrimSpace(ep.FragmentMode)) != "off") || ep.RecordSplit
+	return fmt.Sprintf("%s|%s|%s|%s|%v|%s|%s|%v",
+		strings.ToLower(host), port, strings.ToLower(sni),
+		strings.TrimSpace(ep.ResolveIP), ep.ECHEnabled, strings.ToLower(strings.TrimSpace(ep.ECHDomain)),
+		strings.TrimSpace(ep.BindInterface), fragOn)
+}
+
+// AcquireSharedH3 returns a leased stream slot on a pooled QUIC/HTTP3 connection for the target endpoint.
+// Concurrent callers to the same endpoint coalesce onto ONE UDP/443 QUIC handshake!
+func AcquireSharedH3(ctx context.Context, ep Endpoint, host, port string, timeout time.Duration) (*SharedH3Lease, error) {
+	key := sharedH3Key(ep, host, port)
+
+	for {
+		sharedH3Mu.Lock()
+		// 1. Reuse an existing healthy pooled QUIC connection with free stream budget
+		list := sharedH3Conns[key]
+		for _, c := range list {
+			c.mu.Lock()
+			ok := !c.broken && !c.closed && c.refs < maxStreamsPerSharedQUIC && c.qc.Context().Err() == nil
+			if ok {
+				c.refs++
+				if c.idleTimer != nil {
+					c.idleTimer.Stop()
+					c.idleTimer = nil
+				}
+				c.mu.Unlock()
+				sharedH3Mu.Unlock()
+				return &SharedH3Lease{conn: c}, nil
+			}
+			c.mu.Unlock()
+		}
+		// 2. If another goroutine is already dialing this key, wait for its singleflight handshake!
+		if w := sharedH3Dialing[key]; w != nil {
+			sharedH3Mu.Unlock()
+			select {
+			case <-w.done:
+				if w.err != nil {
+					return nil, w.err
+				}
+				// Re-loop to acquire a lease from the newly pooled connection (or dial another if full)
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		// 3. Become the singleflight dialer for this key
+		w := &sharedH3Waiter{done: make(chan struct{})}
+		sharedH3Dialing[key] = w
+		sharedH3Mu.Unlock()
+
+		conn, err := dialFreshSharedH3(ctx, ep, host, port, timeout, key)
+
+		sharedH3Mu.Lock()
+		delete(sharedH3Dialing, key)
+		if err == nil && conn != nil {
+			conn.refs = 1
+			sharedH3Conns[key] = append(sharedH3Conns[key], conn)
+			w.conn = conn
+		} else {
+			w.err = err
+		}
+		close(w.done)
+		sharedH3Mu.Unlock()
+
+		if err != nil {
+			return nil, err
+		}
+		return &SharedH3Lease{conn: conn}, nil
+	}
+}
+
+func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, timeout time.Duration, key string) (*sharedH3Conn, error) {
+	udpConn, err := listenUDPInterface(ep.BindInterface)
+	if err != nil {
+		return nil, err
+	}
+	qtr := &quic.Transport{Conn: udpConn}
+	sni := effectiveSNI(ep, host)
+
+	var echList []byte
+	var echPubName string
+	if ep.ECHEnabled && !isECHNegCached(sni) {
+		if cfgList, pubName, eerr := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(cfgList) >= 16 {
+			echList = cfgList
+			echPubName = pubName
+		}
+	}
+
+	targetAddr := net.JoinHostPort(host, port)
+	if ep.ResolveIP != "" {
+		if resolved := ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+			targetAddr = resolved
+		}
+	} else if ep.BindInterface != "" {
+		if resolved := ResolveCleanDialAddr(ctx, host, port, ep.BindInterface); resolved != "" {
+			targetAddr = resolved
+		}
+	}
+
+	rAddr, err := net.ResolveUDPAddr("udp", targetAddr)
+	if err != nil {
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		return nil, err
+	}
+
+	hsTO := 3500 * time.Millisecond
+	if timeout > 0 && timeout < hsTO {
+		hsTO = timeout
+	}
+	quicCfg := &quic.Config{
+		HandshakeIdleTimeout:           hsTO,
+		MaxIdleTimeout:                 75 * time.Second,
+		KeepAlivePeriod:                15 * time.Second,
+		EnableDatagrams:                true,
+		InitialPacketSize:              quicInitialPacketSize(ep),
+		InitialStreamReceiveWindow:     2 * 1024 * 1024,
+		MaxStreamReceiveWindow:         16 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
+	}
+	tlsCfg := &tls.Config{
+		ServerName:                     sni,
+		MinVersion:                     tls.VersionTLS13,
+		NextProtos:                     []string{http3.NextProtoH3},
+		ClientSessionCache:             quicSessionCache,
+		EncryptedClientHelloConfigList: echList,
+	}
+
+	dctx, dcancel := context.WithTimeout(ctx, hsTO)
+	defer dcancel()
+	qc, derr := qtr.DialEarly(dctx, rAddr, tlsCfg, quicCfg)
+	if derr != nil && len(tlsCfg.EncryptedClientHelloConfigList) > 0 {
+		var rej *tls.ECHRejectionError
+		if errors.As(derr, &rej) && len(rej.RetryConfigList) > 0 {
+			UpdateECHCache(ep.ECHDomain, rej.RetryConfigList)
+			retryTLS := tlsCfg.Clone()
+			retryTLS.EncryptedClientHelloConfigList = rej.RetryConfigList
+			qc, derr = qtr.DialEarly(dctx, rAddr, retryTLS, quicCfg)
+		}
+		if derr != nil && dctx.Err() == nil {
+			markECHNegCached(sni)
+			plainTLS := tlsCfg.Clone()
+			plainTLS.EncryptedClientHelloConfigList = nil
+			qc, derr = qtr.DialEarly(dctx, rAddr, plainTLS, quicCfg)
+		}
+	}
+	if derr != nil {
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		return nil, derr
+	}
+	RecordECHResult(sni, qc.ConnectionState().TLS.ECHAccepted, echPubName, ep.ECHDomain)
+	cc := (&http3.Transport{EnableDatagrams: true}).NewClientConn(qc)
+	return &sharedH3Conn{
+		key:     key,
+		qc:      qc,
+		cc:      cc,
+		qtr:     qtr,
+		udpConn: udpConn,
+	}, nil
+}
+
+// ---------------------------------------------------------------------------
+// PER-HOST FULL-DUPLEX STREAM-ONE CAPABILITY CACHE
+// Remembers whether a host (e.g. Cloudflare Tunnel vs Cloudflare Worker)
+// supports single-stream full-duplex H3-gRPC / H2-gRPC stream-one!
+// ---------------------------------------------------------------------------
+
+type streamOneEntry struct {
+	ok      bool
+	expires time.Time
+}
+
+var (
+	streamOneMu    sync.RWMutex
+	streamOneCache = make(map[string]streamOneEntry)
+)
+
+// StreamOneState returns +1 if cached supported, -1 if cached unsupported, or 0 if unknown/expired.
+func StreamOneState(host, proto string) int {
+	k := strings.ToLower(strings.TrimSpace(host)) + "|" + strings.ToLower(strings.TrimSpace(proto))
+	streamOneMu.RLock()
+	e, ok := streamOneCache[k]
+	streamOneMu.RUnlock()
+	if !ok || time.Now().After(e.expires) {
+		return 0
+	}
+	if e.ok {
+		return 1
+	}
+	return -1
+}
+
+// RecordStreamOne caches full-duplex stream-one probe outcome per (host, proto).
+func RecordStreamOne(host, proto string, supported bool) {
+	k := strings.ToLower(strings.TrimSpace(host)) + "|" + strings.ToLower(strings.TrimSpace(proto))
+	ttl := 10 * time.Minute
+	if supported {
+		ttl = 30 * time.Minute
+	}
+	streamOneMu.Lock()
+	streamOneCache[k] = streamOneEntry{ok: supported, expires: time.Now().Add(ttl)}
+	streamOneMu.Unlock()
+}

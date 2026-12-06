@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -248,7 +247,9 @@ func DialBinaryLane(ctx context.Context, ep carrier.Endpoint, timeout time.Durat
 // ---------------------------------------------------------------------------
 
 type h2OneClientLane struct {
+	kind      string
 	tr        *http2.Transport
+	h3Lease   *carrier.SharedH3Lease
 	pw        *io.PipeWriter
 	dlBody    io.ReadCloser
 	ulMask    *chacha20.Cipher
@@ -260,8 +261,13 @@ type h2OneClientLane struct {
 	runCancel context.CancelFunc
 }
 
-func (l *h2OneClientLane) LaneKind() string { return "p-h2" }
-func (l *h2OneClientLane) IsClosed() bool   { return l.closed.Load() }
+func (l *h2OneClientLane) LaneKind() string {
+	if l.kind != "" {
+		return l.kind
+	}
+	return "p-h2"
+}
+func (l *h2OneClientLane) IsClosed() bool { return l.closed.Load() }
 
 func (l *h2OneClientLane) WriteFrame(data []byte) error {
 	if l.closed.Load() {
@@ -326,8 +332,108 @@ func (l *h2OneClientLane) Close() error {
 		if l.tr != nil {
 			l.tr.CloseIdleConnections()
 		}
+		if l.h3Lease != nil {
+			l.h3Lease.Release()
+		}
 	})
 	return nil
+}
+
+// openPhantomStreamOne attempts a single-stream full-duplex H3-gRPC or H2-gRPC lane (?m=one&v=2).
+// Works natively on Railway Direct AND Cloudflare Tunnel (zero buffering, zero per-packet POSTs!).
+func openPhantomStreamOne(
+	ctx context.Context,
+	ep carrier.Endpoint,
+	baseURL string,
+	token string,
+	psk []byte,
+	kind string,
+	rt http.RoundTripper,
+	h2Tr *http2.Transport,
+	h3Lease *carrier.SharedH3Lease,
+	timeout time.Duration,
+) (RawLane, error) {
+	ulMask, err1 := newH3LenMask(psk, token, "c2s")
+	dlMask, err2 := newH3LenMask(psk, token, "s2c")
+	if err1 != nil || err2 != nil {
+		return nil, ErrAuthFailed
+	}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	oneURL := carrier.RefreshTOTPURL(baseURL, ep, PhantomPathSuffix) + "?s=" + token + "&m=one&v=2"
+	req, err := http.NewRequestWithContext(runCtx, http.MethodPost, oneURL, pr)
+	if err != nil {
+		runCancel()
+		_ = pw.Close()
+		return nil, err
+	}
+	carrier.ApplyHostHeader(req, ep)
+	carrier.ApplyStealthHeaders(req.Header, ep)
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Accept", "application/grpc")
+	req.Header.Set("TE", "trailers")
+
+	dlCtx, dlCancel := context.WithTimeout(ctx, timeout)
+	defer dlCancel()
+	type resT struct {
+		resp *http.Response
+		err  error
+	}
+	ch := make(chan resT, 1)
+	go func() {
+		r, e := rt.RoundTrip(req)
+		ch <- resT{r, e}
+	}()
+	var resp *http.Response
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			runCancel()
+			_ = pw.Close()
+			return nil, r.err
+		}
+		resp = r.resp
+	case <-dlCtx.Done():
+		runCancel()
+		_ = pw.Close()
+		return nil, dlCtx.Err()
+	}
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		_ = resp.Body.Close()
+		runCancel()
+		_ = pw.Close()
+		return nil, fmt.Errorf("phantom %s stream-one HTTP %d", kind, resp.StatusCode)
+	}
+	var pre [4]byte
+	preCh := make(chan error, 1)
+	go func() {
+		_, e := io.ReadFull(resp.Body, pre[:])
+		preCh <- e
+	}()
+	select {
+	case perr := <-preCh:
+		if perr != nil || string(pre[:]) != "PH2\x01" {
+			_ = resp.Body.Close()
+			runCancel()
+			_ = pw.Close()
+			return nil, fmt.Errorf("phantom %s stream-one preamble failed", kind)
+		}
+	case <-dlCtx.Done():
+		_ = resp.Body.Close()
+		runCancel()
+		_ = pw.Close()
+		return nil, dlCtx.Err()
+	}
+	return &h2OneClientLane{
+		kind:      kind,
+		tr:        h2Tr,
+		h3Lease:   h3Lease,
+		pw:        pw,
+		dlBody:    resp.Body,
+		ulMask:    ulMask,
+		dlMask:    dlMask,
+		runCancel: runCancel,
+	}, nil
 }
 
 // DialH2Lane opens a genuine HTTP/2 ("h2" ALPN) PHANTOM lane — honoring ALPN=h2 natively
@@ -377,71 +483,28 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		strings.HasSuffix(lowHost, ".onrender.com") ||
 		lowHost == "localhost" || lowHost == "127.0.0.1"
 
-	if isDirect {
-		// Full-duplex HTTP/2 single-stream POST on Railway/h2c!
-		ulMask, err1 := newH3LenMask(psk, token, "c2s")
-		dlMask, err2 := newH3LenMask(psk, token, "s2c")
-		if err1 != nil || err2 != nil {
-			h2Tr.CloseIdleConnections()
-			return nil, ErrAuthFailed
+	s1State := carrier.StreamOneState(host, "p-h2")
+	if isDirect || s1State != -1 {
+		probeTO := timeout
+		if !isDirect && s1State == 0 && probeTO > 2500*time.Millisecond {
+			probeTO = 2500 * time.Millisecond
 		}
-		runCtx, runCancel := context.WithCancel(context.Background())
-		pr, pw := io.Pipe()
-		oneURL := carrier.RefreshTOTPURL(baseURL, ep, PhantomPathSuffix) + "?s=" + token + "&m=one"
-		req, err := http.NewRequestWithContext(runCtx, http.MethodPost, oneURL, pr)
-		if err != nil {
-			runCancel()
-			_ = pw.Close()
-			h2Tr.CloseIdleConnections()
-			return nil, err
-		}
-		carrier.ApplyHostHeader(req, ep)
-		carrier.ApplyStealthHeaders(req.Header, ep)
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Accept", "application/octet-stream")
-
-		dlCtx, dlCancel := context.WithTimeout(ctx, timeout)
-		defer dlCancel()
-		type resT struct {
-			resp *http.Response
-			err  error
-		}
-		ch := make(chan resT, 1)
-		go func() {
-			r, e := h2Tr.RoundTrip(req)
-			ch <- resT{r, e}
-		}()
-		var resp *http.Response
-		select {
-		case r := <-ch:
-			if r.err != nil {
-				runCancel()
-				_ = pw.Close()
-				h2Tr.CloseIdleConnections()
-				return nil, r.err
+		if lane, oerr := openPhantomStreamOne(ctx, ep, baseURL, token, psk, "p-h2", h2Tr, h2Tr, nil, probeTO); oerr == nil {
+			if !isDirect {
+				carrier.RecordStreamOne(host, "p-h2", true)
 			}
-			resp = r.resp
-		case <-dlCtx.Done():
-			runCancel()
-			_ = pw.Close()
-			h2Tr.CloseIdleConnections()
-			return nil, dlCtx.Err()
+			return lane, nil
 		}
-		if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
-			_ = resp.Body.Close()
-			runCancel()
-			_ = pw.Close()
+		if ctx.Err() != nil {
 			h2Tr.CloseIdleConnections()
-			return nil, fmt.Errorf("phantom h2 stream-one HTTP %d", resp.StatusCode)
+			return nil, ctx.Err()
 		}
-		return &h2OneClientLane{
-			tr:        h2Tr,
-			pw:        pw,
-			dlBody:    resp.Body,
-			ulMask:    ulMask,
-			dlMask:    dlMask,
-			runCancel: runCancel,
-		}, nil
+		if !isDirect && s1State == 0 {
+			carrier.RecordStreamOne(host, "p-h2", false)
+		}
+		// Fresh token for split fallback
+		_, _ = rand.Read(tokBytes[:])
+		token = hex.EncodeToString(tokBytes[:])
 	}
 
 	// Cloudflare / CDN edge: multiplexed HTTP/2 GET downlink + pipelined H2 POST uplink on 1 TCP socket!
@@ -535,6 +598,7 @@ type h3ClientLane struct {
 	kind      string
 	rt        http.RoundTripper
 	tr        *http3.Transport
+	h3Lease   *carrier.SharedH3Lease
 	h2Tr      *http2.Transport
 	qtr       *quic.Transport
 	udpConn   *net.UDPConn
@@ -737,6 +801,9 @@ func (l *h3ClientLane) Close() error {
 		if l.tr != nil {
 			_ = l.tr.Close()
 		}
+		if l.h3Lease != nil {
+			l.h3Lease.Release()
+		}
 		if l.h2Tr != nil {
 			l.h2Tr.CloseIdleConnections()
 		}
@@ -750,7 +817,9 @@ func (l *h3ClientLane) Close() error {
 	return nil
 }
 
-// DialH3Lane opens a genuine UDP-443 HTTP/3 QUIC split-stream PHANTOM lane (ideal for Cloudflare Edge).
+// DialH3Lane opens a genuine UDP-443 HTTP/3 QUIC PHANTOM lane via the Shared-QUIC pool!
+// Automatically uses single-stream full-duplex H3-gRPC (?m=one&v=2) on Cloudflare Tunnel,
+// with seamless cached fallback to split-stream H3 on Cloudflare Workers.
 func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout time.Duration) (RawLane, error) {
 	ep = carrier.ResolveEndpointPersona(ep)
 	baseURL, err := buildPhantomURL(ep, false)
@@ -762,98 +831,40 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		return nil, err
 	}
 
-	udpConn, err := carrier.BindUDPWithInterface(ep)
+	lease, err := carrier.AcquireSharedH3(ctx, ep, host, port, timeout)
 	if err != nil {
 		return nil, err
-	}
-	qtr := &quic.Transport{Conn: udpConn}
-
-	sni := carrier.EffectiveSNI(ep, host)
-	tlsCfg := &tls.Config{
-		ServerName:         sni,
-		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{http3.NextProtoH3},
-		ClientSessionCache: phantomQUICCache,
-	}
-	var echPubName string
-	if ep.ECHEnabled && !carrier.IsECHNegCached(sni) {
-		if cfgList, pubName, eerr := carrier.GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(cfgList) >= 16 {
-			tlsCfg.EncryptedClientHelloConfigList = cfgList
-			echPubName = pubName
-		}
-	}
-
-	targetAddr := net.JoinHostPort(host, port)
-	if ep.ResolveIP != "" {
-		if resolved := carrier.ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-			targetAddr = resolved
-		}
-	} else if ep.BindInterface != "" {
-		if resolved := carrier.ResolveCleanDialAddr(ctx, host, port, ep.BindInterface); resolved != "" {
-			targetAddr = resolved
-		}
-	}
-
-	var initPkt uint16
-	fm := strings.ToLower(strings.TrimSpace(ep.FragmentMode))
-	if (fm != "" && fm != "off") || ep.RecordSplit {
-		var r [1]byte
-		_, _ = rand.Read(r[:])
-		initPkt = uint16(1208 + int(r[0]%140))
-	}
-	quicCfg := &quic.Config{
-		HandshakeIdleTimeout:           timeout,
-		MaxIdleTimeout:                 75 * time.Second,
-		KeepAlivePeriod:                15 * time.Second,
-		InitialPacketSize:              initPkt,
-		InitialStreamReceiveWindow:     2 * 1024 * 1024,
-		MaxStreamReceiveWindow:         16 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
-	}
-
-	tr := &http3.Transport{
-		TLSClientConfig: tlsCfg,
-		QUICConfig:      quicCfg,
-		Dial: func(dctx context.Context, _ string, tcfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
-			rAddr, rerr := net.ResolveUDPAddr("udp", targetAddr)
-			if rerr != nil {
-				return nil, rerr
-			}
-			qc, derr := qtr.DialEarly(dctx, rAddr, tcfg, qcfg)
-			if derr != nil && len(tcfg.EncryptedClientHelloConfigList) > 0 {
-				var rej *tls.ECHRejectionError
-				if errors.As(derr, &rej) && len(rej.RetryConfigList) > 0 {
-					carrier.UpdateECHCache(ep.ECHDomain, rej.RetryConfigList)
-					retryTLS := tcfg.Clone()
-					retryTLS.EncryptedClientHelloConfigList = rej.RetryConfigList
-					qc, derr = qtr.DialEarly(dctx, rAddr, retryTLS, qcfg)
-				}
-				if derr != nil && dctx.Err() == nil {
-					// Graceful non-ECH QUIC fallback before dropping to TCP!
-					carrier.MarkECHNegCached(sni)
-					plainTLS := tcfg.Clone()
-					plainTLS.EncryptedClientHelloConfigList = nil
-					qc, derr = qtr.DialEarly(dctx, rAddr, plainTLS, qcfg)
-				}
-			}
-			if derr == nil && qc != nil {
-				carrier.RecordECHResult(sni, qc.ConnectionState().TLS.ECHAccepted, echPubName, ep.ECHDomain)
-			}
-			return qc, derr
-		},
 	}
 
 	var tokBytes [16]byte
 	_, _ = rand.Read(tokBytes[:])
 	token := hex.EncodeToString(tokBytes[:])
-	laneURL := baseURL + "?s=" + token
 
+	s1State := carrier.StreamOneState(host, "p-h3")
+	if s1State != -1 {
+		probeTO := timeout
+		if s1State == 0 && probeTO > 2500*time.Millisecond {
+			probeTO = 2500 * time.Millisecond
+		}
+		if lane, oerr := openPhantomStreamOne(ctx, ep, baseURL, token, psk, "p-h3", lease, nil, lease, probeTO); oerr == nil {
+			carrier.RecordStreamOne(host, "p-h3", true)
+			return lane, nil
+		}
+		if ctx.Err() != nil {
+			lease.Release()
+			return nil, ctx.Err()
+		}
+		if s1State == 0 {
+			carrier.RecordStreamOne(host, "p-h3", false)
+		}
+		_, _ = rand.Read(tokBytes[:])
+		token = hex.EncodeToString(tokBytes[:])
+	}
+
+	laneURL := baseURL + "?s=" + token
 	dlMask, err := newH3LenMask(psk, token, "s2c")
 	if err != nil {
-		_ = tr.Close()
-		_ = qtr.Close()
-		_ = udpConn.Close()
+		lease.Release()
 		return nil, err
 	}
 
@@ -861,9 +872,7 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	req, err := http.NewRequestWithContext(runCtx, http.MethodGet, laneURL, nil)
 	if err != nil {
 		runCancel()
-		_ = tr.Close()
-		_ = qtr.Close()
-		_ = udpConn.Close()
+		lease.Release()
 		return nil, err
 	}
 	carrier.ApplyHostHeader(req, ep)
@@ -878,7 +887,7 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	}
 	ch := make(chan dlRes, 1)
 	go func() {
-		r, e := tr.RoundTrip(req)
+		r, e := lease.RoundTrip(req)
 		ch <- dlRes{r, e}
 	}()
 	var resp *http.Response
@@ -886,26 +895,20 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	case res := <-ch:
 		if res.err != nil {
 			runCancel()
-			_ = tr.Close()
-			_ = qtr.Close()
-			_ = udpConn.Close()
+			lease.Release()
 			return nil, fmt.Errorf("phantom h3 downlink: %w", res.err)
 		}
 		resp = res.resp
 	case <-dlCtx.Done():
 		runCancel()
-		_ = tr.Close()
-		_ = qtr.Close()
-		_ = udpConn.Close()
+		lease.Release()
 		return nil, dlCtx.Err()
 	}
 
 	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
 		_ = resp.Body.Close()
 		runCancel()
-		_ = tr.Close()
-		_ = qtr.Close()
-		_ = udpConn.Close()
+		lease.Release()
 		return nil, fmt.Errorf("phantom h3 downlink HTTP %d", resp.StatusCode)
 	}
 
@@ -915,10 +918,8 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		token:     token,
 		postURL:   laneURL,
 		kind:      "p-h3",
-		rt:        tr,
-		tr:        tr,
-		qtr:       qtr,
-		udpConn:   udpConn,
+		rt:        lease,
+		h3Lease:   lease,
 		dlBody:    resp.Body,
 		dlMask:    dlMask,
 		ulCh:      make(chan []byte, 256),

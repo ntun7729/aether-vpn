@@ -52,6 +52,7 @@ func (s *Server) serveVortexRoute(w http.ResponseWriter, r *http.Request) {
 		if prev != nil {
 			_ = prev.Close()
 		}
+		isGRPC := strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/grpc")
 		defer func() {
 			s.xhttpMu.Lock()
 			if s.vortexMap[key] == vc {
@@ -60,9 +61,17 @@ func (s *Server) serveVortexRoute(w http.ResponseWriter, r *http.Request) {
 			s.xhttpMu.Unlock()
 			_ = vc.Close()
 			vc.WaitWriter()
+			if isGRPC {
+				w.Header().Set("Grpc-Status", "0")
+			}
 		}()
 
-		w.Header().Set("Content-Type", "application/octet-stream")
+		if isGRPC {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Trailer", "Grpc-Status")
+		} else {
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
 		w.Header().Set("Cache-Control", "no-store, no-transform")
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.Header().Set("X-Vortex-Mode", "stream-one")

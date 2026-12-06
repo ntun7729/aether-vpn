@@ -714,11 +714,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "15.0.0"
+    val name = pi.versionName ?: "15.1.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "15.0.0" to 51L
+    "15.1.0" to 52L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -3133,22 +3133,22 @@ private fun ProtocolSubScreen(
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     val protocolModes = listOf(
-        Triple("strata", "Aether-Strata (Multi-ALPN Swarm)", "Stream-Pinned H3 + Vortex H2 + WS · Exact N Sockets · Express/Media/Bulk · ML-KEM-1024 · Copa Pacer"),
-        Triple("phantom", "PHANTOM v2.1 (Standalone)", "Zero-Magic Cells · H3/H2/WS WireMask · CellFEC · Noise ML-KEM-1024 · 0-RTT · /p"),
-        Triple("mux", "Aether-Mux (Smart Auto)", "Auto Cascade (Helix v2.1 → Vortex → WS → H3 · Chrome · BDP Adaptive)"),
+        Triple("strata", "Aether-Strata (Multi-ALPN Swarm)", "Shared-QUIC Full-Duplex H3 Express/Media + WS/H2 Bulk · Exact N Sockets · ML-KEM-1024 · Copa"),
+        Triple("phantom", "PHANTOM v2.2 (Standalone)", "Zero-Magic Cells · Full-Duplex H3/H2-gRPC + WS · Shared-QUIC · CellFEC · Noise PQ · /p"),
+        Triple("mux", "Aether-Mux (Smart Auto)", "Auto Cascade (Helix v2.1 → Vortex H3/H2 → WS → H3 · Chrome · BDP Adaptive)"),
         Triple("fast", "Aether-Fast", "Max speed, zero double-encrypt (TLS-Only V5 · WS · Off pad · 60KB/16MB)"),
-        Triple("ghost", "Aether-Ghost", "Heavy anti-DPI stealth (Aether-Vortex H2/H3 · Random Locked JA4/JA4H · Strict Split)")
+        Triple("ghost", "Aether-Ghost", "Heavy anti-DPI stealth (Aether-Vortex H3/H2-gRPC · Random Locked JA4/JA4H · Strict Split)")
     )
 
     data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
-        TransportBento("strata", "Aether-Strata", "MULTI-ALPN", "H3 Express + Vortex Media + WS Bulk · Exact N sockets"),
-        TransportBento("auto", "AUTO", "SMART", "Helix v2.1 → Vortex → WS → H3"),
-        TransportBento("phantom", "PHANTOM v2.1", "STANDALONE", "Zero-Magic · H3/H2/WS · CellFEC · Noise PQ · /p"),
-        TransportBento("vortex", "Aether-Vortex", "H2 / H3", "Self-probing stream-one / stream-up / 0-HoL burst"),
+        TransportBento("strata", "Aether-Strata", "MULTI-ALPN", "Shared-QUIC H3 Express/Media + WS/H2 Bulk · Exact N"),
+        TransportBento("auto", "AUTO", "SMART", "Helix v2.1 → Vortex H3/H2 → WS → H3"),
+        TransportBento("phantom", "PHANTOM v2.2", "STANDALONE", "Zero-Magic · Full-duplex H3/H2-gRPC & WS · CellFEC"),
+        TransportBento("vortex", "Aether-Vortex", "H3 / H2", "Full-duplex H3/H2-gRPC stream-one + Worker fallback"),
         TransportBento("helix", "Aether-Helix v2.1", "BUDGETED", "Session-budgeted Express + Bulk strands · 0 bloat"),
         TransportBento("ws", "WebSocket", "TURBO", "0-alloc pool + WireMask + Copa pacer"),
-        TransportBento("h3", "H3 / QUIC", "UDP-443", "Vortex QUIC streaming · 0-RTT · ECH · InitRand")
+        TransportBento("h3", "H3 / QUIC", "SHARED-Q", "Shared-QUIC full-duplex H3-gRPC · 0-RTT · ECH")
     )
 
     val windows = listOf(

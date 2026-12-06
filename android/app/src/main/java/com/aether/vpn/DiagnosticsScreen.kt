@@ -652,7 +652,7 @@ fun DiagnosticsSubScreen(
             palette = palette
         ) {
             Text(
-                text = "Dials and handshakes all $protoTotal Aether protocols (Strata, PHANTOM v2.1, Vortex, Helix v2.1, WS, H3) against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
+                text = "Dials and handshakes all $protoTotal Aether protocols (Strata, PHANTOM v2.2, Vortex, Helix v2.1, WS, H3) against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = palette.textSecondary

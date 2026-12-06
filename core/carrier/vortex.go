@@ -62,6 +62,7 @@ type VortexCarrier struct {
 	h2Tr       *http2.Transport
 	h1Tr       *http.Transport
 	h3Tr       *http3.Transport
+	h3Lease    *SharedH3Lease
 	qtr        *quic.Transport
 	udpConn    *net.UDPConn
 	quicConn   atomic.Pointer[quic.Conn]
@@ -204,6 +205,9 @@ func (c *VortexCarrier) Close() error {
 		if c.h3Tr != nil {
 			_ = c.h3Tr.Close()
 		}
+		if c.h3Lease != nil {
+			c.h3Lease.Release()
+		}
 		if c.qtr != nil {
 			_ = c.qtr.Close()
 		}
@@ -282,16 +286,11 @@ func DialVortex(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, 
 		if u.Scheme != "https" || (strings.HasSuffix(strings.ToLower(host), ".railway.app") || strings.HasSuffix(strings.ToLower(host), ".onrender.com")) {
 			return nil, fmt.Errorf("aether/vortex: strict ALPN=h3 unsupported on TCP-only host %s", host)
 		}
-		return dialVortexSplitH3(ctx, ep, u, host, port, timeout)
+		return dialVortexH3Auto(ctx, ep, u, host, port, timeout)
 	case "http/1.1", "http1", "h1":
 		return dialVortexSplitH1(ctx, ep, u, host, port, timeout)
 	case "h2":
-		if direct {
-			if c, derr := dialVortexStreamOneH2(ctx, ep, u, host, port, timeout); derr == nil {
-				return c, nil
-			}
-		}
-		return dialVortexSplitH2(ctx, ep, u, host, port, timeout)
+		return dialVortexH2Auto(ctx, ep, u, host, port, direct, timeout)
 	default: // "auto"
 		if direct {
 			// Direct Railway / h2c origin: true full-duplex HTTP/2 stream-one (1 socket, 0 per-packet POSTs!)
@@ -304,7 +303,7 @@ func DialVortex(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, 
 			// Graceful fallback for HTTP/1.1-only origins or proxies
 			return dialVortexSplitH1(ctx, ep, u, host, port, timeout)
 		}
-		// CDN / Cloudflare edge: Happy-Eyeballs race H3 (QUIC UDP/443) with 900ms stagger to H2 (TCP/443)!
+		// CDN / Cloudflare Tunnel / Worker edge: Happy-Eyeballs race H3 (full-duplex H3-gRPC -> split H3) vs H2!
 		return dialVortexRaceH3H2(ctx, ep, u, host, port, timeout)
 	}
 }
@@ -338,7 +337,7 @@ func DialVortexH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn
 		epFB.ALPNMode = "auto"
 		return DialVortex(ctx, epFB, timeout)
 	}
-	c, derr := dialVortexSplitH3(ctx, ep, u, host, port, timeout)
+	c, derr := dialVortexH3Auto(ctx, ep, u, host, port, timeout)
 	if derr != nil && !strictH3 && ctx.Err() == nil {
 		// Graceful fallback to Vortex H2 if Wi-Fi/ISP blocks UDP/443
 		epFB := ep
@@ -346,6 +345,54 @@ func DialVortexH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn
 		return DialVortex(ctx, epFB, timeout)
 	}
 	return c, derr
+}
+
+// dialVortexH3Auto tries Mode 1 Full-Duplex Shared-QUIC H3-gRPC stream-one first (wins in ~200ms on CF Tunnel!),
+// caching per-host capability and seamlessly falling back to Shared-QUIC split H3 on CF Workers.
+func dialVortexH3Auto(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
+	state := StreamOneState(host, "h3")
+	if state != -1 {
+		probeTO := timeout
+		if state == 0 && probeTO > 2600*time.Millisecond {
+			probeTO = 2600 * time.Millisecond
+		}
+		if c, err := dialVortexStreamOneH3(ctx, ep, u, host, port, probeTO); err == nil {
+			RecordStreamOne(host, "h3", true)
+			return c, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if state == 0 {
+			RecordStreamOne(host, "h3", false)
+		}
+	}
+	return dialVortexSplitH3(ctx, ep, u, host, port, timeout)
+}
+
+// dialVortexH2Auto tries Mode 1 Full-Duplex H2-gRPC stream-one first (wins on Railway Direct & CF Tunnel!),
+// caching per-host capability and seamlessly falling back to split H2 on CF Workers.
+func dialVortexH2Auto(ctx context.Context, ep Endpoint, u *url.URL, host, port string, direct bool, timeout time.Duration) (Conn, error) {
+	state := StreamOneState(host, "h2")
+	if direct || state != -1 {
+		probeTO := timeout
+		if !direct && state == 0 && probeTO > 2600*time.Millisecond {
+			probeTO = 2600 * time.Millisecond
+		}
+		if c, err := dialVortexStreamOneH2(ctx, ep, u, host, port, probeTO); err == nil {
+			if !direct {
+				RecordStreamOne(host, "h2", true)
+			}
+			return c, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !direct && state == 0 {
+			RecordStreamOne(host, "h2", false)
+		}
+	}
+	return dialVortexSplitH2(ctx, ep, u, host, port, timeout)
 }
 
 func dialVortexRaceH3H2(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
@@ -358,7 +405,7 @@ func dialVortexRaceH3H2(ctx context.Context, ep Endpoint, u *url.URL, host, port
 	}
 	ch := make(chan res, 2)
 	go func() {
-		c, err := dialVortexSplitH3(rctx, ep, u, host, port, timeout)
+		c, err := dialVortexH3Auto(rctx, ep, u, host, port, timeout)
 		ch <- res{c, err}
 	}()
 	go func() {
@@ -370,7 +417,7 @@ func dialVortexRaceH3H2(ctx context.Context, ep Endpoint, u *url.URL, host, port
 			ch <- res{nil, rctx.Err()}
 			return
 		}
-		c, err := dialVortexSplitH2(rctx, ep, u, host, port, timeout)
+		c, err := dialVortexH2Auto(rctx, ep, u, host, port, false, timeout)
 		ch <- res{c, err}
 	}()
 
@@ -451,8 +498,10 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	}
 	applyHostHeader(req, ep)
 	applyStealthHeaders(req.Header, ep)
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Accept", "application/octet-stream")
+	// application/grpc + TE: trailers unlocks TRUE unbuffered full-duplex H2 streaming on Cloudflare Tunnel AND Railway!
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Accept", "application/grpc")
+	req.Header.Set("TE", "trailers")
 	req.Header.Set("Cache-Control", "no-store")
 
 	type rtRes struct {
@@ -547,6 +596,140 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	return vc, nil
 }
 
+// Mode 1 (H3): Single full-duplex HTTP/3 QUIC bidirectional gRPC stream over Shared-QUIC Pool!
+// Unlocks zero-buffering single-stream H3 over Cloudflare Tunnel (0 per-packet POSTs, 1 shared QUIC CC!).
+func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
+	lease, err := AcquireSharedH3(ctx, ep, host, port, timeout)
+	if err != nil {
+		return nil, err
+	}
+	vid := newVortexID()
+	q := u.Query()
+	q.Set("id", vid)
+	q.Set("m", "one")
+	useMask := ep.WireMask && strings.TrimSpace(ep.PSK) != ""
+	if useMask {
+		q.Set("xm", "1")
+	}
+	uCopy := *u
+	uCopy.RawQuery = q.Encode()
+	reqURL := RefreshTOTPURL(uCopy.String(), ep, vortexPathSuffix)
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	req, err := http.NewRequestWithContext(runCtx, http.MethodPost, reqURL, pr)
+	if err != nil {
+		runCancel()
+		_ = pw.Close()
+		lease.Release()
+		return nil, err
+	}
+	applyHostHeader(req, ep)
+	applyStealthHeaders(req.Header, ep)
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Accept", "application/grpc")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store")
+
+	type rtRes struct {
+		resp *http.Response
+		err  error
+	}
+	ch := make(chan rtRes, 1)
+	go func() {
+		r, e := lease.RoundTrip(req)
+		ch <- rtRes{r, e}
+	}()
+
+	dctx, dcancel := context.WithTimeout(ctx, timeout)
+	defer dcancel()
+	var resp *http.Response
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			runCancel()
+			_ = pw.Close()
+			lease.Release()
+			return nil, r.err
+		}
+		resp = r.resp
+	case <-dctx.Done():
+		runCancel()
+		_ = pw.Close()
+		lease.Release()
+		return nil, dctx.Err()
+	}
+
+	if resp.StatusCode != http.StatusOK || IsHTMLDecoyResponse(resp) {
+		_ = resp.Body.Close()
+		runCancel()
+		_ = pw.Close()
+		lease.Release()
+		return nil, fmt.Errorf("aether/vortex h3 stream-one rejected HTTP %d", resp.StatusCode)
+	}
+
+	br := bufio.NewReaderSize(resp.Body, 128*1024)
+	var pre [4]byte
+	preDone := make(chan error, 1)
+	go func() {
+		_, e := io.ReadFull(br, pre[:])
+		preDone <- e
+	}()
+	select {
+	case perr := <-preDone:
+		if perr != nil || string(pre[:]) != vortexPreambleOne {
+			_ = resp.Body.Close()
+			runCancel()
+			_ = pw.Close()
+			lease.Release()
+			return nil, errors.New("aether/vortex h3 stream-one invalid preamble")
+		}
+	case <-dctx.Done():
+		_ = resp.Body.Close()
+		runCancel()
+		_ = pw.Close()
+		lease.Release()
+		return nil, dctx.Err()
+	}
+
+	var ulMask, dlMask *acrypto.WireMask
+	if useMask && resp.Header.Get("X-Wire-Mask") == "1" {
+		ulMask, _ = acrypto.NewWireMask([]byte(ep.PSK), vid, "vx-one-c2s")
+		dlMask, _ = acrypto.NewWireMask([]byte(ep.PSK), vid, "vx-one-s2c")
+	}
+
+	vc := &VortexCarrier{
+		id:            nextCarrierID.Add(1),
+		vortexID:      vid,
+		endpoint:      ep,
+		mode:          "stream-one-h3",
+		baseURL:       reqURL,
+		wireMask:      ulMask != nil,
+		psk:           []byte(strings.TrimSpace(ep.PSK)),
+		useH3:         true,
+		h3Lease:       lease,
+		dlBody:        resp.Body,
+		dlReader:      br,
+		dlMask:        dlMask,
+		ulMask:        ulMask,
+		onePipeW:      pw,
+		gotDLActivity: make(chan struct{}),
+		highCh:        make(chan []byte, 256),
+		bulkCh:        make(chan []byte, 32),
+		closeCh:       make(chan struct{}),
+		runCtx:        runCtx,
+		runCancel:     runCancel,
+	}
+	if qc := lease.QUICConn(); qc != nil {
+		vc.quicConn.Store(qc)
+	}
+	if resp.Header.Get("X-Aether-Datagrams") == "1" {
+		vc.rawDgOK.Store(true)
+	}
+	go vc.streamOneWriterLoop()
+	return vc, nil
+}
+
 func (c *VortexCarrier) streamOneWriterLoop() {
 	buf := bytes.NewBuffer(make([]byte, 0, vortexFlushCap+1024))
 	keepalive := time.NewTicker(22 * time.Second)
@@ -624,96 +807,20 @@ func (c *VortexCarrier) streamOneWriterLoop() {
 	}
 }
 
-// Mode 2/3 over HTTP/3 QUIC (UDP/443)
+// Mode 2/3 over HTTP/3 QUIC (UDP/443) — shares pooled QUIC connection across all H3 carriers!
 func dialVortexSplitH3(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
-	udpConn, err := listenUDPInterface(ep.BindInterface)
+	lease, err := AcquireSharedH3(ctx, ep, host, port, timeout)
 	if err != nil {
 		return nil, err
 	}
-	qtr := &quic.Transport{Conn: udpConn}
-	sni := effectiveSNI(ep, host)
-
-	var echList []byte
-	var echPubName string
-	if ep.ECHEnabled && !isECHNegCached(sni) {
-		if cfgList, pubName, eerr := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); eerr == nil && len(cfgList) >= 16 {
-			echList = cfgList
-			echPubName = pubName
-		}
-	}
-
-	targetAddr := net.JoinHostPort(host, port)
-	if ep.ResolveIP != "" {
-		if resolved := ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-			targetAddr = resolved
-		}
-	} else if ep.BindInterface != "" {
-		if resolved := ResolveCleanDialAddr(ctx, host, port, ep.BindInterface); resolved != "" {
-			targetAddr = resolved
-		}
-	}
-
 	var dialedQC atomic.Pointer[quic.Conn]
-	hsTO := 3 * time.Second
-	if timeout < hsTO {
-		hsTO = timeout
+	if qc := lease.QUICConn(); qc != nil {
+		dialedQC.Store(qc)
 	}
-	quicCfg := &quic.Config{
-		HandshakeIdleTimeout:           hsTO,
-		MaxIdleTimeout:                 75 * time.Second,
-		KeepAlivePeriod:                15 * time.Second,
-		EnableDatagrams:                true,
-		InitialPacketSize:              quicInitialPacketSize(ep),
-		InitialStreamReceiveWindow:     2 * 1024 * 1024,
-		MaxStreamReceiveWindow:         16 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
-	}
-	tlsCfg := &tls.Config{
-		ServerName:                     sni,
-		MinVersion:                     tls.VersionTLS13,
-		NextProtos:                     []string{http3.NextProtoH3},
-		ClientSessionCache:             quicSessionCache,
-		EncryptedClientHelloConfigList: echList,
-	}
-	h3Tr := &http3.Transport{
-		TLSClientConfig: tlsCfg,
-		QUICConfig:      quicCfg,
-		EnableDatagrams: true,
-		Dial: func(dctx context.Context, _ string, tcfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
-			rAddr, rerr := net.ResolveUDPAddr("udp", targetAddr)
-			if rerr != nil {
-				return nil, rerr
-			}
-			qc, derr := qtr.DialEarly(dctx, rAddr, tcfg, qcfg)
-			if derr != nil && len(tcfg.EncryptedClientHelloConfigList) > 0 {
-				var rej *tls.ECHRejectionError
-				if errors.As(derr, &rej) && len(rej.RetryConfigList) > 0 {
-					UpdateECHCache(ep.ECHDomain, rej.RetryConfigList)
-					retryTLS := tcfg.Clone()
-					retryTLS.EncryptedClientHelloConfigList = rej.RetryConfigList
-					qc, derr = qtr.DialEarly(dctx, rAddr, retryTLS, qcfg)
-				}
-				if derr != nil && dctx.Err() == nil {
-					markECHNegCached(sni)
-					plainTLS := tcfg.Clone()
-					plainTLS.EncryptedClientHelloConfigList = nil
-					qc, derr = qtr.DialEarly(dctx, rAddr, plainTLS, qcfg)
-				}
-			}
-			if derr == nil && qc != nil {
-				dialedQC.Store(qc)
-				RecordECHResult(sni, qc.ConnectionState().TLS.ECHAccepted, echPubName, ep.ECHDomain)
-			}
-			return qc, derr
-		},
-	}
-	hc := &http.Client{Transport: h3Tr}
-	c, err := openVortexSplit(ctx, ep, u, hc, nil, nil, h3Tr, qtr, udpConn, &dialedQC, true, timeout)
+	hc := &http.Client{Transport: lease}
+	c, err := openVortexSplit(ctx, ep, u, hc, nil, nil, nil, lease, nil, nil, &dialedQC, true, timeout)
 	if err != nil {
-		_ = h3Tr.Close()
-		_ = qtr.Close()
-		_ = udpConn.Close()
+		lease.Release()
 		return nil, err
 	}
 	return c, nil
@@ -723,7 +830,7 @@ func dialVortexSplitH3(ctx context.Context, ep Endpoint, u *url.URL, host, port 
 func dialVortexSplitH2(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
 	h2Tr := makeVortexH2Transport(ep, host, port, u.Scheme == "http", timeout)
 	hc := &http.Client{Transport: h2Tr}
-	c, err := openVortexSplit(ctx, ep, u, hc, h2Tr, nil, nil, nil, nil, nil, false, timeout)
+	c, err := openVortexSplit(ctx, ep, u, hc, h2Tr, nil, nil, nil, nil, nil, nil, false, timeout)
 	if err != nil {
 		h2Tr.CloseIdleConnections()
 		return nil, err
@@ -750,7 +857,7 @@ func dialVortexSplitH1(ctx context.Context, ep Endpoint, u *url.URL, host, port 
 		},
 	}
 	hc := &http.Client{Transport: h1Tr}
-	c, err := openVortexSplit(ctx, ep, u, hc, nil, h1Tr, nil, nil, nil, nil, false, timeout)
+	c, err := openVortexSplit(ctx, ep, u, hc, nil, h1Tr, nil, nil, nil, nil, nil, false, timeout)
 	if err != nil {
 		h1Tr.CloseIdleConnections()
 		return nil, err
@@ -766,6 +873,7 @@ func openVortexSplit(
 	h2Tr *http2.Transport,
 	h1Tr *http.Transport,
 	h3Tr *http3.Transport,
+	h3Lease *SharedH3Lease,
 	qtr *quic.Transport,
 	udpConn *net.UDPConn,
 	dialedQC *atomic.Pointer[quic.Conn],
@@ -870,6 +978,7 @@ func openVortexSplit(
 		h2Tr:          h2Tr,
 		h1Tr:          h1Tr,
 		h3Tr:          h3Tr,
+		h3Lease:       h3Lease,
 		qtr:           qtr,
 		udpConn:       udpConn,
 		httpClient:    hc,
@@ -974,7 +1083,12 @@ func (c *VortexCarrier) openStreamUpPipe() (*io.PipeWriter, *acrypto.WireMask, e
 	}
 	applyHostHeader(req, c.endpoint)
 	applyStealthHeaders(req.Header, c.endpoint)
-	req.Header.Set("Content-Type", "application/octet-stream")
+	if c.h1Tr == nil {
+		req.Header.Set("Content-Type", "application/grpc")
+		req.Header.Set("TE", "trailers")
+	} else {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
 	req.Header.Set("Cache-Control", "no-store")
 
 	go func() {
