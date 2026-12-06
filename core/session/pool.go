@@ -18,6 +18,7 @@ import (
 	acrypto "github.com/aether-vpn/aether/core/crypto"
 	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
+	"github.com/aether-vpn/aether/core/quanta"
 )
 
 var rotatePathsList = []string{
@@ -160,6 +161,7 @@ type ClientManager struct {
 	failoverMu  sync.Mutex
 	sess        *Session
 	phantomSess *phantom.Session
+	quantaSess  *quanta.ClientSession
 	epIndex     int
 
 	lastActivity      atomic.Int64
@@ -186,6 +188,7 @@ type ClientManager struct {
 	phantomRoot      [32]byte
 	phantomLaneSeq   atomic.Uint32
 	phantomFailovers atomic.Uint64
+	quantaFailovers  atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -233,7 +236,7 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 		wantQUIC := func(e carrier.Endpoint) bool {
 			tr := strings.ToLower(strings.TrimSpace(e.Transport))
 			al := strings.ToLower(strings.TrimSpace(e.ALPNMode))
-			return tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
+			return tr == "quanta" || tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
 		}
 		if wantQUIC(eps[0]) {
 			sort.SliceStable(eps, func(i, j int) bool {
@@ -326,7 +329,11 @@ func (m *ClientManager) SetMorphMode(mode string) {
 	m.cfg.MorphMode = mode
 	s := m.sess
 	ps := m.phantomSess
+	qs := m.quantaSess
 	m.mu.Unlock()
+	if qs != nil {
+		qs.SetMorphMode(mode)
+	}
 	if ps != nil {
 		ps.SetMorphMode(mode)
 	}
@@ -406,7 +413,15 @@ func (m *ClientManager) SetRekeyIntervalMin(min int) {
 	m.rekeyIntervalMin.Store(int64(v))
 	m.mu.RLock()
 	s := m.sess
+	qs := m.quantaSess
 	m.mu.RUnlock()
+	if qs != nil {
+		qMin := v
+		if qMin < 0 {
+			qMin = 0
+		}
+		qs.SetRekeyIntervalMin(qMin)
+	}
 	if s != nil {
 		s.SetRekeyIntervalMin(v)
 	}
@@ -611,9 +626,17 @@ func (m *ClientManager) TriggerRoaming() {
 	m.mu.RLock()
 	s := m.sess
 	ps := m.phantomSess
+	qs := m.quantaSess
 	epIdx := m.epIndex
 	targetCarriers := m.cfg.Carriers
 	m.mu.RUnlock()
+	if qs != nil {
+		go func() {
+			defer m.roaming.Store(false)
+			qs.TriggerRoaming()
+		}()
+		return
+	}
 	if ps != nil && epIdx < len(m.cfg.Endpoints) {
 		ep := m.cfg.Endpoints[epIdx]
 		go func() {
@@ -696,14 +719,24 @@ func (m *ClientManager) Session() (*Session, error) {
 	return s, nil
 }
 
-// OpenStream opens a multiplexed TCP stream on the active session (standalone PHANTOM or legacy).
+// OpenStream opens a multiplexed TCP stream on the active session (Quanta, standalone PHANTOM, or V5).
 func (m *ClientManager) OpenStream(ctx context.Context, host string, port uint16) (*Stream, error) {
 	m.lastActivity.Store(time.Now().Unix())
 	m.mu.RLock()
+	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	epIdx := m.epIndex
 	m.mu.RUnlock()
+
+	if qs != nil {
+		m.idleMode.Store(false)
+		qst, err := qs.OpenStream(ctx, host, port)
+		if err != nil {
+			return nil, err
+		}
+		return WrapQuantaStream(qst), nil
+	}
 
 	if ps != nil {
 		if m.idleMode.Swap(false) && epIdx < len(m.cfg.Endpoints) {
@@ -733,14 +766,20 @@ func (m *ClientManager) OpenStream(ctx context.Context, host string, port uint16
 	return s.OpenStream(ctx, host, port)
 }
 
-// SendUDP sends a UDP datagram on the active session (standalone PHANTOM or legacy).
+// SendUDP sends a UDP datagram on the active session (Quanta, standalone PHANTOM, or V5).
 func (m *ClientManager) SendUDP(flowID uint32, host string, port uint16, payload []byte) error {
 	m.lastActivity.Store(time.Now().Unix())
 	m.mu.RLock()
+	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	epIdx := m.epIndex
 	m.mu.RUnlock()
+
+	if qs != nil {
+		m.idleMode.Store(false)
+		return qs.SendUDP(flowID, host, port, payload)
+	}
 
 	if ps != nil {
 		if m.idleMode.Swap(false) && epIdx < len(m.cfg.Endpoints) {
@@ -772,7 +811,11 @@ func (m *ClientManager) SetWindowProfile(profile string) {
 	m.cfg.WindowProfile = profile
 	s := m.sess
 	ps := m.phantomSess
+	qs := m.quantaSess
 	m.mu.Unlock()
+	if qs != nil {
+		qs.SetWindowProfile(profile)
+	}
 	if ps != nil {
 		ps.SetWindowProfile(profile)
 	}
@@ -792,9 +835,13 @@ func (m *ClientManager) SetIdlePower(enabled bool) {
 // SendConfigSync pushes a live encrypted JSON config update to the server over the active session.
 func (m *ClientManager) SendConfigSync(payload []byte) error {
 	m.mu.RLock()
+	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	m.mu.RUnlock()
+	if qs != nil {
+		return qs.SendConfigSync(payload)
+	}
 	if ps != nil {
 		return ps.SendConfigSync(payload)
 	}
@@ -811,7 +858,11 @@ func (m *ClientManager) SetPaddingMode(mode string) {
 	m.cfg.PaddingMode = mode
 	s := m.sess
 	ps := m.phantomSess
+	qs := m.quantaSess
 	m.mu.Unlock()
+	if qs != nil {
+		qs.SetPaddingMode(mode)
+	}
 	if ps != nil {
 		ps.SetPaddingMode(mode)
 	}
@@ -823,9 +874,13 @@ func (m *ClientManager) SetPaddingMode(mode string) {
 // RecentConns returns the live Connection Inspector ring buffer from the active session.
 func (m *ClientManager) RecentConns() []ConnRecord {
 	m.mu.RLock()
+	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	m.mu.RUnlock()
+	if qs != nil {
+		return m.quantaRecentConnsSnapshot(qs)
+	}
 	if ps != nil {
 		return m.phantomRecentConnsSnapshot(ps)
 	}
@@ -837,9 +892,13 @@ func (m *ClientManager) RecentConns() []ConnRecord {
 
 func (m *ClientManager) Stats() Stats {
 	m.mu.RLock()
+	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	m.mu.RUnlock()
+	if qs != nil {
+		return m.quantaStatsSnapshot(qs)
+	}
 	if ps != nil {
 		return m.phantomStatsSnapshot(ps)
 	}
@@ -858,12 +917,19 @@ func (m *ClientManager) Close() error {
 	m.mu.Lock()
 	s := m.sess
 	ps := m.phantomSess
+	qs := m.quantaSess
 	m.sess = nil
 	m.phantomSess = nil
+	m.quantaSess = nil
 	m.mu.Unlock()
 	var err error
+	if qs != nil {
+		err = qs.Close()
+	}
 	if ps != nil {
-		err = ps.Close()
+		if e := ps.Close(); e != nil && err == nil {
+			err = e
+		}
 	}
 	if s != nil {
 		if e := s.Close(); e != nil && err == nil {
@@ -877,6 +943,41 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 	var lastErr error
 	for i, ep := range m.cfg.Endpoints {
 		normTr := carrier.NormalizeTransport(ep.Transport)
+		// Aether-Quanta: 1:1 Zero-Mux Native QUIC/H3 & H2 Direct-Stream Protocol!
+		// If pointed at a POST-buffering edge (e.g. Cloudflare Worker), seamlessly falls back to Aether-Strata!
+		if normTr == "quanta" {
+			qs, qerr := m.dialNewQuantaSession(ctx, ep)
+			if qerr == nil {
+				m.mu.Lock()
+				oldS := m.sess
+				oldPS := m.phantomSess
+				oldQS := m.quantaSess
+				m.sess = nil
+				m.phantomSess = nil
+				m.quantaSess = qs
+				m.epIndex = i
+				m.mu.Unlock()
+				if oldS != nil {
+					_ = oldS.Close()
+				}
+				if oldPS != nil {
+					_ = oldPS.Close()
+				}
+				if oldQS != nil {
+					m.quantaFailovers.Add(1)
+					_ = oldQS.Close()
+				}
+				return nil
+			}
+			lastErr = qerr
+			if errors.Is(qerr, quanta.ErrUnsupportedEdge) {
+				ep.Transport = "strata"
+				normTr = "strata"
+			} else {
+				log.Printf("[aether] quanta endpoint %s (%s) failed: %v", ep.Name, ep.URL, qerr)
+				continue
+			}
+		}
 		// Standalone PHANTOM (explicit "phantom" OR first-choice in "auto" mode!)
 		if normTr == "phantom" || normTr == "auto" {
 			psCtx := ctx
@@ -892,12 +993,17 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 				m.mu.Lock()
 				oldS := m.sess
 				oldPS := m.phantomSess
+				oldQS := m.quantaSess
 				m.sess = nil
 				m.phantomSess = ps
+				m.quantaSess = nil
 				m.epIndex = i
 				m.mu.Unlock()
 				if oldS != nil {
 					_ = oldS.Close()
+				}
+				if oldQS != nil {
+					_ = oldQS.Close()
 				}
 				if oldPS != nil {
 					m.phantomFailovers.Add(1)
@@ -924,10 +1030,15 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 		m.mu.Lock()
 		oldS := m.sess
 		oldPS := m.phantomSess
+		oldQS := m.quantaSess
 		m.sess = s
 		m.phantomSess = nil
+		m.quantaSess = nil
 		m.epIndex = i
 		m.mu.Unlock()
+		if oldQS != nil {
+			_ = oldQS.Close()
+		}
 		if oldPS != nil {
 			_ = oldPS.Close()
 		}
@@ -1301,11 +1412,12 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 	m.mu.RLock()
 	curSess := m.sess
 	curPS := m.phantomSess
+	curQS := m.quantaSess
 	curIdx := m.epIndex
 	n := len(m.cfg.Endpoints)
 	m.mu.RUnlock()
 
-	if !force && ((curSess != nil && curSess.ActiveCarriers() > 0) || (curPS != nil && curPS.LaneCount() > 0)) {
+	if !force && ((curSess != nil && curSess.ActiveCarriers() > 0) || (curPS != nil && curPS.LaneCount() > 0) || curQS != nil) {
 		return nil
 	}
 
@@ -1313,19 +1425,55 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 		idx := (curIdx + offset) % n
 		ep := m.cfg.Endpoints[idx]
 		normTr := carrier.NormalizeTransport(ep.Transport)
+		if normTr == "quanta" {
+			qs, qerr := m.dialNewQuantaSession(ctx, ep)
+			if qerr == nil {
+				m.mu.Lock()
+				oldS := m.sess
+				oldPS := m.phantomSess
+				oldQS := m.quantaSess
+				m.sess = nil
+				m.phantomSess = nil
+				m.quantaSess = qs
+				m.epIndex = idx
+				m.mu.Unlock()
+				m.quantaFailovers.Add(1)
+				if oldS != nil {
+					_ = oldS.Close()
+				}
+				if oldPS != nil {
+					_ = oldPS.Close()
+				}
+				if oldQS != nil {
+					_ = oldQS.Close()
+				}
+				return nil
+			}
+			if errors.Is(qerr, quanta.ErrUnsupportedEdge) {
+				ep.Transport = "strata"
+				normTr = "strata"
+			} else {
+				continue
+			}
+		}
 		if normTr == "phantom" || normTr == "auto" {
 			ps, perr := m.dialNewPhantomSession(ctx, ep)
 			if perr == nil {
 				m.mu.Lock()
 				oldS := m.sess
 				oldPS := m.phantomSess
+				oldQS := m.quantaSess
 				m.sess = nil
 				m.phantomSess = ps
+				m.quantaSess = nil
 				m.epIndex = idx
 				m.mu.Unlock()
 				m.phantomFailovers.Add(1)
 				if oldS != nil {
 					_ = oldS.Close()
+				}
+				if oldQS != nil {
+					_ = oldQS.Close()
 				}
 				if oldPS != nil {
 					_ = oldPS.Close()
@@ -1347,10 +1495,15 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 		m.mu.Lock()
 		oldS := m.sess
 		oldPS := m.phantomSess
+		oldQS := m.quantaSess
 		m.sess = s
 		m.phantomSess = nil
+		m.quantaSess = nil
 		m.epIndex = idx
 		m.mu.Unlock()
+		if oldQS != nil {
+			_ = oldQS.Close()
+		}
 		if oldPS != nil {
 			_ = oldPS.Close()
 		}
@@ -1402,9 +1555,24 @@ func (m *ClientManager) watchdogLoop() {
 				}
 			}
 
-			// 2. Seamless Make-Before-Break connection rotation (applies to ALL stateful protocols when connRotateSec > 0)
+			// 2. Seamless Make-Before-Break connection rotation (scheduled connRotateSec OR 64 MB edge rollover!)
 			if ps != nil && epIdx < len(m.cfg.Endpoints) {
 				ep := m.cfg.Endpoints[epIdx]
+				if dueLanes := ps.LanesNeedingRotation(); len(dueLanes) > 0 {
+					for _, oldLaneID := range dueLanes {
+						go func(targetPS *phantom.Session, targetEp carrier.Endpoint, retireID uint32) {
+							newID, err := m.attachExtraPhantomLaneWithID(targetPS, targetEp, 0)
+							if err != nil {
+								return
+							}
+							if _, perr := targetPS.PingLane(newID, 1500*time.Millisecond); perr != nil {
+								targetPS.RetireLane(newID)
+								return
+							}
+							targetPS.RetireLane(retireID)
+						}(ps, ep, oldLaneID)
+					}
+				}
 				rotSec := m.connRotateSec.Load()
 				if rotSec > 0 && tickNow.Sub(lastRotateAt) >= time.Duration(rotSec)*time.Second {
 					lastRotateAt = tickNow
@@ -1424,6 +1592,21 @@ func (m *ClientManager) watchdogLoop() {
 			}
 			if s != nil && epIdx < len(m.cfg.Endpoints) {
 				ep := m.cfg.Endpoints[epIdx]
+				if dueCarriers := s.CarriersNeedingRotation(); len(dueCarriers) > 0 {
+					for _, oldCID := range dueCarriers {
+						go func(targetSess *Session, targetEp carrier.Endpoint, retireCID uint64) {
+							newID, err := m.attachExtraCarrierWithID(targetSess, targetEp)
+							if err != nil {
+								return
+							}
+							if _, perr := targetSess.PingCarrier(newID, 1500*time.Millisecond); perr != nil {
+								targetSess.CloseCarrier(newID)
+								return
+							}
+							targetSess.CloseCarrier(retireCID)
+						}(s, ep, oldCID)
+					}
+				}
 				rotSec := m.connRotateSec.Load()
 				lowTr := strings.ToLower(strings.TrimSpace(ep.Transport))
 				if rotSec > 0 && lowTr != "pulse" && lowTr != "range" && lowTr != "doh" && tickNow.Sub(lastRotateAt) >= time.Duration(rotSec)*time.Second {
@@ -1558,6 +1741,43 @@ func (m *ClientManager) watchdogLoop() {
 						ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 						defer cancel()
 						normTr := carrier.NormalizeTransport(prim.Transport)
+						if normTr == "quanta" {
+							newQ, qerr := m.dialNewQuantaSession(ctx, prim)
+							if qerr == nil {
+								m.mu.Lock()
+								if m.closed.Load() || m.epIndex == 0 {
+									m.mu.Unlock()
+									_ = newQ.Close()
+									return
+								}
+								oldS := m.sess
+								oldP := m.phantomSess
+								oldQ := m.quantaSess
+								m.sess = nil
+								m.phantomSess = nil
+								m.quantaSess = newQ
+								m.epIndex = 0
+								m.mu.Unlock()
+								m.quantaFailovers.Add(1)
+								if oldS != nil {
+									_ = oldS.Close()
+								}
+								if oldP != nil {
+									_ = oldP.Close()
+								}
+								if oldQ != nil {
+									_ = oldQ.Close()
+								}
+								log.Printf("[aether] primary %s recovered (QUANTA) — switched back automatically", prim.Name)
+								return
+							}
+							if errors.Is(qerr, quanta.ErrUnsupportedEdge) {
+								prim.Transport = "strata"
+								normTr = "strata"
+							} else {
+								return
+							}
+						}
 						if normTr == "phantom" || normTr == "auto" {
 							pCtx, pCancel := context.WithTimeout(ctx, 4*time.Second)
 							newP, perr := m.dialNewPhantomSession(pCtx, prim)
@@ -1571,13 +1791,18 @@ func (m *ClientManager) watchdogLoop() {
 								}
 								oldS := m.sess
 								oldP := m.phantomSess
+								oldQ := m.quantaSess
 								m.sess = nil
 								m.phantomSess = newP
+								m.quantaSess = nil
 								m.epIndex = 0
 								m.mu.Unlock()
 								m.phantomFailovers.Add(1)
 								if oldS != nil {
 									_ = oldS.Close()
+								}
+								if oldQ != nil {
+									_ = oldQ.Close()
 								}
 								if oldP != nil {
 									_ = oldP.Close()
@@ -1604,10 +1829,16 @@ func (m *ClientManager) watchdogLoop() {
 						}
 						old := m.sess
 						oldP := m.phantomSess
+						oldQ := m.quantaSess
 						m.sess = newS
 						m.phantomSess = nil
+						m.quantaSess = nil
 						m.epIndex = 0
 						m.mu.Unlock()
+						if oldQ != nil {
+							newS.RecordFailover()
+							_ = oldQ.Close()
+						}
 						if old != nil {
 							newS.RecordFailover()
 							_ = old.Close()

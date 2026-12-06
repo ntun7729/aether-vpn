@@ -248,7 +248,10 @@ func DialBinaryLane(ctx context.Context, ep carrier.Endpoint, timeout time.Durat
 
 type h2OneClientLane struct {
 	kind      string
+	isDirect  bool
+	txBytes   atomic.Int64
 	tr        *http2.Transport
+	h2Lease   *carrier.SharedH2Lease
 	h3Lease   *carrier.SharedH3Lease
 	pw        *io.PipeWriter
 	dlBody    io.ReadCloser
@@ -269,6 +272,11 @@ func (l *h2OneClientLane) LaneKind() string {
 }
 func (l *h2OneClientLane) IsClosed() bool { return l.closed.Load() }
 
+// NeedsRotation triggers Make-Before-Break lane replacement at 64 MB uploaded on Cloudflare edges.
+func (l *h2OneClientLane) NeedsRotation() bool {
+	return !l.isDirect && !l.closed.Load() && l.txBytes.Load() >= 64*1024*1024
+}
+
 func (l *h2OneClientLane) WriteFrame(data []byte) error {
 	if l.closed.Load() {
 		return net.ErrClosed
@@ -285,10 +293,12 @@ func (l *h2OneClientLane) WriteFrame(data []byte) error {
 	binary.BigEndian.PutUint32(buf[:4], uint32(len(data)))
 	l.ulMask.XORKeyStream(buf[:4], buf[:4])
 	copy(buf[4:], data)
-	if _, err := l.pw.Write(buf); err != nil {
+	nW, err := l.pw.Write(buf)
+	if err != nil {
 		_ = l.Close()
 		return err
 	}
+	l.txBytes.Add(int64(nW))
 	return nil
 }
 
@@ -332,6 +342,9 @@ func (l *h2OneClientLane) Close() error {
 		if l.tr != nil {
 			l.tr.CloseIdleConnections()
 		}
+		if l.h2Lease != nil {
+			l.h2Lease.Release()
+		}
 		if l.h3Lease != nil {
 			l.h3Lease.Release()
 		}
@@ -348,8 +361,10 @@ func openPhantomStreamOne(
 	token string,
 	psk []byte,
 	kind string,
+	isDirect bool,
 	rt http.RoundTripper,
 	h2Tr *http2.Transport,
+	h2Lease *carrier.SharedH2Lease,
 	h3Lease *carrier.SharedH3Lease,
 	timeout time.Duration,
 ) (RawLane, error) {
@@ -426,7 +441,9 @@ func openPhantomStreamOne(
 	}
 	return &h2OneClientLane{
 		kind:      kind,
+		isDirect:  isDirect,
 		tr:        h2Tr,
+		h2Lease:   h2Lease,
 		h3Lease:   h3Lease,
 		pw:        pw,
 		dlBody:    resp.Body,
@@ -449,36 +466,15 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		return nil, err
 	}
 
-	var h2Tr *http2.Transport
-	if strings.EqualFold(u.Scheme, "http") {
-		h2Tr = &http2.Transport{
-			AllowHTTP:          true,
-			DisableCompression: true,
-			ReadIdleTimeout:    25 * time.Second,
-			PingTimeout:        10 * time.Second,
-			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				return carrier.DialStealthTCP(dctx, ep, network, addr, port, timeout)
-			},
-		}
-	} else {
-		h2Tr = &http2.Transport{
-			DisableCompression: true,
-			ReadIdleTimeout:    25 * time.Second,
-			PingTimeout:        10 * time.Second,
-			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				epH2 := ep
-				epH2.ALPNMode = "h2"
-				return carrier.DialStealthTLS(dctx, epH2, network, addr, host, port, []string{"h2"}, timeout)
-			},
-		}
-	}
+	isCleartext := strings.EqualFold(u.Scheme, "http")
+	h2Lease := carrier.AcquireSharedH2(ep, host, port, isCleartext, timeout)
 
 	var tokBytes [16]byte
 	_, _ = rand.Read(tokBytes[:])
 	token := hex.EncodeToString(tokBytes[:])
 
 	lowHost := strings.ToLower(host)
-	isDirect := strings.EqualFold(u.Scheme, "http") ||
+	isDirect := isCleartext ||
 		strings.HasSuffix(lowHost, ".railway.app") ||
 		strings.HasSuffix(lowHost, ".onrender.com") ||
 		lowHost == "localhost" || lowHost == "127.0.0.1"
@@ -486,63 +482,41 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	s1State := carrier.StreamOneState(host, "p-h2")
 	if isDirect || s1State != -1 {
 		probeTO := timeout
-		if !isDirect && s1State == 0 && probeTO > 2500*time.Millisecond {
-			probeTO = 2500 * time.Millisecond
+		if !isDirect && s1State == 0 && probeTO > 3500*time.Millisecond {
+			probeTO = 3500 * time.Millisecond
 		}
-		if lane, oerr := openPhantomStreamOne(ctx, ep, baseURL, token, psk, "p-h2", h2Tr, h2Tr, nil, probeTO); oerr == nil {
+		if lane, oerr := openPhantomStreamOne(ctx, ep, baseURL, token, psk, "p-h2", isDirect, h2Lease, nil, h2Lease, nil, probeTO); oerr == nil {
 			if !isDirect {
 				carrier.RecordStreamOne(host, "p-h2", true)
 			}
 			return lane, nil
 		}
 		if ctx.Err() != nil {
-			h2Tr.CloseIdleConnections()
+			h2Lease.Release()
 			return nil, ctx.Err()
 		}
 		if !isDirect && s1State == 0 {
 			carrier.RecordStreamOne(host, "p-h2", false)
 		}
-		// Reset h2Tr after failed stream-one probe so fallback GET starts on a clean HTTP/2 connection!
-		h2Tr.CloseIdleConnections()
-		if strings.EqualFold(u.Scheme, "http") {
-			h2Tr = &http2.Transport{
-				AllowHTTP:          true,
-				DisableCompression: true,
-				ReadIdleTimeout:    25 * time.Second,
-				PingTimeout:        10 * time.Second,
-				DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-					return carrier.DialStealthTCP(dctx, ep, network, addr, port, timeout)
-				},
-			}
-		} else {
-			h2Tr = &http2.Transport{
-				DisableCompression: true,
-				ReadIdleTimeout:    25 * time.Second,
-				PingTimeout:        10 * time.Second,
-				DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-					epH2 := ep
-					epH2.ALPNMode = "h2"
-					return carrier.DialStealthTLS(dctx, epH2, network, addr, host, port, []string{"h2"}, timeout)
-				},
-			}
-		}
-		// Fresh token for split fallback
+		h2Lease.MarkBroken()
+		h2Lease.Release()
+		h2Lease = carrier.AcquireSharedH2(ep, host, port, isCleartext, timeout)
 		_, _ = rand.Read(tokBytes[:])
 		token = hex.EncodeToString(tokBytes[:])
 	}
 
-	// Cloudflare / CDN edge: multiplexed HTTP/2 GET downlink + pipelined H2 POST uplink on 1 TCP socket!
+	// Cloudflare Worker fallback: multiplexed HTTP/2 GET downlink + pipelined H2 POST uplink on Shared-H2!
 	laneURL := carrier.RefreshTOTPURL(baseURL, ep, PhantomPathSuffix) + "?s=" + token
 	dlMask, err := newH3LenMask(psk, token, "s2c")
 	if err != nil {
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, err
 	}
 	runCtx, runCancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(runCtx, http.MethodGet, laneURL+"&v=2", nil)
 	if err != nil {
 		runCancel()
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, err
 	}
 	carrier.ApplyHostHeader(req, ep)
@@ -557,7 +531,7 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	}
 	ch := make(chan resT, 1)
 	go func() {
-		r, e := h2Tr.RoundTrip(req)
+		r, e := h2Lease.RoundTrip(req)
 		ch <- resT{r, e}
 	}()
 	var resp *http.Response
@@ -565,19 +539,19 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	case r := <-ch:
 		if r.err != nil {
 			runCancel()
-			h2Tr.CloseIdleConnections()
+			h2Lease.Release()
 			return nil, r.err
 		}
 		resp = r.resp
 	case <-dlCtx.Done():
 		runCancel()
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, dlCtx.Err()
 	}
 	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
 		_ = resp.Body.Close()
 		runCancel()
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, fmt.Errorf("phantom h2 downlink HTTP %d", resp.StatusCode)
 	}
 	var pre2 [4]byte
@@ -591,13 +565,13 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		if perr != nil || string(pre2[:]) != "PH2\x02" {
 			_ = resp.Body.Close()
 			runCancel()
-			h2Tr.CloseIdleConnections()
+			h2Lease.Release()
 			return nil, fmt.Errorf("phantom h2 downlink preamble failed")
 		}
 	case <-dlCtx.Done():
 		_ = resp.Body.Close()
 		runCancel()
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, dlCtx.Err()
 	}
 	lane := &h3ClientLane{
@@ -605,9 +579,9 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		psk:       append([]byte(nil), psk...),
 		token:     token,
 		postURL:   laneURL,
-		rt:        h2Tr,
+		rt:        h2Lease,
 		kind:      "p-h2",
-		h2Tr:      h2Tr,
+		h2Lease:   h2Lease,
 		dlBody:    resp.Body,
 		dlMask:    dlMask,
 		ulCh:      make(chan []byte, 256),
@@ -643,6 +617,7 @@ type h3ClientLane struct {
 	rt        http.RoundTripper
 	tr        *http3.Transport
 	h3Lease   *carrier.SharedH3Lease
+	h2Lease   *carrier.SharedH2Lease
 	h2Tr      *http2.Transport
 	qtr       *quic.Transport
 	udpConn   *net.UDPConn
@@ -848,6 +823,9 @@ func (l *h3ClientLane) Close() error {
 		if l.h3Lease != nil {
 			l.h3Lease.Release()
 		}
+		if l.h2Lease != nil {
+			l.h2Lease.Release()
+		}
 		if l.h2Tr != nil {
 			l.h2Tr.CloseIdleConnections()
 		}
@@ -890,7 +868,7 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		if s1State == 0 && probeTO > 2500*time.Millisecond {
 			probeTO = 2500 * time.Millisecond
 		}
-		if lane, oerr := openPhantomStreamOne(ctx, ep, baseURL, token, psk, "p-h3", lease, nil, lease, probeTO); oerr == nil {
+		if lane, oerr := openPhantomStreamOne(ctx, ep, baseURL, token, psk, "p-h3", false, lease, nil, nil, lease, probeTO); oerr == nil {
 			carrier.RecordStreamOne(host, "p-h3", true)
 			return lane, nil
 		}

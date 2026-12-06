@@ -45,6 +45,7 @@ import (
 	adns "github.com/aether-vpn/aether/core/dns"
 	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
+	"github.com/aether-vpn/aether/core/quanta"
 	"github.com/aether-vpn/aether/core/routing"
 	"github.com/aether-vpn/aether/core/session"
 )
@@ -871,6 +872,7 @@ func OnNetworkChanged() {
 	instMu.Unlock()
 	if inst != nil && inst.mgr != nil {
 		carrier.EvictSharedH3All()
+		carrier.EvictSharedH2All()
 		inst.mgr.TriggerRoaming()
 	}
 }
@@ -1756,7 +1758,7 @@ func probeCFIPFast(healthURL, host, port, ip string) int64 {
 		ALPNMode:    "http/1.1",
 	}
 	tr := &http.Transport{
-		DisableKeepAlives: true,
+		DisableKeepAlives:  true,
 		DisableCompression: true,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return carrier.DialStealthTLS(ctx, ep, "tcp", net.JoinHostPort(ip, port), host, port, []string{"http/1.1"}, 2400*time.Millisecond)
@@ -2234,7 +2236,7 @@ func BenchmarkProtocols(configJSON string) string {
 	pqWanted := cfg.PQEnabled == nil || *cfg.PQEnabled
 	pqLevel := acrypto.NormalizePQLevel(cfg.PQLevel, pqWanted)
 
-	allTransports := []string{"strata", "phantom", "vortex", "helix", "ws", "h3"}
+	allTransports := []string{"quanta", "strata", "phantom", "vortex", "helix", "ws", "h3"}
 	results := make([]protoRes, len(allTransports))
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -2250,7 +2252,7 @@ func BenchmarkProtocols(configJSON string) string {
 			ep.Transport = tr
 			ep.PSK = cfg.PSK
 			// Clear ALPN override when probing incompatible transports so benchmarks test each transport cleanly
-			if tr != "h3" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
+			if tr != "h3" && tr != "quanta" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
 				ep.ALPNMode = ""
 			}
 			if (tr == "ws" || tr == "helix") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
@@ -2258,6 +2260,32 @@ func BenchmarkProtocols(configJSON string) string {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
+
+			if tr == "quanta" {
+				ms, _, err := quanta.ProbeEndpoint(ctx, ep, quanta.HandshakeConfig{
+					PSK:      psk,
+					CipherID: quanta.ParseCipherID(cfg.Cipher),
+					PQLevel:  pqLevel,
+				}, 5*time.Second)
+				if err != nil {
+					results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: err.Error()}
+					return
+				}
+				host := ep.SNIHost
+				if host == "" {
+					if u, perr := url.Parse(ep.URL); perr == nil {
+						host = u.Hostname()
+					}
+				}
+				results[idx] = protoRes{
+					Transport: tr,
+					OK:        true,
+					DialMs:    ms,
+					PQ:        pqLevel != "off",
+					ECH:       ep.ECHEnabled && carrier.WasECHAccepted(host),
+				}
+				return
+			}
 
 			if tr == "phantom" {
 				ms, pqOK, err := phantom.ProbeEndpoint(ctx, ep, phantom.HandshakeConfig{

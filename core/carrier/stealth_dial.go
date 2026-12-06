@@ -10,8 +10,9 @@ import (
 	"time"
 )
 
-// NormalizeTransport maps legacy/redundant transport names onto AetherVPN v15's clean 6-protocol lineup:
-//   - "auto"    (Smart cascade: phantom -> strata -> helix -> vortex -> ws -> h3)
+// NormalizeTransport maps legacy/redundant transport names onto AetherVPN v16's clean 7-protocol lineup:
+//   - "auto"    (Smart cascade: quanta/phantom -> strata -> helix -> vortex -> ws -> h3)
+//   - "quanta"  (Aether-Quanta 1:1 Zero-Mux Native QUIC/H3 & H2 Direct-Stream Protocol — CF Tunnel / Railway)
 //   - "phantom" (Flagship standalone Zero-Magic Cell + Noise PQ + AnyTLS + p-ws/p-h2/p-h3)
 //   - "strata"  (Aether-Strata Session-Level Traffic-Aware Multi-ALPN Swarm; replaces legacy "prism")
 //   - "vortex"  (Aether-Vortex Self-Probing 3-Mode Non-WebSocket H2/H3; replaces legacy "xhttp"/"h2"/"grpc"/"rpc")
@@ -22,6 +23,8 @@ func NormalizeTransport(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "auto":
 		return "auto"
+	case "quanta", "q":
+		return "quanta"
 	case "phantom", "hybrid":
 		return "phantom"
 	case "strata", "prism", "multi_alpn", "multialpn", "media", "video", "stream":

@@ -1,0 +1,644 @@
+package quanta
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/aether-vpn/aether/core/carrier"
+)
+
+type dummyAddr string
+
+func (a dummyAddr) Network() string { return "quanta" }
+func (a dummyAddr) String() string  { return string(a) }
+
+// Stream is a 1:1 Zero-Mux native QUIC/HTTP3 (or HTTP/2) bidirectional proxied connection.
+// Implements net.Conn and CloseWrite() error with true 0-RTT first-write piggybacking,
+// native QUIC/H2 flow control, and zero inner muxing or Head-of-Line blocking.
+type Stream struct {
+	isServer bool
+	addr     Address
+	sc       *StreamCipher
+	shaperFn func() PaddingShaper
+	onTx     func(int64)
+	onRx     func(int64)
+	onClose  func()
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closed    atomic.Bool
+	closeOnce sync.Once
+
+	// Write path (serialized by writeMu)
+	writeMu     sync.Mutex
+	writeClosed bool
+	txChunks    uint32
+	txBuf       []byte
+	pw          *io.PipeWriter
+	rw          http.ResponseWriter
+	flusher     http.Flusher
+
+	// Read path (serialized by readMu)
+	readMu       sync.Mutex
+	rxScratch    []byte
+	leftover     []byte
+	eof          bool
+	readDeadline atomic.Int64 // UnixNano, 0 = none
+	reqBody      io.Reader    // server side
+
+	// Client-side 0-RTT open & response state
+	clientSess    *ClientSession
+	epoch         uint32
+	epochKey      [32]byte
+	salt          [12]byte
+	openMu        sync.Mutex
+	opened        bool
+	openedFlag    atomic.Bool
+	openErr       error
+	openTimer     *time.Timer
+	initWriteDone chan struct{}
+	pr            *io.PipeReader
+	h3Lease       *carrier.SharedH3Lease
+	h2Lease       *carrier.SharedH2Lease
+
+	respReady    chan struct{}
+	respOnce     sync.Once
+	respMu       sync.Mutex
+	resp         *http.Response
+	respErr      error
+	preambleRead bool
+}
+
+func newClientStream(
+	parentCtx context.Context,
+	sess *ClientSession,
+	addr Address,
+	epoch uint32,
+	epochKey [32]byte,
+	cipherID byte,
+	shaperFn func() PaddingShaper,
+	onTx, onRx func(int64),
+	onClose func(),
+) (*Stream, error) {
+	var salt [12]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return nil, err
+	}
+	sc, err := NewStreamCipher(epochKey, salt[:], cipherID, false, "data")
+	if err != nil {
+		return nil, err
+	}
+	sctx, scancel := context.WithCancel(parentCtx)
+	st := &Stream{
+		isServer:   false,
+		addr:       addr,
+		sc:         sc,
+		shaperFn:   shaperFn,
+		onTx:       onTx,
+		onRx:       onRx,
+		onClose:    onClose,
+		ctx:        sctx,
+		cancel:     scancel,
+		clientSess: sess,
+		epoch:      epoch,
+		epochKey:   epochKey,
+		salt:       salt,
+		respReady:  make(chan struct{}),
+	}
+	// If app opens a server-speaks-first protocol and neither Reads nor Writes immediately,
+	// flush the 0-RTT Open Header after 12ms so server dials immediately.
+	st.openMu.Lock()
+	st.openTimer = time.AfterFunc(12*time.Millisecond, func() {
+		if !st.closed.Load() && !st.openedFlag.Load() {
+			_, _ = st.ensureOpenedWithFirst(nil, 0)
+		}
+	})
+	st.openMu.Unlock()
+	return st, nil
+}
+
+func newServerStream(
+	ctx context.Context,
+	addr Address,
+	sc *StreamCipher,
+	reqBody io.Reader,
+	rw http.ResponseWriter,
+	flusher http.Flusher,
+	shaperFn func() PaddingShaper,
+	onTx, onRx func(int64),
+	onClose func(),
+) *Stream {
+	sctx, scancel := context.WithCancel(ctx)
+	st := &Stream{
+		isServer: true,
+		addr:     addr,
+		sc:       sc,
+		shaperFn: shaperFn,
+		onTx:     onTx,
+		onRx:     onRx,
+		onClose:  onClose,
+		ctx:      sctx,
+		cancel:   scancel,
+		reqBody:  reqBody,
+		rw:       rw,
+		flusher:  flusher,
+	}
+	st.opened = true
+	st.openedFlag.Store(true)
+	return st
+}
+
+func (s *Stream) setResp(resp *http.Response, err error) {
+	s.respOnce.Do(func() {
+		s.respMu.Lock()
+		s.resp = resp
+		s.respErr = err
+		closed := s.closed.Load()
+		s.respMu.Unlock()
+		close(s.respReady)
+		if closed && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	})
+}
+
+// ensureOpenedWithFirst opens the underlying 1:1 H3/H2 POST stream once.
+// If firstChunk is non-empty and this call performs the open, it coalesces
+// [OpenHeader + encrypted(firstChunk)] into ONE single initial write (true 0-RTT!)
+// and returns (consumedFirst=true, nil).
+func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, error) {
+	if s.isServer {
+		return false, nil
+	}
+	s.openMu.Lock()
+	if s.closed.Load() {
+		s.openMu.Unlock()
+		return false, net.ErrClosed
+	}
+	if s.opened {
+		err := s.openErr
+		doneCh := s.initWriteDone
+		s.openMu.Unlock()
+		if err != nil {
+			return false, err
+		}
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-s.ctx.Done():
+				return false, net.ErrClosed
+			}
+		}
+		return false, nil
+	}
+	if s.openTimer != nil {
+		s.openTimer.Stop()
+		s.openTimer = nil
+	}
+
+	shaper := PaddingShaper{PaddingMode: "balanced"}
+	if s.shaperFn != nil {
+		shaper = s.shaperFn()
+	}
+	openHdr, err := SealStreamOpen(s.clientSess.psk, s.epochKey, s.epoch, s.clientSess.sid, s.salt, s.addr, shaper.PadForOpen())
+	if err != nil {
+		s.opened = true
+		s.openErr = err
+		s.openedFlag.Store(true)
+		s.openMu.Unlock()
+		return false, err
+	}
+
+	var initWire []byte
+	consumedFirst := false
+	if len(firstChunk) > 0 {
+		chunkWire, cerr := s.sc.EncodeChunk(nil, firstChunk, 0, firstPad)
+		if cerr != nil {
+			s.opened = true
+			s.openErr = cerr
+			s.openedFlag.Store(true)
+			s.openMu.Unlock()
+			return false, cerr
+		}
+		s.txChunks++
+		initWire = make([]byte, len(openHdr)+len(chunkWire))
+		copy(initWire, openHdr)
+		copy(initWire[len(openHdr):], chunkWire)
+		consumedFirst = true
+	} else {
+		initWire = openHdr
+	}
+
+	reqURL, ep, h3Lease, h2Lease, lerr := s.clientSess.acquireDataLease(s.ctx)
+	if lerr != nil {
+		s.opened = true
+		s.openErr = lerr
+		s.openedFlag.Store(true)
+		s.openMu.Unlock()
+		return false, lerr
+	}
+
+	pr, pw := io.Pipe()
+	req, rerr := http.NewRequestWithContext(s.ctx, http.MethodPost, reqURL, pr)
+	if rerr != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		if h3Lease != nil {
+			h3Lease.Release()
+		}
+		if h2Lease != nil {
+			h2Lease.Release()
+		}
+		s.opened = true
+		s.openErr = rerr
+		s.openedFlag.Store(true)
+		s.openMu.Unlock()
+		return false, rerr
+	}
+	carrier.ApplyStealthHeaders(req.Header, ep)
+	carrier.ApplyHostHeader(req, ep)
+	// Critical Cloudflare Tunnel full-duplex trigger (client sends application/grpc + TE: trailers;
+	// server replies application/octet-stream + immediate 4-byte "QS1\x01" flush!).
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store, no-transform")
+
+	initDone := make(chan struct{})
+	s.pr = pr
+	s.pw = pw
+	s.h3Lease = h3Lease
+	s.h2Lease = h2Lease
+	s.initWriteDone = initDone
+	s.opened = true
+	s.openedFlag.Store(true)
+	s.openMu.Unlock()
+
+	go func() {
+		var resp *http.Response
+		var rtErr error
+		if h3Lease != nil {
+			resp, rtErr = h3Lease.RoundTrip(req)
+		} else {
+			resp, rtErr = h2Lease.RoundTrip(req)
+		}
+		if rtErr != nil {
+			_ = pr.CloseWithError(rtErr)
+			s.setResp(nil, rtErr)
+			return
+		}
+		s.setResp(resp, nil)
+	}()
+
+	// Write [OpenHeader (+ optional 0-RTT chunk #0)] OUTSIDE openMu so Close() can never deadlock!
+	_, werr := pw.Write(initWire)
+	close(initDone)
+	if werr != nil {
+		_ = s.Close()
+		return false, werr
+	}
+	if s.onTx != nil && consumedFirst {
+		s.onTx(int64(len(firstChunk)))
+	}
+	return consumedFirst, nil
+}
+
+// Write encrypts p into AnyTLS-shaped chunks and writes directly onto the native QUIC/H2 stream.
+func (s *Stream) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if s.writeClosed || s.closed.Load() {
+		return 0, net.ErrClosed
+	}
+
+	shaper := PaddingShaper{PaddingMode: "balanced"}
+	if s.shaperFn != nil {
+		shaper = s.shaperFn()
+	}
+	chunks, pads := shaper.PlanChunks(p, s.txChunks)
+	startIdx := 0
+
+	if !s.isServer && !s.openedFlag.Load() {
+		consumed, err := s.ensureOpenedWithFirst(chunks[0], pads[0])
+		if err != nil {
+			return 0, err
+		}
+		if consumed {
+			startIdx = 1
+		}
+	} else if !s.isServer {
+		// Wait if another goroutine (e.g. Read) just triggered ensureOpenedWithFirst
+		s.openMu.Lock()
+		doneCh := s.initWriteDone
+		oerr := s.openErr
+		s.openMu.Unlock()
+		if oerr != nil {
+			return 0, oerr
+		}
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-s.ctx.Done():
+				return 0, net.ErrClosed
+			}
+		}
+	}
+
+	writtenPayload := 0
+	if startIdx == 1 {
+		writtenPayload += len(chunks[0])
+	}
+
+	for i := startIdx; i < len(chunks); i++ {
+		if s.closed.Load() {
+			return writtenPayload, net.ErrClosed
+		}
+		wire, err := s.sc.EncodeChunk(s.txBuf[:0], chunks[i], 0, pads[i])
+		if err != nil {
+			return writtenPayload, err
+		}
+		s.txBuf = wire
+		s.txChunks++
+		if s.isServer {
+			if _, werr := s.rw.Write(wire); werr != nil {
+				return writtenPayload, werr
+			}
+			if s.flusher != nil {
+				s.flusher.Flush()
+			}
+		} else {
+			if _, werr := s.pw.Write(wire); werr != nil {
+				return writtenPayload, werr
+			}
+		}
+		writtenPayload += len(chunks[i])
+		if s.onTx != nil {
+			s.onTx(int64(len(chunks[i])))
+		}
+	}
+	return len(p), nil
+}
+
+// CloseWrite sends an encrypted FlagFIN marker and half-closes the upload direction
+// while keeping the download stream open until the peer closes.
+func (s *Stream) CloseWrite() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if s.writeClosed {
+		return nil
+	}
+	s.writeClosed = true
+	if s.closed.Load() {
+		return nil
+	}
+
+	if !s.isServer && !s.openedFlag.Load() {
+		if _, err := s.ensureOpenedWithFirst(nil, 0); err != nil {
+			return err
+		}
+	} else if !s.isServer {
+		s.openMu.Lock()
+		doneCh := s.initWriteDone
+		s.openMu.Unlock()
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-s.ctx.Done():
+				return nil
+			}
+		}
+	}
+
+	finWire, err := s.sc.EncodeChunk(s.txBuf[:0], nil, FlagFIN, 0)
+	if err == nil {
+		s.txBuf = finWire
+		if s.isServer {
+			_, _ = s.rw.Write(finWire)
+			if s.flusher != nil {
+				s.flusher.Flush()
+			}
+		} else if s.pw != nil {
+			_, _ = s.pw.Write(finWire)
+		}
+	}
+	if !s.isServer && s.pw != nil {
+		return s.pw.Close()
+	}
+	return nil
+}
+
+func (s *Stream) waitClientResponse() (io.ReadCloser, error) {
+	if !s.openedFlag.Load() {
+		if _, err := s.ensureOpenedWithFirst(nil, 0); err != nil {
+			return nil, err
+		}
+	}
+
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	if dlNs := s.readDeadline.Load(); dlNs > 0 {
+		rem := time.Until(time.Unix(0, dlNs))
+		if rem <= 0 {
+			return nil, osTimeoutErr{}
+		}
+		timer = time.NewTimer(rem)
+		timerCh = timer.C
+		defer timer.Stop()
+	}
+
+	select {
+	case <-s.respReady:
+	case <-timerCh:
+		return nil, osTimeoutErr{}
+	case <-s.ctx.Done():
+		return nil, net.ErrClosed
+	}
+
+	s.respMu.Lock()
+	resp := s.resp
+	rerr := s.respErr
+	s.respMu.Unlock()
+	if rerr != nil {
+		return nil, rerr
+	}
+	if resp == nil || resp.Body == nil {
+		return nil, io.EOF
+	}
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		_ = resp.Body.Close()
+		return nil, errors.New("quanta: stream rejected by edge")
+	}
+	if !s.preambleRead {
+		var pre [4]byte
+		if _, perr := io.ReadFull(resp.Body, pre[:]); perr != nil {
+			_ = resp.Body.Close()
+			return nil, perr
+		}
+		if string(pre[:]) != StreamPreamble {
+			_ = resp.Body.Close()
+			return nil, errors.New("quanta: invalid stream preamble")
+		}
+		s.preambleRead = true
+	}
+	return resp.Body, nil
+}
+
+// Read decrypts data directly from the native QUIC/H2 stream into p.
+func (s *Stream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	if len(s.leftover) > 0 {
+		n := copy(p, s.leftover)
+		s.leftover = s.leftover[n:]
+		return n, nil
+	}
+	if s.eof {
+		return 0, io.EOF
+	}
+
+	var reader io.Reader
+	if s.isServer {
+		reader = s.reqBody
+	} else {
+		var err error
+		reader, err = s.waitClientResponse()
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	for {
+		if dlNs := s.readDeadline.Load(); dlNs > 0 && time.Now().UnixNano() >= dlNs {
+			return 0, osTimeoutErr{}
+		}
+		payload, flags, newScratch, err := s.sc.ReadChunk(reader, s.rxScratch)
+		s.rxScratch = newScratch
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				s.eof = true
+				return 0, io.EOF
+			}
+			return 0, err
+		}
+		if len(payload) > 0 && s.onRx != nil {
+			s.onRx(int64(len(payload)))
+		}
+		if flags&FlagFIN != 0 {
+			s.eof = true
+			if len(payload) == 0 {
+				return 0, io.EOF
+			}
+		}
+		if len(payload) == 0 {
+			continue
+		}
+		n := copy(p, payload)
+		if n < len(payload) {
+			s.leftover = append(s.leftover[:0], payload[n:]...)
+		}
+		return n, nil
+	}
+}
+
+// Close closes both directions of the stream and releases any pooled QUIC/H2 stream lease.
+func (s *Stream) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.cancel()
+
+		if !s.isServer {
+			s.openMu.Lock()
+			if s.openTimer != nil {
+				s.openTimer.Stop()
+				s.openTimer = nil
+			}
+			pr := s.pr
+			pw := s.pw
+			h3Lease := s.h3Lease
+			h2Lease := s.h2Lease
+			s.h3Lease = nil
+			s.h2Lease = nil
+			s.openMu.Unlock()
+
+			if pr != nil {
+				_ = pr.CloseWithError(net.ErrClosed)
+			}
+			if pw != nil {
+				_ = pw.CloseWithError(net.ErrClosed)
+			}
+			s.respMu.Lock()
+			resp := s.resp
+			s.respMu.Unlock()
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if h3Lease != nil {
+				h3Lease.Release()
+			}
+			if h2Lease != nil {
+				h2Lease.Release()
+			}
+		}
+
+		if s.onClose != nil {
+			s.onClose()
+		}
+	})
+	return nil
+}
+
+func (s *Stream) LocalAddr() net.Addr  { return dummyAddr("quanta-local") }
+func (s *Stream) RemoteAddr() net.Addr { return dummyAddr(s.addr.String()) }
+
+func (s *Stream) SetDeadline(t time.Time) error {
+	_ = s.SetReadDeadline(t)
+	return s.SetWriteDeadline(t)
+}
+
+func (s *Stream) SetReadDeadline(t time.Time) error {
+	if t.IsZero() {
+		s.readDeadline.Store(0)
+	} else {
+		s.readDeadline.Store(t.UnixNano())
+	}
+	if s.isServer && s.rw != nil {
+		err := http.NewResponseController(s.rw).SetReadDeadline(t)
+		if errors.Is(err, http.ErrNotSupported) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Stream) SetWriteDeadline(t time.Time) error {
+	if s.isServer && s.rw != nil {
+		err := http.NewResponseController(s.rw).SetWriteDeadline(t)
+		if errors.Is(err, http.ErrNotSupported) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+type osTimeoutErr struct{}
+
+func (osTimeoutErr) Error() string   { return "i/o timeout" }
+func (osTimeoutErr) Timeout() bool   { return true }
+func (osTimeoutErr) Temporary() bool { return true }

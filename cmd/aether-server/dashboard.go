@@ -17,7 +17,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "15.1.0"
+const serverVersion = "16.0.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -321,6 +321,75 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var qArchTx, qArchRx uint64
+	if s.quantaSrv != nil {
+		qArchTx, qArchRx = s.quantaSrv.ArchivedBytes()
+		for _, qs := range s.quantaSrv.SessionSnapshots() {
+			st := qs.Stats
+			qUDP := s.activeQuantaUDPFlowsFor(qs.ID)
+			totalCarriers += 1
+			totalStreams += st.ActiveStreams
+			totalUDP += qUDP
+			liveTx += st.TxBytes
+			liveRx += st.RxBytes
+			if len(recentConns) < 60 {
+				for _, rc := range qs.Recent {
+					if len(recentConns) >= 60 {
+						break
+					}
+					recentConns = append(recentConns, session.ConnRecord{
+						ID:        rc.ID,
+						Host:      rc.Host,
+						Port:      rc.Port,
+						Transport: rc.Transport,
+						Status:    rc.Status,
+						TxBytes:   rc.TxBytes,
+						RxBytes:   rc.RxBytes,
+						StartedAt: rc.StartedAt,
+					})
+				}
+			}
+			pqLvl := st.PQLevel
+			if st.PQActive {
+				if pqLvl == "1024" {
+					pqLvl = "mlkem1024"
+				} else if pqLvl == "768" {
+					pqLvl = "mlkem768"
+				}
+			}
+			sessions = append(sessions, sessInfo{
+				ID:              fmt.Sprintf("%x", qs.ID[:6]),
+				Cipher:          st.Cipher,
+				PQActive:        st.PQActive,
+				PQLevel:         pqLvl,
+				TranscriptBound: true,
+				Transport:       st.Transport,
+				Carriers:        1,
+				CarrierDetails: []session.CarrierStat{
+					{
+						ID:        1,
+						Transport: st.Transport,
+						RTTMs:     st.RTTMs,
+						JitterMs:  st.JitterMs,
+						TxBytes:   st.TxBytes,
+						RxBytes:   st.RxBytes,
+					},
+				},
+				Streams:         st.ActiveStreams,
+				UDPFlows:        qUDP,
+				TxBytes:         st.TxBytes,
+				RxBytes:         st.RxBytes,
+				RTTMs:           st.RTTMs,
+				JitterMs:        st.JitterMs,
+				ProtocolVersion: 1,
+				RatchetEpoch:    uint64(st.RatchetEpoch),
+				ZeroRTTUsed:     true,
+				AgeSec:          int64(now.Sub(qs.CreatedAt).Seconds()),
+				createdAt:       qs.CreatedAt,
+			})
+		}
+	}
+
 	sort.Slice(sessions, func(i, j int) bool {
 		if !sessions[i].createdAt.Equal(sessions[j].createdAt) {
 			return sessions[i].createdAt.After(sessions[j].createdAt)
@@ -328,8 +397,8 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		return sessions[i].ID < sessions[j].ID
 	})
 
-	totalTx := s.archivedTx.Load() + pArchTx + liveTx
-	totalRx := s.archivedRx.Load() + pArchRx + liveRx
+	totalTx := s.archivedTx.Load() + pArchTx + qArchTx + liveTx
+	totalRx := s.archivedRx.Load() + pArchRx + qArchRx + liveRx
 
 	s.rateMu.RLock()
 	downBps := s.liveDownBps
@@ -485,6 +554,10 @@ func (s *Server) handleAPIKick(w http.ResponseWriter, r *http.Request) {
 
 	if kicked == nil {
 		if s.phantomSrv != nil && s.phantomSrv.KickSession(body.SessionID) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kicked": body.SessionID})
+			return
+		}
+		if s.quantaSrv != nil && s.quantaSrv.KickSession(body.SessionID) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kicked": body.SessionID})
 			return
 		}
@@ -2316,6 +2389,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-6">
             <legend class="field-label">Aether Protocol Profile (1-Tap)</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Aether protocol profile">
+              <label class="seg-pill"><input type="radio" name="protocol_profile" value="quanta" data-label="Aether-Quanta">Aether-Quanta</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="strata" data-label="Aether-Strata">Aether-Strata</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="phantom" data-label="PHANTOM">PHANTOM</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="mux" data-label="Aether-Mux" checked>Aether-Mux</label>
@@ -2339,6 +2413,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-3">
             <legend class="field-label">Transport Mode</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Transport mode">
+              <label class="seg-pill"><input type="radio" name="transport" value="quanta" data-label="Aether-Quanta 1:1 H3">Quanta</label>
               <label class="seg-pill"><input type="radio" name="transport" value="strata" data-label="Aether-Strata Swarm">Strata</label>
               <label class="seg-pill"><input type="radio" name="transport" value="phantom" data-label="PHANTOM Standalone">PHANTOM</label>
               <label class="seg-pill"><input type="radio" name="transport" value="auto" data-label="Auto" checked>Auto</label>

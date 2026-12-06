@@ -12,8 +12,8 @@ android {
         applicationId = "com.aether.vpn"
         minSdk = 26
         targetSdk = 36
-        versionCode = 52
-        versionName = "15.1.0"
+        versionCode = 53
+        versionName = "16.0.0"
     }
 
     val releaseKeystorePath = System.getenv("AETHER_KEYSTORE_PATH")?.trim().orEmpty()

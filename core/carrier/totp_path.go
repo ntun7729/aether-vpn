@@ -78,6 +78,8 @@ func MatchTOTPPath(psk []byte, reqPath string, now time.Time) string {
 			}
 			if len(reqPath) > len(base)+1 && reqPath[len(base)] == '/' && hmac.Equal([]byte(reqPath[:len(base)]), []byte(base)) {
 				switch reqPath[len(base):] {
+				case "/q":
+					return "quanta"
 				case "/p":
 					return "phantom"
 				case "/vortex":

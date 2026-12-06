@@ -497,6 +497,9 @@ private fun extractHost(url: String): String {
 }
 
 private fun transportLabel(transport: String): String = when (transport.lowercase(Locale.US)) {
+    "quanta-h3" -> "Quanta H3"
+    "quanta-h2" -> "Quanta H2"
+    "quanta", "q" -> "Quanta"
     "strata", "prism", "multi_alpn", "multialpn", "media", "video", "stream" -> "Strata"
     "phantom", "hybrid" -> "PHANTOM"
     "vortex", "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "Vortex"
@@ -563,6 +566,7 @@ private fun fingerprintLabel(fp: String): String = when (fp.lowercase(Locale.US)
 }
 
 private fun protocolProfileLabel(profile: String): String = when (profile.lowercase(Locale.US)) {
+    "quanta" -> "Aether-Quanta"
     "strata", "prism" -> "Aether-Strata"
     "phantom" -> "PHANTOM"
     "fast" -> "Aether-Fast"
@@ -605,6 +609,9 @@ private fun normalizedPath(path: String): String {
 }
 
 private fun inferProtocolProfile(c: AetherConfig): String = when {
+    c.cipher.equals("xchacha20-poly1305", ignoreCase = true) &&
+        c.transport.equals("quanta", ignoreCase = true) &&
+        c.pqLevel.equals("1024", ignoreCase = true) -> "quanta"
     c.cipher.equals("xchacha20-poly1305", ignoreCase = true) &&
         (c.transport.equals("strata", ignoreCase = true) || c.transport.equals("prism", ignoreCase = true)) &&
         c.pqLevel.equals("1024", ignoreCase = true) &&
@@ -714,11 +721,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "15.1.0"
+    val name = pi.versionName ?: "16.0.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "15.1.0" to 52L
+    "16.0.0" to 53L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -3133,6 +3140,7 @@ private fun ProtocolSubScreen(
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     val protocolModes = listOf(
+        Triple("quanta", "Aether-Quanta (1:1 Zero-Mux QUIC)", "1:1 Native QUIC/H3 & H2 Direct Streams · 0 HoL · 0-RTT Open · ML-KEM-1024 · CF Tunnel / Railway"),
         Triple("strata", "Aether-Strata (Multi-ALPN Swarm)", "Shared-QUIC Full-Duplex H3 Express/Media + WS/H2 Bulk · Exact N Sockets · ML-KEM-1024 · Copa"),
         Triple("phantom", "PHANTOM v2.2 (Standalone)", "Zero-Magic Cells · Full-Duplex H3/H2-gRPC + WS · Shared-QUIC · CellFEC · Noise PQ · /p"),
         Triple("mux", "Aether-Mux (Smart Auto)", "Auto Cascade (Helix v2.1 → Vortex H3/H2 → WS → H3 · Chrome · BDP Adaptive)"),
@@ -3142,6 +3150,7 @@ private fun ProtocolSubScreen(
 
     data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
+        TransportBento("quanta", "Aether-Quanta", "ZERO-MUX H3", "1:1 Native QUIC/H2 Streams · 0 HoL · 0-RTT · CF Tunnel / Railway"),
         TransportBento("strata", "Aether-Strata", "MULTI-ALPN", "Shared-QUIC H3 Express/Media + WS/H2 Bulk · Exact N"),
         TransportBento("auto", "AUTO", "SMART", "Helix v2.1 → Vortex H3/H2 → WS → H3"),
         TransportBento("phantom", "PHANTOM v2.2", "STANDALONE", "Zero-Magic · Full-duplex H3/H2-gRPC & WS · CellFEC"),
@@ -3227,17 +3236,18 @@ private fun ProtocolSubScreen(
                 )
             }
         ) {
-            // Flagship full-width Aether-Strata Multi-ALPN Swarm tile on top, followed by 2-column Bento grid
-            val heroItem = transports.first()
-            BentoOptionTile(
-                title = heroItem.title,
-                badge = heroItem.badge,
-                subtitle = heroItem.subtitle,
-                selected = selectedTransport.equals(heroItem.key, ignoreCase = true),
-                onClick = { selectedTransport = heroItem.key },
-                modifier = Modifier.fillMaxWidth()
-            )
-            transports.drop(1).chunked(2).forEach { pair ->
+            // Dual flagship full-width tiles (Aether-Quanta Zero-Mux + Aether-Strata Multi-ALPN), followed by balanced 2x3 Bento grid
+            transports.take(2).forEach { heroItem ->
+                BentoOptionTile(
+                    title = heroItem.title,
+                    badge = heroItem.badge,
+                    subtitle = heroItem.subtitle,
+                    selected = selectedTransport.equals(heroItem.key, ignoreCase = true),
+                    onClick = { selectedTransport = heroItem.key },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            transports.drop(2).chunked(2).forEach { pair ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)

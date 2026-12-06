@@ -106,6 +106,7 @@ fun normalizeTransport(raw: String, allowBlank: Boolean = false): String {
     if (t.isEmpty()) return if (allowBlank) "" else "auto"
     return when (t) {
         "auto" -> "auto"
+        "quanta", "q", "quanta-h3", "quanta-h2" -> "quanta"
         "strata", "prism", "multi_alpn", "multialpn", "media", "video", "stream" -> "strata"
         "phantom", "hybrid" -> "phantom"
         "vortex", "xhttp", "h2", "grpc", "rpc", "wsh2", "ws_h2", "asset" -> "vortex"
@@ -121,8 +122,8 @@ data class AetherConfig(
     val primaryUrl: String = "",
     val fallbackUrl: String = "",
     val cfCleanIp: String = "",
-    val protocolProfile: String = "mux", // strata | phantom | mux | fast | ghost | custom
-    val transport: String = "auto", // strata | phantom | auto | vortex | helix | ws | h3
+    val protocolProfile: String = "mux", // quanta | strata | phantom | mux | fast | ghost | custom
+    val transport: String = "auto", // quanta | strata | phantom | auto | vortex | helix | ws | h3
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
     val echDomain: String = "auto", // Third-party public ECH domain (auto | cloudflare-ech.com | steamdb.info | ...)
     val pqEnabled: Boolean = true, // Post-Quantum Hybrid handshake (X25519 + ML-KEM-768/1024, NIST FIPS 203)
@@ -189,6 +190,26 @@ data class AetherConfig(
     val reducedMotion: Boolean = false
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
+        "quanta" -> copy(
+            protocolProfile = "quanta",
+            cipher = "xchacha20-poly1305",
+            transport = "quanta",
+            pqEnabled = true,
+            pqLevel = "1024",
+            fingerprint = "chrome",
+            paddingMode = "balanced",
+            fragmentMode = "off",
+            recordSplit = false,
+            wireMask = false,
+            morphMode = "off",
+            fecMode = "off",
+            totpPaths = false,
+            zeroRtt = true,
+            asymmetricSwarm = false,
+            windowProfile = "auto",
+            stripedMode = "pinned",
+            carriers = 1
+        )
         "strata", "prism" -> copy(
             protocolProfile = "strata",
             cipher = "xchacha20-poly1305",

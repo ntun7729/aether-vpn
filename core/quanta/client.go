@@ -1,0 +1,1152 @@
+package quanta
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/aether-vpn/aether/core/carrier"
+	acrypto "github.com/aether-vpn/aether/core/crypto"
+)
+
+// ConnRecord records an active or recently closed 1:1 Quanta stream for Connection Inspector telemetry.
+type ConnRecord struct {
+	ID        uint32 `json:"id"`
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+	Transport string `json:"transport"`
+	Status    string `json:"status"`
+	StartedAt int64  `json:"started_at"`
+	TxBytes   uint64 `json:"tx_bytes"`
+	RxBytes   uint64 `json:"rx_bytes"`
+}
+
+// EngineStats is the live telemetry snapshot for a Quanta client or server session.
+type EngineStats struct {
+	Endpoint      string `json:"endpoint"`
+	Transport     string `json:"active_transport"` // "quanta-h3" or "quanta-h2"
+	Cipher        string `json:"cipher"`
+	PQActive      bool   `json:"pq_active"`
+	PQLevel       string `json:"pq_level"`
+	RatchetEpoch  uint32 `json:"ratchet_epoch"`
+	HandshakeMs   int64  `json:"handshake_ms"`
+	ActiveStreams int    `json:"streams"`
+	RTTMs         int64  `json:"rtt_ms"`
+	JitterMs      int64  `json:"jitter_ms"`
+	TxBytes       uint64 `json:"tx_bytes"`
+	RxBytes       uint64 `json:"rx_bytes"`
+	Failovers     uint64 `json:"failovers"`
+	WindowProfile string `json:"window_profile,omitempty"`
+}
+
+type ctrlPipe struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	pr      *io.PipeReader
+	pw      *io.PipeWriter
+	dlBody  io.ReadCloser
+	sc      *StreamCipher
+	h3Lease *carrier.SharedH3Lease
+	h2Lease *carrier.SharedH2Lease
+	txBytes atomic.Int64
+	writeMu sync.Mutex
+	closed  atomic.Bool
+}
+
+func (c *ctrlPipe) close() {
+	if c == nil || !c.closed.CompareAndSwap(false, true) {
+		return
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.pr != nil {
+		_ = c.pr.Close()
+	}
+	if c.pw != nil {
+		_ = c.pw.Close()
+	}
+	if c.dlBody != nil {
+		_ = c.dlBody.Close()
+	}
+	if c.h3Lease != nil {
+		c.h3Lease.Release()
+	}
+	if c.h2Lease != nil {
+		c.h2Lease.Release()
+	}
+}
+
+func (c *ctrlPipe) writeFrame(msgType byte, payload []byte) error {
+	if c == nil || c.closed.Load() {
+		return ErrSessionClosed
+	}
+	frame := make([]byte, 1+len(payload))
+	frame[0] = msgType
+	copy(frame[1:], payload)
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed.Load() {
+		return ErrSessionClosed
+	}
+	wire, err := c.sc.EncodeChunk(nil, frame, 0, 0)
+	if err != nil {
+		return err
+	}
+	n, err := c.pw.Write(wire)
+	if n > 0 {
+		c.txBytes.Add(int64(n))
+	}
+	return err
+}
+
+// ClientSession manages one Aether-Quanta 1:1 Zero-Mux session over a single shared QUIC/H3 (or H2) connection.
+type ClientSession struct {
+	ep          carrier.Endpoint
+	baseURL     string
+	host        string
+	port        string
+	isCleartext bool
+	isDirect    bool
+	psk         []byte
+	hsCfg       HandshakeConfig
+	dialTimeout time.Duration
+
+	sid             [16]byte
+	cipherID        byte
+	pqActive        bool
+	pqLevel         string
+	handshakeMs     int64
+	useH3           atomic.Bool
+	activeTransport atomic.Value // "quanta-h3" | "quanta-h2"
+
+	epochMu      sync.RWMutex
+	masterSecret [32]byte
+	curEpoch     uint32
+	epochs       map[uint32][32]byte
+	pendingEpoch uint32
+	pendingKey   [32]byte
+	lastRekeyAt  time.Time
+
+	knobMu           sync.RWMutex
+	paddingMode      string
+	morphMode        string
+	windowProfile    string
+	rekeyIntervalMin int
+
+	ctrlMu       sync.Mutex
+	ctrl         *ctrlPipe
+	reconnecting atomic.Bool
+	ctrlSendCh   chan ctrlMsg
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closed    atomic.Bool
+	closeOnce sync.Once
+
+	onUDP  func(flowID uint32, addr Address, payload []byte)
+	onSync func(payload []byte)
+	onDead func()
+
+	txBytes       atomic.Uint64
+	rxBytes       atomic.Uint64
+	activeStreams atomic.Int32
+	rttMs         atomic.Int64
+	jitterMs      atomic.Int64
+	streamSeq     atomic.Uint32
+
+	recMu   sync.Mutex
+	records []*connRecEntry
+}
+
+type ctrlMsg struct {
+	msgType byte
+	payload []byte
+}
+
+type connRecEntry struct {
+	id        uint32
+	host      string
+	port      uint16
+	transport string
+	startedAt int64
+	status    atomic.Int32 // 0 = open, 1 = closed
+	txBytes   atomic.Uint64
+	rxBytes   atomic.Uint64
+}
+
+func buildQuantaBaseURL(ep carrier.Endpoint) (string, *url.URL, string, string, bool, error) {
+	raw := carrier.ResolveEndpointURL(ep.URL, ep.CustomPath)
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", nil, "", "", false, err
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "wss", "":
+		u.Scheme = "https"
+	case "ws":
+		u.Scheme = "http"
+	}
+	p := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(p, "/q") {
+		p += "/q"
+	}
+	u.Path = p
+	u.RawQuery = ""
+
+	host := u.Hostname()
+	port := u.Port()
+	isClear := strings.EqualFold(u.Scheme, "http")
+	if port == "" {
+		if isClear {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+	return u.String(), u, host, port, isClear, nil
+}
+
+func isDirectOriginHost(host string, isClear bool) bool {
+	if isClear {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(host))
+	return strings.HasSuffix(low, ".railway.app") ||
+		strings.HasSuffix(low, ".up.railway.app") ||
+		strings.HasSuffix(low, ".onrender.com") ||
+		low == "localhost" || low == "127.0.0.1" || low == "::1"
+}
+
+func candidateTransports(ep carrier.Endpoint, host string, isClear bool) []bool {
+	if isClear {
+		return []bool{false} // H2C only
+	}
+	low := strings.ToLower(strings.TrimSpace(host))
+	alpn := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
+	if strings.HasSuffix(low, ".railway.app") || strings.HasSuffix(low, ".onrender.com") {
+		return []bool{false} // Railway/Render external TLS terminates TCP H2
+	}
+	switch alpn {
+	case "h2", "http/1.1", "http1", "h1":
+		return []bool{false}
+	case "h3", "http/3", "http3", "quic":
+		return []bool{true, false}
+	default:
+		// Default on HTTPS CDN/Tunnel edges: prefer H3 QUIC first, seamless H2 fallback!
+		return []bool{true, false}
+	}
+}
+
+// DialSession connects a new Aether-Quanta 1:1 Zero-Mux session (trying H3 QUIC first, then H2).
+// Returns ErrUnsupportedEdge if the edge (e.g., Cloudflare Worker) buffers POST bodies and cannot
+// sustain full-duplex direct streams, allowing ClientManager to fall back cleanly to Aether-Strata.
+func DialSession(
+	ctx context.Context,
+	ep carrier.Endpoint,
+	hsCfg HandshakeConfig,
+	timeout time.Duration,
+	onDead func(),
+) (*ClientSession, error) {
+	if len(hsCfg.PSK) == 0 {
+		return nil, ErrAuthFailed
+	}
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	ep = carrier.ResolveEndpointPersona(ep)
+	if ep.PSK == "" {
+		ep.PSK = string(hsCfg.PSK)
+	}
+	baseURL, _, host, port, isClear, err := buildQuantaBaseURL(ep)
+	if err != nil {
+		return nil, err
+	}
+
+	var sid [16]byte
+	if _, err := rand.Read(sid[:]); err != nil {
+		return nil, err
+	}
+
+	sctx, scancel := context.WithCancel(context.Background())
+	sess := &ClientSession{
+		ep:               ep,
+		baseURL:          baseURL,
+		host:             host,
+		port:             port,
+		isCleartext:      isClear,
+		isDirect:         isDirectOriginHost(host, isClear),
+		psk:              append([]byte(nil), hsCfg.PSK...),
+		hsCfg:            hsCfg,
+		dialTimeout:      timeout,
+		sid:              sid,
+		cipherID:         hsCfg.CipherID,
+		pqLevel:          acrypto.NormalizePQLevel(hsCfg.PQLevel, hsCfg.PQLevel != "off"),
+		curEpoch:         1,
+		epochs:           make(map[uint32][32]byte, 4),
+		lastRekeyAt:      time.Now(),
+		paddingMode:      "balanced",
+		morphMode:        "off",
+		windowProfile:    "auto",
+		rekeyIntervalMin: 5,
+		ctrlSendCh:       make(chan ctrlMsg, 128),
+		ctx:              sctx,
+		cancel:           scancel,
+		onDead:           onDead,
+	}
+	if hsCfg.Tuning.Present {
+		if hsCfg.Tuning.PaddingMode != "" {
+			sess.paddingMode = hsCfg.Tuning.PaddingMode
+		}
+		if hsCfg.Tuning.MorphMode != "" {
+			sess.morphMode = hsCfg.Tuning.MorphMode
+		}
+		if hsCfg.Tuning.WindowProfile != "" {
+			sess.windowProfile = hsCfg.Tuning.WindowProfile
+		}
+	}
+
+	candidates := candidateTransports(ep, host, isClear)
+	var lastErr error
+	var sawEdgeReject bool
+	t0 := time.Now()
+
+	for _, tryH3 := range candidates {
+		protoTag := "quanta-h2"
+		if tryH3 {
+			protoTag = "quanta-h3"
+		}
+		// Skip cached-unsupported edge mode if another candidate exists
+		if len(candidates) > 1 && carrier.StreamOneState(host, protoTag) < 0 {
+			sawEdgeReject = true
+			continue
+		}
+		cp, master, pqAct, edgeRejected, derr := sess.dialControl(ctx, tryH3, ModeNewSession)
+		if derr == nil {
+			carrier.RecordStreamOne(host, protoTag, true)
+			sess.handshakeMs = time.Since(t0).Milliseconds()
+			sess.masterSecret = master
+			sess.epochs[1] = master
+			sess.pqActive = pqAct
+			sess.useH3.Store(tryH3)
+			sess.activeTransport.Store(protoTag)
+			sess.ctrl = cp
+
+			go sess.ctrlReadLoop(cp)
+			go sess.ctrlWriteLoop()
+			go sess.pingAndRekeyLoop()
+			return sess, nil
+		}
+		lastErr = derr
+		if edgeRejected {
+			sawEdgeReject = true
+			carrier.RecordStreamOne(host, protoTag, false)
+		}
+	}
+
+	scancel()
+	if sawEdgeReject {
+		return nil, fmt.Errorf("%w: %v", ErrUnsupportedEdge, lastErr)
+	}
+	if lastErr == nil {
+		lastErr = ErrUnsupportedEdge
+	}
+	return nil, lastErr
+}
+
+// ProbeEndpoint performs a lightweight 1-RTT Quanta control-stream handshake + ping RTT measurement
+// for the 7-protocol Diagnostic Benchmarker, then closes cleanly.
+func ProbeEndpoint(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig, timeout time.Duration) (rttMs int64, mode string, err error) {
+	t0 := time.Now()
+	sess, err := DialSession(ctx, ep, hsCfg, timeout, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	defer sess.Close()
+	mode = sess.ActiveTransport()
+
+	// Send an immediate ping and wait up to 1.5s for CtrlPong (falls back to handshake time if pong slower)
+	_ = sess.sendPingNow()
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if r := sess.rttMs.Load(); r > 0 {
+			return r, mode, nil
+		}
+		select {
+		case <-ctx.Done():
+			return time.Since(t0).Milliseconds(), mode, nil
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	ms := sess.handshakeMs
+	if ms < 1 {
+		ms = time.Since(t0).Milliseconds()
+	}
+	return ms, mode, nil
+}
+
+func (s *ClientSession) ctrlURL() string {
+	u := s.baseURL
+	if s.ep.TOTPEnabled {
+		u = carrier.RefreshTOTPURL(u, s.ep, "/q")
+	}
+	return u + "?m=ctrl"
+}
+
+func (s *ClientSession) dataURL() string {
+	u := s.baseURL
+	if s.ep.TOTPEnabled {
+		u = carrier.RefreshTOTPURL(u, s.ep, "/q")
+	}
+	return u + "?m=s"
+}
+
+func (s *ClientSession) dialControl(
+	ctx context.Context,
+	useH3 bool,
+	mode byte,
+) (cp *ctrlPipe, masterSecret [32]byte, pqActive bool, edgeRejected bool, err error) {
+	dialTO := s.dialTimeout
+	if dialTO <= 0 {
+		dialTO = 8 * time.Second
+	}
+
+	var h3Lease *carrier.SharedH3Lease
+	var h2Lease *carrier.SharedH2Lease
+
+	// Phase 1: Establish underlying shared QUIC / H2 transport using FULL dialTimeout (ECH + cold QUIC friendly!)
+	if useH3 {
+		dctx, dcancel := context.WithTimeout(ctx, dialTO)
+		h3Lease, err = carrier.AcquireSharedH3WithLimit(dctx, s.ep, s.host, s.port, dialTO, MaxStreamsPerSharedConn)
+		dcancel()
+		if err != nil {
+			return nil, masterSecret, false, false, err
+		}
+	} else {
+		h2Lease = carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, dialTO, MaxStreamsPerSharedConn)
+	}
+
+	cleanupLease := func() {
+		if h3Lease != nil {
+			h3Lease.Release()
+		}
+		if h2Lease != nil {
+			h2Lease.Release()
+		}
+	}
+
+	// Build opaque ClientHandshake
+	s.epochMu.RLock()
+	resumeKey := s.masterSecret
+	s.epochMu.RUnlock()
+	hsWire, hsState, herr := BuildClientHandshake(s.hsCfg, mode, s.sid, resumeKey)
+	if herr != nil {
+		cleanupLease()
+		return nil, masterSecret, false, false, herr
+	}
+
+	// Phase 2: Open full-duplex POST /q?m=ctrl stream with strict 3.2s probe timeout
+	streamCtx, streamCancel := context.WithCancel(s.ctx)
+	pr, pw := io.Pipe()
+	req, rerr := http.NewRequestWithContext(streamCtx, http.MethodPost, s.ctrlURL(), pr)
+	if rerr != nil {
+		streamCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		cleanupLease()
+		return nil, masterSecret, false, false, rerr
+	}
+	carrier.ApplyStealthHeaders(req.Header, s.ep)
+	carrier.ApplyHostHeader(req, s.ep)
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store, no-transform")
+
+	probeTO := 3200 * time.Millisecond
+	if dialTO < probeTO {
+		probeTO = dialTO
+	}
+	probeCtx, probeCancel := context.WithTimeout(ctx, probeTO)
+	defer probeCancel()
+
+	// Cancel stream & unblock pipe if probe times out before handshake completes
+	stopProbeWatch := context.AfterFunc(probeCtx, func() {
+		streamCancel()
+		_ = pr.CloseWithError(probeCtx.Err())
+		_ = pw.CloseWithError(probeCtx.Err())
+	})
+
+	type rtRes struct {
+		resp *http.Response
+		err  error
+	}
+	respCh := make(chan rtRes, 1)
+	go func() {
+		var resp *http.Response
+		var rtErr error
+		if h3Lease != nil {
+			resp, rtErr = h3Lease.RoundTrip(req)
+		} else {
+			resp, rtErr = h2Lease.RoundTrip(req)
+		}
+		if rtErr != nil {
+			_ = pr.CloseWithError(rtErr)
+		}
+		respCh <- rtRes{resp: resp, err: rtErr}
+	}()
+
+	// Push ClientHandshake immediately onto the full-duplex stream
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, werr := pw.Write(hsWire)
+		writeErrCh <- werr
+	}()
+
+	var resp *http.Response
+	select {
+	case r := <-respCh:
+		if r.err != nil {
+			stopProbeWatch()
+			streamCancel()
+			_ = pr.Close()
+			_ = pw.Close()
+			if h2Lease != nil {
+				h2Lease.MarkBroken()
+			}
+			cleanupLease()
+			// Detect protocol-level incompatibility (e.g., HTTP/1.1-only edge, ALPN mismatch,
+			// GOAWAY/RST_STREAM, or connected H3/H2 edge buffering POST bodies until timeout)
+			// so ClientManager transparently falls back to Aether-Strata!
+			lowErr := strings.ToLower(r.err.Error())
+			protoIncompat := errors.Is(r.err, context.DeadlineExceeded) ||
+				strings.Contains(lowErr, "http/1.1") ||
+				strings.Contains(lowErr, "frame too large") ||
+				strings.Contains(lowErr, "http2:") ||
+				strings.Contains(lowErr, "alpn") ||
+				strings.Contains(lowErr, "goaway") ||
+				strings.Contains(lowErr, "stream error") ||
+				strings.Contains(lowErr, "protocol_error")
+			return nil, masterSecret, false, protoIncompat, r.err
+		}
+		resp = r.resp
+	case <-probeCtx.Done():
+		stopProbeWatch()
+		streamCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		cleanupLease()
+		return nil, masterSecret, false, true, ErrUnsupportedEdge
+	}
+
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		stopProbeWatch()
+		_ = resp.Body.Close()
+		streamCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		cleanupLease()
+		return nil, masterSecret, false, true, fmt.Errorf("quanta ctrl rejected HTTP %d", resp.StatusCode)
+	}
+
+	var pre [4]byte
+	if _, perr := io.ReadFull(resp.Body, pre[:]); perr != nil || string(pre[:]) != CtrlPreamble {
+		stopProbeWatch()
+		_ = resp.Body.Close()
+		streamCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		cleanupLease()
+		return nil, masterSecret, false, true, ErrUnsupportedEdge
+	}
+
+	master, _, pqAct, shErr := ReadServerHandshake(resp.Body, s.psk, hsState)
+	if shErr != nil {
+		stopProbeWatch()
+		_ = resp.Body.Close()
+		streamCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		cleanupLease()
+		return nil, masterSecret, false, !errors.Is(shErr, ErrUnknownSession), shErr
+	}
+
+	// Ensure initial handshake write finished cleanly
+	select {
+	case werr := <-writeErrCh:
+		if werr != nil {
+			stopProbeWatch()
+			_ = resp.Body.Close()
+			streamCancel()
+			_ = pr.Close()
+			_ = pw.Close()
+			cleanupLease()
+			return nil, masterSecret, false, false, werr
+		}
+	case <-probeCtx.Done():
+		stopProbeWatch()
+		_ = resp.Body.Close()
+		streamCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		cleanupLease()
+		return nil, masterSecret, false, true, ErrUnsupportedEdge
+	}
+
+	// Handshake succeeded! Disarm probe timeout watcher so control stream stays open indefinitely.
+	if !stopProbeWatch() {
+		// Race: probeCtx fired just as handshake finished
+		_ = resp.Body.Close()
+		streamCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		cleanupLease()
+		return nil, masterSecret, false, false, context.DeadlineExceeded
+	}
+
+	ctrlKey := master
+	if mode == ModeResume {
+		ctrlKey = resumeKey
+	}
+	// Control stream is ALWAYS AEAD-encrypted with XChaCha20-Poly1305 even if data streams use CipherNone!
+	sc, serr := NewStreamCipher(ctrlKey, hsState.ClientSalt[:12], acrypto.CipherXChaCha20, false, "ctrl")
+	if serr != nil {
+		_ = resp.Body.Close()
+		streamCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		cleanupLease()
+		return nil, masterSecret, false, false, serr
+	}
+
+	cp = &ctrlPipe{
+		ctx:     streamCtx,
+		cancel:  streamCancel,
+		pr:      pr,
+		pw:      pw,
+		dlBody:  resp.Body,
+		sc:      sc,
+		h3Lease: h3Lease,
+		h2Lease: h2Lease,
+	}
+	cp.txBytes.Store(int64(len(hsWire)))
+	return cp, master, pqAct, false, nil
+}
+
+func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.Endpoint, *carrier.SharedH3Lease, *carrier.SharedH2Lease, error) {
+	if s.closed.Load() {
+		return "", s.ep, nil, nil, ErrSessionClosed
+	}
+	reqURL := s.dataURL()
+	if s.useH3.Load() {
+		lease, err := carrier.AcquireSharedH3WithLimit(ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn)
+		if err == nil {
+			return reqURL, s.ep, lease, nil, nil
+		}
+		// Seamless per-stream H2 fallback if UDP path momentarily vanished
+		h2Lease := carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
+		return reqURL, s.ep, nil, h2Lease, nil
+	}
+	h2Lease := carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
+	return reqURL, s.ep, nil, h2Lease, nil
+}
+
+// OpenStream opens a 1:1 Zero-Mux native QUIC/H3 (or H2) stream directly to host:port.
+// Returns immediately; the 0-RTT Open Header coalesces with the very first Write() payload!
+func (s *ClientSession) OpenStream(ctx context.Context, host string, port uint16) (*Stream, error) {
+	if s.closed.Load() {
+		return nil, ErrSessionClosed
+	}
+	s.epochMu.RLock()
+	ep := s.curEpoch
+	epKey := s.epochs[ep]
+	s.epochMu.RUnlock()
+
+	rec := &connRecEntry{
+		id:        s.streamSeq.Add(1),
+		host:      host,
+		port:      port,
+		transport: s.ActiveTransport(),
+		startedAt: time.Now().Unix(),
+	}
+	s.recordConn(rec)
+	s.activeStreams.Add(1)
+
+	st, err := newClientStream(
+		s.ctx,
+		s,
+		Address{Host: host, Port: port},
+		ep,
+		epKey,
+		s.cipherID,
+		s.currentShaper,
+		func(n int64) {
+			s.txBytes.Add(uint64(n))
+			rec.txBytes.Add(uint64(n))
+		},
+		func(n int64) {
+			s.rxBytes.Add(uint64(n))
+			rec.rxBytes.Add(uint64(n))
+		},
+		func() {
+			rec.status.Store(1)
+			s.activeStreams.Add(-1)
+		},
+	)
+	if err != nil {
+		rec.status.Store(1)
+		s.activeStreams.Add(-1)
+		return nil, err
+	}
+	return st, nil
+}
+
+func (s *ClientSession) recordConn(rec *connRecEntry) {
+	s.recMu.Lock()
+	s.records = append(s.records, rec)
+	if len(s.records) > 40 {
+		s.records = s.records[len(s.records)-40:]
+	}
+	s.recMu.Unlock()
+}
+
+func (s *ClientSession) ctrlWriteLoop() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case msg := <-s.ctrlSendCh:
+			s.ctrlMu.Lock()
+			cp := s.ctrl
+			s.ctrlMu.Unlock()
+			if cp == nil {
+				continue
+			}
+			if err := cp.writeFrame(msg.msgType, msg.payload); err != nil {
+				cp.close()
+				go s.reconnectControl(false)
+				continue
+			}
+			// Proactive Make-Before-Break control stream rollover before CF Free 100 MB POST cap
+			if !s.isDirect && cp.txBytes.Load() >= CtrlRolloverBytes {
+				go s.reconnectControl(true)
+			}
+		}
+	}
+}
+
+func (s *ClientSession) ctrlReadLoop(cp *ctrlPipe) {
+	var scratch []byte
+	for {
+		payload, flags, nextScratch, err := cp.sc.ReadChunk(cp.dlBody, scratch)
+		scratch = nextScratch
+		if err != nil || flags&FlagFIN != 0 {
+			cp.close()
+			s.ctrlMu.Lock()
+			isCurrent := s.ctrl == cp
+			s.ctrlMu.Unlock()
+			if isCurrent && !s.closed.Load() {
+				go s.reconnectControl(false)
+			}
+			return
+		}
+		if len(payload) == 0 {
+			continue
+		}
+		msgType := payload[0]
+		body := payload[1:]
+		s.handleCtrlMessage(msgType, body)
+	}
+}
+
+func (s *ClientSession) handleCtrlMessage(msgType byte, body []byte) {
+	switch msgType {
+	case CtrlPing:
+		if len(body) == 8 {
+			echo := append([]byte(nil), body...)
+			s.enqueueCtrl(CtrlPong, echo, false)
+		}
+	case CtrlPong:
+		if len(body) == 8 {
+			sentNs := int64(binary.BigEndian.Uint64(body))
+			sampleMs := (time.Now().UnixNano() - sentNs) / int64(time.Millisecond)
+			if sampleMs < 1 {
+				sampleMs = 1
+			}
+			if sampleMs > 10000 {
+				sampleMs = 10000
+			}
+			prev := s.rttMs.Load()
+			if prev == 0 {
+				s.rttMs.Store(sampleMs)
+			} else {
+				ewma := (prev*3 + sampleMs) / 4
+				s.rttMs.Store(ewma)
+				diff := sampleMs - prev
+				if diff < 0 {
+					diff = -diff
+				}
+				pj := s.jitterMs.Load()
+				s.jitterMs.Store((pj*3 + diff) / 4)
+			}
+		}
+	case CtrlUDP:
+		if len(body) < 8 || s.onUDP == nil {
+			return
+		}
+		flowID := binary.BigEndian.Uint32(body[0:4])
+		addr, n, err := decodeAddress(body[4:])
+		if err != nil {
+			return
+		}
+		data := append([]byte(nil), body[4+n:]...)
+		s.rxBytes.Add(uint64(len(data)))
+		s.onUDP(flowID, addr, data)
+	case CtrlSync:
+		if s.onSync != nil && len(body) > 0 {
+			cp := append([]byte(nil), body...)
+			go s.onSync(cp)
+		}
+	case CtrlRekeyAck:
+		if len(body) == 4 {
+			acked := binary.BigEndian.Uint32(body[0:4])
+			s.epochMu.Lock()
+			if acked == s.pendingEpoch && acked > s.curEpoch {
+				s.epochs[acked] = s.pendingKey
+				s.curEpoch = acked
+				s.lastRekeyAt = time.Now()
+				// Trim epochs older than curEpoch-2
+				for ep := range s.epochs {
+					if ep+2 < s.curEpoch {
+						delete(s.epochs, ep)
+					}
+				}
+			}
+			s.epochMu.Unlock()
+		}
+	}
+}
+
+func (s *ClientSession) enqueueCtrl(msgType byte, payload []byte, dropOnFull bool) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	if dropOnFull {
+		select {
+		case s.ctrlSendCh <- ctrlMsg{msgType: msgType, payload: payload}:
+			return nil
+		default:
+			return nil
+		}
+	}
+	select {
+	case s.ctrlSendCh <- ctrlMsg{msgType: msgType, payload: payload}:
+		return nil
+	case <-s.ctx.Done():
+		return ErrSessionClosed
+	case <-time.After(2 * time.Second):
+		return errors.New("quanta: control queue full")
+	}
+}
+
+func (s *ClientSession) sendPingNow() error {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(time.Now().UnixNano()))
+	return s.enqueueCtrl(CtrlPing, b[:], true)
+}
+
+func (s *ClientSession) pingAndRekeyLoop() {
+	// Immediate initial ping so UI gets live RTT within ~50ms of connect!
+	_ = s.sendPingNow()
+
+	ticker := time.NewTicker(18 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			_ = s.sendPingNow()
+
+			s.knobMu.RLock()
+			rekeyMin := s.rekeyIntervalMin
+			s.knobMu.RUnlock()
+			if rekeyMin > 0 {
+				s.epochMu.Lock()
+				shouldRekey := time.Since(s.lastRekeyAt) >= time.Duration(rekeyMin)*time.Minute
+				var nextEpoch uint32
+				var salt [32]byte
+				if shouldRekey {
+					nextEpoch = s.curEpoch + 1
+					_, _ = rand.Read(salt[:])
+					s.pendingEpoch = nextEpoch
+					s.pendingKey = DeriveEpochKey(s.epochs[s.curEpoch], nextEpoch, salt)
+					s.lastRekeyAt = time.Now()
+				}
+				s.epochMu.Unlock()
+				if shouldRekey {
+					var buf [36]byte
+					binary.BigEndian.PutUint32(buf[0:4], nextEpoch)
+					copy(buf[4:36], salt[:])
+					_ = s.enqueueCtrl(CtrlRekey, buf[:], false)
+				}
+			}
+		}
+	}
+}
+
+func (s *ClientSession) reconnectControl(makeBeforeBreak bool) {
+	if s.closed.Load() || !s.reconnecting.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.reconnecting.Store(false)
+
+	var lastErr error
+	for attempt := 0; attempt < 3 && !s.closed.Load(); attempt++ {
+		if attempt > 0 {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(time.Duration(attempt*300) * time.Millisecond):
+			}
+		}
+		dctx, dcancel := context.WithTimeout(s.ctx, s.dialTimeout)
+		cp, _, _, _, err := s.dialControl(dctx, s.useH3.Load(), ModeResume)
+		dcancel()
+		if err != nil && s.useH3.Load() && !errors.Is(err, ErrUnknownSession) {
+			// Fallback to H2 if UDP path dropped on roaming
+			dctx2, dcancel2 := context.WithTimeout(s.ctx, s.dialTimeout)
+			cp, _, _, _, err = s.dialControl(dctx2, false, ModeResume)
+			dcancel2()
+			if err == nil {
+				s.useH3.Store(false)
+				s.activeTransport.Store("quanta-h2")
+			}
+		}
+		if err == nil && cp != nil {
+			s.ctrlMu.Lock()
+			old := s.ctrl
+			s.ctrl = cp
+			s.ctrlMu.Unlock()
+			go s.ctrlReadLoop(cp)
+			if old != nil && old != cp {
+				if makeBeforeBreak {
+					go func(oc *ctrlPipe) {
+						time.Sleep(500 * time.Millisecond)
+						oc.close()
+					}(old)
+				} else {
+					old.close()
+				}
+			}
+			_ = s.sendPingNow()
+			return
+		}
+		lastErr = err
+		if errors.Is(err, ErrUnknownSession) {
+			break
+		}
+	}
+
+	// Session dead on server or unreachable -> notify ClientManager to failover/redial cleanly!
+	_ = lastErr
+	if !s.closed.Load() && s.onDead != nil {
+		s.onDead()
+	}
+}
+
+// SendUDP sends a UDP/DNS datagram over the Quanta control stream.
+func (s *ClientSession) SendUDP(flowID uint32, host string, port uint16, payload []byte) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	buf := make([]byte, 4, 4+32+len(payload))
+	binary.BigEndian.PutUint32(buf[0:4], flowID)
+	var err error
+	buf, err = encodeAddress(buf, Address{Host: host, Port: port})
+	if err != nil {
+		return err
+	}
+	buf = append(buf, payload...)
+	if len(buf) > MaxCtrlPayload {
+		return errors.New("quanta: udp packet too large")
+	}
+	s.txBytes.Add(uint64(len(payload)))
+	return s.enqueueCtrl(CtrlUDP, buf, true)
+}
+
+// SendConfigSync sends a JSON ConfigSync message over the Quanta control stream.
+func (s *ClientSession) SendConfigSync(payload []byte) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	cp := append([]byte(nil), payload...)
+	return s.enqueueCtrl(CtrlSync, cp, false)
+}
+
+// SetHandlers attaches callbacks for inbound UDP packets and ConfigSync messages.
+func (s *ClientSession) SetHandlers(onUDP func(uint32, Address, []byte), onSync func([]byte)) {
+	s.onUDP = onUDP
+	s.onSync = onSync
+}
+
+// TriggerRoaming evicts stale QUIC/H2 connections after a Wi-Fi <-> 5G handoff and resumes control.
+func (s *ClientSession) TriggerRoaming() {
+	if s.closed.Load() {
+		return
+	}
+	carrier.EvictSharedH3All()
+	carrier.EvictSharedH2All()
+	go s.reconnectControl(false)
+}
+
+// TriggerRekey forces an immediate forward-secret epoch ratchet (used by tests & manual rekey).
+func (s *ClientSession) TriggerRekey() error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	s.epochMu.Lock()
+	nextEpoch := s.curEpoch + 1
+	var salt [32]byte
+	_, _ = rand.Read(salt[:])
+	s.pendingEpoch = nextEpoch
+	s.pendingKey = DeriveEpochKey(s.epochs[s.curEpoch], nextEpoch, salt)
+	s.lastRekeyAt = time.Now()
+	s.epochMu.Unlock()
+
+	var buf [36]byte
+	binary.BigEndian.PutUint32(buf[0:4], nextEpoch)
+	copy(buf[4:36], salt[:])
+	return s.enqueueCtrl(CtrlRekey, buf[:], false)
+}
+
+func (s *ClientSession) SetPaddingMode(m string) {
+	s.knobMu.Lock()
+	if strings.TrimSpace(m) != "" {
+		s.paddingMode = strings.ToLower(strings.TrimSpace(m))
+	}
+	s.knobMu.Unlock()
+}
+
+func (s *ClientSession) SetMorphMode(m string) {
+	s.knobMu.Lock()
+	if strings.TrimSpace(m) != "" {
+		s.morphMode = strings.ToLower(strings.TrimSpace(m))
+	}
+	s.knobMu.Unlock()
+}
+
+func (s *ClientSession) SetWindowProfile(w string) {
+	s.knobMu.Lock()
+	if strings.TrimSpace(w) != "" {
+		s.windowProfile = strings.ToLower(strings.TrimSpace(w))
+	}
+	s.knobMu.Unlock()
+}
+
+func (s *ClientSession) SetRekeyIntervalMin(min int) {
+	s.knobMu.Lock()
+	if min < 0 {
+		min = 0
+	}
+	s.rekeyIntervalMin = min
+	s.knobMu.Unlock()
+}
+
+func (s *ClientSession) currentShaper() PaddingShaper {
+	s.knobMu.RLock()
+	ps := PaddingShaper{PaddingMode: s.paddingMode, MorphMode: s.morphMode}
+	s.knobMu.RUnlock()
+	return ps
+}
+
+func (s *ClientSession) ID() [16]byte { return s.sid }
+
+func (s *ClientSession) ActiveTransport() string {
+	if v, ok := s.activeTransport.Load().(string); ok && v != "" {
+		return v
+	}
+	return "quanta-h3"
+}
+
+func (s *ClientSession) ECHInfo() (bool, string) {
+	acc, pub, _ := carrier.ActiveECHInfo(carrier.EffectiveSNI(s.ep, s.host))
+	return acc, pub
+}
+
+func (s *ClientSession) CurrentEpoch() uint32 {
+	s.epochMu.RLock()
+	ep := s.curEpoch
+	s.epochMu.RUnlock()
+	return ep
+}
+
+func (s *ClientSession) Stats(failovers uint64) EngineStats {
+	s.knobMu.RLock()
+	wp := s.windowProfile
+	s.knobMu.RUnlock()
+	return EngineStats{
+		Endpoint:      s.ep.Name,
+		Transport:     s.ActiveTransport(),
+		Cipher:        CipherName(s.cipherID),
+		PQActive:      s.pqActive,
+		PQLevel:       s.pqLevel,
+		RatchetEpoch:  s.CurrentEpoch(),
+		HandshakeMs:   s.handshakeMs,
+		ActiveStreams: int(s.activeStreams.Load()),
+		RTTMs:         s.rttMs.Load(),
+		JitterMs:      s.jitterMs.Load(),
+		TxBytes:       s.txBytes.Load(),
+		RxBytes:       s.rxBytes.Load(),
+		Failovers:     failovers,
+		WindowProfile: wp,
+	}
+}
+
+func (s *ClientSession) RecentConns() []ConnRecord {
+	s.recMu.Lock()
+	out := make([]ConnRecord, 0, len(s.records))
+	for i := len(s.records) - 1; i >= 0; i-- {
+		r := s.records[i]
+		st := "open"
+		if r.status.Load() != 0 {
+			st = "closed"
+		}
+		out = append(out, ConnRecord{
+			ID:        r.id,
+			Host:      r.host,
+			Port:      r.port,
+			Transport: r.transport,
+			Status:    st,
+			StartedAt: r.startedAt,
+			TxBytes:   r.txBytes.Load(),
+			RxBytes:   r.rxBytes.Load(),
+		})
+	}
+	s.recMu.Unlock()
+	return out
+}
+
+func (s *ClientSession) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.cancel()
+		s.ctrlMu.Lock()
+		cp := s.ctrl
+		s.ctrl = nil
+		s.ctrlMu.Unlock()
+		if cp != nil {
+			cp.close()
+		}
+	})
+	return nil
+}

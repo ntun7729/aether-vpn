@@ -212,9 +212,19 @@ func sharedH3Key(ep Endpoint, host, port string) string {
 		strings.TrimSpace(ep.BindInterface), fragOn)
 }
 
-// AcquireSharedH3 returns a leased stream slot on a pooled QUIC/HTTP3 connection for the target endpoint.
-// Concurrent callers to the same endpoint coalesce onto ONE UDP/443 QUIC handshake!
+// AcquireSharedH3 returns a leased stream slot on a pooled QUIC/HTTP3 connection for the target endpoint
+// (default cap 6 concurrent streams per QUIC connection for tunnel-mux carriers).
 func AcquireSharedH3(ctx context.Context, ep Endpoint, host, port string, timeout time.Duration) (*SharedH3Lease, error) {
+	return AcquireSharedH3WithLimit(ctx, ep, host, port, timeout, maxStreamsPerSharedQUIC)
+}
+
+// AcquireSharedH3WithLimit returns a leased stream slot on a pooled QUIC/HTTP3 connection with a custom
+// concurrent stream budget (e.g. 64 streams per QUIC connection for 1:1 Zero-Mux Aether-Quanta!).
+// Concurrent callers to the same endpoint coalesce onto ONE UDP/443 QUIC handshake!
+func AcquireSharedH3WithLimit(ctx context.Context, ep Endpoint, host, port string, timeout time.Duration, maxStreams int) (*SharedH3Lease, error) {
+	if maxStreams < 1 {
+		maxStreams = maxStreamsPerSharedQUIC
+	}
 	key := sharedH3Key(ep, host, port)
 
 	for {
@@ -223,7 +233,7 @@ func AcquireSharedH3(ctx context.Context, ep Endpoint, host, port string, timeou
 		list := sharedH3Conns[key]
 		for _, c := range list {
 			c.mu.Lock()
-			ok := !c.broken && !c.closed && c.refs < maxStreamsPerSharedQUIC && c.qc.Context().Err() == nil
+			ok := !c.broken && !c.closed && c.refs < maxStreams && c.qc.Context().Err() == nil
 			if ok {
 				c.refs++
 				if c.idleTimer != nil {

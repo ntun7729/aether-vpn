@@ -57,12 +57,15 @@ type VortexCarrier struct {
 	mode       string // "stream-one" | "stream-up" | "burst-0hol"
 	baseURL    string
 	wireMask   bool
-	psk        []byte
-	useH3      bool
-	h2Tr       *http2.Transport
-	h1Tr       *http.Transport
-	h3Tr       *http3.Transport
-	h3Lease    *SharedH3Lease
+	psk            []byte
+	useH3          bool
+	isDirectOrigin bool
+	txStreamBytes  atomic.Int64
+	h2Tr           *http2.Transport
+	h2Lease        *SharedH2Lease
+	h1Tr           *http.Transport
+	h3Tr           *http3.Transport
+	h3Lease        *SharedH3Lease
 	qtr        *quic.Transport
 	udpConn    *net.UDPConn
 	quicConn   atomic.Pointer[quic.Conn]
@@ -100,6 +103,18 @@ func (c *VortexCarrier) IsClosed() bool        { return c.closed.Load() }
 func (c *VortexCarrier) Degraded() bool        { return c.degraded.Load() }
 func (c *VortexCarrier) QueueLen() int         { return len(c.bulkCh) }
 func (c *VortexCarrier) ActiveMode() string    { return c.mode }
+
+// NeedsRotation triggers seamless Make-Before-Break replacement at 64 MB uploaded on Cloudflare edges
+// (well below Cloudflare Free's 100 MB single-POST body limit while keeping downloads unlimited!).
+func (c *VortexCarrier) NeedsRotation() bool {
+	if c.isDirectOrigin || c.closed.Load() {
+		return false
+	}
+	if c.mode != "stream-one-h3" && c.mode != "stream-one" {
+		return false
+	}
+	return c.txStreamBytes.Load() >= 64*1024*1024
+}
 
 func (c *VortexCarrier) SetOnWritten(fn func(int)) {
 	if fn != nil {
@@ -198,6 +213,9 @@ func (c *VortexCarrier) Close() error {
 		}
 		if c.h2Tr != nil {
 			c.h2Tr.CloseIdleConnections()
+		}
+		if c.h2Lease != nil {
+			c.h2Lease.Release()
 		}
 		if c.h1Tr != nil {
 			c.h1Tr.CloseIdleConnections()
@@ -473,10 +491,10 @@ func newVortexID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Mode 1: Single full-duplex HTTP/2 POST stream (Direct Railway / h2c) — 1 TCP socket, 0 per-packet POSTs!
+// Mode 1: Single full-duplex HTTP/2 POST stream (Direct Railway / CF Tunnel) — Shared-H2 Pool, 0 per-packet POSTs!
 func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
 	vid := newVortexID()
-	h2Tr := makeVortexH2Transport(ep, host, port, u.Scheme == "http", timeout)
+	h2Lease := AcquireSharedH2(ep, host, port, u.Scheme == "http", timeout)
 
 	q := u.Query()
 	q.Set("id", vid)
@@ -495,7 +513,7 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	if err != nil {
 		runCancel()
 		_ = pw.Close()
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, err
 	}
 	applyHostHeader(req, ep)
@@ -512,7 +530,7 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	}
 	ch := make(chan rtRes, 1)
 	go func() {
-		r, e := h2Tr.RoundTrip(req)
+		r, e := h2Lease.RoundTrip(req)
 		ch <- rtRes{r, e}
 	}()
 
@@ -524,14 +542,14 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		if r.err != nil {
 			runCancel()
 			_ = pw.Close()
-			h2Tr.CloseIdleConnections()
+			h2Lease.Release()
 			return nil, r.err
 		}
 		resp = r.resp
 	case <-dctx.Done():
 		runCancel()
 		_ = pw.Close()
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, dctx.Err()
 	}
 
@@ -539,7 +557,7 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		_ = resp.Body.Close()
 		runCancel()
 		_ = pw.Close()
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, fmt.Errorf("aether/vortex stream-one rejected HTTP %d", resp.StatusCode)
 	}
 
@@ -556,14 +574,14 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 			_ = resp.Body.Close()
 			runCancel()
 			_ = pw.Close()
-			h2Tr.CloseIdleConnections()
+			h2Lease.Release()
 			return nil, errors.New("aether/vortex stream-one invalid preamble")
 		}
 	case <-dctx.Done():
 		_ = resp.Body.Close()
 		runCancel()
 		_ = pw.Close()
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, dctx.Err()
 	}
 
@@ -574,25 +592,26 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	}
 
 	vc := &VortexCarrier{
-		id:            nextCarrierID.Add(1),
-		vortexID:      vid,
-		endpoint:      ep,
-		mode:          "stream-one",
-		baseURL:       reqURL,
-		wireMask:      ulMask != nil,
-		psk:           []byte(strings.TrimSpace(ep.PSK)),
-		h2Tr:          h2Tr,
-		dlBody:        resp.Body,
-		dlReader:      br,
-		dlMask:        dlMask,
-		ulMask:        ulMask,
-		onePipeW:      pw,
-		gotDLActivity: make(chan struct{}),
-		highCh:        make(chan []byte, 256),
-		bulkCh:        make(chan []byte, 32),
-		closeCh:       make(chan struct{}),
-		runCtx:        runCtx,
-		runCancel:     runCancel,
+		id:             nextCarrierID.Add(1),
+		vortexID:       vid,
+		endpoint:       ep,
+		mode:           "stream-one",
+		isDirectOrigin: isLikelyDirectOrigin(host, u.Scheme),
+		baseURL:        reqURL,
+		wireMask:       ulMask != nil,
+		psk:            []byte(strings.TrimSpace(ep.PSK)),
+		h2Lease:        h2Lease,
+		dlBody:         resp.Body,
+		dlReader:       br,
+		dlMask:         dlMask,
+		ulMask:         ulMask,
+		onePipeW:       pw,
+		gotDLActivity:  make(chan struct{}),
+		highCh:         make(chan []byte, 256),
+		bulkCh:         make(chan []byte, 32),
+		closeCh:        make(chan struct{}),
+		runCtx:         runCtx,
+		runCancel:      runCancel,
 	}
 	go vc.streamOneWriterLoop()
 	return vc, nil
@@ -701,11 +720,12 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	}
 
 	vc := &VortexCarrier{
-		id:            nextCarrierID.Add(1),
-		vortexID:      vid,
-		endpoint:      ep,
-		mode:          "stream-one-h3",
-		baseURL:       reqURL,
+		id:             nextCarrierID.Add(1),
+		vortexID:       vid,
+		endpoint:       ep,
+		mode:           "stream-one-h3",
+		isDirectOrigin: isLikelyDirectOrigin(host, u.Scheme),
+		baseURL:        reqURL,
 		wireMask:      ulMask != nil,
 		psk:           []byte(strings.TrimSpace(ep.PSK)),
 		useH3:         true,
@@ -746,11 +766,12 @@ func (c *VortexCarrier) streamOneWriterLoop() {
 			c.ulMask.XORKeyStream(raw, raw)
 		}
 		t0 := time.Now()
-		_, err := c.onePipeW.Write(raw)
+		nW, err := c.onePipeW.Write(raw)
 		if err != nil {
 			_ = c.Close()
 			return false
 		}
+		c.txStreamBytes.Add(int64(nW))
 		c.notifyWritten(payloadBytes)
 		c.degraded.Store(time.Since(t0) > 150*time.Millisecond)
 		buf.Reset()
@@ -820,7 +841,7 @@ func dialVortexSplitH3(ctx context.Context, ep Endpoint, u *url.URL, host, port 
 		dialedQC.Store(qc)
 	}
 	hc := &http.Client{Transport: lease}
-	c, err := openVortexSplit(ctx, ep, u, hc, nil, nil, nil, lease, nil, nil, &dialedQC, true, timeout)
+	c, err := openVortexSplit(ctx, ep, u, hc, nil, nil, nil, nil, lease, nil, nil, &dialedQC, true, timeout)
 	if err != nil {
 		lease.Release()
 		return nil, err
@@ -828,13 +849,13 @@ func dialVortexSplitH3(ctx context.Context, ep Endpoint, u *url.URL, host, port 
 	return c, nil
 }
 
-// Mode 2/3 over HTTP/2 (TCP/443)
+// Mode 2/3 over HTTP/2 (TCP/443) — shares pooled HTTP/2 connection across carriers!
 func dialVortexSplitH2(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
-	h2Tr := makeVortexH2Transport(ep, host, port, u.Scheme == "http", timeout)
-	hc := &http.Client{Transport: h2Tr}
-	c, err := openVortexSplit(ctx, ep, u, hc, h2Tr, nil, nil, nil, nil, nil, nil, false, timeout)
+	h2Lease := AcquireSharedH2(ep, host, port, u.Scheme == "http", timeout)
+	hc := &http.Client{Transport: h2Lease}
+	c, err := openVortexSplit(ctx, ep, u, hc, nil, h2Lease, nil, nil, nil, nil, nil, nil, false, timeout)
 	if err != nil {
-		h2Tr.CloseIdleConnections()
+		h2Lease.Release()
 		return nil, err
 	}
 	return c, nil
@@ -859,7 +880,7 @@ func dialVortexSplitH1(ctx context.Context, ep Endpoint, u *url.URL, host, port 
 		},
 	}
 	hc := &http.Client{Transport: h1Tr}
-	c, err := openVortexSplit(ctx, ep, u, hc, nil, h1Tr, nil, nil, nil, nil, nil, false, timeout)
+	c, err := openVortexSplit(ctx, ep, u, hc, nil, nil, h1Tr, nil, nil, nil, nil, nil, false, timeout)
 	if err != nil {
 		h1Tr.CloseIdleConnections()
 		return nil, err
@@ -873,6 +894,7 @@ func openVortexSplit(
 	u *url.URL,
 	hc *http.Client,
 	h2Tr *http2.Transport,
+	h2Lease *SharedH2Lease,
 	h1Tr *http.Transport,
 	h3Tr *http3.Transport,
 	h3Lease *SharedH3Lease,
@@ -978,6 +1000,7 @@ func openVortexSplit(
 		psk:           []byte(strings.TrimSpace(ep.PSK)),
 		useH3:         useH3,
 		h2Tr:          h2Tr,
+		h2Lease:       h2Lease,
 		h1Tr:          h1Tr,
 		h3Tr:          h3Tr,
 		h3Lease:       h3Lease,

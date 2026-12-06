@@ -177,10 +177,10 @@ func TestV15FullProtocolAndSettingsCompatibilityMatrix(t *testing.T) {
 
 	boolPtr := func(v bool) *bool { return &v }
 
-	// 1. All 6 protocols end-to-end (including confirmed SyncAck on Strata, PHANTOM, Vortex, Helix, WS, H3)
-	for _, tr := range []string{"strata", "phantom", "vortex", "helix", "ws", "h3"} {
+	// 1. All 7 protocols end-to-end (including confirmed SyncAck on Quanta, Strata, PHANTOM, Vortex, Helix, WS, H3)
+	for _, tr := range []string{"quanta", "strata", "phantom", "vortex", "helix", "ws", "h3"} {
 		u := wsURL
-		if tr == "vortex" || tr == "strata" {
+		if tr == "quanta" || tr == "vortex" || tr == "strata" {
 			u = h2cURL
 		}
 		t.Run("proto_"+tr, func(t *testing.T) {
@@ -231,6 +231,18 @@ func TestV15FullProtocolAndSettingsCompatibilityMatrix(t *testing.T) {
 				},
 			}, echoHost, echoPort, 32*1024, false)
 		})
+		t.Run("cipher_quanta_"+cip, func(t *testing.T) {
+			runTunnelEchoCheck(t, "cipher_quanta_"+cip, session.ClientConfig{
+				PSK:           psk,
+				Carriers:      1,
+				Cipher:        cip,
+				PQLevel:       "1024",
+				WindowProfile: "auto",
+				Endpoints: []carrier.Endpoint{
+					{Name: "qc-" + cip, URL: h2cURL, Transport: "quanta", Priority: 0},
+				},
+			}, echoHost, echoPort, 32*1024, false)
+		})
 	}
 
 	// 3. All Stealth / Striping / Window / Morph / FEC / TOTP / PQ / RedundantCtrl / ALPN combinations
@@ -238,6 +250,37 @@ func TestV15FullProtocolAndSettingsCompatibilityMatrix(t *testing.T) {
 		name string
 		cfg  session.ClientConfig
 	}{
+		{
+			name: "quanta_stealth_morph_totp",
+			cfg: session.ClientConfig{
+				PSK:           psk,
+				Carriers:      1,
+				Cipher:        "xchacha20-poly1305",
+				PQLevel:       "1024",
+				PaddingMode:   "stealth",
+				MorphMode:     "video",
+				TOTPPaths:     true,
+				WindowProfile: "gaming",
+				Endpoints: []carrier.Endpoint{
+					{Name: "q-full", URL: h2cURL, Transport: "quanta", Priority: 0},
+				},
+			},
+		},
+		{
+			name: "quanta_unsupported_edge_fallback_to_strata",
+			cfg: session.ClientConfig{
+				PSK:           psk,
+				Carriers:      2,
+				Cipher:        "xchacha20-poly1305",
+				PQLevel:       "768",
+				WindowProfile: "auto",
+				StripedMode:   "smart",
+				Endpoints: []carrier.Endpoint{
+					// wsURL is HTTP/1.1-only -> Quanta H2 control probe fails -> seamlessly falls back to Strata!
+					{Name: "q-fallback", URL: wsURL, Transport: "quanta", Priority: 0},
+				},
+			},
+		},
 		{
 			name: "strata_stealth_morph_totp_fec_always",
 			cfg: session.ClientConfig{
@@ -521,6 +564,7 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 		cipher    string
 		carriers  int
 	}{
+		{"quanta_xchacha_1c", "quanta", "xchacha20-poly1305", 1},
 		{"strata_xchacha_4c", "strata", "xchacha20-poly1305", 4},
 		{"vortex_xchacha_2c", "vortex", "xchacha20-poly1305", 2},
 		{"phantom_xchacha_3c", "phantom", "xchacha20-poly1305", 3},

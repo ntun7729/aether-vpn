@@ -1035,7 +1035,7 @@ private fun NodeEditorDialog(
             FleetTextField(cleanIp, { cleanIp = it }, "Cloudflare Clean IP or Domain Override (Optional)", "e.g. 104.16.x.x or saas.sin.fan", recessedColor, borderColor, accentBright)
             FleetTextField(sniHost, { sniHost = it }, "Custom SNI Override (Optional)", "Leave blank to inherit global SNI", recessedColor, borderColor, accentBright)
             FleetTextField(hostHeader, { hostHeader = it }, "Custom Host Header (Optional)", "Leave blank to inherit global Host", recessedColor, borderColor, accentBright)
-            FleetTextField(transport, { transport = it }, "Per-Node Transport Override (Optional)", "strata, phantom, auto, vortex, helix, ws, h3", recessedColor, borderColor, accentBright)
+            FleetTextField(transport, { transport = it }, "Per-Node Transport Override (Optional)", "quanta, strata, phantom, auto, vortex, helix, ws, h3", recessedColor, borderColor, accentBright)
             FleetTextField(customPath, { customPath = it }, "Per-Node Path Override (Optional)", "/ws/sync", recessedColor, borderColor, accentBright)
             FleetTextField(fingerprint, { fingerprint = it }, "Per-Node uTLS Fingerprint (Optional)", "chrome, firefox, safari, ios, randomized", recessedColor, borderColor, accentBright)
 

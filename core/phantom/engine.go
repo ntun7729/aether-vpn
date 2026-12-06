@@ -2173,6 +2173,23 @@ func (s *Session) RetireOldestLane(keepLaneID uint32) {
 	}
 }
 
+// LanesNeedingRotation returns lane IDs whose underlying RawLane requests proactive Make-Before-Break rollover
+// (e.g. Cloudflare Free 64 MB upload cap on full-duplex p-h3 / p-h2 streams).
+func (s *Session) LanesNeedingRotation() []uint32 {
+	s.lanesMu.RLock()
+	defer s.lanesMu.RUnlock()
+	var out []uint32
+	for _, lc := range s.lanes {
+		if lc.closed.Load() {
+			continue
+		}
+		if rn, ok := lc.raw.(carrier.RotationNotifier); ok && rn.NeedsRotation() {
+			out = append(out, lc.laneID)
+		}
+	}
+	return out
+}
+
 func (s *Session) removeStream(sid uint32, tx, rx uint64) {
 	s.streamsMu.Lock()
 	delete(s.streams, sid)

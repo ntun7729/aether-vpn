@@ -311,7 +311,7 @@ class AetherVpnService : VpnService() {
                 ?.takeIf { it.isNotBlank() }
                 ?: cfg.transport
             val effMtu = when (primaryNodeTr.lowercase(Locale.US)) {
-                "auto", "strata", "prism", "phantom", "vortex", "h3", "quic", "hybrid" -> 1360
+                "auto", "quanta", "q", "strata", "prism", "phantom", "vortex", "h3", "quic", "hybrid" -> 1360
                 else -> 1420
             }
 

@@ -66,10 +66,16 @@ type Conn interface {
 	SetOnWritten(fn func(int))
 }
 
-// LaneAwareConn is optionally implemented by multi-strand / multi-ALPN carriers (Helix v2, Prism)
+// LaneAwareConn is optionally implemented by multi-strand / multi-ALPN carriers (Helix v2.1)
 // to report the physical sub-lane tag used for a write so SACK avoids cross-lane false fast-retransmits.
 type LaneAwareConn interface {
 	WritePacketLane(data []byte, high bool) (laneTag uint8, err error)
+}
+
+// RotationNotifier is optionally implemented by carriers (e.g. Cloudflare stream-one)
+// that should be seamlessly replaced Make-Before-Break before hitting edge POST upload caps.
+type RotationNotifier interface {
+	NeedsRotation() bool
 }
 
 // Endpoint describes a server URL (Railway, Render, or Cloudflare Worker relay).

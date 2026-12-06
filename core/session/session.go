@@ -19,6 +19,7 @@ import (
 	acrypto "github.com/aether-vpn/aether/core/crypto"
 	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
+	"github.com/aether-vpn/aether/core/quanta"
 )
 
 const (
@@ -902,6 +903,23 @@ func (s *Session) repinStreams(stale, kept []carrier.Conn) {
 		st.pinMu.Unlock()
 	}
 	s.streamMu.RUnlock()
+}
+
+// CarriersNeedingRotation returns IDs of active carriers requesting proactive Make-Before-Break rollover
+// (e.g. Cloudflare Free 64 MB POST body rollover on Vortex stream-one-h3 / stream-one).
+func (s *Session) CarriersNeedingRotation() []uint64 {
+	s.carrierMu.RLock()
+	defer s.carrierMu.RUnlock()
+	var out []uint64
+	for _, c := range s.carriers {
+		if c.IsClosed() {
+			continue
+		}
+		if rn, ok := c.(carrier.RotationNotifier); ok && rn.NeedsRotation() {
+			out = append(out, c.CarrierID())
+		}
+	}
+	return out
 }
 
 // CloseCarrier retires and closes a single carrier by ID (e.g., when a Make-Before-Break probe fails).
@@ -2648,6 +2666,7 @@ type Stream struct {
 	ID           uint32
 	sess         *Session
 	phantomSt    *phantom.Stream
+	quantaSt     *quanta.Stream
 	striped      bool
 	smartStriped bool
 	mode         atomic.Int32 // stripeModePinned | stripeModeStriped | stripeModeSmart
@@ -3069,9 +3088,18 @@ func WrapPhantomStream(ps *phantom.Stream) *Stream {
 	return &Stream{phantomSt: ps}
 }
 
+// WrapQuantaStream wraps a 1:1 Zero-Mux core/quanta Stream into a *session.Stream
+// with zero extra buffering so all callers (mobile, client, desktop) work transparently.
+func WrapQuantaStream(qs *quanta.Stream) *Stream {
+	return &Stream{quantaSt: qs}
+}
+
 func (st *Stream) Read(p []byte) (int, error) {
 	if st.phantomSt != nil {
 		return st.phantomSt.Read(p)
+	}
+	if st.quantaSt != nil {
+		return st.quantaSt.Read(p)
 	}
 	st.readMu.Lock()
 	for st.rb.len() == 0 && !st.readEOF && !st.readReset.Load() {
@@ -3121,6 +3149,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 func (st *Stream) Write(p []byte) (int, error) {
 	if st.phantomSt != nil {
 		return st.phantomSt.Write(p)
+	}
+	if st.quantaSt != nil {
+		return st.quantaSt.Write(p)
 	}
 	if st.closed.Load() || st.writeClosed.Load() {
 		return 0, net.ErrClosed
@@ -3213,6 +3244,9 @@ func (st *Stream) CloseWrite() error {
 	if st.phantomSt != nil {
 		return st.phantomSt.CloseWrite()
 	}
+	if st.quantaSt != nil {
+		return st.quantaSt.CloseWrite()
+	}
 	if st.writeClosed.Swap(true) {
 		return nil
 	}
@@ -3235,6 +3269,9 @@ func (st *Stream) CloseWrite() error {
 func (st *Stream) Close() error {
 	if st.phantomSt != nil {
 		return st.phantomSt.Close()
+	}
+	if st.quantaSt != nil {
+		return st.quantaSt.Close()
 	}
 	if st.closed.Swap(true) {
 		return nil
@@ -3280,12 +3317,18 @@ func (st *Stream) LocalAddr() net.Addr {
 	if st.phantomSt != nil {
 		return st.phantomSt.LocalAddr()
 	}
+	if st.quantaSt != nil {
+		return st.quantaSt.LocalAddr()
+	}
 	return dummyAddr("aether-local")
 }
 
 func (st *Stream) RemoteAddr() net.Addr {
 	if st.phantomSt != nil {
 		return st.phantomSt.RemoteAddr()
+	}
+	if st.quantaSt != nil {
+		return st.quantaSt.RemoteAddr()
 	}
 	return dummyAddr("aether-remote")
 }
@@ -3294,6 +3337,9 @@ func (st *Stream) SetDeadline(t time.Time) error {
 	if st.phantomSt != nil {
 		return st.phantomSt.SetDeadline(t)
 	}
+	if st.quantaSt != nil {
+		return st.quantaSt.SetDeadline(t)
+	}
 	_ = st.SetReadDeadline(t)
 	return st.SetWriteDeadline(t)
 }
@@ -3301,6 +3347,9 @@ func (st *Stream) SetDeadline(t time.Time) error {
 func (st *Stream) SetReadDeadline(t time.Time) error {
 	if st.phantomSt != nil {
 		return st.phantomSt.SetReadDeadline(t)
+	}
+	if st.quantaSt != nil {
+		return st.quantaSt.SetReadDeadline(t)
 	}
 	st.readMu.Lock()
 	st.readDeadline = t
@@ -3327,6 +3376,9 @@ func (st *Stream) SetReadDeadline(t time.Time) error {
 func (st *Stream) SetWriteDeadline(t time.Time) error {
 	if st.phantomSt != nil {
 		return st.phantomSt.SetWriteDeadline(t)
+	}
+	if st.quantaSt != nil {
+		return st.quantaSt.SetWriteDeadline(t)
 	}
 	st.winMu.Lock()
 	st.writeDeadline = t

@@ -35,6 +35,7 @@ import (
 	"github.com/aether-vpn/aether/core/netguard"
 	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
+	"github.com/aether-vpn/aether/core/quanta"
 	"github.com/aether-vpn/aether/core/session"
 )
 
@@ -313,6 +314,9 @@ type Server struct {
 	phantomSrv   *phantom.Server
 	phantomUDPMu sync.Mutex
 	phantomUDP   map[[16]byte]map[uint32]*udpRelay
+	quantaSrv    *quanta.Server
+	quantaUDPMu  sync.Mutex
+	quantaUDP    map[[16]byte]map[uint32]*udpRelay
 }
 
 func buildDecoyProxy(decoyURL string, guard *netguard.Guard) (*httputil.ReverseProxy, error) {
@@ -490,6 +494,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 	}
 	s.loadPersistedConfig()
 	s.initPhantomServer()
+	s.initQuantaServer()
 	go s.gcLoop()
 	go s.rateLoop()
 	return s
@@ -619,6 +624,19 @@ func (s *Server) CloseAll() {
 	}
 	s.phantomUDPMu.Unlock()
 
+	if s.quantaSrv != nil {
+		s.quantaSrv.CloseAll()
+	}
+	s.quantaUDPMu.Lock()
+	for sid, flows := range s.quantaUDP {
+		for _, r := range flows {
+			r.cancel()
+			_ = r.conn.Close()
+		}
+		delete(s.quantaUDP, sid)
+	}
+	s.quantaUDPMu.Unlock()
+
 	s.mu.Lock()
 	all := make([]*serverSession, 0, len(s.sessions))
 	for id, ss := range s.sessions {
@@ -640,7 +658,7 @@ func (s *Server) currentTotals() (uint64, uint64) {
 		liveRx += st.RxBytes
 	}
 	s.mu.Unlock()
-	var pArchTx, pArchRx uint64
+	var pArchTx, pArchRx, qArchTx, qArchRx uint64
 	if s.phantomSrv != nil {
 		for _, ps := range s.phantomSrv.SessionSnapshots() {
 			liveTx += ps.Stats.TxBytes
@@ -648,7 +666,14 @@ func (s *Server) currentTotals() (uint64, uint64) {
 		}
 		pArchTx, pArchRx = s.phantomSrv.ArchivedBytes()
 	}
-	return s.archivedTx.Load() + pArchTx + liveTx, s.archivedRx.Load() + pArchRx + liveRx
+	if s.quantaSrv != nil {
+		for _, qs := range s.quantaSrv.SessionSnapshots() {
+			liveTx += qs.Stats.TxBytes
+			liveRx += qs.Stats.RxBytes
+		}
+		qArchTx, qArchRx = s.quantaSrv.ArchivedBytes()
+	}
+	return s.archivedTx.Load() + pArchTx + qArchTx + liveTx, s.archivedRx.Load() + pArchRx + qArchRx + liveRx
 }
 
 // rateLoop computes a smooth 3-second sliding-window Mbps rate on the server's monotonic clock.
@@ -778,6 +803,14 @@ func (s *Server) broadcastSyncConfig(excludeID [16]byte, hasExclude bool) {
 		s.phantomSrv.ApplyRuntimeConfig(cfg.PaddingMode, cfg.MorphMode, cfg.WindowProfile, cfg.StripedMode, cfg.FECMode, cfg.RedundantCtrl, cfg.AsymmetricSwarm)
 		go s.phantomSrv.BroadcastSync(raw, excludeID, hasExclude)
 	}
+	if s.quantaSrv != nil {
+		s.quantaSrv.ApplyRuntimeConfig(cfg.PaddingMode, cfg.MorphMode, cfg.WindowProfile)
+		var excl [16]byte
+		if hasExclude {
+			excl = excludeID
+		}
+		go s.quantaSrv.BroadcastSync(raw, excl)
+	}
 }
 
 func sanitizeTunnelPath(p string) string {
@@ -836,6 +869,25 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	// Apply 1-tap Aether Protocol Profile presets first (individual fields below can still override)
 	if patch.ProtocolProfile != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.ProtocolProfile)) {
+		case "quanta":
+			s.protocolProfile = "quanta"
+			s.cipherName = "xchacha20-poly1305"
+			s.transport = "quanta"
+			s.pqEnabled = true
+			s.pqLevel = "1024"
+			s.fingerprint = "chrome"
+			s.paddingMode = "balanced"
+			s.fragmentMode = "off"
+			s.recordSplit = false
+			s.wireMask = false
+			s.morphMode = "off"
+			s.fecMode = "off"
+			s.totpPaths = false
+			s.zeroRTT = true
+			s.asymmetricSwarm = false
+			s.windowProfile = "auto"
+			s.stripedMode = "pinned"
+			s.carriers = 1
 		case "strata", "prism":
 			s.protocolProfile = "strata"
 			s.cipherName = "xchacha20-poly1305"
@@ -1010,7 +1062,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	if patch.Transport != "" {
 		tr := carrier.NormalizeTransport(patch.Transport)
 		switch tr {
-		case "auto", "phantom", "strata", "vortex", "helix", "ws", "h3":
+		case "auto", "quanta", "phantom", "strata", "vortex", "helix", "ws", "h3":
 			s.transport = tr
 		}
 	}
@@ -1228,6 +1280,8 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	// Always recompute effective protocol_profile after applying any field overrides
 	switch {
+	case s.cipherName == "xchacha20-poly1305" && s.transport == "quanta" && s.pqLevel == "1024":
+		s.protocolProfile = "quanta"
 	case s.cipherName == "xchacha20-poly1305" && s.transport == "strata" && s.pqLevel == "1024" && s.wireMask && s.carriers == 4:
 		s.protocolProfile = "strata"
 	case s.cipherName == "xchacha20-poly1305" && s.transport == "phantom" && s.pqLevel == "1024" && s.morphMode == "phantom" && s.totpPaths && s.carriers == 4:
@@ -1289,6 +1343,8 @@ func (s *Server) matchTunnelRoute(reqPath string) string {
 		switch reqPath {
 		case b:
 			return "ws"
+		case b + "/q":
+			return "quanta"
 		case b + "/p":
 			return "phantom"
 		case b + "/helix":
@@ -1588,6 +1644,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		return
+
+	case route == "quanta" && s.quantaSrv != nil:
+		s.quantaSrv.ServeHTTP(w, r)
 		return
 
 	case route == "phantom" && s.phantomSrv != nil:
