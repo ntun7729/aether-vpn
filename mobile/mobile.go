@@ -1263,8 +1263,8 @@ func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
 		}
 		candidateFullPaths := make([]string, 0, 3)
 		if cfg.TOTPPaths {
-			if tp := carrier.BuildTOTPPath([]byte(psk), "cfg", time.Now(), 0); tp != "" {
-				candidateFullPaths = append(candidateFullPaths, tp)
+			if tp := carrier.TOTPPathForSlot([]byte(psk), time.Now(), 0); tp != "" {
+				candidateFullPaths = append(candidateFullPaths, tp+"/cfg")
 			}
 		}
 		candidateFullPaths = append(candidateFullPaths, basePath+"/cfg")
@@ -1304,9 +1304,17 @@ func httpSyncRequest(configJSON, method string, body []byte) (string, error) {
 					}
 					return d.DialContext(ctx, network, addr)
 				},
-				DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					return carrier.DialStealthTLS(ctx, stealthEp, network, addr, sni, dialPort, []string{"http/1.1"}, 4500*time.Millisecond)
-				},
+			}
+			if u.Scheme == "https" {
+				tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					target := net.JoinHostPort(u.Hostname(), dialPort)
+					if resolveIP != "" {
+						if resolved := carrier.ResolveCleanDialAddr(ctx, resolveIP, dialPort, ep.BindInterface); resolved != "" {
+							target = resolved
+						}
+					}
+					return carrier.DialStealthTLS(ctx, stealthEp, "tcp", target, sni, dialPort, []string{"http/1.1"}, 4500*time.Millisecond)
+				}
 			}
 			hc := &http.Client{Timeout: 6500 * time.Millisecond, Transport: tr}
 
@@ -2665,27 +2673,26 @@ func RunSecurityCheck() string {
 			// AND report whether other apps' DNS traffic has been intercepted by TUN!
 			tunDNSOK := false
 			tDNS2 := time.Now()
-			if dctx, dcancel := context.WithTimeout(context.Background(), 3500*time.Millisecond); true {
-				if dconn, derr := inst.mgr.OpenStream(dctx, "1.1.1.1", 53); derr == nil {
-					// Minimal RFC 1035 TCP DNS A query for one.one.one.one
-					q := []byte{
-						0x00, 0x21, // TCP length = 33
-						0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-						0x03, 'o', 'n', 'e', 0x03, 'o', 'n', 'e', 0x03, 'o', 'n', 'e', 0x03, 'o', 'n', 'e', 0x00,
-						0x00, 0x01, 0x00, 0x01,
-					}
-					_ = dconn.SetDeadline(time.Now().Add(3 * time.Second))
-					if _, werr := dconn.Write(q); werr == nil {
-						var respBuf [128]byte
-						if rn, rerr := dconn.Read(respBuf[:]); rerr == nil && rn >= 14 {
-							tunDNSOK = true
-							res.DNSLatencyMs = time.Since(tDNS2).Milliseconds()
-						}
-					}
-					_ = dconn.Close()
+			dctx, dcancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+			if dconn, derr := inst.mgr.OpenStream(dctx, "1.1.1.1", 53); derr == nil {
+				// Minimal RFC 1035 TCP DNS A query for one.one.one.one
+				q := []byte{
+					0x00, 0x21, // TCP length = 33
+					0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+					0x03, 'o', 'n', 'e', 0x03, 'o', 'n', 'e', 0x03, 'o', 'n', 'e', 0x03, 'o', 'n', 'e', 0x00,
+					0x00, 0x01, 0x00, 0x01,
 				}
-				dcancel()
+				_ = dconn.SetDeadline(time.Now().Add(3 * time.Second))
+				if _, werr := dconn.Write(q); werr == nil {
+					var respBuf [128]byte
+					if rn, rerr := dconn.Read(respBuf[:]); rerr == nil && rn >= 14 {
+						tunDNSOK = true
+						res.DNSLatencyMs = time.Since(tDNS2).Milliseconds()
+					}
+				}
+				_ = dconn.Close()
 			}
+			dcancel()
 			res.DNSOK = tunDNSOK
 			if tunDNSOK {
 				if afterDNS > 0 {
