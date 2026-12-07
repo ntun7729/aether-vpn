@@ -163,7 +163,7 @@ func (st *helixStrand) writePacket(data []byte) error {
 	} else {
 		st.writeEwmaNs.Store((prev*3 + durNs) / 4)
 	}
-	st.degraded.Store(dur > 120*time.Millisecond)
+	st.degraded.Store(dur > 600*time.Millisecond)
 	return nil
 }
 
@@ -209,12 +209,12 @@ func (st *helixStrand) close() {
 //     and small interactive bursts (<=4KB, dynamically up to 6KB when uncongested), keeping its kernel TCP send
 //     buffer permanently free of bulk download bufferbloat!
 //   - Strands B0..B2 (Auto-Adaptive Bulk Pool, laneTag=1..3):
-//     * B0 attaches immediately in parallel after Strand A (100% compatible with v13 servers).
-//     * Under sustained bulk load (>400 KB/s or queue backup), Helix v2 automatically scales up B1 and B2
-//       to multiply TCP congestion windows and maximize aggregate download/upload speed!
-//     * When idle (>35s), B1/B2 gracefully wind down to save mobile battery & sockets.
-//     * Each bulk slot runs its own independent writer goroutine + EDT latency-weighted scheduler,
-//       and implements LaneAwareConn so session SACK experiences ZERO cross-strand false fast-retransmits!
+//   - B0 attaches immediately in parallel after Strand A (100% compatible with v13 servers).
+//   - Under sustained bulk load (>400 KB/s or queue backup), Helix v2 automatically scales up B1 and B2
+//     to multiply TCP congestion windows and maximize aggregate download/upload speed!
+//   - When idle (>35s), B1/B2 gracefully wind down to save mobile battery & sockets.
+//   - Each bulk slot runs its own independent writer goroutine + EDT latency-weighted scheduler,
+//     and implements LaneAwareConn so session SACK experiences ZERO cross-strand false fast-retransmits!
 type HelixCarrier struct {
 	id       uint64
 	helixID  string
@@ -225,11 +225,11 @@ type HelixCarrier struct {
 	dialPort string
 	dialTO   time.Duration
 
-	strandA   *helixStrand
-	bSlots    [helixMaxBulkStrands]atomic.Pointer[helixStrand]
-	bHealing  [helixMaxBulkStrands]atomic.Bool
-	bWriteCh  [helixMaxBulkStrands]chan []byte
-	bPickRR   atomic.Uint64
+	strandA  *helixStrand
+	bSlots   [helixMaxBulkStrands]atomic.Pointer[helixStrand]
+	bHealing [helixMaxBulkStrands]atomic.Bool
+	bWriteCh [helixMaxBulkStrands]chan []byte
+	bPickRR  atomic.Uint64
 
 	expressCh     chan []byte
 	expressReadCh chan []byte
@@ -480,7 +480,16 @@ func (c *HelixCarrier) attachBulkSlot(slot int) {
 			return
 		}
 		dctx, cancel := context.WithTimeout(context.Background(), c.dialTO)
+		stopWatch := context.AfterFunc(dctx, func() {})
+		go func() {
+			select {
+			case <-c.closeCh:
+				cancel()
+			case <-dctx.Done():
+			}
+		}()
 		wsB, err := dialHelixWS(dctx, c.endpoint, urlB, host, port, c.dialTO)
+		stopWatch()
 		cancel()
 		if err != nil {
 			// If an older v13 server rejects b1/b2 with decoy HTML (non-WS upgrade), stop probing extra slots cleanly!

@@ -348,6 +348,10 @@ func DialSession(
 			return sess, nil
 		}
 		lastErr = derr
+		// NEVER negative-cache edge capability when the caller cancelled/timed out!
+		if ctx.Err() != nil {
+			break
+		}
 		if edgeRejected {
 			sawEdgeReject = true
 			carrier.RecordStreamOne(host, protoTag, false)
@@ -472,8 +476,16 @@ func (s *ClientSession) dialControl(
 	req.Header.Set("TE", "trailers")
 	req.Header.Set("Cache-Control", "no-store, no-transform")
 
+	// Phase 2: Open full-duplex POST /q?m=ctrl stream.
+	// On H3, QUIC+ECH already finished in Phase 1 so 3.2s is generous; on H2, AcquireSharedH2 dials lazily
+	// (DNS + ECH + Fragmentation + uTLS + ML-KEM), so allow full dialTO (up to 7s)!
 	probeTO := 3200 * time.Millisecond
-	if dialTO < probeTO {
+	if !useH3 {
+		probeTO = dialTO
+		if probeTO > 7*time.Second {
+			probeTO = 7 * time.Second
+		}
+	} else if dialTO < probeTO {
 		probeTO = dialTO
 	}
 	probeCtx, probeCancel := context.WithTimeout(ctx, probeTO)
@@ -520,15 +532,21 @@ func (s *ClientSession) dialControl(
 			streamCancel()
 			_ = pr.Close()
 			_ = pw.Close()
+			if h3Lease != nil {
+				h3Lease.MarkBroken()
+			}
 			if h2Lease != nil {
 				h2Lease.MarkBroken()
 			}
 			cleanupLease()
+			if ctx.Err() != nil {
+				return nil, masterSecret, false, false, ctx.Err()
+			}
 			// Detect protocol-level incompatibility (e.g., HTTP/1.1-only edge, ALPN mismatch,
 			// GOAWAY/RST_STREAM, or connected H3/H2 edge buffering POST bodies until timeout)
 			// so ClientManager transparently falls back to Aether-Strata!
 			lowErr := strings.ToLower(r.err.Error())
-			protoIncompat := errors.Is(r.err, context.DeadlineExceeded) ||
+			protoIncompat := (useH3 && errors.Is(r.err, context.DeadlineExceeded)) ||
 				strings.Contains(lowErr, "http/1.1") ||
 				strings.Contains(lowErr, "frame too large") ||
 				strings.Contains(lowErr, "http2:") ||
@@ -544,8 +562,17 @@ func (s *ClientSession) dialControl(
 		streamCancel()
 		_ = pr.Close()
 		_ = pw.Close()
+		if h3Lease != nil {
+			h3Lease.MarkBroken()
+		}
+		if h2Lease != nil {
+			h2Lease.MarkBroken()
+		}
 		cleanupLease()
-		return nil, masterSecret, false, true, ErrUnsupportedEdge
+		if ctx.Err() != nil {
+			return nil, masterSecret, false, false, ctx.Err()
+		}
+		return nil, masterSecret, false, useH3, ErrUnsupportedEdge
 	}
 
 	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {

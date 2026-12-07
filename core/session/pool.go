@@ -107,28 +107,28 @@ func strataPlanForSlot(ep carrier.Endpoint, slotIdx, totalCarriers int, asym boo
 // ClientConfig configures the multi-endpoint Aether client manager.
 type ClientConfig struct {
 	PSK               string             `json:"psk"`
-	Endpoints         []carrier.Endpoint `json:"endpoints"`            // Ordered by priority: Railway (0), CF Worker / Render (1)
-	Carriers          int                `json:"carriers"`             // Parallel carriers per session (1..8, default 4)
-	Cipher            string             `json:"cipher"`               // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
-	PaddingMode       string             `json:"padding_mode"`         // balanced (default) | stealth | off
-	WindowProfile     string             `json:"window_profile"`       // max (default) | balanced | gaming
-	StripedMode       string             `json:"striped_mode"`         // pinned (default) | smart | striped
-	MorphMode         string             `json:"morph_mode,omitempty"` // off (default) | https | video | phantom
-	RedundantCtrl     bool               `json:"redundant_ctrl"`       // Mirror tiny control/DNS frames across 2 fast carriers
-	FECMode           string             `json:"fec_mode,omitempty"`   // auto (default) | off | always
-	TOTPPaths         bool               `json:"totp_paths"`           // HMAC-TOTP 5-min rotating camouflage paths
-	ZeroRTT           *bool              `json:"zero_rtt,omitempty"`   // Enable v5 0-RTT encrypted resumption tickets (default true)
+	Endpoints         []carrier.Endpoint `json:"endpoints"`                  // Ordered by priority: Railway (0), CF Worker / Render (1)
+	Carriers          int                `json:"carriers"`                   // Parallel carriers per session (1..8, default 4)
+	Cipher            string             `json:"cipher"`                     // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none
+	PaddingMode       string             `json:"padding_mode"`               // balanced (default) | stealth | off
+	WindowProfile     string             `json:"window_profile"`             // max (default) | balanced | gaming
+	StripedMode       string             `json:"striped_mode"`               // pinned (default) | smart | striped
+	MorphMode         string             `json:"morph_mode,omitempty"`       // off (default) | https | video | phantom
+	RedundantCtrl     bool               `json:"redundant_ctrl"`             // Mirror tiny control/DNS frames across 2 fast carriers
+	FECMode           string             `json:"fec_mode,omitempty"`         // auto (default) | off | always
+	TOTPPaths         bool               `json:"totp_paths"`                 // HMAC-TOTP 5-min rotating camouflage paths
+	ZeroRTT           *bool              `json:"zero_rtt,omitempty"`         // Enable v5 0-RTT encrypted resumption tickets (default true)
 	AsymmetricSwarm   *bool              `json:"asymmetric_swarm,omitempty"` // Split UL/DL across separate swarm carriers (default true in phantom)
-	ChaffMode         string             `json:"chaff_mode"`           // off (default) | light | heavy
-	RotatePaths       bool               `json:"rotate_paths"`         // Rotate camouflage endpoint path per carrier
-	ConnRotateSec     int                `json:"conn_rotate_sec"`      // 0=auto (75s for SSE only), -1=off, >0=rotate ALL protocols every N sec
-	PingIntervalSec   int                `json:"ping_interval_sec"`    // 10 | 15 (default) | 30 | 60
-	RekeyIntervalMin  int                `json:"rekey_interval_min"`   // 0=off, 2 | 5 | 10 (default) | 30
-	DialTimeoutSec    int                `json:"dial_timeout_sec"`     // 5 | 8 (default) | 15
-	AutoReturnPrimary *bool              `json:"auto_return_primary"`  // Auto-switch back to primary when it recovers (default true)
-	PQEnabled         *bool              `json:"pq_enabled"`           // Post-Quantum Hybrid X25519 + ML-KEM-768/1024 (default true)
-	PQLevel           string             `json:"pq_level,omitempty"`   // "768" (default) | "1024" | "off"
-	IdlePower         bool               `json:"idle_power"`           // Auto-scale carriers N->1 when idle >60s
+	ChaffMode         string             `json:"chaff_mode"`                 // off (default) | light | heavy
+	RotatePaths       bool               `json:"rotate_paths"`               // Rotate camouflage endpoint path per carrier
+	ConnRotateSec     int                `json:"conn_rotate_sec"`            // 0=auto (75s for SSE only), -1=off, >0=rotate ALL protocols every N sec
+	PingIntervalSec   int                `json:"ping_interval_sec"`          // 10 | 15 (default) | 30 | 60
+	RekeyIntervalMin  int                `json:"rekey_interval_min"`         // 0=off, 2 | 5 | 10 (default) | 30
+	DialTimeoutSec    int                `json:"dial_timeout_sec"`           // 5 | 8 (default) | 15
+	AutoReturnPrimary *bool              `json:"auto_return_primary"`        // Auto-switch back to primary when it recovers (default true)
+	PQEnabled         *bool              `json:"pq_enabled"`                 // Post-Quantum Hybrid X25519 + ML-KEM-768/1024 (default true)
+	PQLevel           string             `json:"pq_level,omitempty"`         // "768" (default) | "1024" | "off"
+	IdlePower         bool               `json:"idle_power"`                 // Auto-scale carriers N->1 when idle >60s
 	DialTimeout       time.Duration      `json:"-"`
 	MaxPad            int                `json:"max_pad"`
 	OnConfigSync      ConfigSyncHandler  `json:"-"`
@@ -236,7 +236,7 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 		wantQUIC := func(e carrier.Endpoint) bool {
 			tr := strings.ToLower(strings.TrimSpace(e.Transport))
 			al := strings.ToLower(strings.TrimSpace(e.ALPNMode))
-			return tr == "quanta" || tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
+			return tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
 		}
 		if wantQUIC(eps[0]) {
 			sort.SliceStable(eps, func(i, j int) bool {
@@ -457,6 +457,7 @@ func (m *ClientManager) runtimeTuning() carrier.RuntimeTuning {
 		fm = "auto"
 	}
 	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
+	strataMode := len(m.cfg.Endpoints) > 0 && carrier.NormalizeTransport(m.cfg.Endpoints[0].Transport) == "strata"
 	return carrier.RuntimeTuning{
 		Present:         true,
 		WindowProfile:   wp,
@@ -466,6 +467,7 @@ func (m *ClientManager) runtimeTuning() carrier.RuntimeTuning {
 		FECMode:         fm,
 		RedundantCtrl:   m.cfg.RedundantCtrl,
 		AsymmetricSwarm: asym,
+		StrataMode:      strataMode,
 	}
 }
 
@@ -1065,8 +1067,9 @@ func (m *ClientManager) dialNewSession(ctx context.Context, ep carrier.Endpoint)
 		if err == nil {
 			return s, nil
 		}
-		// Rolling-upgrade auto-downgrade: if a v9 server rejected VersionV5, retry seamlessly with Version=1!
-		if ctx.Err() == nil && !m.closed.Load() {
+		// Rolling-upgrade auto-downgrade: ONLY retry legacy V1 when server explicitly rejected V5 handshake
+		// (NEVER burn another full DialTimeout on TCP/DNS/unreachable dead primaries, which starves fallback!)
+		if ctx.Err() == nil && !m.closed.Load() && errors.Is(err, carrier.ErrHandshakeFail) {
 			if s1, err1 := m.dialNewSessionVersion(ctx, ep, proto.Version); err1 == nil {
 				m.ticketMu.Lock()
 				m.v5Downgraded[ep.URL] = true

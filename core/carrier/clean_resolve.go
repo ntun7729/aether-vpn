@@ -67,6 +67,25 @@ func NormalizeCleanTarget(raw string) (host, explicitPort string) {
 //   - Clean domains (e.g. "saas.sin.fan", "www.visa.com", "icook.hk") are resolved with a
 //     5-minute cache and round-robin across all returned Cloudflare Anycast IPs so parallel
 //     carriers naturally distribute across multiple edge IPs.
+//
+// ClearCleanDomainCache flushes cached Clean Domain IP resolutions (called on disconnect & network change).
+func ClearCleanDomainCache() {
+	cleanDomainMu.Lock()
+	clear(cleanDomainCache)
+	cleanDomainMu.Unlock()
+}
+
+type cleanInflightCall struct {
+	done chan struct{}
+	ips  []string
+}
+
+var (
+	cleanInflightMu sync.Mutex
+	cleanInflight   = make(map[string]*cleanInflightCall)
+)
+
+// ResolveCleanHost resolves a Clean IP or Clean Domain with singleflight deduplication and 5-minute caching.
 func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolvedHost, explicitPort string) {
 	host, port := NormalizeCleanTarget(rawClean)
 	if host == "" {
@@ -86,7 +105,30 @@ func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolved
 		return entry.ips[idx%uint64(len(entry.ips))], port
 	}
 
+	cleanInflightMu.Lock()
+	if call, ok := cleanInflight[cacheKey]; ok {
+		cleanInflightMu.Unlock()
+		select {
+		case <-call.done:
+			if len(call.ips) > 0 {
+				return call.ips[0], port
+			}
+			return host, port
+		case <-ctx.Done():
+			return host, port
+		}
+	}
+	call := &cleanInflightCall{done: make(chan struct{})}
+	cleanInflight[cacheKey] = call
+	cleanInflightMu.Unlock()
+
 	ips := lookupCleanDomainIPs(ctx, host, bindIface)
+	call.ips = ips
+	close(call.done)
+	cleanInflightMu.Lock()
+	delete(cleanInflight, cacheKey)
+	cleanInflightMu.Unlock()
+
 	if len(ips) == 0 {
 		// Graceful fallback: return the domain itself so standard OS dialer can still attempt resolution.
 		return host, port
@@ -94,7 +136,7 @@ func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolved
 
 	newEntry := &cleanDomainEntry{
 		ips:       ips,
-		expiresAt: now.Add(cleanDomainCacheTTL),
+		expiresAt: time.Now().Add(cleanDomainCacheTTL),
 	}
 	cleanDomainMu.Lock()
 	cleanDomainCache[cacheKey] = newEntry
@@ -127,14 +169,20 @@ func ResolveCleanDialAddr(ctx context.Context, rawClean, defaultPort, bindIface 
 }
 
 func lookupCleanDomainIPs(ctx context.Context, domain, bindIface string) []string {
-	qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-
-	// 1. Prefer encrypted DoH over direct bootstrap IPs (1.1.1.1 / 8.8.8.8) so censored ISPs
-	// cannot observe or poison Clean Domain lookups over plaintext UDP:53!
-	if ips := lookupCleanDomainDoH(qctx, domain, bindIface); len(ips) > 0 {
+	// 1. Prefer encrypted DoH over direct bootstrap IPs (1.1.1.1 / 8.8.8.8) with bounded 1.6s budget
+	dohCtx, dohCancel := context.WithTimeout(ctx, 1600*time.Millisecond)
+	ips := lookupCleanDomainDoH(dohCtx, domain, bindIface)
+	dohCancel()
+	if len(ips) > 0 {
 		return ips
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	// 2. Fresh 1.2s budget for system/direct DNS fallback (never reuse expired DoH context!)
+	qctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
 
 	var addrs []net.IPAddr
 	var err error

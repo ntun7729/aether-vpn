@@ -31,13 +31,13 @@ import (
 )
 
 const (
-	PhantomPathSuffix   = "/p"
-	maxWireFrameSize    = 128 * 1024
-	maxH3PostBodyBytes  = 2 * 1024 * 1024
-	h3WriteTimeout      = 12 * time.Second
-	binaryReadTimeout   = 90 * time.Second
-	binaryWriteTimeout  = 25 * time.Second
-	h3PendingLaneTTL    = 20 * time.Second
+	PhantomPathSuffix  = "/p"
+	maxWireFrameSize   = 128 * 1024
+	maxH3PostBodyBytes = 2 * 1024 * 1024
+	h3WriteTimeout     = 12 * time.Second
+	binaryReadTimeout  = 90 * time.Second
+	binaryWriteTimeout = 25 * time.Second
+	h3PendingLaneTTL   = 20 * time.Second
 )
 
 // RawLane is a single ordered full-duplex frame pipe carrying opaque PHANTOM handshake messages and cells.
@@ -50,8 +50,8 @@ type RawLane interface {
 }
 
 var (
-	phantomWSPool     = &sync.Pool{}
-	phantomQUICCache  = tls.NewLRUClientSessionCache(64)
+	phantomWSPool    = &sync.Pool{}
+	phantomQUICCache = tls.NewLRUClientSessionCache(64)
 )
 
 func buildPhantomURL(ep carrier.Endpoint, forWS bool) (string, error) {
@@ -639,7 +639,7 @@ func (l *h3ClientLane) LaneKind() string {
 	}
 	return "p-h3"
 }
-func (l *h3ClientLane) IsClosed() bool   { return l.closed.Load() }
+func (l *h3ClientLane) IsClosed() bool { return l.closed.Load() }
 
 func (l *h3ClientLane) WriteFrame(data []byte) error {
 	if l.closed.Load() {
@@ -737,18 +737,12 @@ func (l *h3ClientLane) uplinkLoop() {
 		payload := make([]byte, body.Len())
 		copy(payload, body.Bytes())
 
+		// Never resend an already-transmitted sequential CellCipher batch on retry (prevents hdrMask/nonceSeq desync!).
 		postURL := carrier.RefreshTOTPURL(l.postURL, l.ep, PhantomPathSuffix) + "&seq=" + strconv.FormatUint(seq, 10)
+		pctx, cancel := context.WithTimeout(l.runCtx, h3WriteTimeout)
+		req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(payload))
 		ok := false
-		for attempt := 0; attempt < 2 && !l.closed.Load(); attempt++ {
-			if attempt > 0 {
-				time.Sleep(40 * time.Millisecond)
-			}
-			pctx, cancel := context.WithTimeout(l.runCtx, h3WriteTimeout)
-			req, err := http.NewRequestWithContext(pctx, http.MethodPost, postURL, bytes.NewReader(payload))
-			if err != nil {
-				cancel()
-				break
-			}
+		if err == nil {
 			req.ContentLength = int64(len(payload))
 			carrier.ApplyHostHeader(req, l.ep)
 			carrier.ApplyStealthHeaders(req.Header, l.ep)
@@ -758,24 +752,24 @@ func (l *h3ClientLane) uplinkLoop() {
 			if rt == nil {
 				rt = l.tr
 			}
-			resp, err := rt.RoundTrip(req)
-			if err != nil {
-				cancel()
-				continue
-			}
-			isDecoy := carrier.IsHTMLDecoyResponse(resp)
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			cancel()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 && !isDecoy {
-				ok = true
-				break
-			}
-			if isDecoy || resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
-				break
+			resp, rerr := rt.RoundTrip(req)
+			if rerr == nil {
+				isDecoy := carrier.IsHTMLDecoyResponse(resp)
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 && !isDecoy {
+					ok = true
+				}
 			}
 		}
+		cancel()
 		if !ok {
+			if l.h3Lease != nil {
+				l.h3Lease.MarkBroken()
+			}
+			if l.h2Lease != nil {
+				l.h2Lease.MarkBroken()
+			}
 			_ = l.Close()
 			return
 		}
@@ -865,25 +859,35 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	s1State := carrier.StreamOneState(host, "p-h3")
 	if s1State != -1 {
 		probeTO := timeout
-		if s1State == 0 && probeTO > 2500*time.Millisecond {
-			probeTO = 2500 * time.Millisecond
+		if s1State == 0 && probeTO > 2800*time.Millisecond {
+			probeTO = 2800 * time.Millisecond
 		}
 		if lane, oerr := openPhantomStreamOne(ctx, ep, baseURL, token, psk, "p-h3", false, lease, nil, nil, lease, probeTO); oerr == nil {
 			carrier.RecordStreamOne(host, "p-h3", true)
 			return lane, nil
 		}
 		if ctx.Err() != nil {
+			lease.MarkBroken()
 			lease.Release()
 			return nil, ctx.Err()
 		}
 		if s1State == 0 {
 			carrier.RecordStreamOne(host, "p-h3", false)
 		}
+		// Evict potentially half-open pooled QUIC conn before split fallback!
+		if lease.QUICConn() == nil || lease.QUICConn().Context().Err() != nil {
+			lease.MarkBroken()
+			lease.Release()
+			lease, err = carrier.AcquireSharedH3(ctx, ep, host, port, timeout)
+			if err != nil {
+				return nil, err
+			}
+		}
 		_, _ = rand.Read(tokBytes[:])
 		token = hex.EncodeToString(tokBytes[:])
 	}
 
-	laneURL := baseURL + "?s=" + token
+	laneURL := carrier.RefreshTOTPURL(baseURL, ep, PhantomPathSuffix) + "?s=" + token
 	dlMask, err := newH3LenMask(psk, token, "s2c")
 	if err != nil {
 		lease.Release()
@@ -917,12 +921,14 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	case res := <-ch:
 		if res.err != nil {
 			runCancel()
+			lease.MarkBroken()
 			lease.Release()
 			return nil, fmt.Errorf("phantom h3 downlink: %w", res.err)
 		}
 		resp = res.resp
 	case <-dlCtx.Done():
 		runCancel()
+		lease.MarkBroken()
 		lease.Release()
 		return nil, dlCtx.Err()
 	}

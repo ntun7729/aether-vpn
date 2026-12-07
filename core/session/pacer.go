@@ -6,61 +6,92 @@ import (
 )
 
 const (
-	pacerMinRateBps   = 128 * 1024      // 128 KB/s (1 Mbps) per-carrier floor — genuinely paces 5–16 Mbps Wi-Fi!
+	pacerMinRateBps   = 256 * 1024      // 256 KB/s (2 Mbps) floor
 	pacerFallbackRate = 4 * 1024 * 1024 // 4 MB/s (32 Mbps) conservative prior before first delivery sample
-	pacerMinBurst     = 32 * 1024       // 32 KB minimum pacing burst
-	pacerMaxBurst     = 256 * 1024      // 256 KB max pacing burst (prevents Wi-Fi router queue spikes)
-	pacerMaxSleep     = 30 * time.Millisecond
+	pacerMinBurst     = 64 * 1024       // 64 KB minimum pacing burst
+	pacerMaxBurst     = 512 * 1024      // 512 KB max pacing burst
+	pacerMaxSleep     = 20 * time.Millisecond
+	pacerPeakWindow   = 8 * time.Second // BBR-style windowed-max bottleneck bandwidth memory
 )
 
-// carrierPacer implements a Copa-inspired delay-gradient + delivery-rate token bucket per carrier.
+// carrierPacer implements a BBR/Copa windowed-max bottleneck bandwidth pacer per carrier.
 // Interactive Tier 0/1 frames bypass pacing completely; only bulk Tier 3 transfers are smoothly paced
-// so router/ISP queues stay shallow (Grade A/A+ loaded ping) while saturating 100% of 16 Mbps Wi-Fi -> 1 Gbps Fiber.
+// against the windowed-max bottleneck rate (never feeding back on its own throttled EWMA!), eliminating
+// the 15->10 Mbps exponential decay spiral while keeping loaded ping shallow.
 type carrierPacer struct {
-	mu      sync.Mutex
-	tokens  float64
-	lastRef time.Time
+	mu       sync.Mutex
+	tokens   float64
+	lastRef  time.Time
+	peakRate float64
+	peakAt   time.Time
 }
 
 func newCarrierPacer() *carrierPacer {
+	now := time.Now()
 	return &carrierPacer{
 		tokens:  pacerMinBurst * 2,
-		lastRef: time.Now(),
+		lastRef: now,
+		peakAt:  now,
 	}
 }
 
 // PaceBulk preserves the legacy 3-arg signature for callers/tests without live bloat metrics.
 func (p *carrierPacer) PaceBulk(bytes int, deliveryRateBps int64, queueLen int) time.Duration {
-	return p.PaceBulkCopa(bytes, deliveryRateBps, queueLen, 0, 35, 0)
+	return p.PaceBulkCopa(bytes, deliveryRateBps, queueLen, 0, 75, 0)
 }
 
-// PaceBulkCopa consumes bytes from the carrier token bucket and returns an optional sleep duration
-// scaled by live Copa delay-gradient gain:
-//   - bloatMs <= targetBloatMs/2: gain = 1.20x (probe smoothly up to full link capacity)
-//   - bloatMs <= targetBloatMs:   gain = 1.00x (cruise at true bottleneck rate)
-//   - bloatMs > targetBloatMs:    gain = 0.80x (proactively drain ISP/router bufferbloat!)
+// PaceBulkCopa consumes bytes from the carrier token bucket using windowed-max bottleneck bandwidth:
+//   - WindowProfile="max" (targetBloatMs >= 150): bypasses pacing completely for raw line speed.
+//   - bloatMs <= targetBloatMs: gain = 1.25x (probes smoothly up to 100% of link capacity; no 1.0x ratchet lock!)
+//   - bloatMs > targetBloatMs:  gain = 0.88x against windowed-max BtlBw (drains standing queue without decay spiral!)
 func (p *carrierPacer) PaceBulkCopa(bytes int, deliveryRateBps int64, queueLen int, bloatMs, targetBloatMs, carrierBDP int64) time.Duration {
 	if bytes <= 0 {
 		return 0
 	}
-	if targetBloatMs <= 0 {
-		targetBloatMs = 35
+	if targetBloatMs >= 150 {
+		return 0
 	}
-	// Engage whenever queue starts forming (>= 3 frames) OR measurable queue bloat appears!
-	if queueLen < 3 && bloatMs <= targetBloatMs {
+	if targetBloatMs <= 0 {
+		targetBloatMs = 75
+	}
+
+	now := time.Now()
+	p.mu.Lock()
+	// Always track windowed-max bottleneck bandwidth from real non-idle delivery samples
+	if deliveryRateBps > 0 {
+		d := float64(deliveryRateBps)
+		if d >= p.peakRate || p.peakRate <= 0 {
+			p.peakRate = d
+			p.peakAt = now
+		} else if now.Sub(p.peakAt) > pacerPeakWindow {
+			decayed := p.peakRate * 0.88
+			if d > decayed {
+				decayed = d
+			}
+			p.peakRate = decayed
+			p.peakAt = now
+		}
+	}
+	effectiveBw := p.peakRate
+	if float64(deliveryRateBps) > effectiveBw {
+		effectiveBw = float64(deliveryRateBps)
+	}
+
+	// Only engage when meaningful queue depth (>= 6 frames) OR real bloat above target forms!
+	if queueLen < 6 && bloatMs <= targetBloatMs {
+		p.lastRef = now
+		p.mu.Unlock()
 		return 0
 	}
 
-	gain := 1.20
+	gain := 1.25
 	if bloatMs > targetBloatMs {
-		gain = 0.80
-	} else if bloatMs > targetBloatMs/2 {
-		gain = 1.00
+		gain = 0.88
 	}
 
 	var rate float64
-	if deliveryRateBps > 0 {
-		rate = float64(deliveryRateBps) * gain
+	if effectiveBw > 0 {
+		rate = effectiveBw * gain
 		if rate < pacerMinRateBps {
 			rate = pacerMinRateBps
 		}
@@ -70,7 +101,7 @@ func (p *carrierPacer) PaceBulkCopa(bytes int, deliveryRateBps int64, queueLen i
 
 	maxBurst := float64(pacerMaxBurst)
 	if carrierBDP > 0 {
-		b := float64(carrierBDP) * 0.5
+		b := float64(carrierBDP)
 		if b < pacerMinBurst {
 			b = pacerMinBurst
 		} else if b > pacerMaxBurst {
@@ -79,8 +110,6 @@ func (p *carrierPacer) PaceBulkCopa(bytes int, deliveryRateBps int64, queueLen i
 		maxBurst = b
 	}
 
-	now := time.Now()
-	p.mu.Lock()
 	elapsed := now.Sub(p.lastRef).Seconds()
 	if elapsed > 0 {
 		p.tokens += elapsed * rate

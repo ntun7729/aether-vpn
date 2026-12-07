@@ -271,7 +271,7 @@ const maxPrevRecvKeys = 8
 // per-direction salts, RFC 6479 packet anti-replay, zero-drop forward-secret key rotation,
 // and PHANTOM v5 QUIC-style encrypted headers + continuous PQ Double-Ratchet.
 type SessionCipher struct {
-	ProtocolVersion byte   // 1 = v1..v4 legacy, 5 = PHANTOM v5
+	ProtocolVersion byte // 1 = v1..v4 legacy, 5 = PHANTOM v5
 	CipherID        byte
 	PQActive        bool   // True when keys were derived with Post-Quantum Hybrid X25519 + ML-KEM-768/1024
 	PQLevel         string // "", "mlkem768", "mlkem1024"

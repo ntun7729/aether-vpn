@@ -91,41 +91,41 @@ type SyncConfig struct {
 	FilterAAAA        bool     `json:"filter_aaaa"`
 	Cipher            string   `json:"cipher"`
 	Transport         string   `json:"transport"`
-	ECHEnabled        bool     `json:"ech_enabled"`     // Genuine TLS 1.3 ECH
-	ECHDomain         string   `json:"ech_domain"`      // auto | cloudflare-ech.com | steamdb.info | ...
-	PQEnabled         bool     `json:"pq_enabled"`      // Post-Quantum Hybrid X25519 + ML-KEM-768/1024
-	PQLevel           string   `json:"pq_level"`        // 768 | 1024 | off
-	FakeIP            bool     `json:"fake_ip"`         // FakeIP zero-latency local DNS (<0.5ms)
+	ECHEnabled        bool     `json:"ech_enabled"` // Genuine TLS 1.3 ECH
+	ECHDomain         string   `json:"ech_domain"`  // auto | cloudflare-ech.com | steamdb.info | ...
+	PQEnabled         bool     `json:"pq_enabled"`  // Post-Quantum Hybrid X25519 + ML-KEM-768/1024
+	PQLevel           string   `json:"pq_level"`    // 768 | 1024 | off
+	FakeIP            bool     `json:"fake_ip"`     // FakeIP zero-latency local DNS (<0.5ms)
 	Fingerprint       string   `json:"fingerprint"`
 	PaddingMode       string   `json:"padding_mode"`
-	FragmentMode      string   `json:"fragment_mode"`   // off | balanced | strict | record
-	FragDelayMs       int      `json:"frag_delay_ms"`   // 0 | 5 | 20
-	RecordSplit       bool     `json:"record_split"`    // SNI-targeted TLS ClientHello record splitting
-	WireMask          bool     `json:"wire_mask"`       // PSK-derived ChaCha20 outer frame masking
-	MorphMode         string   `json:"morph_mode"`      // off | https | video | phantom
-	RedundantCtrl     bool     `json:"redundant_ctrl"`  // Mirror tiny control/DNS frames across 2 fast carriers
-	FECMode           string   `json:"fec_mode"`        // auto | off | always
-	TOTPPaths         bool     `json:"totp_paths"`      // HMAC-TOTP 5-min rotating camouflage paths
-	ZeroRTT           bool     `json:"zero_rtt"`        // PHANTOM v5 0-RTT encrypted resumption tickets
+	FragmentMode      string   `json:"fragment_mode"`    // off | balanced | strict | record
+	FragDelayMs       int      `json:"frag_delay_ms"`    // 0 | 5 | 20
+	RecordSplit       bool     `json:"record_split"`     // SNI-targeted TLS ClientHello record splitting
+	WireMask          bool     `json:"wire_mask"`        // PSK-derived ChaCha20 outer frame masking
+	MorphMode         string   `json:"morph_mode"`       // off | https | video | phantom
+	RedundantCtrl     bool     `json:"redundant_ctrl"`   // Mirror tiny control/DNS frames across 2 fast carriers
+	FECMode           string   `json:"fec_mode"`         // auto | off | always
+	TOTPPaths         bool     `json:"totp_paths"`       // HMAC-TOTP 5-min rotating camouflage paths
+	ZeroRTT           bool     `json:"zero_rtt"`         // PHANTOM v5 0-RTT encrypted resumption tickets
 	AsymmetricSwarm   bool     `json:"asymmetric_swarm"` // Split UL/DL across separate swarm carriers
-	UAProfile         string   `json:"ua_profile"`      // auto | chrome | firefox | safari | ios | api_sdk | random
-	CustomReferer     string   `json:"custom_referer"`  // optional custom Referer / Origin
-	ALPNMode          string   `json:"alpn_mode"`       // auto | h2 | http/1.1 | h3
-	QUICMode          string   `json:"quic_mode"`       // full | force_tcp | dns_only
-	WindowProfile     string   `json:"window_profile"`  // max | balanced | gaming | auto
-	StripedMode       string   `json:"striped_mode"`    // pinned | smart | striped
-	CustomPath        string   `json:"custom_path"`     // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
-	SNIHost           string   `json:"sni_host"`        // optional custom TLS SNI hostname
-	HostHeader        string   `json:"host_header"`     // optional custom HTTP Host header
-	RotatePaths       bool     `json:"rotate_paths"`    // rotate camouflage endpoint path per carrier
-	ChaffMode         string   `json:"chaff_mode"`      // off | light | heavy
-	ConnRotateSec     int      `json:"conn_rotate_sec"` // 0=auto(SSE 75s), -1=off, 75|180|300
+	UAProfile         string   `json:"ua_profile"`       // auto | chrome | firefox | safari | ios | api_sdk | random
+	CustomReferer     string   `json:"custom_referer"`   // optional custom Referer / Origin
+	ALPNMode          string   `json:"alpn_mode"`        // auto | h2 | http/1.1 | h3
+	QUICMode          string   `json:"quic_mode"`        // full | force_tcp | dns_only
+	WindowProfile     string   `json:"window_profile"`   // max | balanced | gaming | auto
+	StripedMode       string   `json:"striped_mode"`     // pinned | smart | striped
+	CustomPath        string   `json:"custom_path"`      // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
+	SNIHost           string   `json:"sni_host"`         // optional custom TLS SNI hostname
+	HostHeader        string   `json:"host_header"`      // optional custom HTTP Host header
+	RotatePaths       bool     `json:"rotate_paths"`     // rotate camouflage endpoint path per carrier
+	ChaffMode         string   `json:"chaff_mode"`       // off | light | heavy
+	ConnRotateSec     int      `json:"conn_rotate_sec"`  // 0=auto(SSE 75s), -1=off, 75|180|300
 	PingIntervalSec   int      `json:"ping_interval_sec"`
 	RekeyIntervalMin  int      `json:"rekey_interval_min"` // -1=off, 2|5|10|30
 	DialTimeoutSec    int      `json:"dial_timeout_sec"`   // 5|8|15
 	AutoReturnPrimary bool     `json:"auto_return_primary"`
-	SessionTTLSec     int      `json:"session_ttl_sec"`    // 60|90|180
-	DecoyURL          string   `json:"decoy_url"`          // live reverse-proxy decoy website URL
+	SessionTTLSec     int      `json:"session_ttl_sec"` // 60|90|180
+	DecoyURL          string   `json:"decoy_url"`       // live reverse-proxy decoy website URL
 	IdlePower         bool     `json:"idle_power"`
 	Carriers          int      `json:"carriers"` // 1..8
 	FallbackURL       string   `json:"fallback_url"`
@@ -160,49 +160,49 @@ type SyncPatch struct {
 	AdblockSNI        *bool               `json:"adblock_sni"`
 	AdblockBlock      *FlexibleStringList `json:"adblock_block"`
 	AdblockAllow      *FlexibleStringList `json:"adblock_allow"`
-	FilterAAAA        *bool     `json:"filter_aaaa"`
-	Cipher            string    `json:"cipher"`
-	Transport         string    `json:"transport"`
-	ECHEnabled        *bool     `json:"ech_enabled"`
-	ECHDomain         *string   `json:"ech_domain"`
-	PQEnabled         *bool     `json:"pq_enabled"`
-	PQLevel           string    `json:"pq_level"`
-	FakeIP            *bool     `json:"fake_ip"`
-	Fingerprint       string    `json:"fingerprint"`
-	PaddingMode       string    `json:"padding_mode"`
-	FragmentMode      string    `json:"fragment_mode"`
-	FragDelayMs       *int      `json:"frag_delay_ms"`
-	RecordSplit       *bool     `json:"record_split"`
-	WireMask          *bool     `json:"wire_mask"`
-	MorphMode         string    `json:"morph_mode"`
-	RedundantCtrl     *bool     `json:"redundant_ctrl"`
-	FECMode           string    `json:"fec_mode"`
-	TOTPPaths         *bool     `json:"totp_paths"`
-	ZeroRTT           *bool     `json:"zero_rtt"`
-	AsymmetricSwarm   *bool     `json:"asymmetric_swarm"`
-	UAProfile         string  `json:"ua_profile"`
-	CustomReferer     *string `json:"custom_referer"`
-	ALPNMode          string  `json:"alpn_mode"`
-	QUICMode          string  `json:"quic_mode"`
-	WindowProfile     string  `json:"window_profile"`
-	StripedMode       string  `json:"striped_mode"`
-	CustomPath        *string `json:"custom_path"`
-	SNIHost           *string `json:"sni_host"`
-	HostHeader        *string `json:"host_header"`
-	RotatePaths       *bool   `json:"rotate_paths"`
-	ChaffMode         string  `json:"chaff_mode"`
-	ConnRotateSec     *int    `json:"conn_rotate_sec"`
-	PingIntervalSec   *int    `json:"ping_interval_sec"`
-	RekeyIntervalMin  *int    `json:"rekey_interval_min"`
-	DialTimeoutSec    *int    `json:"dial_timeout_sec"`
-	AutoReturnPrimary *bool   `json:"auto_return_primary"`
-	SessionTTLSec     *int    `json:"session_ttl_sec"`
-	DecoyURL          *string `json:"decoy_url"`
-	IdlePower         *bool   `json:"idle_power"`
-	Carriers          *int    `json:"carriers"`
-	FallbackURL       *string `json:"fallback_url"`
-	Pull              bool    `json:"pull,omitempty"`
-	SyncSeq           int64   `json:"sync_seq,omitempty"`
+	FilterAAAA        *bool               `json:"filter_aaaa"`
+	Cipher            string              `json:"cipher"`
+	Transport         string              `json:"transport"`
+	ECHEnabled        *bool               `json:"ech_enabled"`
+	ECHDomain         *string             `json:"ech_domain"`
+	PQEnabled         *bool               `json:"pq_enabled"`
+	PQLevel           string              `json:"pq_level"`
+	FakeIP            *bool               `json:"fake_ip"`
+	Fingerprint       string              `json:"fingerprint"`
+	PaddingMode       string              `json:"padding_mode"`
+	FragmentMode      string              `json:"fragment_mode"`
+	FragDelayMs       *int                `json:"frag_delay_ms"`
+	RecordSplit       *bool               `json:"record_split"`
+	WireMask          *bool               `json:"wire_mask"`
+	MorphMode         string              `json:"morph_mode"`
+	RedundantCtrl     *bool               `json:"redundant_ctrl"`
+	FECMode           string              `json:"fec_mode"`
+	TOTPPaths         *bool               `json:"totp_paths"`
+	ZeroRTT           *bool               `json:"zero_rtt"`
+	AsymmetricSwarm   *bool               `json:"asymmetric_swarm"`
+	UAProfile         string              `json:"ua_profile"`
+	CustomReferer     *string             `json:"custom_referer"`
+	ALPNMode          string              `json:"alpn_mode"`
+	QUICMode          string              `json:"quic_mode"`
+	WindowProfile     string              `json:"window_profile"`
+	StripedMode       string              `json:"striped_mode"`
+	CustomPath        *string             `json:"custom_path"`
+	SNIHost           *string             `json:"sni_host"`
+	HostHeader        *string             `json:"host_header"`
+	RotatePaths       *bool               `json:"rotate_paths"`
+	ChaffMode         string              `json:"chaff_mode"`
+	ConnRotateSec     *int                `json:"conn_rotate_sec"`
+	PingIntervalSec   *int                `json:"ping_interval_sec"`
+	RekeyIntervalMin  *int                `json:"rekey_interval_min"`
+	DialTimeoutSec    *int                `json:"dial_timeout_sec"`
+	AutoReturnPrimary *bool               `json:"auto_return_primary"`
+	SessionTTLSec     *int                `json:"session_ttl_sec"`
+	DecoyURL          *string             `json:"decoy_url"`
+	IdlePower         *bool               `json:"idle_power"`
+	Carriers          *int                `json:"carriers"`
+	FallbackURL       *string             `json:"fallback_url"`
+	Pull              bool                `json:"pull,omitempty"`
+	SyncSeq           int64               `json:"sync_seq,omitempty"`
 }
 
 type rateSample struct {
@@ -280,10 +280,10 @@ type Server struct {
 	stateMu           sync.Mutex
 
 	// Smooth 3-second rolling throughput meter (eliminates Envoy burst & browser poll jitter!)
-	rateMu       sync.RWMutex
-	rateHistory  []rateSample
-	liveDownBps  float64
-	liveUpBps    float64
+	rateMu      sync.RWMutex
+	rateHistory []rateSample
+	liveDownBps float64
+	liveUpBps   float64
 
 	// Active Turbo-Duplex (H2/H3/QUIC/XHTTP/gRPC/RPC/WS-H2/Asset), Burst, Aether-Helix v2.1, and Aether-Vortex carriers
 	xhttpMu      sync.Mutex

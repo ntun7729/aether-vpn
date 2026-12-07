@@ -75,6 +75,13 @@ func IsECHNegCached(host string) bool { return isECHNegCached(host) }
 // MarkECHNegCached records that host failed ECH negotiation so subsequent dials skip ECH cleanly.
 func MarkECHNegCached(host string) { markECHNegCached(host) }
 
+// ClearECHNegCache clears negative ECH cache entries (called on VPN stop/settings change).
+func ClearECHNegCache() {
+	echNegMu.Lock()
+	clear(echNegCache)
+	echNegMu.Unlock()
+}
+
 func isECHNegCached(host string) bool {
 	k := strings.ToLower(strings.TrimSpace(host))
 	if k == "" {
@@ -344,7 +351,11 @@ func GetECHConfigList(ctx context.Context, domain, bindIface string) ([]byte, st
 
 	var candidates []string
 	if key == "auto" {
+		// Race top 3 high-availability ECH domains in parallel under a strict 2.0s budget (never stall 8x2.5s = 20s!)
 		candidates = DefaultECHDomains
+		if len(candidates) > 3 {
+			candidates = candidates[:3]
+		}
 	} else {
 		candidates = []string{key}
 		if key != "cloudflare-ech.com" {
@@ -352,28 +363,44 @@ func GetECHConfigList(ctx context.Context, domain, bindIface string) ([]byte, st
 		}
 	}
 
-	var lastErr error
+	raceCtx, raceCancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+	defer raceCancel()
+	type echRes struct {
+		cand string
+		raw  []byte
+		err  error
+	}
+	resCh := make(chan echRes, len(candidates))
 	for _, cand := range candidates {
-		raw, err := fetchECHFromDomain(ctx, cand, bindIface)
-		if err != nil {
-			lastErr = err
-			continue
+		go func(c string) {
+			raw, err := fetchECHFromDomain(raceCtx, c, bindIface)
+			resCh <- echRes{cand: c, raw: raw, err: err}
+		}(cand)
+	}
+	var lastErr error
+	for i := 0; i < len(candidates); i++ {
+		r := <-resCh
+		if r.err == nil && len(r.raw) >= 16 {
+			raceCancel()
+			pub := ParseECHPublicName(r.raw)
+			echCacheMu.Lock()
+			if len(echCache) >= maxECHCacheEntries {
+				clear(echCache)
+			}
+			echCache[key] = echCacheEntry{
+				configList: append([]byte(nil), r.raw...),
+				publicName: pub,
+				sourceDom:  r.cand,
+				expiresAt:  time.Now().Add(15 * time.Minute),
+			}
+			echCacheMu.Unlock()
+			call.configList = append([]byte(nil), r.raw...)
+			call.publicName = pub
+			return r.raw, pub, nil
 		}
-		pub := ParseECHPublicName(raw)
-		echCacheMu.Lock()
-		if len(echCache) >= maxECHCacheEntries {
-			clear(echCache)
+		if r.err != nil {
+			lastErr = r.err
 		}
-		echCache[key] = echCacheEntry{
-			configList: append([]byte(nil), raw...),
-			publicName: pub,
-			sourceDom:  cand,
-			expiresAt:  time.Now().Add(15 * time.Minute),
-		}
-		echCacheMu.Unlock()
-		call.configList = append([]byte(nil), raw...)
-		call.publicName = pub
-		return raw, pub, nil
 	}
 	call.err = lastErr
 	return nil, "", lastErr

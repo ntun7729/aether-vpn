@@ -81,27 +81,27 @@ type RotationNotifier interface {
 // Endpoint describes a server URL (Railway, Render, or Cloudflare Worker relay).
 type Endpoint struct {
 	Name          string `json:"name"`
-	URL           string `json:"url"`                       // e.g. wss://my-app.up.railway.app/ws/sync
-	ResolveIP     string `json:"resolve_ip,omitempty"`      // Optional Cloudflare clean IP or Clean Domain override
-	SNIHost       string `json:"sni_host,omitempty"`        // Optional custom TLS ClientHello SNI override
-	HostHeader    string `json:"host_header,omitempty"`     // Optional custom HTTP Host header override
-	Transport     string `json:"transport,omitempty"`       // "auto", "phantom", "prism", "helix", "ws", "h3", "xhttp"
-	ECHEnabled    bool   `json:"ech_enabled,omitempty"`     // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
-	ECHDomain     string `json:"ech_domain,omitempty"`      // Third-party public ECH domain ("auto" or e.g. "cloudflare-ech.com", "steamdb.info")
-	Fingerprint   string `json:"fingerprint,omitempty"`     // "chrome" (default), "firefox", "safari", "ios", "randomized"
-	FragmentMode  string `json:"fragment_mode,omitempty"`   // "off" (default), "record", "balanced", "strict"
-	FragDelayMs   int    `json:"frag_delay_ms,omitempty"`   // Optional micro-delay (0/5/20ms) between TLS fragment chunks
-	UAProfile     string `json:"ua_profile,omitempty"`      // "auto" (match uTLS), "chrome", "firefox", "safari", "ios", "api_sdk", "random"
-	CustomReferer string `json:"custom_referer,omitempty"`  // Optional custom Referer / Origin disguise header
-	ALPNMode      string `json:"alpn_mode,omitempty"`       // "auto" (default), "h3", "h2", "http/1.1"
-	CustomPath    string `json:"custom_path,omitempty"`     // Optional custom camouflage path (e.g. "/api/v2/events")
-	Priority      int    `json:"priority,omitempty"`        // Lower = preferred (0=primary, 1=fallback)
-	BindInterface string `json:"bind_interface,omitempty"`  // Optional Linux interface (e.g. "eth0") to bypass local TUN
-	RecordSplit   bool   `json:"record_split,omitempty"`    // SNI-targeted TLS ClientHello record splitting
-	WireMask      bool   `json:"wire_mask,omitempty"`       // PSK-derived ChaCha20 outer frame masking (all protocols)
-	TOTPEnabled   bool   `json:"totp_enabled,omitempty"`    // Dynamic 5-min HMAC-TOTP path refresh on HTTP-POST / strand heal
-	TOTPSlot      int    `json:"-"`                         // Internal TOTP path slot (0..3)
-	PSK           string `json:"-"`                         // Internal runtime PSK for wire masking & TOTP (never serialized!)
+	URL           string `json:"url"`                      // e.g. wss://my-app.up.railway.app/ws/sync
+	ResolveIP     string `json:"resolve_ip,omitempty"`     // Optional Cloudflare clean IP or Clean Domain override
+	SNIHost       string `json:"sni_host,omitempty"`       // Optional custom TLS ClientHello SNI override
+	HostHeader    string `json:"host_header,omitempty"`    // Optional custom HTTP Host header override
+	Transport     string `json:"transport,omitempty"`      // "auto", "phantom", "prism", "helix", "ws", "h3", "xhttp"
+	ECHEnabled    bool   `json:"ech_enabled,omitempty"`    // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
+	ECHDomain     string `json:"ech_domain,omitempty"`     // Third-party public ECH domain ("auto" or e.g. "cloudflare-ech.com", "steamdb.info")
+	Fingerprint   string `json:"fingerprint,omitempty"`    // "chrome" (default), "firefox", "safari", "ios", "randomized"
+	FragmentMode  string `json:"fragment_mode,omitempty"`  // "off" (default), "record", "balanced", "strict"
+	FragDelayMs   int    `json:"frag_delay_ms,omitempty"`  // Optional micro-delay (0/5/20ms) between TLS fragment chunks
+	UAProfile     string `json:"ua_profile,omitempty"`     // "auto" (match uTLS), "chrome", "firefox", "safari", "ios", "api_sdk", "random"
+	CustomReferer string `json:"custom_referer,omitempty"` // Optional custom Referer / Origin disguise header
+	ALPNMode      string `json:"alpn_mode,omitempty"`      // "auto" (default), "h3", "h2", "http/1.1"
+	CustomPath    string `json:"custom_path,omitempty"`    // Optional custom camouflage path (e.g. "/api/v2/events")
+	Priority      int    `json:"priority,omitempty"`       // Lower = preferred (0=primary, 1=fallback)
+	BindInterface string `json:"bind_interface,omitempty"` // Optional Linux interface (e.g. "eth0") to bypass local TUN
+	RecordSplit   bool   `json:"record_split,omitempty"`   // SNI-targeted TLS ClientHello record splitting
+	WireMask      bool   `json:"wire_mask,omitempty"`      // PSK-derived ChaCha20 outer frame masking (all protocols)
+	TOTPEnabled   bool   `json:"totp_enabled,omitempty"`   // Dynamic 5-min HMAC-TOTP path refresh on HTTP-POST / strand heal
+	TOTPSlot      int    `json:"-"`                        // Internal TOTP path slot (0..3)
+	PSK           string `json:"-"`                        // Internal runtime PSK for wire masking & TOTP (never serialized!)
 }
 
 // IsHTMLDecoyResponse reports whether an HTTP response is a Honey-Trap decoy HTML page
@@ -261,6 +261,7 @@ type RuntimeTuning struct {
 	FECMode         string // "auto" | "off" | "always"
 	RedundantCtrl   bool
 	AsymmetricSwarm bool
+	StrataMode      bool // Multi-ALPN plane affinity on server (prevents cross-ALPN striping on downloads!)
 }
 
 const (
@@ -324,6 +325,9 @@ func packRuntimeTuning(rt RuntimeTuning) [8]byte {
 	if rt.AsymmetricSwarm {
 		flags |= 0x02
 	}
+	if rt.StrataMode {
+		flags |= 0x04
+	}
 	b[7] = flags
 	return b
 }
@@ -379,6 +383,7 @@ func unpackRuntimeTuning(b [8]byte) (RuntimeTuning, bool) {
 	}
 	rt.RedundantCtrl = (b[7] & 0x01) != 0
 	rt.AsymmetricSwarm = (b[7] & 0x02) != 0
+	rt.StrataMode = (b[7] & 0x04) != 0
 	return rt, true
 }
 
@@ -865,7 +870,7 @@ func (c *Carrier) writerLoop() {
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
 			fn(n)
 		}
-		c.degraded.Store(time.Since(t0) > 120*time.Millisecond)
+		c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
 		return true
 	}
 

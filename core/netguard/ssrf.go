@@ -16,19 +16,19 @@ var ErrBlockedAddress = errors.New("aether/netguard: destination address is bloc
 
 // Additional non-public / SSRF-dangerous prefixes not covered by netip.Addr helper methods.
 var blockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),          // "This network"
-	netip.MustParsePrefix("100.64.0.0/10"),      // CGNAT (RFC 6598)
-	netip.MustParsePrefix("192.0.0.0/24"),       // IETF Protocol Assignments
-	netip.MustParsePrefix("192.0.2.0/24"),       // TEST-NET-1
-	netip.MustParsePrefix("198.18.0.0/15"),      // Benchmarking / FakeIP virtual space
-	netip.MustParsePrefix("198.51.100.0/24"),    // TEST-NET-2
-	netip.MustParsePrefix("203.0.113.0/24"),     // TEST-NET-3
-	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved + 255.255.255.255 broadcast
-	netip.MustParsePrefix("::/96"),              // Deprecated IPv4-compatible IPv6
-	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 Well-Known Prefix (RFC 6052)
-	netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 Local-Use Prefix (RFC 8215)
-	netip.MustParsePrefix("100::/64"),           // Discard-Only (RFC 6666)
-	netip.MustParsePrefix("2001:db8::/32"),      // Documentation
+	netip.MustParsePrefix("0.0.0.0/8"),       // "This network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking / FakeIP virtual space
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved + 255.255.255.255 broadcast
+	netip.MustParsePrefix("::/96"),           // Deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 Well-Known Prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 Local-Use Prefix (RFC 8215)
+	netip.MustParsePrefix("100::/64"),        // Discard-Only (RFC 6666)
+	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
 }
 
 const defaultMaxConcurrentDials = 256

@@ -170,6 +170,7 @@ var (
 	sharedH3Mu      sync.Mutex
 	sharedH3Conns   = make(map[string][]*sharedH3Conn)
 	sharedH3Dialing = make(map[string]*sharedH3Waiter)
+	sharedH3Epoch   atomic.Uint64
 )
 
 func evictSharedH3Conn(target *sharedH3Conn) {
@@ -189,8 +190,10 @@ func evictSharedH3Conn(target *sharedH3Conn) {
 	sharedH3Mu.Unlock()
 }
 
-// EvictSharedH3All closes and removes all cached QUIC connections (e.g. on network change).
+// EvictSharedH3All closes and removes all cached QUIC connections (e.g. on disconnect or network change),
+// and bumps sharedH3Epoch so any in-flight dials started before eviction immediately close instead of polluting the pool.
 func EvictSharedH3All() {
+	sharedH3Epoch.Add(1)
 	sharedH3Mu.Lock()
 	var all []*sharedH3Conn
 	for k, list := range sharedH3Conns {
@@ -261,11 +264,19 @@ func AcquireSharedH3WithLimit(ctx context.Context, ep Endpoint, host, port strin
 			}
 		}
 		// 3. Become the singleflight dialer for this key
+		dialEpoch := sharedH3Epoch.Load()
 		w := &sharedH3Waiter{done: make(chan struct{})}
 		sharedH3Dialing[key] = w
 		sharedH3Mu.Unlock()
 
 		conn, err := dialFreshSharedH3(ctx, ep, host, port, timeout, key)
+
+		// If EvictSharedH3All ran while we were dialing, discard the stale socket immediately!
+		if err == nil && conn != nil && sharedH3Epoch.Load() != dialEpoch {
+			conn.closeNow()
+			conn = nil
+			err = net.ErrClosed
+		}
 
 		sharedH3Mu.Lock()
 		delete(sharedH3Dialing, key)
@@ -407,6 +418,13 @@ func StreamOneState(host, proto string) int {
 		return 1
 	}
 	return -1
+}
+
+// ClearStreamOneCache flushes all cached stream-one probe results (called on VPN stop/settings change).
+func ClearStreamOneCache() {
+	streamOneMu.Lock()
+	clear(streamOneCache)
+	streamOneMu.Unlock()
 }
 
 // RecordStreamOne caches full-duplex stream-one probe outcome per (host, proto).

@@ -51,12 +51,12 @@ const (
 //     bodies until EOF — uses 1 single multiplexed H3/H2 connection with ZERO orderedInbound HoL lockup
 //     (V5 Session SACK + Stream.reorderBuf handle ordering natively!) and 10x coalesced POST reduction.
 type VortexCarrier struct {
-	id         uint64
-	vortexID   string
-	endpoint   Endpoint
-	mode       string // "stream-one" | "stream-up" | "burst-0hol"
-	baseURL    string
-	wireMask   bool
+	id             uint64
+	vortexID       string
+	endpoint       Endpoint
+	mode           string // "stream-one" | "stream-up" | "burst-0hol"
+	baseURL        string
+	wireMask       bool
 	psk            []byte
 	useH3          bool
 	isDirectOrigin bool
@@ -66,11 +66,11 @@ type VortexCarrier struct {
 	h1Tr           *http.Transport
 	h3Tr           *http3.Transport
 	h3Lease        *SharedH3Lease
-	qtr        *quic.Transport
-	udpConn    *net.UDPConn
-	quicConn   atomic.Pointer[quic.Conn]
-	rawDgOK    atomic.Bool
-	httpClient *http.Client
+	qtr            *quic.Transport
+	udpConn        *net.UDPConn
+	quicConn       atomic.Pointer[quic.Conn]
+	rawDgOK        atomic.Bool
+	httpClient     *http.Client
 
 	dlBody   io.ReadCloser
 	dlMask   *acrypto.WireMask
@@ -382,8 +382,12 @@ func dialVortexH3Auto(ctx context.Context, ep Endpoint, u *url.URL, host, port s
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// If UDP/443 QUIC handshake itself failed (blocked UDP), return immediately instead of stalling another 3.5s!
+		if !quicOK {
+			return nil, err
+		}
 		// Only negative-cache stream-one if QUIC itself connected cleanly and the HTTP stream-one probe failed!
-		if state == 0 && quicOK {
+		if state == 0 {
 			RecordStreamOne(host, "h3", false)
 		}
 	}
@@ -542,6 +546,7 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		if r.err != nil {
 			runCancel()
 			_ = pw.Close()
+			h2Lease.MarkBroken()
 			h2Lease.Release()
 			return nil, r.err
 		}
@@ -549,6 +554,7 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	case <-dctx.Done():
 		runCancel()
 		_ = pw.Close()
+		h2Lease.MarkBroken()
 		h2Lease.Release()
 		return nil, dctx.Err()
 	}
@@ -670,6 +676,7 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		if r.err != nil {
 			runCancel()
 			_ = pw.Close()
+			lease.MarkBroken()
 			lease.Release()
 			return nil, true, r.err
 		}
@@ -677,6 +684,7 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	case <-dctx.Done():
 		runCancel()
 		_ = pw.Close()
+		lease.MarkBroken()
 		lease.Release()
 		return nil, true, dctx.Err()
 	}
@@ -726,21 +734,21 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		mode:           "stream-one-h3",
 		isDirectOrigin: isLikelyDirectOrigin(host, u.Scheme),
 		baseURL:        reqURL,
-		wireMask:      ulMask != nil,
-		psk:           []byte(strings.TrimSpace(ep.PSK)),
-		useH3:         true,
-		h3Lease:       lease,
-		dlBody:        resp.Body,
-		dlReader:      br,
-		dlMask:        dlMask,
-		ulMask:        ulMask,
-		onePipeW:      pw,
-		gotDLActivity: make(chan struct{}),
-		highCh:        make(chan []byte, 256),
-		bulkCh:        make(chan []byte, 32),
-		closeCh:       make(chan struct{}),
-		runCtx:        runCtx,
-		runCancel:     runCancel,
+		wireMask:       ulMask != nil,
+		psk:            []byte(strings.TrimSpace(ep.PSK)),
+		useH3:          true,
+		h3Lease:        lease,
+		dlBody:         resp.Body,
+		dlReader:       br,
+		dlMask:         dlMask,
+		ulMask:         ulMask,
+		onePipeW:       pw,
+		gotDLActivity:  make(chan struct{}),
+		highCh:         make(chan []byte, 256),
+		bulkCh:         make(chan []byte, 32),
+		closeCh:        make(chan struct{}),
+		runCtx:         runCtx,
+		runCancel:      runCancel,
 	}
 	if qc := lease.QUICConn(); qc != nil {
 		vc.quicConn.Store(qc)
@@ -773,7 +781,7 @@ func (c *VortexCarrier) streamOneWriterLoop() {
 		}
 		c.txStreamBytes.Add(int64(nW))
 		c.notifyWritten(payloadBytes)
-		c.degraded.Store(time.Since(t0) > 150*time.Millisecond)
+		c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
 		buf.Reset()
 		return true
 	}
@@ -1188,7 +1196,7 @@ func (c *VortexCarrier) runStreamUpLoop(pw *io.PipeWriter, mask *acrypto.WireMas
 		}
 		sentBytes += int64(n)
 		c.notifyWritten(payloadBytes)
-		c.degraded.Store(time.Since(t0) > 150*time.Millisecond)
+		c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
 		buf.Reset()
 		return true
 	}
@@ -1398,24 +1406,24 @@ func (c *VortexCarrier) sendZeroHoLPost(plainBody []byte, payloadBytes int) {
 
 // VortexServerCarrier implements the server-side Conn for Aether-Vortex (stream-one, stream-up, & 0-HoL burst).
 type VortexServerCarrier struct {
-	id         uint64
-	vortexID   string
-	endpoint   Endpoint
-	psk        []byte
-	wireMask   bool
-	dlMask     *acrypto.WireMask
-	w          http.ResponseWriter
-	flusher    http.Flusher
-	ctx        context.Context
+	id       uint64
+	vortexID string
+	endpoint Endpoint
+	psk      []byte
+	wireMask bool
+	dlMask   *acrypto.WireMask
+	w        http.ResponseWriter
+	flusher  http.Flusher
+	ctx      context.Context
 
-	highCh    chan []byte
-	bulkCh    chan []byte
-	readCh    chan []byte
-	onWritten atomic.Value // func(int)
-	degraded  atomic.Bool
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeCh   chan struct{}
+	highCh     chan []byte
+	bulkCh     chan []byte
+	readCh     chan []byte
+	onWritten  atomic.Value // func(int)
+	degraded   atomic.Bool
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeCh    chan struct{}
 	writerDone chan struct{}
 }
 
@@ -1493,7 +1501,7 @@ func (c *VortexServerCarrier) downlinkLoop() {
 				fn(payloadBytes)
 			}
 		}
-		c.degraded.Store(time.Since(t0) > 150*time.Millisecond)
+		c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
 		buf.Reset()
 		return true
 	}

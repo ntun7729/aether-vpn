@@ -101,7 +101,7 @@ func startMockUDPResolver(t *testing.T, answerIP net.IP) (string, func()) {
 			resp := make([]byte, qEnd)
 			copy(resp, q[:qEnd])
 			resp[2] = (q[2] & 0x01) | 0x80 // QR=1, RD copied
-			resp[3] = 0x80                // RA=1, NOERROR
+			resp[3] = 0x80                 // RA=1, NOERROR
 			binary.BigEndian.PutUint16(resp[4:6], 1)
 			binary.BigEndian.PutUint16(resp[8:10], 0)
 			binary.BigEndian.PutUint16(resp[10:12], 0)

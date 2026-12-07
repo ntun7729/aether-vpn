@@ -16,7 +16,7 @@ const (
 // fecEncoder implements adaptive cross-carrier Block XOR-FEC:
 //   - "off":    disabled (0% overhead)
 //   - "auto":   0% overhead on clean links; automatically enables K=8 (12.5%) when loss>=1.5% or jitter>=35ms,
-//               and K=4 (25%) when loss>=5% or jitter>=80ms
+//     and K=4 (25%) when loss>=5% or jitter>=80ms
 //   - "always": always active at K=8 (or K=4 under heavy loss)
 type fecEncoder struct {
 	mu       sync.Mutex

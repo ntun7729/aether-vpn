@@ -26,11 +26,13 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class AetherVpnService : VpnService() {
@@ -46,6 +48,7 @@ class AetherVpnService : VpnService() {
         private val vpnExecutor = Executors.newSingleThreadExecutor()
         private val notifScheduler = Executors.newSingleThreadScheduledExecutor()
         private val sessionGen = AtomicLong(0L)
+        private val stopPending = AtomicBoolean(false)
 
         @Volatile
         var lastError: String? = null
@@ -160,6 +163,7 @@ class AetherVpnService : VpnService() {
         when (action) {
             ACTION_STOP -> {
                 val gen = sessionGen.incrementAndGet()
+                stopPending.set(true)
                 isConnecting = false
                 lastError = null
                 connectedSinceElapsedMs = 0L
@@ -177,6 +181,7 @@ class AetherVpnService : VpnService() {
 
             ACTION_RECONNECT -> {
                 val gen = sessionGen.incrementAndGet()
+                stopPending.set(false)
                 isConnecting = true
                 lastError = null
                 connectedSinceElapsedMs = 0L
@@ -206,12 +211,17 @@ class AetherVpnService : VpnService() {
                     } catch (_: Throwable) {
                         false
                     }
-                    if (alreadyRunning) {
+                    // Fix fast Disconnect->Reconnect race: if ACTION_STOP was superseded before running on vpnExecutor,
+                    // ALWAYS tear down the old tunnel cleanly before starting the fresh session!
+                    if (alreadyRunning && stopPending.getAndSet(false)) {
+                        stopTunnelInternal(removeForeground = false)
+                    } else if (alreadyRunning) {
                         isConnecting = false
                         startLiveNotifLoop(gen)
                         refreshQuickTile()
                         return@execute
                     }
+                    stopPending.set(false)
                     if (isBootStart) {
                         waitForBootNetwork(gen)
                         if (sessionGen.get() != gen) return@execute
@@ -454,11 +464,15 @@ class AetherVpnService : VpnService() {
                 // Save battery: skip notification redraws while screen is off
                 if (pm != null && !pm.isInteractive) return@scheduleAtFixedRate
                 if (!Aethermobile.isRunning()) {
-                    // Dead-TUN recovery: if Go core shut down unexpectedly, clean up foreground notification cleanly!
+                    // Dead-TUN recovery: dispatch onto vpnExecutor so teardown never races with ACTION_START/RECONNECT!
                     if (!isConnecting && sessionGen.get() == gen) {
                         stopLiveNotifLoop()
-                        stopTunnelInternal(removeForeground = true)
-                        stopSelf()
+                        vpnExecutor.execute {
+                            if (sessionGen.get() == gen && !isConnecting && !Aethermobile.isRunning()) {
+                                stopTunnelInternal(removeForeground = true)
+                                stopSelf()
+                            }
+                        }
                     }
                     return@scheduleAtFixedRate
                 }
@@ -505,8 +519,10 @@ class AetherVpnService : VpnService() {
     private fun registerRoamingCallback() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         unregisterRoamingCallback()
-        lastNetwork = cm.activeNetwork
-        hadActiveNetwork = lastNetwork != null
+        // Do NOT snapshot cm.activeNetwork here (right after builder.establish() it may be the VPN handle itself,
+        // causing the first default-network onAvailable() callback to fire a bogus immediate roaming teardown!).
+        lastNetwork = null
+        hadActiveNetwork = false
         networkLostPending = false
         lastLinkSignature = ""
         val cb = object : ConnectivityManager.NetworkCallback() {
@@ -551,11 +567,14 @@ class AetherVpnService : VpnService() {
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 if (network != lastNetwork) return
+                // Only watch interface + IPv4 changes so routine IPv6 SLAAC/privacy-address rotations never tear down active tunnels!
                 val sig = (linkProperties.interfaceName ?: "") + "|" +
-                    linkProperties.linkAddresses.joinToString(",") { it.address.hostAddress ?: "" }
+                    linkProperties.linkAddresses
+                        .filter { it.address is Inet4Address }
+                        .joinToString(",") { it.address.hostAddress ?: "" }
                 val prevSig = lastLinkSignature
                 lastLinkSignature = sig
-                // Trigger roaming on DHCP renewal or LTE<->5G bearer IP change on the same Network handle!
+                // Trigger roaming on DHCP renewal or LTE<->5G bearer IPv4 change on the same Network handle!
                 if (prevSig.isNotEmpty() && prevSig != sig) {
                     try {
                         Aethermobile.onNetworkChanged()
@@ -582,17 +601,16 @@ class AetherVpnService : VpnService() {
         } catch (_: Exception) {
         }
 
-        // Wake-up & Doze-exit carrier probe: NAT mappings silently expire during deep sleep without
-        // firing ConnectivityManager callbacks — probe/refresh carriers cleanly when waking up!
+        // Doze-exit carrier probe: NAT mappings can silently expire during deep Doze without firing
+        // ConnectivityManager callbacks — NEVER nuke healthy pools on normal ACTION_SCREEN_ON!
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val act = intent?.action ?: return
                 val pm = getSystemService(PowerManager::class.java)
                 val exitingDoze = act == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED && (pm == null || !pm.isDeviceIdleMode)
-                val screenOn = act == Intent.ACTION_SCREEN_ON
-                if (!exitingDoze && !screenOn) return
+                if (!exitingDoze) return
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastWakeProbeMs < 30_000L) return
+                if (now - lastWakeProbeMs < 60_000L) return
                 lastWakeProbeMs = now
                 try {
                     if (Aethermobile.isRunning()) {
@@ -604,7 +622,6 @@ class AetherVpnService : VpnService() {
         }
         try {
             val filter = IntentFilter().apply {
-                addAction(Intent.ACTION_SCREEN_ON)
                 addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -640,6 +657,7 @@ class AetherVpnService : VpnService() {
     }
 
     private fun stopTunnelInternal(removeForeground: Boolean) {
+        stopPending.set(false)
         stopLiveNotifLoop()
         unregisterRoamingCallback()
         try {

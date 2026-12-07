@@ -23,16 +23,16 @@ import (
 )
 
 const (
-	StreamChunkSize       = 60 * 1024 // 60 KB bulk chunks (minimizes framing & TLS record overhead)
-	DefaultMaxPad         = 24
-	InitialStreamWindow   = 16 << 20  // 16 MB per-stream flow control window (saturates high-BDP Wi-Fi/5G links)
+	StreamChunkSize              = 60 * 1024 // 60 KB bulk chunks (minimizes framing & TLS record overhead)
+	DefaultMaxPad                = 24
+	InitialStreamWindow          = 16 << 20  // 16 MB per-stream flow control window (saturates high-BDP Wi-Fi/5G links)
 	WindowUpdateThreshold        = 512 << 10 // Send WINDOW_UPDATE every 512 KB drained (pinned)
-	StripedWindowUpdateThreshold = 192 << 10 // Faster 192 KB credit return on striped streams to keep pipe smooth
-	StripedInitialWindow         = 1 << 20   // 1 MB BDP-safe window for striped streams (prevents 3s SO_SNDBUF bloat!)
+	StripedWindowUpdateThreshold = 256 << 10 // Clean 256 KB credit return on striped streams
+	StripedInitialWindow         = 2 << 20   // 2 MB window for striped streams (saturates 16-100+ Mbps at high RTT!)
 	MaxStreamBuffer              = 24 << 20  // 24 MB hard cap per stream ring buffer
-	MaxConcurrentStreams  = 512       // Hard cap on active streams per session (prevents resource exhaustion)
-	ReorderStallTimeout   = 15 * time.Second
-	CarrierDeadTimeout    = 25 * time.Second // Max time without any RX after Ping before declaring carrier zombie
+	MaxConcurrentStreams         = 512       // Hard cap on active streams per session (prevents resource exhaustion)
+	ReorderStallTimeout          = 15 * time.Second
+	CarrierDeadTimeout           = 25 * time.Second // Max time without any RX after Ping before declaring carrier zombie
 
 	// Smart/Striped multi-carrier scheduling thresholds:
 	// - Small streams (<= 512 KB: TLS handshakes, API JSON, web/manhua images) stay 100% pinned.
@@ -40,7 +40,7 @@ const (
 	//   so a slow/jittery carrier can never HoL-block fast carriers down to 3-5 Mbps.
 	SmartStripeThreshold = 512 * 1024 // 512 KB real byte threshold before smart mode evaluates migration
 	SmartBurstFrames     = 16         // 960 KB sticky burst on the hot carrier in smart mode
-	StripedBurstFrames   = 2          // 120 KB fine-grained bursts under BDP-bounded window (prevents SO_SNDBUF bloat)
+	StripedBurstFrames   = 8          // 8-frame bursts prevent excessive cross-carrier reordering on Wi-Fi/CDN links
 
 	stripeModePinned  int32 = 0
 	stripeModeStriped int32 = 1
@@ -219,8 +219,8 @@ type Session struct {
 	Cipher   *acrypto.SessionCipher
 	MaxPad   int
 
-	onStreamOpen StreamOpenHandler
-	onUDP        UDPHandler
+	onStreamOpen  StreamOpenHandler
+	onUDP         UDPHandler
 	onConfigSync  atomic.Value // ConfigSyncHandler
 	maxPad        atomic.Int32
 	chunkSize     atomic.Int32
@@ -233,23 +233,23 @@ type Session struct {
 	strataMode    atomic.Bool  // True when operating as Aether-Strata session-level Multi-ALPN Swarm
 
 	// Carrier pool
-	carrierMu       sync.RWMutex
-	carriers        []carrier.Conn
-	retiredCarriers map[uint64]struct{}
-	carrierPlane    map[uint64]string // Strata plane tag: "express" | "media" | "bulk"
-	carrierLastRx   map[uint64]int64 // UnixNano of last received packet per carrier
-	carrierPingSent map[uint64]int64 // UnixNano of unacknowledged Ping per carrier
-	carrierRTTNs     map[uint64]int64 // Per-carrier EWMA RTT in nanoseconds
-	carrierBaseRTTNs map[uint64]int64 // Per-carrier min propagation RTT (immune to self-induced queue bloat)
-	carrierJitterNs  map[uint64]int64 // Per-carrier EWMA jitter in nanoseconds
-	carrierTxBytes  map[uint64]*atomic.Uint64
-	carrierRxBytes  map[uint64]*atomic.Uint64
-	carrierRateBps  map[uint64]*atomic.Int64 // Per-carrier live EWMA write-drain throughput (bytes/sec)
-	carrierPacer    map[uint64]*carrierPacer // Per-carrier BBR-inspired delivery-rate pacer (Pillar 4B)
-	carrierPongWait map[uint64]chan time.Duration // Make-Before-Break PingCarrier probe waiters
-	serverProbeOnce sync.Once
-	pickIdx         atomic.Uint64
-	carrierWait     chan struct{} // closed & replaced on attach to broadcast to all waiters
+	carrierMu        sync.RWMutex
+	carriers         []carrier.Conn
+	retiredCarriers  map[uint64]struct{}
+	carrierPlane     map[uint64]string // Strata plane tag: "express" | "media" | "bulk"
+	carrierLastRx    map[uint64]int64  // UnixNano of last received packet per carrier
+	carrierPingSent  map[uint64]int64  // UnixNano of unacknowledged Ping per carrier
+	carrierRTTNs     map[uint64]int64  // Per-carrier EWMA RTT in nanoseconds
+	carrierBaseRTTNs map[uint64]int64  // Per-carrier min propagation RTT (immune to self-induced queue bloat)
+	carrierJitterNs  map[uint64]int64  // Per-carrier EWMA jitter in nanoseconds
+	carrierTxBytes   map[uint64]*atomic.Uint64
+	carrierRxBytes   map[uint64]*atomic.Uint64
+	carrierRateBps   map[uint64]*atomic.Int64      // Per-carrier live EWMA write-drain throughput (bytes/sec)
+	carrierPacer     map[uint64]*carrierPacer      // Per-carrier BBR-inspired delivery-rate pacer (Pillar 4B)
+	carrierPongWait  map[uint64]chan time.Duration // Make-Before-Break PingCarrier probe waiters
+	serverProbeOnce  sync.Once
+	pickIdx          atomic.Uint64
+	carrierWait      chan struct{} // closed & replaced on attach to broadcast to all waiters
 
 	// PHANTOM v5 engines (SACK retransmit, adaptive XOR-FEC, Markov shaper, coalescer, PathBrain, PQ Double-Ratchet)
 	retransRing          *retransmitRing
@@ -323,38 +323,38 @@ func NewSessionID() [16]byte {
 func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen StreamOpenHandler, onUDP UDPHandler) *Session {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
-		ID:              id,
-		IsServer:        isServer,
-		Cipher:          cipher,
-		MaxPad:          DefaultMaxPad,
-		onStreamOpen:    onOpen,
-		onUDP:           onUDP,
-		retiredCarriers: make(map[uint64]struct{}),
-		carrierPlane:    make(map[uint64]string),
-		carrierLastRx:   make(map[uint64]int64),
-		carrierPingSent: make(map[uint64]int64),
+		ID:               id,
+		IsServer:         isServer,
+		Cipher:           cipher,
+		MaxPad:           DefaultMaxPad,
+		onStreamOpen:     onOpen,
+		onUDP:            onUDP,
+		retiredCarriers:  make(map[uint64]struct{}),
+		carrierPlane:     make(map[uint64]string),
+		carrierLastRx:    make(map[uint64]int64),
+		carrierPingSent:  make(map[uint64]int64),
 		carrierRTTNs:     make(map[uint64]int64),
 		carrierBaseRTTNs: make(map[uint64]int64),
 		carrierJitterNs:  make(map[uint64]int64),
-		carrierTxBytes:  make(map[uint64]*atomic.Uint64),
-		carrierRxBytes:  make(map[uint64]*atomic.Uint64),
-		carrierRateBps:  make(map[uint64]*atomic.Int64),
-		carrierPacer:    make(map[uint64]*carrierPacer),
-		carrierPongWait: make(map[uint64]chan time.Duration),
-		retransRing:     newRetransmitRing(),
-		rxReliable:      newReliableRxState(),
-		fecEnc:          newFECEncoder("auto"),
-		fecDec:          newFECDecoder(),
-		shaper:          newMarkovShaper(),
-		pathBrain:       newPathBrain(),
-		pendingRatchet:  make(map[uint32]pendingPQRatchet, 2),
-		udpDedupSet:     make(map[uint64]struct{}, 256),
-		carrierWait:     make(chan struct{}),
-		streams:         make(map[uint32]*Stream),
-		closedStreamSet: make(map[uint32]struct{}, 256),
-		connByID:        make(map[uint32]*ConnRecord, 80),
-		ctx:             ctx,
-		cancel:          cancel,
+		carrierTxBytes:   make(map[uint64]*atomic.Uint64),
+		carrierRxBytes:   make(map[uint64]*atomic.Uint64),
+		carrierRateBps:   make(map[uint64]*atomic.Int64),
+		carrierPacer:     make(map[uint64]*carrierPacer),
+		carrierPongWait:  make(map[uint64]chan time.Duration),
+		retransRing:      newRetransmitRing(),
+		rxReliable:       newReliableRxState(),
+		fecEnc:           newFECEncoder("auto"),
+		fecDec:           newFECDecoder(),
+		shaper:           newMarkovShaper(),
+		pathBrain:        newPathBrain(),
+		pendingRatchet:   make(map[uint32]pendingPQRatchet, 2),
+		udpDedupSet:      make(map[uint64]struct{}, 256),
+		carrierWait:      make(chan struct{}),
+		streams:          make(map[uint32]*Stream),
+		closedStreamSet:  make(map[uint32]struct{}, 256),
+		connByID:         make(map[uint32]*ConnRecord, 80),
+		ctx:              ctx,
+		cancel:           cancel,
 	}
 	s.coalescer = newBundleCoalescer(s.flushCoalescedBundle)
 	s.lastAsymRatchetAt.Store(time.Now().UnixNano())
@@ -475,7 +475,7 @@ func (s *Session) RecentConns() []ConnRecord {
 // SetStripedMode controls single-stream multi-carrier striping live:
 //   - "pinned":  each stream stays pinned to 1 carrier (lowest latency for manhua/web)
 //   - "smart":   small requests/images (<= 512 KB) stay pinned; bulk streams stay on their hot carrier
-//                and spill contiguous 480 KB bursts onto RTT-matched sibling carriers only when queuing
+//     and spill contiguous 480 KB bursts onto RTT-matched sibling carriers only when queuing
 //   - "striped": every stream bonds RTT-matched, non-degraded parallel carriers in 240 KB bursts
 func (s *Session) SetStripedMode(mode string) {
 	var code int32
@@ -574,13 +574,13 @@ func (s *Session) getWindowProfile() string {
 func (s *Session) targetBloatMs() int64 {
 	switch s.getWindowProfile() {
 	case "gaming":
-		return 15
+		return 25
 	case "balanced":
-		return 50
+		return 85
 	case "max":
-		return 120
+		return 200 // Bypasses pacing completely for maximum raw line speed
 	default:
-		return 35
+		return 75
 	}
 }
 
@@ -606,6 +606,9 @@ func (s *Session) ApplyRuntimeTuning(rt carrier.RuntimeTuning) {
 	}
 	s.SetRedundantCtrl(rt.RedundantCtrl)
 	s.SetAsymmetricSwarm(rt.AsymmetricSwarm)
+	if rt.StrataMode {
+		s.SetStrataMode(true)
+	}
 }
 
 // SetStrataMode enables Aether-Strata session-level Multi-ALPN plane affinity (Express/Media/Bulk).
@@ -766,10 +769,17 @@ func (s *Session) getAdaptiveChunkSize(streamTxBytes uint64) int {
 	}
 	switch s.getMorphMode() {
 	case "https":
-		// Vary chunk sizes across realistic HTTPS/HTTP2 response frames (12 KB .. 32 KB)
-		lim := 12*1024 + mathrand.IntN(20*1024)
-		if lim < base {
-			return lim
+		// Vary opening chunk sizes across realistic HTTPS/H2 frames (12..32 KB), then open up for sustained bulk
+		if streamTxBytes < 32*1024 {
+			lim := 12*1024 + mathrand.IntN(20*1024)
+			if lim < base {
+				return lim
+			}
+		} else {
+			lim := 32*1024 + mathrand.IntN(24*1024)
+			if lim < base {
+				return lim
+			}
 		}
 	case "video":
 		// Smooth HLS/DASH video segment chunk sizes (32 KB .. 56 KB)
@@ -855,15 +865,15 @@ func (s *Session) getInitialWindow() int64 {
 	if s.adaptiveChunk.Load() {
 		bdp, _, _ := s.measureSessionBDP()
 		if bdp > 0 {
-			win := bdp * 3
-			if win < 256<<10 {
-				win = 256 << 10
-			} else if win > 12<<20 {
-				win = 12 << 20
+			win := bdp * 4
+			if win < 768<<10 {
+				win = 768 << 10 // 768 KB floor: >34 Mbps even at 180ms CF Tunnel RTT while keeping loaded ping crisp!
+			} else if win > 16<<20 {
+				win = 16 << 20
 			}
 			return win
 		}
-		return 512 << 10
+		return 768 << 10
 	}
 	v := s.initWindow.Load()
 	if v <= 0 {
@@ -1052,11 +1062,14 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 			elapsed := now - prevStart
 			if elapsed >= int64(300*time.Millisecond) && winStartNs.CompareAndSwap(prevStart, now) {
 				winBytes.Store(0)
-				instBps := int64(float64(wb) * 1e9 / float64(elapsed))
-				if prev := rateCtr.Load(); prev <= 0 {
-					rateCtr.Store(instBps)
-				} else {
-					rateCtr.Store((prev*2 + instBps) / 3)
+				// Only update throughput estimate on active non-idle bursts (prevents idle/ping gaps poisoning pacer!)
+				if elapsed <= int64(1500*time.Millisecond) && wb >= 16*1024 {
+					instBps := int64(float64(wb) * 1e9 / float64(elapsed))
+					if prev := rateCtr.Load(); prev <= 0 {
+						rateCtr.Store(instBps)
+					} else {
+						rateCtr.Store((prev*2 + instBps) / 3)
+					}
 				}
 			}
 		}
@@ -1269,6 +1282,9 @@ func (s *Session) recordCarrierRTT(cid uint64, rttNs int64) {
 		}
 		if base := s.carrierBaseRTTNs[cid]; base <= 0 || rttNs < base {
 			s.carrierBaseRTTNs[cid] = rttNs
+		} else {
+			// Gentle upward drift prevents permanent stale baseRTT lock after Wi-Fi/CDN route changes
+			s.carrierBaseRTTNs[cid] = base + (rttNs-base)/64
 		}
 		if ch, ok := s.carrierPongWait[cid]; ok {
 			delete(s.carrierPongWait, cid)
@@ -1391,14 +1407,17 @@ func (s *Session) serverCarrierProbeLoop() {
 	s.probeCarriersRTT()
 	lastProbe := time.Now()
 
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(750 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case now := <-ticker.C:
-			if s.hasActiveStripedStreams() || now.Sub(lastProbe) >= 15*time.Second {
+			s.streamMu.RLock()
+			hasStreams := len(s.streams) > 0
+			s.streamMu.RUnlock()
+			if hasStreams || now.Sub(lastProbe) >= 15*time.Second {
 				s.probeCarriersRTT()
 				lastProbe = now
 			}
@@ -2820,7 +2839,7 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 
 	// Full striped mode (BDP-bounded BLEST/MinRTT): fine-grained 120 KB bursts under a 1 MB in-flight cap
 	// so no carrier accumulates multi-second kernel SO_SNDBUF bufferbloat.
-	if st.burstFrames == 0 || st.burstFrames >= StripedBurstFrames || cur.Degraded() || cur.QueueLen() >= 4 {
+	if st.burstFrames == 0 || st.burstFrames >= StripedBurstFrames || cur.Degraded() || cur.QueueLen() >= 8 {
 		next := st.sess.pickStripedCarrier(cur, false)
 		if next != nil {
 			if cur == nil || next.CarrierID() != cur.CarrierID() {
@@ -2835,17 +2854,25 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 }
 
 func (st *Stream) capAdaptiveSmartWindow() {
-	// Bound in-flight window to ~2x live BDP (clamped [256 KB, 6 MB]) once a smart stream actually spills across carriers
-	capWin := int64(512 << 10)
+	// Never slash below 1 MB (2x WindowUpdateThreshold) — prevents both the WindowProfile="max" deadlock
+	// and mid-burst speedtest collapse on high-RTT CDN tunnels while keeping loaded ping tight!
+	minFloor := int64(1 << 20)
+	if wf := int64(WindowUpdateThreshold * 2); wf > minFloor {
+		minFloor = wf
+	}
+	if st.sess.getWindowProfile() == "max" {
+		return
+	}
+	capWin := minFloor
 	bdp, _, _ := st.sess.measureSessionBDP()
 	if bdp > 0 {
-		bdp2 := bdp * 2
-		if bdp2 < 256<<10 {
-			bdp2 = 256 << 10
-		} else if bdp2 > 6<<20 {
-			bdp2 = 6 << 20
+		bdp3 := bdp * 3
+		if bdp3 > capWin {
+			capWin = bdp3
 		}
-		capWin = bdp2
+		if capWin > 8<<20 {
+			capWin = 8 << 20
+		}
 	}
 	st.winMu.Lock()
 	if st.sendWindow > capWin {
@@ -3168,10 +3195,12 @@ func (st *Stream) Write(p []byte) (int, error) {
 		if isPhantomMorph && st.sess.shaper != nil {
 			chunkLimit = st.sess.shaper.TargetChunkSize(curTx, chunkLimit)
 		}
-		// When adaptive XOR-FEC is active (lossy link), cap chunks at 32 KB so parity frames stay < 65535B
+		// When adaptive XOR-FEC is active (lossy link), cap payload at FECMaxPayloadSize - 384 so
+		// proto.HeaderSize(16) + pad(<=255) + relSeq(8) always fits inside FECMaxPayloadSize!
 		if isV5 && st.sess.fecEnc != nil && st.sess.retransRing != nil {
-			if st.sess.fecEnc.ActiveK(st.sess.retransRing.LossRate(), st.sess.jitterMs.Load()) >= 2 && chunkLimit > FECMaxPayloadSize {
-				chunkLimit = FECMaxPayloadSize
+			const fecSafePayload = FECMaxPayloadSize - 384
+			if st.sess.fecEnc.ActiveK(st.sess.retransRing.LossRate(), st.sess.jitterMs.Load()) >= 2 && chunkLimit > fecSafePayload {
+				chunkLimit = fecSafePayload
 			}
 		}
 		chunk := p

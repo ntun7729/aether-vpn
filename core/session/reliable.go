@@ -395,14 +395,17 @@ func (rx *reliableRxState) MarkReceived(relSeq uint64, wireBytes int) (isDup boo
 	rx.winBytes += uint64(wireBytes)
 	now := time.Now()
 	if dt := now.Sub(rx.winStart); dt >= 250*time.Millisecond {
-		bps := uint64(float64(rx.winBytes) / dt.Seconds())
-		if bps > 0xFFFFFFFF {
-			bps = 0xFFFFFFFF
-		}
-		if rx.rxRateBps == 0 {
-			rx.rxRateBps = uint32(bps)
-		} else {
-			rx.rxRateBps = uint32((uint64(rx.rxRateBps)*2 + bps) / 3)
+		// Only sample active non-idle bursts so idle/ping gaps never poison peerRxBps!
+		if dt <= 1500*time.Millisecond && rx.winBytes >= 16*1024 {
+			bps := uint64(float64(rx.winBytes) / dt.Seconds())
+			if bps > 0xFFFFFFFF {
+				bps = 0xFFFFFFFF
+			}
+			if rx.rxRateBps == 0 {
+				rx.rxRateBps = uint32(bps)
+			} else {
+				rx.rxRateBps = uint32((uint64(rx.rxRateBps)*2 + bps) / 3)
+			}
 		}
 		rx.winBytes = 0
 		rx.winStart = now

@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -58,10 +59,10 @@ const (
 )
 
 func init() {
-	// Keep Go heap strictly bounded inside Android's VPN service process to prevent LMK OOM kills
-	// under heavy 24-image bursts or sustained downloads while maintaining full throughput.
-	debug.SetMemoryLimit(96 << 20)
-	debug.SetGCPercent(60)
+	// Keep Go heap bounded inside Android's VPN service process while avoiding excessive GC pauses
+	// during sustained high-rate bursts.
+	debug.SetMemoryLimit(160 << 20)
+	debug.SetGCPercent(80)
 }
 
 var udpBufPool = sync.Pool{
@@ -395,6 +396,8 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)
 	sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 64 * 1024, Default: 1 << 20, Max: 4 << 20}
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)
+	modRcv := tcpip.TCPModerateReceiveBufferOption(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modRcv)
 
 	if err := s.CreateNIC(nicID, linkEP); err != nil {
 		runCancel()
@@ -744,6 +747,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		_ = mgr.Close()
 		return errors.New("connection cancelled")
 	}
+	// Enable O_NONBLOCK on the Android TUN fd so Go's netpoller immediately wakes read(2) on Close()
+	// and never leaves a zombie TUN interface lingering across fast disconnect->reconnect!
+	_ = syscall.SetNonblock(tunFd, true)
 	tunFile := os.NewFile(uintptr(tunFd), "aether-tun")
 	if tunFile == nil {
 		starting = false
@@ -848,6 +854,13 @@ func StopVPN() error {
 	if cancelDial != nil {
 		cancelDial()
 	}
+	// Always evict pooled QUIC/H2 sockets and stale edge/DNS caches on disconnect so a fast reconnect
+	// never inherits a 30s-lingering zombie socket or poisoned cache from the old VPN session!
+	carrier.EvictSharedH3All()
+	carrier.EvictSharedH2All()
+	carrier.ClearStreamOneCache()
+	carrier.ClearCleanDomainCache()
+	carrier.ClearECHNegCache()
 	if inst == nil {
 		return nil
 	}
@@ -873,6 +886,7 @@ func OnNetworkChanged() {
 	if inst != nil && inst.mgr != nil {
 		carrier.EvictSharedH3All()
 		carrier.EvictSharedH2All()
+		carrier.ClearCleanDomainCache()
 		inst.mgr.TriggerRoaming()
 	}
 }
@@ -2177,12 +2191,12 @@ func PingNodes(nodesJSON string) string {
 							dialTarget = resolved
 						}
 					}
-					d := &net.Dialer{Timeout: 3500 * time.Millisecond}
+					d := &net.Dialer{Timeout: 1800 * time.Millisecond}
 					return d.DialContext(ctx, network, dialTarget)
 				},
 			}
 			defer tr.CloseIdleConnections()
-			ctx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
 			defer cancel()
 			hc := &http.Client{Timeout: 4500 * time.Millisecond, Transport: tr}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)

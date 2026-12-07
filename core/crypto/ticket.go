@@ -19,8 +19,8 @@ const (
 )
 
 var (
-	ErrInvalidTicket = errors.New("aether/ticket: invalid or tampered resumption ticket")
-	ErrExpiredTicket = errors.New("aether/ticket: resumption ticket expired")
+	ErrInvalidTicket  = errors.New("aether/ticket: invalid or tampered resumption ticket")
+	ErrExpiredTicket  = errors.New("aether/ticket: resumption ticket expired")
 	ErrReplayedTicket = errors.New("aether/ticket: 0-RTT resumption ticket already used")
 )
 

@@ -624,7 +624,8 @@ data class AetherConfig(
 
             val curPathNorm = customPath.trim().trimEnd('/').ifBlank { "/ws/sync" }
             val nextPathNorm = nextPath.trim().trimEnd('/').ifBlank { "/ws/sync" }
-            val needsReconnect = nextCipher != cipher ||
+	// Note: Do NOT trigger reconnect on server-echoed fallback_url differences (breaks non-admin sync double-reconnect loop!).
+	val needsReconnect = nextCipher != cipher ||
                 nextTransport != transport ||
                 nextEchEnabled != echEnabled ||
                 nextEchDomain != echDomain ||
@@ -645,8 +646,7 @@ data class AetherConfig(
                 nextTotpPaths != totpPaths ||
                 nextZeroRtt != zeroRtt ||
                 nextDialTimeout != dialTimeoutSec ||
-                nextCarriers != carriers ||
-                nextFallback != fallbackUrl
+                nextCarriers != carriers
 
             val updated = copy(
                 protocolProfile = nextProfile,

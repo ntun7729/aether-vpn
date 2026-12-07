@@ -25,9 +25,9 @@ const (
 	ModeAttachLane byte = 0x01
 	ModeZeroRTT    byte = 0x02
 
-	HSFlagPQ768   byte = 0x01
-	HSFlagPQ1024  byte = 0x02
-	HSFlagTicket  byte = 0x04
+	HSFlagPQ768  byte = 0x01
+	HSFlagPQ1024 byte = 0x02
+	HSFlagTicket byte = 0x04
 
 	HSStatusOK          byte = 0x00
 	HSStatusUnknownSess byte = 0x01

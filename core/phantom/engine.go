@@ -235,14 +235,16 @@ func (lc *laneConn) writerLoop() {
 		prevStart := lc.winStartNs.Load()
 		if elapsed := nowNs - prevStart; elapsed >= int64(300*time.Millisecond) && lc.winStartNs.CompareAndSwap(prevStart, nowNs) {
 			lc.winBytes.Store(0)
-			instBps := int64(float64(wb) * 1e9 / float64(elapsed))
-			if prev := lc.rateBps.Load(); prev <= 0 {
-				lc.rateBps.Store(instBps)
-			} else {
-				lc.rateBps.Store((prev*2 + instBps) / 3)
+			if elapsed <= int64(1500*time.Millisecond) && wb >= 16*1024 {
+				instBps := int64(float64(wb) * 1e9 / float64(elapsed))
+				if prev := lc.rateBps.Load(); prev <= 0 {
+					lc.rateBps.Store(instBps)
+				} else {
+					lc.rateBps.Store((prev*2 + instBps) / 3)
+				}
 			}
 		}
-		lc.degraded.Store(time.Since(t0) > 150*time.Millisecond)
+		lc.degraded.Store(time.Since(t0) > 600*time.Millisecond)
 		if len(oc.rekey) > 0 {
 			dir := "s2c"
 			if lc.isClient {
@@ -854,20 +856,20 @@ type UDPHandler func(flowID uint32, addr Address, payload []byte)
 type SyncHandler func(payload []byte)
 
 type Session struct {
-	id         [16]byte
-	isClient   bool
-	keys       SessionKeys
-	endpoint   string
-	hsMs       int64
-	createdAt  time.Time
+	id        [16]byte
+	isClient  bool
+	keys      SessionKeys
+	endpoint  string
+	hsMs      int64
+	createdAt time.Time
 
 	lanesMu    sync.RWMutex
 	lanes      []*laneConn
 	lanePickRR atomic.Uint64
 
-	streamsMu  sync.RWMutex
-	streams    map[uint32]*Stream
-	nextSID    atomic.Uint32
+	streamsMu sync.RWMutex
+	streams   map[uint32]*Stream
+	nextSID   atomic.Uint32
 
 	// Runtime live-tunable knobs (100% compatible with every AetherVPN setting!)
 	paddingMode     atomic.Value // string
@@ -956,8 +958,39 @@ func NewSession(
 		s.nextSID.Store(1) // odd stream IDs for client
 	} else {
 		s.nextSID.Store(2)
+		go s.serverPingLoop()
 	}
 	return s
+}
+
+// serverPingLoop measures live lane RTT & BDP from the server side (750ms active, 15s idle)
+// so server-side Copa pacing and BDP window sizing are never blind (rttNs == 0).
+func (s *Session) serverPingLoop() {
+	initTimer := time.NewTimer(250 * time.Millisecond)
+	select {
+	case <-initTimer.C:
+	case <-s.ctx.Done():
+		initTimer.Stop()
+		return
+	}
+	s.PingAllLanes()
+	lastPing := time.Now()
+	ticker := time.NewTicker(750 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case now := <-ticker.C:
+			s.streamsMu.RLock()
+			hasStreams := len(s.streams) > 0
+			s.streamsMu.RUnlock()
+			if hasStreams || now.Sub(lastPing) >= 15*time.Second {
+				s.PingAllLanes()
+				lastPing = now
+			}
+		}
+	}
 }
 
 func (s *Session) SetHandlers(onStream StreamHandler, onUDP UDPHandler, onSync SyncHandler) {
@@ -984,12 +1017,12 @@ func (s *Session) SetOnTicket(fn func(ticket []byte, root [32]byte)) {
 		}
 	}
 }
-func (s *Session) SetPaddingMode(m string)                           { s.paddingMode.Store(m) }
-func (s *Session) SetMorphMode(m string)                             { s.morphMode.Store(m) }
-func (s *Session) SetWindowProfile(m string)                         { s.windowProfile.Store(m) }
-func (s *Session) SetStripedMode(m string)                           { s.stripedMode.Store(m) }
-func (s *Session) SetRedundantCtrl(v bool)                           { s.redundantCtrl.Store(v) }
-func (s *Session) SetAsymmetricSwarm(v bool)                         { s.asymmetricSwarm.Store(v) }
+func (s *Session) SetPaddingMode(m string)   { s.paddingMode.Store(m) }
+func (s *Session) SetMorphMode(m string)     { s.morphMode.Store(m) }
+func (s *Session) SetWindowProfile(m string) { s.windowProfile.Store(m) }
+func (s *Session) SetStripedMode(m string)   { s.stripedMode.Store(m) }
+func (s *Session) SetRedundantCtrl(v bool)   { s.redundantCtrl.Store(v) }
+func (s *Session) SetAsymmetricSwarm(v bool) { s.asymmetricSwarm.Store(v) }
 func (s *Session) SetFECMode(m string) {
 	s.fecMode.Store(m)
 	if s.fecEnc != nil {
@@ -1053,13 +1086,13 @@ func (s *Session) targetBloatMs() int64 {
 	wp, _ := s.windowProfile.Load().(string)
 	switch strings.ToLower(strings.TrimSpace(wp)) {
 	case "gaming", "low_latency":
-		return 15
+		return 25
 	case "balanced":
-		return 50
+		return 85
 	case "max":
-		return 120
+		return 200 // Bypasses pacing for raw line rate
 	default:
-		return 35
+		return 75
 	}
 }
 
@@ -1118,13 +1151,13 @@ func (s *Session) windowSizes() (recvWin, chunk int) {
 	case "auto", "adaptive":
 		bdp, totalBps, rtt := s.measureSessionBDP()
 		jit := s.maxJitterMs()
-		win := 512 * 1024
+		win := 768 * 1024
 		if bdp > 0 {
-			w := int(bdp * 3)
-			if w < 256*1024 {
-				w = 256 * 1024
-			} else if w > 12*1024*1024 {
-				w = 12 * 1024 * 1024
+			w := int(bdp * 4)
+			if w < 768*1024 {
+				w = 768 * 1024 // 768 KB floor: >34 Mbps even at 180ms CF Tunnel RTT while keeping loaded ping crisp!
+			} else if w > 16*1024*1024 {
+				w = 16 * 1024 * 1024
 			}
 			win = w
 		}
@@ -2435,11 +2468,11 @@ func (s *Session) Close() error {
 // ---------------------------------------------------------------------------
 
 type Server struct {
-	psk         []byte
-	replay      *ReplayCache
-	tickets     *TicketVault
-	upgrader    websocket.Upgrader
-	serveDecoy  func(http.ResponseWriter, *http.Request)
+	psk            []byte
+	replay         *ReplayCache
+	tickets        *TicketVault
+	upgrader       websocket.Upgrader
+	serveDecoy     func(http.ResponseWriter, *http.Request)
 	onStream       func(ctx context.Context, sess *Session, st *Stream, addr Address, initialData []byte)
 	onUDP          func(sess *Session, flowID uint32, addr Address, payload []byte)
 	onSync         func(sess *Session, payload []byte)
@@ -2948,11 +2981,16 @@ func DialSession(
 		_ = lane.Close()
 		return nil, err
 	}
+	stopClose := context.AfterFunc(ctx, func() { _ = lane.Close() })
 	if err := lane.WriteFrame(prologue); err != nil {
+		stopClose()
 		_ = lane.Close()
 		return nil, err
 	}
 	respWire, err := lane.ReadFrame()
+	if !stopClose() && err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		_ = lane.Close()
 		return nil, err
@@ -3024,11 +3062,16 @@ func AttachLane(
 		_ = lane.Close()
 		return err
 	}
+	stopClose := context.AfterFunc(ctx, func() { _ = lane.Close() })
 	if err := lane.WriteFrame(prologue); err != nil {
+		stopClose()
 		_ = lane.Close()
 		return err
 	}
 	respWire, err := lane.ReadFrame()
+	if !stopClose() && err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		_ = lane.Close()
 		return err

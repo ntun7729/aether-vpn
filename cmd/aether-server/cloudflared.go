@@ -134,11 +134,11 @@ func startCloudflaredSupervisor(ctx context.Context, token string, debugLogs boo
 				"--metrics", "127.0.0.1:0",
 				"run",
 			)
-			// Clean child env: inject TUNNEL_TOKEN + bounded Go heap, never inherit AETHER_PSK / ADMIN_KEY!
+			// Clean child env: inject TUNNEL_TOKEN + generous Go heap, never inherit AETHER_PSK / ADMIN_KEY!
 			cmd.Env = []string{
 				"PATH=" + os.Getenv("PATH"),
 				"HOME=/tmp",
-				"GOMEMLIMIT=96MiB",
+				"GOMEMLIMIT=160MiB",
 				"TUNNEL_TOKEN=" + token,
 			}
 			if debugLogs {

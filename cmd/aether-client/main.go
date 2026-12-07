@@ -27,7 +27,7 @@ import (
 )
 
 type Config struct {
-	Listen            string             `json:"listen"`         // e.g. 127.0.0.1:1080 (SOCKS5 + HTTP CONNECT auto-detect)
+	Listen            string             `json:"listen"` // e.g. 127.0.0.1:1080 (SOCKS5 + HTTP CONNECT auto-detect)
 	PSK               string             `json:"psk"`
 	Carriers          int                `json:"carriers"`       // Parallel carriers (default 4)
 	Cipher            string             `json:"cipher"`         // xchacha20-poly1305 | aes-256-gcm | aes-128-gcm | chacha20-poly1305 | none

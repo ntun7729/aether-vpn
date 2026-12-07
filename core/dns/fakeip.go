@@ -10,7 +10,7 @@ import (
 const (
 	// FakeIP pool sits inside RFC 2544 198.18.0.0/15, starting at 198.18.1.1 (leaving 198.18.0.1 for virtual DNS).
 	fakeIPBase uint32 = (198 << 24) | (18 << 16) | (1 << 8) | 1 // 198.18.1.1
-	fakeIPSize uint32 = 32768                                    // 198.18.1.1 .. 198.18.129.0
+	fakeIPSize uint32 = 32768                                   // 198.18.1.1 .. 198.18.129.0
 )
 
 // FakeIPPool maps domain names <-> 198.18.x.y virtual IPv4 addresses in O(1) (<0.5ms local DNS resolution).

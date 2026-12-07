@@ -53,11 +53,11 @@ func newFakeCarrierPair(idA, idB uint64, delayA, delayB time.Duration) (*fakeCar
 	return a, b
 }
 
-func (c *fakeCarrier) CarrierID() uint64     { return c.id }
+func (c *fakeCarrier) CarrierID() uint64             { return c.id }
 func (c *fakeCarrier) GetEndpoint() carrier.Endpoint { return c.ep }
-func (c *fakeCarrier) IsClosed() bool        { return c.closed.Load() }
-func (c *fakeCarrier) Degraded() bool        { return c.degraded.Load() }
-func (c *fakeCarrier) QueueLen() int         { return int(c.queueLen.Load()) }
+func (c *fakeCarrier) IsClosed() bool                { return c.closed.Load() }
+func (c *fakeCarrier) Degraded() bool                { return c.degraded.Load() }
+func (c *fakeCarrier) QueueLen() int                 { return int(c.queueLen.Load()) }
 func (c *fakeCarrier) SetOnWritten(fn func(int)) {
 	if fn != nil {
 		c.onWritten.Store(fn)

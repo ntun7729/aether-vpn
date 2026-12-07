@@ -26,13 +26,47 @@ const (
 )
 
 type sharedH2Conn struct {
-	key       string
-	tr        *http2.Transport
-	mu        sync.Mutex
-	refs      int
-	broken    bool
-	closed    bool
-	idleTimer *time.Timer
+	key         string
+	tr          *http2.Transport
+	mu          sync.Mutex
+	activeConns map[net.Conn]struct{}
+	refs        int
+	broken      bool
+	closed      bool
+	idleTimer   *time.Timer
+}
+
+func (s *sharedH2Conn) trackConn(c net.Conn) net.Conn {
+	if c == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = c.Close()
+		return c
+	}
+	if s.activeConns == nil {
+		s.activeConns = make(map[net.Conn]struct{}, 4)
+	}
+	s.activeConns[c] = struct{}{}
+	s.mu.Unlock()
+	return &trackedH2Conn{Conn: c, owner: s}
+}
+
+type trackedH2Conn struct {
+	net.Conn
+	owner *sharedH2Conn
+	once  sync.Once
+}
+
+func (tc *trackedH2Conn) Close() error {
+	tc.once.Do(func() {
+		tc.owner.mu.Lock()
+		delete(tc.owner.activeConns, tc.Conn)
+		tc.owner.mu.Unlock()
+	})
+	return tc.Conn.Close()
 }
 
 func (s *sharedH2Conn) closeNow() {
@@ -46,7 +80,15 @@ func (s *sharedH2Conn) closeNow() {
 		s.idleTimer.Stop()
 		s.idleTimer = nil
 	}
+	conns := make([]net.Conn, 0, len(s.activeConns))
+	for c := range s.activeConns {
+		conns = append(conns, c)
+	}
+	s.activeConns = nil
 	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 	if s.tr != nil {
 		s.tr.CloseIdleConnections()
 	}
@@ -189,35 +231,42 @@ func AcquireSharedH2WithLimit(ep Endpoint, host, port string, isCleartext bool, 
 		c.mu.Unlock()
 	}
 
-	var tr *http2.Transport
+	c := &sharedH2Conn{
+		key:  key,
+		refs: 1,
+	}
 	epCopy := ep
 	if isCleartext {
-		tr = &http2.Transport{
+		c.tr = &http2.Transport{
 			AllowHTTP:          true,
 			DisableCompression: true,
+			MaxReadFrameSize:   256 * 1024,
 			ReadIdleTimeout:    25 * time.Second,
 			PingTimeout:        10 * time.Second,
 			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				return DialStealthTCP(dctx, epCopy, network, addr, port, timeout)
+				nc, err := DialStealthTCP(dctx, epCopy, network, addr, port, timeout)
+				if err != nil {
+					return nil, err
+				}
+				return c.trackConn(nc), nil
 			},
 		}
 	} else {
-		tr = &http2.Transport{
+		c.tr = &http2.Transport{
 			DisableCompression: true,
+			MaxReadFrameSize:   256 * 1024,
 			ReadIdleTimeout:    25 * time.Second,
 			PingTimeout:        10 * time.Second,
 			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 				epH2 := epCopy
 				epH2.ALPNMode = "h2"
-				return DialStealthTLS(dctx, epH2, network, addr, host, port, []string{"h2"}, timeout)
+				nc, err := DialStealthTLS(dctx, epH2, network, addr, host, port, []string{"h2"}, timeout)
+				if err != nil {
+					return nil, err
+				}
+				return c.trackConn(nc), nil
 			},
 		}
-	}
-
-	c := &sharedH2Conn{
-		key:  key,
-		tr:   tr,
-		refs: 1,
 	}
 	sharedH2Conns[key] = append(sharedH2Conns[key], c)
 	sharedH2Mu.Unlock()

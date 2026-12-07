@@ -26,21 +26,21 @@ func TestRouterPrecedenceAndMatching(t *testing.T) {
 	}{
 		{"example.com", "", ActionDirect},
 		{"www.example.com", "", ActionDirect},
-		{"api.example.com", "", ActionProxy},          // proxy overrides direct parent
-		{"v2.api.example.com", "", ActionProxy},       // subdomain of proxy
-		{"ads.api.example.com", "", ActionBlock},      // block overrides proxy + direct
-		{"x.ads.api.example.com", "", ActionBlock},    // subdomain of block
-		{"app.mybank.com", "", ActionDirect},          // wildcard *.mybank.com
-		{"telemetry.mybank.com", "", ActionBlock},     // block overrides direct
-		{"exact.only.org", "", ActionDirect},          // exact match
-		{"sub.exact.only.org", "", ActionDefault},     // full: does NOT match subdomain
-		{"google.com", "", ActionDefault},             // unmatched
-		{"", "10.0.0.5", ActionDirect},                // CIDR direct
-		{"", "10.10.1.5", ActionProxy},                // CIDR proxy overrides direct
-		{"", "10.10.10.10", ActionBlock},              // CIDR block overrides proxy+direct
-		{"", "192.168.1.50", ActionDirect},            // single IP /32
-		{"", "192.168.1.51", ActionDefault},           // outside /32
-		{"", "2001:db8::1", ActionDirect},             // IPv6 CIDR
+		{"api.example.com", "", ActionProxy},            // proxy overrides direct parent
+		{"v2.api.example.com", "", ActionProxy},         // subdomain of proxy
+		{"ads.api.example.com", "", ActionBlock},        // block overrides proxy + direct
+		{"x.ads.api.example.com", "", ActionBlock},      // subdomain of block
+		{"app.mybank.com", "", ActionDirect},            // wildcard *.mybank.com
+		{"telemetry.mybank.com", "", ActionBlock},       // block overrides direct
+		{"exact.only.org", "", ActionDirect},            // exact match
+		{"sub.exact.only.org", "", ActionDefault},       // full: does NOT match subdomain
+		{"google.com", "", ActionDefault},               // unmatched
+		{"", "10.0.0.5", ActionDirect},                  // CIDR direct
+		{"", "10.10.1.5", ActionProxy},                  // CIDR proxy overrides direct
+		{"", "10.10.10.10", ActionBlock},                // CIDR block overrides proxy+direct
+		{"", "192.168.1.50", ActionDirect},              // single IP /32
+		{"", "192.168.1.51", ActionDefault},             // outside /32
+		{"", "2001:db8::1", ActionDirect},               // IPv6 CIDR
 		{"www.example.com", "10.10.10.10", ActionBlock}, // IP block overrides domain direct
 		{"www.example.com", "10.10.1.5", ActionProxy},   // IP proxy overrides domain direct
 	}

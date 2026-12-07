@@ -17,7 +17,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "16.0.0"
+const serverVersion = "16.0.1"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -454,9 +454,9 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		"recent_conns":      recentConns,
 		"sync_config":       sc,
 		"config": map[string]any{
-			"tunnel_path":      s.path,
-			"protocol_profile": sc.ProtocolProfile,
-			"upstream_dns":     sc.UpstreamDNS,
+			"tunnel_path":         s.path,
+			"protocol_profile":    sc.ProtocolProfile,
+			"upstream_dns":        sc.UpstreamDNS,
 			"block_dot":           sc.BlockDoT,
 			"adblock_sni":         sc.AdblockSNI,
 			"adblock_block":       sc.AdblockBlock,
@@ -501,10 +501,10 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"decoy_url":           sc.DecoyURL,
 			"idle_power":          sc.IdlePower,
 			"carriers":            sc.Carriers,
-			"dns_preset":       sc.DNSPreset,
-			"custom_dns":       sc.CustomDNS,
-			"fallback_url":     sc.FallbackURL,
-			"updated_at":       sc.UpdatedAt,
+			"dns_preset":          sc.DNSPreset,
+			"custom_dns":          sc.CustomDNS,
+			"fallback_url":        sc.FallbackURL,
+			"updated_at":          sc.UpdatedAt,
 		},
 		"sessions": sessions,
 	})

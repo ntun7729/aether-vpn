@@ -38,13 +38,13 @@ func newPipeCarrierPair(idA, idB uint64, tr string) (*pipeCarrier, *pipeCarrier)
 	return a, b
 }
 
-func (p *pipeCarrier) CarrierID() uint64            { return p.id }
+func (p *pipeCarrier) CarrierID() uint64             { return p.id }
 func (p *pipeCarrier) GetEndpoint() carrier.Endpoint { return p.ep }
-func (p *pipeCarrier) IsClosed() bool               { return p.closed.Load() }
-func (p *pipeCarrier) Degraded() bool               { return false }
-func (p *pipeCarrier) QueueLen() int                { return len(p.tx) }
-func (p *pipeCarrier) SetOnWritten(fn func(int))    { p.onWritten.Store(fn) }
-func (p *pipeCarrier) WritePacket(pkt []byte) error { return p.WritePacketPriority(pkt, false) }
+func (p *pipeCarrier) IsClosed() bool                { return p.closed.Load() }
+func (p *pipeCarrier) Degraded() bool                { return false }
+func (p *pipeCarrier) QueueLen() int                 { return len(p.tx) }
+func (p *pipeCarrier) SetOnWritten(fn func(int))     { p.onWritten.Store(fn) }
+func (p *pipeCarrier) WritePacket(pkt []byte) error  { return p.WritePacketPriority(pkt, false) }
 
 func (p *pipeCarrier) WritePacketPriority(pkt []byte, _ bool) error {
 	if p.closed.Load() {

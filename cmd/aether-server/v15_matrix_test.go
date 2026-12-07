@@ -282,6 +282,22 @@ func TestV15FullProtocolAndSettingsCompatibilityMatrix(t *testing.T) {
 			},
 		},
 		{
+			name: "v5_max_window_smart_striped_no_deadlock",
+			cfg: session.ClientConfig{
+				PSK:           psk,
+				Carriers:      3,
+				Cipher:        "xchacha20-poly1305",
+				PQLevel:       "768",
+				WindowProfile: "max",
+				StripedMode:   "smart",
+				PaddingMode:   "balanced",
+				FECMode:       "always",
+				Endpoints: []carrier.Endpoint{
+					{Name: "max-smart", URL: wsURL, Transport: "ws", WireMask: true, Priority: 0},
+				},
+			},
+		},
+		{
 			name: "strata_stealth_morph_totp_fec_always",
 			cfg: session.ClientConfig{
 				PSK:             psk,

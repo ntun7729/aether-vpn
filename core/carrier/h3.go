@@ -50,20 +50,20 @@ type H3Carrier struct {
 	wireMaskActive bool
 	wireMaskPSK    []byte
 	downMask       *acrypto.WireMask
-	highCh        chan []byte
-	bulkCh        chan []byte
-	jobsCh        chan turboSendJob
-	expressJobsCh chan turboSendJob
-	orderedSeq    atomic.Uint64
-	expressSeq    atomic.Uint64
-	inFlightUL    atomic.Int32
-	onWritten  atomic.Value // func(int)
-	degraded   atomic.Bool
-	closed     atomic.Bool
-	closeOnce  sync.Once
-	closeCh    chan struct{}
-	runCtx     context.Context
-	runCancel  context.CancelFunc
+	highCh         chan []byte
+	bulkCh         chan []byte
+	jobsCh         chan turboSendJob
+	expressJobsCh  chan turboSendJob
+	orderedSeq     atomic.Uint64
+	expressSeq     atomic.Uint64
+	inFlightUL     atomic.Int32
+	onWritten      atomic.Value // func(int)
+	degraded       atomic.Bool
+	closed         atomic.Bool
+	closeOnce      sync.Once
+	closeCh        chan struct{}
+	runCtx         context.Context
+	runCancel      context.CancelFunc
 
 	downMu       sync.Mutex
 	downCond     *sync.Cond
@@ -416,14 +416,14 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		wireMaskPSK:    []byte(ep.PSK),
 		downMask:       downMask,
 		highCh:         make(chan []byte, 256),
-		bulkCh:        make(chan []byte, 16),
-		jobsCh:        make(chan turboSendJob, 8),
-		expressJobsCh: make(chan turboSendJob, 64),
-		closeCh:       make(chan struct{}),
-		runCtx:      reqCtx,
-		runCancel:   reqCancel,
-		nextDownSeq: 1,
-		pendingDown: make(map[uint64][]byte, 32),
+		bulkCh:         make(chan []byte, 16),
+		jobsCh:         make(chan turboSendJob, 8),
+		expressJobsCh:  make(chan turboSendJob, 64),
+		closeCh:        make(chan struct{}),
+		runCtx:         reqCtx,
+		runCancel:      reqCancel,
+		nextDownSeq:    1,
+		pendingDown:    make(map[uint64][]byte, 32),
 	}
 	c.downCond = sync.NewCond(&c.downMu)
 	c.rawDatagramsOK.Store(rawDatagrams)

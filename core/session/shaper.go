@@ -61,10 +61,10 @@ func (m *markovShaper) nextState(isBulk bool) int {
 }
 
 // TargetChunkSize computes the shaped chunk limit for a stream write in "phantom" morph mode.
-// Interactive / initial stream bytes (<64 KB) follow Markov HTTPS record lengths;
-// sustained bulk transfers (>=64 KB) graduate to jittered 36..60 KB chunks (no throughput regression!).
+// Opening stream bytes (<16 KB) follow Markov HTTPS record lengths to defeat TLS-in-TLS classifiers;
+// sustained bulk transfers (>=16 KB) graduate to jittered 36..60 KB chunks (zero bulk throughput loss!).
 func (m *markovShaper) TargetChunkSize(streamTxBytes uint64, baseChunk int) int {
-	if streamTxBytes >= 64*1024 {
+	if streamTxBytes >= 16*1024 {
 		m.nextState(true)
 		lo := 36 * 1024
 		hi := baseChunk

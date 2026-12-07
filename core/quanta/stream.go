@@ -373,9 +373,6 @@ func (s *Stream) Write(p []byte) (int, error) {
 			if _, werr := s.rw.Write(wire); werr != nil {
 				return writtenPayload, werr
 			}
-			if s.flusher != nil {
-				s.flusher.Flush()
-			}
 		} else {
 			if _, werr := s.pw.Write(wire); werr != nil {
 				return writtenPayload, werr
@@ -385,6 +382,10 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if s.onTx != nil {
 			s.onTx(int64(len(chunks[i])))
 		}
+	}
+	// Coalesce chunks within a single Write() into one H2/H3 flush (reduces loopback cloudflared framing overhead!)
+	if s.isServer && s.flusher != nil {
+		s.flusher.Flush()
 	}
 	return len(p), nil
 }

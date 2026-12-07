@@ -230,7 +230,7 @@ func TestOrderedStripingOutOfOrderAnd4MB(t *testing.T) {
 	// 1. Direct out-of-order reassembly + FIN arriving BEFORE missing chunks
 	s := New(NewSessionID(), nil, false, nil, nil)
 	st := newStream(s, 1, nil, true)
-	st.deliverEOF(4)               // FIN arrives early!
+	st.deliverEOF(4)                // FIN arrives early!
 	st.deliverData(3, []byte("CC")) // Seq 3 arrives before 1 & 2
 	st.deliverData(1, []byte("AA"))
 	st.deliverData(2, []byte("BB"))

@@ -8,28 +8,33 @@ import (
 )
 
 const (
-	phantomPacerMinRate   = 128 * 1024      // 128 KB/s (1 Mbps) per-lane floor
-	phantomPacerFallback  = 4 * 1024 * 1024 // 4 MB/s prior before first rate sample
-	phantomPacerMinBurst  = 32 * 1024
-	phantomPacerMaxBurst  = 256 * 1024
-	phantomPacerMaxSleep  = 30 * time.Millisecond
-	phantomFECMaxPayload  = 32 * 1024
-	phantomFECMaxRxGroups = 16
+	phantomPacerMinRate    = 256 * 1024      // 256 KB/s (2 Mbps) per-lane floor
+	phantomPacerFallback   = 4 * 1024 * 1024 // 4 MB/s prior before first rate sample
+	phantomPacerMinBurst   = 64 * 1024
+	phantomPacerMaxBurst   = 512 * 1024
+	phantomPacerMaxSleep   = 20 * time.Millisecond
+	phantomPacerPeakWindow = 8 * time.Second
+	phantomFECMaxPayload   = 32 * 1024
+	phantomFECMaxRxGroups  = 16
 )
 
-// lanePacer implements Copa delay-gradient + delivery-rate pacing per PHANTOM lane.
-// P0/P1 express cells bypass pacing completely; only bulk P2 cells are paced when
-// queue depth or delay bloat builds up.
+// lanePacer implements BBR/Copa windowed-max bottleneck bandwidth pacing per PHANTOM lane.
+// P0/P1 express cells bypass pacing completely; only bulk P2 cells are paced against windowed-max BtlBw
+// so standing queues stay shallow without self-throttling decay spirals.
 type lanePacer struct {
-	mu      sync.Mutex
-	tokens  float64
-	lastRef time.Time
+	mu       sync.Mutex
+	tokens   float64
+	lastRef  time.Time
+	peakRate float64
+	peakAt   time.Time
 }
 
 func newLanePacer() *lanePacer {
+	now := time.Now()
 	return &lanePacer{
 		tokens:  phantomPacerMinBurst * 2,
-		lastRef: time.Now(),
+		lastRef: now,
+		peakAt:  now,
 	}
 }
 
@@ -37,21 +42,47 @@ func (p *lanePacer) PaceBulk(bytes int, rateBps int64, queueLen int, bloatMs, ta
 	if bytes <= 0 {
 		return 0
 	}
-	if targetBloatMs <= 0 {
-		targetBloatMs = 35
-	}
-	if queueLen < 3 && bloatMs <= targetBloatMs {
+	if targetBloatMs >= 150 {
 		return 0
 	}
-	gain := 1.20
+	if targetBloatMs <= 0 {
+		targetBloatMs = 75
+	}
+
+	now := time.Now()
+	p.mu.Lock()
+	if rateBps > 0 {
+		d := float64(rateBps)
+		if d >= p.peakRate || p.peakRate <= 0 {
+			p.peakRate = d
+			p.peakAt = now
+		} else if now.Sub(p.peakAt) > phantomPacerPeakWindow {
+			decayed := p.peakRate * 0.88
+			if d > decayed {
+				decayed = d
+			}
+			p.peakRate = decayed
+			p.peakAt = now
+		}
+	}
+	effectiveBw := p.peakRate
+	if float64(rateBps) > effectiveBw {
+		effectiveBw = float64(rateBps)
+	}
+
+	if queueLen < 6 && bloatMs <= targetBloatMs {
+		p.lastRef = now
+		p.mu.Unlock()
+		return 0
+	}
+
+	gain := 1.25
 	if bloatMs > targetBloatMs {
-		gain = 0.80
-	} else if bloatMs > targetBloatMs/2 {
-		gain = 1.00
+		gain = 0.88
 	}
 	var rate float64
-	if rateBps > 0 {
-		rate = float64(rateBps) * gain
+	if effectiveBw > 0 {
+		rate = effectiveBw * gain
 		if rate < phantomPacerMinRate {
 			rate = phantomPacerMinRate
 		}
@@ -60,7 +91,7 @@ func (p *lanePacer) PaceBulk(bytes int, rateBps int64, queueLen int, bloatMs, ta
 	}
 	maxBurst := float64(phantomPacerMaxBurst)
 	if laneBDP > 0 {
-		b := float64(laneBDP) * 0.5
+		b := float64(laneBDP)
 		if b < phantomPacerMinBurst {
 			b = phantomPacerMinBurst
 		} else if b > phantomPacerMaxBurst {
@@ -69,8 +100,6 @@ func (p *lanePacer) PaceBulk(bytes int, rateBps int64, queueLen int, bloatMs, ta
 		maxBurst = b
 	}
 
-	now := time.Now()
-	p.mu.Lock()
 	elapsed := now.Sub(p.lastRef).Seconds()
 	if elapsed > 0 {
 		p.tokens += elapsed * rate

@@ -119,11 +119,11 @@ var (
 		PreferH1:        true,
 	}
 	ProfileGRPC = TurboProfile{
-		Name:            "grpc",
-		PathSuffix:      "/grpc",
-		DefaultPath:     GRPCStealthPath,
-		ContentType:     "application/grpc",
-		Accept:          "application/grpc",
+		Name:        "grpc",
+		PathSuffix:  "/grpc",
+		DefaultPath: GRPCStealthPath,
+		ContentType: "application/grpc",
+		Accept:      "application/grpc",
 		ExtraHeaders: map[string]string{
 			"TE": "trailers",
 		},
@@ -422,6 +422,7 @@ type turboSendJob struct {
 // TurboCarrier implements the unified v5.5.0 Turbo-Duplex HTTP/2 client carrier:
 //   - Downlink: 4x parallel HTTP/2 GET lanes on the SAME TCP connection (strict seq reassembly, auto-refreshing extra lanes)
 //   - Uplink:   6x pipelined concurrent HTTP/2 POST workers (512 KB coalesced binary batches)
+//
 // Powers H2, gRPC, XHTTP (with H2+H1.1 dual-stack), Aether-RPC, Aether-WS-H2, and Aether-Asset!
 type TurboCarrier struct {
 	id             uint64
@@ -437,20 +438,20 @@ type TurboCarrier struct {
 	wireMaskActive bool
 	wireMaskPSK    []byte
 	downMask       *acrypto.WireMask
-	highCh        chan []byte
-	bulkCh        chan []byte
-	jobsCh        chan turboSendJob
-	expressJobsCh chan turboSendJob
-	orderedSeq    atomic.Uint64
-	expressSeq    atomic.Uint64
-	inFlightUL    atomic.Int32
-	onWritten  atomic.Value // func(int)
-	degraded   atomic.Bool
-	closed     atomic.Bool
-	closeOnce  sync.Once
-	closeCh    chan struct{}
-	runCtx     context.Context
-	runCancel  context.CancelFunc
+	highCh         chan []byte
+	bulkCh         chan []byte
+	jobsCh         chan turboSendJob
+	expressJobsCh  chan turboSendJob
+	orderedSeq     atomic.Uint64
+	expressSeq     atomic.Uint64
+	inFlightUL     atomic.Int32
+	onWritten      atomic.Value // func(int)
+	degraded       atomic.Bool
+	closed         atomic.Bool
+	closeOnce      sync.Once
+	closeCh        chan struct{}
+	runCtx         context.Context
+	runCancel      context.CancelFunc
 
 	downMu       sync.Mutex
 	downCond     *sync.Cond
@@ -1236,19 +1237,19 @@ type TurboServerCarrier struct {
 	streamID       string
 	downMask       *acrypto.WireMask
 	ctx            context.Context
-	w          http.ResponseWriter
-	flusher    http.Flusher
-	highCh     chan []byte
-	bulkCh     chan []byte
-	inbound    *orderedInbound
-	onWritten  atomic.Value // func(int)
-	degraded   atomic.Bool
-	closed     atomic.Bool
-	closeOnce  sync.Once
-	closeCh    chan struct{}
-	startOnce  sync.Once
-	started    atomic.Bool
-	writerDone chan struct{}
+	w              http.ResponseWriter
+	flusher        http.Flusher
+	highCh         chan []byte
+	bulkCh         chan []byte
+	inbound        *orderedInbound
+	onWritten      atomic.Value // func(int)
+	degraded       atomic.Bool
+	closed         atomic.Bool
+	closeOnce      sync.Once
+	closeCh        chan struct{}
+	startOnce      sync.Once
+	started        atomic.Bool
+	writerDone     chan struct{}
 }
 
 // NewTurboServerCarrier creates a server-side Smooth-Stream Turbo-Duplex carrier for any TurboProfile.

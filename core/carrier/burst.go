@@ -131,6 +131,7 @@ type burstSendJob struct {
 //   - Aether-Range: 4x overlapping HTTP/2 GET Range requests (206 Partial Content) + 6x pipelined POSTs
 //   - Aether-DoH:   4x overlapping HTTP/2 POST /doh (application/dns-message) + 6x pipelined POSTs
 //   - Aether-Pulse: 4x overlapping HTTP/2 POST /pulse (m=d) + 6x pipelined POSTs (m=u)
+//
 // Idle power-saving: uses 1 lightweight poll when idle and automatically wakes all 4 burst workers under load!
 type BurstCarrier struct {
 	id         uint64

@@ -721,11 +721,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "16.0.0"
+    val name = pi.versionName ?: "16.0.1"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "16.0.0" to 53L
+    "16.0.1" to 54L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -897,11 +897,15 @@ private fun AetherApp(
                     //   (never stall 20-45s on direct-ISP HTTPS /cfg which may be blocked on censored networks!).
                     // - If disconnected or in-tunnel push failed, sync over uTLS HTTPS /cfg.
                     if (pushed) {
-                        // pushConfigJSON already waited for confirmed SyncAck from Railway!
+                        // pushConfigJSON already waited for confirmed SyncAck from server!
                         if (shouldReconnect) {
                             delay(40L)
                         }
                         true
+                    } else if (shouldReconnect) {
+                        // Never block ACTION_RECONNECT for 20-45s on serial direct-ISP HTTPS /cfg!
+                        // Handshake RuntimeTuning TLV applies settings on connect immediately; sync in background.
+                        false
                     } else {
                         val ts = postConfigOverHttps(stamped, includeFallback = includeFallback)
                         if (ts != null) {
@@ -1156,7 +1160,7 @@ private fun AetherApp(
                 )
             }
 
-            delay(if (isConnectingNow && !isRun) 250L else 1000L)
+            delay(if (isConnectingNow && !isRun) 200L else 600L)
             }
         }
     }
