@@ -189,6 +189,8 @@ type ClientManager struct {
 	phantomLaneSeq   atomic.Uint32
 	phantomFailovers atomic.Uint64
 	quantaFailovers  atomic.Uint64
+	archivedTx       atomic.Uint64
+	archivedRx       atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -892,22 +894,44 @@ func (m *ClientManager) RecentConns() []ConnRecord {
 	return s.RecentConns()
 }
 
+func (m *ClientManager) archiveOldSessions(oldS *Session, oldPS *phantom.Session, oldQS *quanta.ClientSession) {
+	if oldS != nil {
+		st := oldS.Stats()
+		m.archivedTx.Add(st.TxBytes)
+		m.archivedRx.Add(st.RxBytes)
+	}
+	if oldPS != nil {
+		es := oldPS.Stats(0)
+		m.archivedTx.Add(es.TxBytes)
+		m.archivedRx.Add(es.RxBytes)
+	}
+	if oldQS != nil {
+		es := oldQS.Stats(0)
+		m.archivedTx.Add(es.TxBytes)
+		m.archivedRx.Add(es.RxBytes)
+	}
+}
+
 func (m *ClientManager) Stats() Stats {
 	m.mu.RLock()
 	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	m.mu.RUnlock()
-	if qs != nil {
-		return m.quantaStatsSnapshot(qs)
-	}
-	if ps != nil {
-		return m.phantomStatsSnapshot(ps)
-	}
-	if s == nil {
+	var st Stats
+	switch {
+	case qs != nil:
+		st = m.quantaStatsSnapshot(qs)
+	case ps != nil:
+		st = m.phantomStatsSnapshot(ps)
+	case s != nil:
+		st = s.Stats()
+	default:
 		return Stats{}
 	}
-	return s.Stats()
+	st.TxBytes += m.archivedTx.Load()
+	st.RxBytes += m.archivedRx.Load()
+	return st
 }
 
 // Close shuts down the manager and active session.
@@ -958,6 +982,7 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 				m.phantomSess = nil
 				m.quantaSess = qs
 				m.epIndex = i
+				m.archiveOldSessions(oldS, oldPS, oldQS)
 				m.mu.Unlock()
 				if oldS != nil {
 					_ = oldS.Close()
@@ -1000,6 +1025,7 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 				m.phantomSess = ps
 				m.quantaSess = nil
 				m.epIndex = i
+				m.archiveOldSessions(oldS, oldPS, oldQS)
 				m.mu.Unlock()
 				if oldS != nil {
 					_ = oldS.Close()
@@ -1037,6 +1063,7 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 		m.phantomSess = nil
 		m.quantaSess = nil
 		m.epIndex = i
+		m.archiveOldSessions(oldS, oldPS, oldQS)
 		m.mu.Unlock()
 		if oldQS != nil {
 			_ = oldQS.Close()
@@ -1439,6 +1466,7 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 				m.phantomSess = nil
 				m.quantaSess = qs
 				m.epIndex = idx
+				m.archiveOldSessions(oldS, oldPS, oldQS)
 				m.mu.Unlock()
 				m.quantaFailovers.Add(1)
 				if oldS != nil {
@@ -1470,6 +1498,7 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 				m.phantomSess = ps
 				m.quantaSess = nil
 				m.epIndex = idx
+				m.archiveOldSessions(oldS, oldPS, oldQS)
 				m.mu.Unlock()
 				m.phantomFailovers.Add(1)
 				if oldS != nil {
@@ -1503,6 +1532,7 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 		m.phantomSess = nil
 		m.quantaSess = nil
 		m.epIndex = idx
+		m.archiveOldSessions(oldS, oldPS, oldQS)
 		m.mu.Unlock()
 		if oldQS != nil {
 			_ = oldQS.Close()
@@ -1760,6 +1790,7 @@ func (m *ClientManager) watchdogLoop() {
 								m.phantomSess = nil
 								m.quantaSess = newQ
 								m.epIndex = 0
+								m.archiveOldSessions(oldS, oldP, oldQ)
 								m.mu.Unlock()
 								m.quantaFailovers.Add(1)
 								if oldS != nil {
@@ -1799,6 +1830,7 @@ func (m *ClientManager) watchdogLoop() {
 								m.phantomSess = newP
 								m.quantaSess = nil
 								m.epIndex = 0
+								m.archiveOldSessions(oldS, oldP, oldQ)
 								m.mu.Unlock()
 								m.phantomFailovers.Add(1)
 								if oldS != nil {
@@ -1837,6 +1869,7 @@ func (m *ClientManager) watchdogLoop() {
 						m.phantomSess = nil
 						m.quantaSess = nil
 						m.epIndex = 0
+						m.archiveOldSessions(old, oldP, oldQ)
 						m.mu.Unlock()
 						if oldQ != nil {
 							newS.RecordFailover()

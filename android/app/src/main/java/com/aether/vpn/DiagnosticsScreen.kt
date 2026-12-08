@@ -61,9 +61,11 @@ data class DiagPalette(
     val rose: Color
 )
 
-private data class SpeedTestState(
+data class SpeedTestState(
     val ok: Boolean = false,
     val error: String = "",
+    val dlError: String = "",
+    val ulError: String = "",
     val downMbps: Double = 0.0,
     val upMbps: Double = 0.0,
     val pingMs: Long = 0,
@@ -95,7 +97,7 @@ private data class SpeedTestState(
     val serverSynced: Boolean = true
 )
 
-private data class ProtoRankItem(
+data class ProtoRankItem(
     val transport: String,
     val ok: Boolean,
     val dialMs: Long,
@@ -114,18 +116,7 @@ private data class ConnInspectItem(
     val rxBytes: Long
 )
 
-private data class CarrierHealthItem(
-    val id: Long,
-    val transport: String,
-    val rttMs: Long,
-    val jitterMs: Long,
-    val queueLen: Int,
-    val degraded: Boolean,
-    val txBytes: Long,
-    val rxBytes: Long
-)
-
-private data class SecurityCheckState(
+data class SecurityCheckState(
     val ok: Boolean = false,
     val error: String = "",
     val exitIp: String = "",
@@ -148,6 +139,96 @@ private data class SecurityCheckState(
     val jitterMs: Long = 0
 )
 
+data class DiagSessionState(
+    val testingSpeed: Boolean = false,
+    val speedResult: SpeedTestState? = null,
+    val checkingSecurity: Boolean = false,
+    val secResult: SecurityCheckState? = null,
+    val benchingProtos: Boolean = false,
+    val protoRankings: List<ProtoRankItem> = emptyList(),
+    val benchError: String = ""
+)
+
+fun parseSpeedTestJson(raw: String): SpeedTestState {
+    val j = JSONObject(raw)
+    return SpeedTestState(
+        ok = j.optBoolean("ok", false),
+        error = j.optNonNullString("error", ""),
+        dlError = j.optNonNullString("dl_error", ""),
+        ulError = j.optNonNullString("ul_error", ""),
+        downMbps = j.optDouble("down_mbps", 0.0),
+        upMbps = j.optDouble("up_mbps", 0.0),
+        pingMs = j.optLong("ping_ms", 0L),
+        jitterMs = j.optLong("jitter_ms", 0L),
+        loadedPingMs = j.optLong("loaded_ping_ms", 0L),
+        bloatMs = j.optLong("bloat_ms", 0L),
+        bloatGrade = j.optNonNullString("bloat_grade", ""),
+        burstOk = j.optInt("burst_ok", 0),
+        burstTotal = j.optInt("burst_total", 24),
+        burstMs = j.optLong("burst_ms", 0L),
+        externalIp = j.optNonNullString("external_ip", ""),
+        country = j.optNonNullString("country", ""),
+        colo = j.optNonNullString("colo", ""),
+        transport = j.optNonNullString("transport", ""),
+        pqActive = j.optBoolean("pq_active", false),
+        echAccepted = j.optBoolean("ech_accepted", false),
+        fakeIpActive = j.optBoolean("fake_ip_active", false),
+        cipher = j.optNonNullString("cipher", ""),
+        pqLevel = j.optNonNullString("pq_level", ""),
+        carriersActive = j.optInt("carriers_active", 0),
+        carriersTarget = j.optInt("carriers_target", 0),
+        windowProfile = j.optNonNullString("window_profile", ""),
+        windowBdpKb = j.optLong("window_bdp_kb", 0L),
+        stripedMode = j.optNonNullString("striped_mode", ""),
+        paddingMode = j.optNonNullString("padding_mode", ""),
+        morphMode = j.optNonNullString("morph_mode", ""),
+        fecMode = j.optNonNullString("fec_mode", ""),
+        fecActiveK = j.optInt("fec_active_k", 0),
+        serverSynced = j.optBoolean("server_synced", true)
+    )
+}
+
+fun parseSecurityCheckJson(raw: String): SecurityCheckState {
+    val j = JSONObject(raw)
+    return SecurityCheckState(
+        ok = j.optBoolean("ok", false),
+        error = j.optNonNullString("error", ""),
+        exitIp = j.optNonNullString("exit_ip", ""),
+        country = j.optNonNullString("country", ""),
+        colo = j.optNonNullString("colo", ""),
+        tlsVersion = j.optNonNullString("tls_version", ""),
+        dnsOk = j.optBoolean("dns_ok", false),
+        dnsMode = j.optNonNullString("dns_mode", ""),
+        dnsLatencyMs = j.optLong("dns_latency_ms", 0L),
+        fakeIpActive = j.optBoolean("fake_ip_active", false),
+        blockDotActive = j.optBoolean("block_dot_active", false),
+        cipher = j.optNonNullString("cipher", ""),
+        activeTransport = j.optNonNullString("active_transport", ""),
+        pqActive = j.optBoolean("pq_active", false),
+        pqLevel = j.optNonNullString("pq_level", ""),
+        transcriptBound = j.optBoolean("transcript_bound", false),
+        echAccepted = j.optBoolean("ech_accepted", false),
+        echOuterSni = j.optNonNullString("ech_outer_sni", ""),
+        rttMs = j.optLong("rtt_ms", 0L),
+        jitterMs = j.optLong("jitter_ms", 0L)
+    )
+}
+
+fun parseProtoBenchJson(raw: String): List<ProtoRankItem> {
+    val arr = JSONArray(raw)
+    return List(arr.length()) { i ->
+        val o = arr.getJSONObject(i)
+        ProtoRankItem(
+            transport = o.optNonNullString("transport", ""),
+            ok = o.optBoolean("ok", false),
+            dialMs = o.optLong("dial_ms", -1L),
+            pq = o.optBoolean("pq", false),
+            ech = o.optBoolean("ech", false),
+            error = o.optNonNullString("error", "")
+        )
+    }
+}
+
 private fun diagFmtBytes(b: Long): String = when {
     b >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", b / 1e9)
     b >= 1_000_000L -> String.format(Locale.US, "%.1f MB", b / 1e6)
@@ -159,81 +240,59 @@ private fun diagFmtBytes(b: Long): String = when {
 fun DiagnosticsSubScreen(
     cfg: AetherConfig,
     isRunning: Boolean,
+    liveCarriers: List<HomeCarrierPulse>,
+    diagState: DiagSessionState,
     palette: DiagPalette,
+    onRunSpeedTest: () -> Unit,
+    onCancelSpeedTest: () -> Unit,
+    onRunSecurityCheck: () -> Unit,
+    onRunBenchmark: () -> Unit,
     onSelectTransport: (String) -> Unit
 ) {
-    val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
-
-    var testingSpeed by remember { mutableStateOf(false) }
-    var speedResult by remember { mutableStateOf<SpeedTestState?>(null) }
-
-    var checkingSecurity by remember { mutableStateOf(false) }
-    var secResult by remember { mutableStateOf<SecurityCheckState?>(null) }
-    var liveCarriers by remember { mutableStateOf<List<CarrierHealthItem>>(emptyList()) }
-
-    var benchingProtos by remember { mutableStateOf(false) }
-    var protoRankings by remember { mutableStateOf<List<ProtoRankItem>>(emptyList()) }
-
     var liveConns by remember { mutableStateOf<List<ConnInspectItem>>(emptyList()) }
 
-    // Auto-refresh Live Connection Inspector + Per-Carrier Health Telemetry every 2s ONLY while STARTED
+    // Auto-refresh Live Connection Inspector ONLY while running AND STARTED (zero idle wakeups!)
     LaunchedEffect(isRunning, lifecycleOwner) {
+        if (!isRunning) {
+            liveConns = emptyList()
+            return@LaunchedEffect
+        }
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                if (isRunning) {
-                    val (parsedConns, parsedCarriers) = withContext(Dispatchers.IO) {
-                        val conns = try {
-                            val raw = Aethermobile.getConnectionsJSON()
-                            val arr = JSONArray(raw)
-                            List(arr.length()) { i ->
-                                val o = arr.getJSONObject(i)
-                                ConnInspectItem(
-                                    id = o.optLong("id"),
-                                    host = o.optString("host", ""),
-                                    port = o.optInt("port", 0),
-                                    transport = o.optString("transport", ""),
-                                    status = o.optString("status", "OPEN"),
-                                    txBytes = o.optLong("tx_bytes", 0L),
-                                    rxBytes = o.optLong("rx_bytes", 0L)
-                                )
-                            }
-                        } catch (_: Throwable) {
-                            emptyList()
+                val parsedConns = withContext(Dispatchers.IO) {
+                    try {
+                        val raw = Aethermobile.getConnectionsJSON()
+                        val arr = JSONArray(raw)
+                        List(arr.length()) { i ->
+                            val o = arr.getJSONObject(i)
+                            ConnInspectItem(
+                                id = o.optLong("id"),
+                                host = o.optNonNullString("host", ""),
+                                port = o.optInt("port", 0),
+                                transport = o.optNonNullString("transport", ""),
+                                status = o.optNonNullString("status", "OPEN"),
+                                txBytes = o.optLong("tx_bytes", 0L),
+                                rxBytes = o.optLong("rx_bytes", 0L)
+                            )
                         }
-                        val carriers = try {
-                            val st = JSONObject(Aethermobile.getStatsJSON())
-                            val carr = st.optJSONArray("carriers")
-                            if (carr != null) {
-                                List(carr.length()) { i ->
-                                    val o = carr.getJSONObject(i)
-                                    CarrierHealthItem(
-                                        id = o.optLong("id"),
-                                        transport = o.optString("transport", "ws"),
-                                        rttMs = o.optLong("rtt_ms", 0L),
-                                        jitterMs = o.optLong("jitter_ms", 0L),
-                                        queueLen = o.optInt("queue_len", 0),
-                                        degraded = o.optBoolean("degraded", false),
-                                        txBytes = o.optLong("tx_bytes", 0L),
-                                        rxBytes = o.optLong("rx_bytes", 0L)
-                                    )
-                                }
-                            } else emptyList()
-                        } catch (_: Throwable) {
-                            emptyList()
-                        }
-                        conns to carriers
+                    } catch (_: Throwable) {
+                        emptyList()
                     }
-                    liveConns = parsedConns
-                    liveCarriers = parsedCarriers
-                } else {
-                    liveConns = emptyList()
-                    liveCarriers = emptyList()
                 }
+                liveConns = parsedConns
                 delay(2000L)
             }
         }
     }
+
+    val testingSpeed = diagState.testingSpeed
+    val speedResult = diagState.speedResult
+    val checkingSecurity = diagState.checkingSecurity
+    val secResult = diagState.secResult
+    val benchingProtos = diagState.benchingProtos
+    val protoRankings = diagState.protoRankings
+    val benchError = diagState.benchError
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         // 0. LIVE EXIT IP / DNS LEAK / ECH & POST-QUANTUM VERIFICATION + PER-CARRIER TELEMETRY
@@ -250,42 +309,7 @@ fun DiagnosticsSubScreen(
             )
             Button(
                 enabled = isRunning && !checkingSecurity,
-                onClick = {
-                    checkingSecurity = true
-                    scope.launch {
-                        val res = withContext(Dispatchers.IO) {
-                            try {
-                                val j = JSONObject(Aethermobile.runSecurityCheck())
-                                SecurityCheckState(
-                                    ok = j.optBoolean("ok", false),
-                                    error = j.optString("error", ""),
-                                    exitIp = j.optString("exit_ip", ""),
-                                    country = j.optString("country", ""),
-                                    colo = j.optString("colo", ""),
-                                    tlsVersion = j.optString("tls_version", ""),
-                                    dnsOk = j.optBoolean("dns_ok", false),
-                                    dnsMode = j.optString("dns_mode", ""),
-                                    dnsLatencyMs = j.optLong("dns_latency_ms", 0L),
-                                    fakeIpActive = j.optBoolean("fake_ip_active", false),
-                                    blockDotActive = j.optBoolean("block_dot_active", false),
-                                    cipher = j.optString("cipher", ""),
-                                    activeTransport = j.optString("active_transport", ""),
-                                    pqActive = j.optBoolean("pq_active", false),
-                                    pqLevel = j.optString("pq_level", ""),
-                                    transcriptBound = j.optBoolean("transcript_bound", false),
-                                    echAccepted = j.optBoolean("ech_accepted", false),
-                                    echOuterSni = j.optString("ech_outer_sni", ""),
-                                    rttMs = j.optLong("rtt_ms", 0L),
-                                    jitterMs = j.optLong("jitter_ms", 0L)
-                                )
-                            } catch (t: Throwable) {
-                                SecurityCheckState(ok = false, error = t.message ?: "Security check failed")
-                            }
-                        }
-                        secResult = res
-                        checkingSecurity = false
-                    }
-                },
+                onClick = onRunSecurityCheck,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(40.dp),
@@ -358,13 +382,26 @@ fun DiagnosticsSubScreen(
                             sec.pqActive && (sec.pqLevel == "mlkem1024" || sec.pqLevel == "1024") -> "ML-KEM-1024"
                             sec.pqActive -> "ML-KEM-768"
                             else -> "X25519 Only"
-                        } + if (sec.transcriptBound) " + v5 Transcript" else ""
+                        } + if (sec.transcriptBound) " + Transcript-Bound" else ""
+                        val trInfo = buildList {
+                            if (sec.activeTransport.isNotBlank()) add(sec.activeTransport.uppercase(Locale.US))
+                            if (sec.tlsVersion.isNotBlank()) add(sec.tlsVersion)
+                            if (sec.rttMs > 0) add("${sec.rttMs}±${sec.jitterMs}ms")
+                        }.joinToString(" · ")
                         Text(
                             text = "Crypto: ${sec.cipher.ifBlank { "xchacha20" }} · $pqLabel",
                             fontSize = 10.5.sp,
                             fontFamily = FontFamily.Monospace,
                             color = if (sec.pqActive) palette.accentBright else palette.amber
                         )
+                        if (trInfo.isNotBlank()) {
+                            Text(
+                                text = "Link: $trInfo",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textSecondary
+                            )
+                        }
                         val echLabel = if (sec.echAccepted) {
                             "TLS 1.3 ECH ACTIVE" + if (sec.echOuterSni.isNotBlank()) " (outer: ${sec.echOuterSni})" else ""
                         } else {
@@ -377,10 +414,11 @@ fun DiagnosticsSubScreen(
                             color = if (sec.echAccepted) palette.accentBright else palette.textSecondary
                         )
                         val dnsStatusLabel = sec.dnsMode.ifBlank {
-                            if (sec.dnsOk) "OK (${sec.dnsLatencyMs}ms)" else "FAIL"
+                            if (sec.dnsOk) "OK" else "FAIL"
                         }
+                        val latencySuffix = if (sec.dnsLatencyMs > 0 && !dnsStatusLabel.contains("${sec.dnsLatencyMs}ms")) " · ${sec.dnsLatencyMs}ms" else ""
                         Text(
-                            text = "DNS Shield: $dnsStatusLabel${if (sec.dnsLatencyMs > 0) " · ${sec.dnsLatencyMs}ms" else ""} · FakeIP=${if (sec.fakeIpActive) "ON" else "OFF"} · DoT Block=${if (sec.blockDotActive) "ON" else "OFF"}",
+                            text = "DNS Shield: $dnsStatusLabel$latencySuffix · FakeIP=${if (sec.fakeIpActive) "ON" else "OFF"} · DoT Block=${if (sec.blockDotActive) "ON" else "OFF"}",
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             color = if (sec.dnsOk) palette.textPrimary else palette.rose
@@ -459,84 +497,59 @@ fun DiagnosticsSubScreen(
                 lineHeight = 14.5.sp,
                 color = palette.textSecondary
             )
-            Button(
-                enabled = isRunning && !testingSpeed,
-                onClick = {
-                    testingSpeed = true
-                    scope.launch {
-                        val res = withContext(Dispatchers.IO) {
-                            try {
-                                val j = JSONObject(Aethermobile.runSpeedTest())
-                                SpeedTestState(
-                                    ok = j.optBoolean("ok", false),
-                                    error = j.optString("error", ""),
-                                    downMbps = j.optDouble("down_mbps", 0.0),
-                                    upMbps = j.optDouble("up_mbps", 0.0),
-                                    pingMs = j.optLong("ping_ms", 0L),
-                                    jitterMs = j.optLong("jitter_ms", 0L),
-                                    loadedPingMs = j.optLong("loaded_ping_ms", 0L),
-                                    bloatMs = j.optLong("bloat_ms", 0L),
-                                    bloatGrade = j.optString("bloat_grade", ""),
-                                    burstOk = j.optInt("burst_ok", 0),
-                                    burstTotal = j.optInt("burst_total", 24),
-                                    burstMs = j.optLong("burst_ms", 0L),
-                                    externalIp = j.optString("external_ip", ""),
-                                    country = j.optString("country", ""),
-                                    colo = j.optString("colo", ""),
-                                    transport = j.optString("transport", ""),
-                                    pqActive = j.optBoolean("pq_active", false),
-                                    echAccepted = j.optBoolean("ech_accepted", false),
-                                    fakeIpActive = j.optBoolean("fake_ip_active", false),
-                                    cipher = j.optString("cipher", ""),
-                                    pqLevel = j.optString("pq_level", ""),
-                                    carriersActive = j.optInt("carriers_active", 0),
-                                    carriersTarget = j.optInt("carriers_target", 0),
-                                    windowProfile = j.optString("window_profile", ""),
-                                    windowBdpKb = j.optLong("window_bdp_kb", 0L),
-                                    stripedMode = j.optString("striped_mode", ""),
-                                    paddingMode = j.optString("padding_mode", ""),
-                                    morphMode = j.optString("morph_mode", ""),
-                                    fecMode = j.optString("fec_mode", ""),
-                                    fecActiveK = j.optInt("fec_active_k", 0),
-                                    serverSynced = j.optBoolean("server_synced", true)
-                                )
-                            } catch (t: Throwable) {
-                                SpeedTestState(ok = false, error = t.message ?: "Speedtest failed")
-                            }
-                        }
-                        speedResult = res
-                        testingSpeed = false
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(42.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.onAccent,
-                    disabledContainerColor = palette.recessed,
-                    disabledContentColor = palette.textDim
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Button(
+                    enabled = isRunning && !testingSpeed,
+                    onClick = onRunSpeedTest,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accent,
+                        contentColor = palette.onAccent,
+                        disabledContainerColor = palette.recessed,
+                        disabledContentColor = palette.textDim
+                    )
+                ) {
+                    if (testingSpeed) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = palette.accentBright
+                        )
+                        Text(
+                            text = "  Measuring DL + Bloat + UL...",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Text(
+                            text = if (isRunning) "Run Speedtest v2" else "Connect VPN First",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
                 if (testingSpeed) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = palette.accentBright
-                    )
-                    Text(
-                        text = "  Measuring DL + Bloat + UL + 24-Img...",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.textPrimary
-                    )
-                } else {
-                    Text(
-                        text = if (isRunning) "Run Speedtest v2" else "Connect VPN First",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Button(
+                        onClick = onCancelSpeedTest,
+                        modifier = Modifier.height(42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.rose.copy(alpha = 0.18f),
+                            contentColor = palette.rose
+                        )
+                    ) {
+                        Text("Stop", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
 
@@ -551,27 +564,47 @@ fun DiagnosticsSubScreen(
                     val bloatColor = when (sr.bloatGrade) {
                         "A+", "A" -> palette.accentBright
                         "B", "C" -> palette.amber
+                        "N/A", "" -> palette.textSecondary
                         else -> palette.rose
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        MetricMiniTile("DOWNLOAD", String.format(Locale.US, "%.1f Mbps", sr.downMbps), palette.accentBright, palette, Modifier.weight(1f))
-                        MetricMiniTile("UPLOAD", String.format(Locale.US, "%.1f Mbps", sr.upMbps), Color(0xFF38BDF8), palette, Modifier.weight(1f))
+                        val dlVal = if (sr.downMbps > 0.0) String.format(Locale.US, "%.1f Mbps", sr.downMbps) else "FAILED"
+                        val ulVal = if (sr.upMbps > 0.0) String.format(Locale.US, "%.1f Mbps", sr.upMbps) else "FAILED"
+                        MetricMiniTile("DOWNLOAD", dlVal, if (sr.downMbps > 0.0) palette.accentBright else palette.rose, palette, Modifier.weight(1f))
+                        MetricMiniTile("UPLOAD", ulVal, if (sr.upMbps > 0.0) Color(0xFF38BDF8) else palette.rose, palette, Modifier.weight(1f))
+                    }
+                    if (sr.dlError.isNotBlank() || sr.ulError.isNotBlank()) {
+                        val warn = listOfNotNull(
+                            sr.dlError.takeIf { it.isNotBlank() }?.let { "DL: $it" },
+                            sr.ulError.takeIf { it.isNotBlank() }?.let { "UL: $it" }
+                        ).joinToString(" · ")
+                        Text(
+                            text = warn,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.amber
+                        )
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         MetricMiniTile("IDLE PING / JITTER", "${sr.pingMs}ms / ±${sr.jitterMs}ms", palette.textPrimary, palette, Modifier.weight(1f))
-                        MetricMiniTile("LOADED / BLOAT", "${sr.loadedPingMs}ms (+${sr.bloatMs}ms · ${sr.bloatGrade.ifBlank { "A+" }})", bloatColor, palette, Modifier.weight(1f))
+                        val bloatText = if (sr.loadedPingMs > 0L) {
+                            "${sr.loadedPingMs}ms (+${sr.bloatMs}ms · ${sr.bloatGrade.ifBlank { "N/A" }})"
+                        } else {
+                            "N/A"
+                        }
+                        MetricMiniTile("LOADED / BLOAT", bloatText, bloatColor, palette, Modifier.weight(1f))
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        MetricMiniTile("24-IMG BURST (6-CONN)", "${sr.burstOk}/${sr.burstTotal} (${sr.burstMs}ms)", palette.accentBright, palette, Modifier.weight(1f))
+                        MetricMiniTile("24-IMG BURST (6-CONN)", "${sr.burstOk}/${sr.burstTotal} (${sr.burstMs}ms)", if (sr.burstOk > 0) palette.accentBright else palette.amber, palette, Modifier.weight(1f))
                         val winSummary = buildString {
                             append("${sr.carriersActive}/${sr.carriersTarget.coerceAtLeast(1)}")
                             if (sr.windowProfile.isNotBlank()) append(" · ${sr.windowProfile.replaceFirstChar { it.uppercase() }}")
@@ -593,8 +626,9 @@ fun DiagnosticsSubScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val locTag = listOf(sr.country, sr.colo).filter { it.isNotBlank() }.joinToString("/")
                             Text(
-                                text = "IP ${sr.externalIp.ifBlank { "-" }} (${sr.country}/${sr.colo})",
+                                text = "IP ${sr.externalIp.ifBlank { "-" }}" + if (locTag.isNotBlank()) " ($locTag)" else "",
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
                                 color = palette.textPrimary,
@@ -659,32 +693,7 @@ fun DiagnosticsSubScreen(
             )
             Button(
                 enabled = !benchingProtos && cfg.psk.isNotBlank() && (cfg.primaryUrl.isNotBlank() || cfg.fallbackUrl.isNotBlank()),
-                onClick = {
-                    benchingProtos = true
-                    scope.launch {
-                        val ranked = withContext(Dispatchers.IO) {
-                            try {
-                                val raw = Aethermobile.benchmarkProtocols(cfg.toCoreJson())
-                                val arr = JSONArray(raw)
-                                List(arr.length()) { i ->
-                                    val o = arr.getJSONObject(i)
-                                    ProtoRankItem(
-                                        transport = o.optString("transport", ""),
-                                        ok = o.optBoolean("ok", false),
-                                        dialMs = o.optLong("dial_ms", -1L),
-                                        pq = o.optBoolean("pq", false),
-                                        ech = o.optBoolean("ech", false),
-                                        error = o.optString("error", "")
-                                    )
-                                }
-                            } catch (_: Throwable) {
-                                emptyList()
-                            }
-                        }
-                        protoRankings = ranked
-                        benchingProtos = false
-                    }
-                },
+                onClick = onRunBenchmark,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(40.dp),
@@ -716,11 +725,18 @@ fun DiagnosticsSubScreen(
                 }
             }
 
+            if (benchError.isNotBlank()) {
+                Text(
+                    text = benchError,
+                    fontSize = 10.5.sp,
+                    color = palette.rose
+                )
+            }
             if (protoRankings.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     protoRankings.forEachIndexed { idx, item ->
                         val activeNow = cfg.transport.equals(item.transport, ignoreCase = true)
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
@@ -731,77 +747,92 @@ fun DiagnosticsSubScreen(
                                     RoundedCornerShape(10.dp)
                                 )
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                modifier = Modifier.weight(1f)
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text(
-                                    text = "#${idx + 1}",
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (idx == 0 && item.ok) palette.accentBright else palette.textDim
-                                )
-                                Text(
-                                    text = item.transport.uppercase(Locale.US),
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.textPrimary
-                                )
-                                if (item.ok) {
-                                    val flags = buildList {
-                                        if (item.pq) add("PQ")
-                                        if (item.ech) add("ECH")
-                                    }.joinToString("+")
-                                    if (flags.isNotBlank()) {
-                                        Text(
-                                            text = flags,
-                                            fontSize = 9.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = palette.accentBright
-                                        )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = "#${idx + 1}",
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (idx == 0 && item.ok) palette.accentBright else palette.textDim
+                                    )
+                                    Text(
+                                        text = item.transport.uppercase(Locale.US),
+                                        fontSize = 11.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.textPrimary
+                                    )
+                                    if (item.ok) {
+                                        val flags = buildList {
+                                            if (item.pq) add("PQ")
+                                            if (item.ech) add("ECH")
+                                        }.joinToString("+")
+                                        if (flags.isNotBlank()) {
+                                            Text(
+                                                text = flags,
+                                                fontSize = 9.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = palette.accentBright
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = if (item.ok) "${item.dialMs} ms" else "FAIL",
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = when {
+                                            !item.ok -> palette.rose
+                                            item.dialMs < 350 -> palette.accentBright
+                                            item.dialMs < 900 -> palette.amber
+                                            else -> palette.textSecondary
+                                        }
+                                    )
+                                    if (item.ok) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(if (activeNow) palette.accent else palette.card)
+                                                .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                                                .clickable { onSelectTransport(item.transport) }
+                                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(
+                                                text = if (activeNow) "ACTIVE" else "USE",
+                                                fontSize = 9.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (activeNow) palette.onAccent else palette.accentBright
+                                            )
+                                        }
                                     }
                                 }
                             }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
+                            if (!item.ok && item.error.isNotBlank()) {
                                 Text(
-                                    text = if (item.ok) "${item.dialMs} ms" else "FAIL",
-                                    fontSize = 10.5.sp,
+                                    text = item.error,
+                                    fontSize = 9.5.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = when {
-                                        !item.ok -> palette.rose
-                                        item.dialMs < 350 -> palette.accentBright
-                                        item.dialMs < 900 -> palette.amber
-                                        else -> palette.textSecondary
-                                    }
+                                    color = palette.rose.copy(alpha = 0.85f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                if (item.ok) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(7.dp))
-                                            .background(if (activeNow) palette.accent else palette.card)
-                                            .border(1.dp, palette.border, RoundedCornerShape(7.dp))
-                                            .clickable { onSelectTransport(item.transport) }
-                                            .padding(horizontal = 9.dp, vertical = 4.dp)
-                                    ) {
-                                        Text(
-                                            text = if (activeNow) "ACTIVE" else "USE",
-                                            fontSize = 9.5.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (activeNow) palette.onAccent else palette.accentBright
-                                        )
-                                    }
-                                }
                             }
                         }
                     }

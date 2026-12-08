@@ -241,8 +241,8 @@ func AcquireSharedH2WithLimit(ep Endpoint, host, port string, isCleartext bool, 
 			AllowHTTP:          true,
 			DisableCompression: true,
 			MaxReadFrameSize:   256 * 1024,
-			ReadIdleTimeout:    25 * time.Second,
-			PingTimeout:        10 * time.Second,
+			ReadIdleTimeout:    15 * time.Second,
+			PingTimeout:        5 * time.Second,
 			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 				nc, err := DialStealthTCP(dctx, epCopy, network, addr, port, timeout)
 				if err != nil {
@@ -255,8 +255,8 @@ func AcquireSharedH2WithLimit(ep Endpoint, host, port string, isCleartext bool, 
 		c.tr = &http2.Transport{
 			DisableCompression: true,
 			MaxReadFrameSize:   256 * 1024,
-			ReadIdleTimeout:    25 * time.Second,
-			PingTimeout:        10 * time.Second,
+			ReadIdleTimeout:    15 * time.Second,
+			PingTimeout:        5 * time.Second,
 			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 				epH2 := epCopy
 				epH2.ALPNMode = "h2"

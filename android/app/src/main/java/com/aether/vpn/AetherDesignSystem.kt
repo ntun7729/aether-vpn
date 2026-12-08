@@ -182,7 +182,7 @@ fun GlassAccordionCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { localExpanded = !localExpanded }
+                .clickable(enabled = !forceExpanded) { localExpanded = !localExpanded }
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically

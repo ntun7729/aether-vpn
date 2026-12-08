@@ -44,6 +44,11 @@ func ClassifyFrameTier(f *proto.Frame, streamTxBytes uint64, isDNS bool) int {
 		if isDNS {
 			return TierInteractive
 		}
+		// Keep small gaming/VoIP UDP in realtime lane, but route large bulk QUIC/HTTP3 UDP
+		// (e.g. YouTube video streaming) to TierBulk so it never starves DNS, web pages, or images!
+		if len(f.Payload) > 640 {
+			return TierBulk
+		}
 		return TierRealtimeUDP
 	case proto.FrameStreamData, proto.FrameStreamFin:
 		if streamTxBytes < FastStartByteBudget {

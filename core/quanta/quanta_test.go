@@ -355,3 +355,81 @@ func TestQuantaUDPSyncRekeyAndSecurityDecoy(t *testing.T) {
 		t.Fatalf("expected ErrUnsupportedEdge on decoy edge, got: %v", uerr)
 	}
 }
+
+func TestQuantaZombieStreamAbortAndReadDeadline(t *testing.T) {
+	const psk = "quanta-zombie-deadline-psk"
+	serverStopped := make(chan error, 1)
+
+	qSrv := NewServer(
+		[]byte(psk),
+		func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) },
+		func(ctx context.Context, sess *ServerSession, st *Stream, addr Address) {
+			defer st.Close()
+			if addr.Host == "silent.hold.test" {
+				<-ctx.Done()
+				return
+			}
+			chunk := make([]byte, 16*1024)
+			for {
+				if _, err := st.Write(chunk); err != nil {
+					select {
+					case serverStopped <- err:
+					default:
+					}
+					return
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		},
+		nil, nil, nil,
+	)
+	defer qSrv.CloseAll()
+
+	mux := http.NewServeMux()
+	mux.Handle("/ws/sync/q", qSrv)
+	ts := startH2CTestServer(t, mux)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	sess, err := DialSession(ctx, carrier.Endpoint{
+		Name: "z", URL: ts.URL + "/ws/sync", Transport: "quanta",
+	}, HandshakeConfig{PSK: []byte(psk), CipherID: acrypto.CipherXChaCha20, PQLevel: "768"}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer sess.Close()
+
+	// 1. Verify SetReadDeadline unblocks Read on a silent Quanta stream promptly
+	silent, err := sess.OpenStream(ctx, "silent.hold.test", 443)
+	if err != nil {
+		t.Fatalf("OpenStream silent: %v", err)
+	}
+	_ = silent.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	t0 := time.Now()
+	_, rerr := silent.Read(make([]byte, 64))
+	_ = silent.Close()
+	if rerr == nil || time.Since(t0) > 1500*time.Millisecond {
+		t.Fatalf("SetReadDeadline did not unblock promptly: err=%v elapsed=%v", rerr, time.Since(t0))
+	}
+
+	// 2. Verify client CloseWrite() + Close() aborts server endless download immediately!
+	st, err := sess.OpenStream(ctx, "speed.cloudflare.com", 443)
+	if err != nil {
+		t.Fatalf("OpenStream download: %v", err)
+	}
+	_, _ = st.Write([]byte("GET /__down HTTP/1.1\r\n\r\n"))
+	_ = st.CloseWrite()
+	if _, err := io.ReadFull(st, make([]byte, 4096)); err != nil {
+		t.Fatalf("initial read: %v", err)
+	}
+	_ = st.Close()
+
+	select {
+	case err := <-serverStopped:
+		if err == nil {
+			t.Fatal("expected non-nil error on Quanta server writer after client abort")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Quanta server kept streaming after client CloseWrite()+Close()!")
+	}
+}

@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,12 +28,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,7 +52,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -84,6 +87,37 @@ private fun isPaasDirectUrl(url: String): Boolean {
     return l.contains("railway.app") || l.contains("onrender.com")
 }
 
+private fun isValidEndpointUrl(raw: String): Boolean {
+    val clean = raw.trim()
+    if (clean.isEmpty()) return false
+    return try {
+        val uri = URI(clean)
+        val scheme = uri.scheme?.lowercase() ?: return false
+        scheme in setOf("https", "wss", "http", "ws") && !uri.host.isNullOrBlank()
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun applyGlobalCleanIpPreservingOverrides(
+    fleet: List<ServerNode>,
+    previousGlobal: String,
+    newGlobal: String
+): List<ServerNode> {
+    val prev = previousGlobal.trim()
+    val next = newGlobal.trim()
+    return fleet.map { node ->
+        val nodeIp = node.cfCleanIp.trim()
+        // Preserve per-node custom overrides; only clear nodes that were previously mirroring the old global value
+        // so they cleanly inherit the updated global cfg.cfCleanIp via ConfigStore.toCoreJson().
+        if (!isPaasDirectUrl(node.url) && nodeIp.isNotEmpty() && prev.isNotEmpty() && nodeIp.equals(prev, ignoreCase = true)) {
+            node.copy(cfCleanIp = next)
+        } else {
+            node
+        }
+    }
+}
+
 @Composable
 fun NodesFleetScreen(
     cfg: AetherConfig,
@@ -101,6 +135,7 @@ fun NodesFleetScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val latestCfg by rememberUpdatedState(cfg)
 
     // Ensure primary & fallback always exist inside the unified fleet list (single source of truth)
     val initialFleet = remember(cfg.savedNodes, cfg.primaryUrl, cfg.fallbackUrl, pullGen) {
@@ -110,10 +145,10 @@ fun NodesFleetScreen(
             if (clean.isNotBlank() && list.none { it.url.trim().equals(clean, ignoreCase = true) }) {
                 list.add(
                     ServerNode(
-                        id = "node_auto_${list.size}_${clean.hashCode()}",
+                        id = "node_auto_${list.size}_${clean.hashCode().toUInt().toString(16)}",
                         name = fleetHostLabel(clean).ifBlank { defaultName },
                         url = clean,
-                        cfCleanIp = if (!isPaasDirectUrl(clean)) cfg.cfCleanIp.trim() else ""
+                        cfCleanIp = ""
                     )
                 )
             }
@@ -131,7 +166,6 @@ fun NodesFleetScreen(
     var sessionTtlSec by remember(cfg.sessionTtlSec, pullGen) { mutableIntStateOf(cfg.sessionTtlSec) }
     var autoReturnPrimary by remember(cfg.autoReturnPrimary, pullGen) { mutableStateOf(cfg.autoReturnPrimary) }
     var autoFastestNode by remember(cfg.autoFastestNode, pullGen) { mutableStateOf(cfg.autoFastestNode) }
-    var decoyUrl by remember(cfg.decoyUrl, pullGen) { mutableStateOf(cfg.decoyUrl) }
 
     var pinging by remember { mutableStateOf(false) }
     var racing by remember { mutableStateOf(false) }
@@ -151,21 +185,18 @@ fun NodesFleetScreen(
     var cfScanHint by remember { mutableStateOf("Type a Clean IP/Domain or scan Cloudflare edges below") }
     var cfScanResults by remember { mutableStateOf<List<CfCandidateRow>>(emptyList()) }
 
-    fun buildConfig(
-        pUrl: String = primaryUrl.trim(),
-        fUrl: String = fallbackUrl.trim(),
+    fun buildPolicyConfig(
         cIp: String = cfCleanIp.trim(),
         fleet: List<ServerNode> = nodes
-    ): AetherConfig = cfg.copy(
-        primaryUrl = pUrl,
-        fallbackUrl = fUrl,
+    ): AetherConfig = latestCfg.copy(
+        primaryUrl = primaryUrl.trim(),
+        fallbackUrl = fallbackUrl.trim(),
         cfCleanIp = cIp,
         savedNodes = fleet,
         dialTimeoutSec = dialTimeoutSec,
         sessionTtlSec = sessionTtlSec,
         autoReturnPrimary = autoReturnPrimary,
         autoFastestNode = autoFastestNode,
-        decoyUrl = decoyUrl.trim(),
         cfScanCidrs = scanCidrs.trim(),
         cfScanCount = scanCount.coerceIn(10, 500)
     )
@@ -174,14 +205,13 @@ fun NodesFleetScreen(
         sessionTtlSec != cfg.sessionTtlSec ||
         autoReturnPrimary != cfg.autoReturnPrimary ||
         autoFastestNode != cfg.autoFastestNode ||
-        decoyUrl.trim() != cfg.decoyUrl.trim() ||
         cfCleanIp.trim() != cfg.cfCleanIp.trim() ||
         scanCidrs.trim() != cfg.cfScanCidrs.trim() ||
         scanCount != cfg.cfScanCount
 
     LaunchedEffect(
         policyDirty, dialTimeoutSec, sessionTtlSec, autoReturnPrimary,
-        autoFastestNode, decoyUrl, scanCidrs, scanCount, primaryUrl, fallbackUrl, cfCleanIp, nodes, cfg
+        autoFastestNode, scanCidrs, scanCount, primaryUrl, fallbackUrl, cfCleanIp, nodes, cfg
     ) {
         if (policyDirty) {
             val cleanChanged = cfCleanIp.trim() != cfg.cfCleanIp.trim()
@@ -192,20 +222,26 @@ fun NodesFleetScreen(
             ) {
                 val trimmedClean = cfCleanIp.trim()
                 val updatedFleet = if (cleanChanged) {
-                    nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = trimmedClean) else it }
+                    applyGlobalCleanIpPreservingOverrides(nodes, cfg.cfCleanIp, trimmedClean)
                 } else nodes
                 nodes = updatedFleet
-                onSaveAndSync(buildConfig(cIp = trimmedClean, fleet = updatedFleet))
+                onSaveAndSync(buildPolicyConfig(cIp = trimmedClean, fleet = updatedFleet))
             }
         } else {
             onFloatingChange(null, true, null)
         }
     }
+    DisposableEffect(Unit) {
+        onDispose { onFloatingChange(null, true, null) }
+    }
 
     fun cfTargetHost(): String {
         val cfNode = nodes.firstOrNull { !isPaasDirectUrl(it.url) }
-            ?: nodes.firstOrNull()
-        return fleetHostLabel(cfNode?.url ?: primaryUrl).takeIf { it != "Not set" } ?: ""
+        val candidateUrl = cfNode?.url
+            ?: primaryUrl.takeIf { it.isNotBlank() && !isPaasDirectUrl(it) }
+            ?: fallbackUrl.takeIf { it.isNotBlank() && !isPaasDirectUrl(it) }
+            ?: return ""
+        return fleetHostLabel(candidateUrl).takeIf { it != "Not set" } ?: ""
     }
 
     Column(
@@ -300,10 +336,11 @@ fun NodesFleetScreen(
                     onAccent = onAccent,
                     modifier = Modifier.weight(0.9f)
                 ) {
-                    val oldP = primaryUrl
-                    primaryUrl = fallbackUrl
+                    val oldP = primaryUrl.trim()
+                    val oldF = fallbackUrl.trim()
+                    primaryUrl = oldF
                     fallbackUrl = oldP
-                    onSaveAndSync(buildConfig(pUrl = primaryUrl, fUrl = fallbackUrl))
+                    onSaveAndSync(latestCfg.copy(primaryUrl = oldF, fallbackUrl = oldP, savedNodes = nodes))
                     Toast.makeText(context, "Swapped Primary ↔ Fallback", Toast.LENGTH_SHORT).show()
                 }
 
@@ -318,31 +355,53 @@ fun NodesFleetScreen(
                     onAccent = onAccent,
                     modifier = Modifier.weight(0.9f)
                 ) {
+                    val snapPrimary = primaryUrl.trim()
+                    val snapFallback = fallbackUrl.trim()
+                    val snapNodes = nodes
+                    val snapCfg = latestCfg
                     pinging = true
                     scope.launch {
-                        val (pMs, fMs) = withContext(Dispatchers.IO) {
-                            val pNode = nodes.firstOrNull { it.url.trim().equals(primaryUrl.trim(), ignoreCase = true) }
-                            val fNode = nodes.firstOrNull { it.url.trim().equals(fallbackUrl.trim(), ignoreCase = true) }
-                            val pIp = pNode?.cfCleanIp?.trim()?.takeIf { it.isNotBlank() }
-                                ?: if (!isPaasDirectUrl(primaryUrl)) cfCleanIp.trim() else ""
-                            val fIp = fNode?.cfCleanIp?.trim()?.takeIf { it.isNotBlank() }
-                                ?: if (!isPaasDirectUrl(fallbackUrl)) cfCleanIp.trim() else ""
-                            val pSni = pNode?.sniHost?.trim()?.takeIf { it.isNotBlank() } ?: cfg.sniHost
-                            val fSni = fNode?.sniHost?.trim()?.takeIf { it.isNotBlank() } ?: cfg.sniHost
-                            val dp = async {
-                                try {
-                                    if (primaryUrl.isNotBlank()) Aethermobile.pingEndpointWithIP(primaryUrl, pIp, pSni) else -1L
-                                } catch (_: Throwable) { -1L }
+                        val pingMap = withContext(Dispatchers.IO) {
+                            val targets = buildList {
+                                if (snapPrimary.isNotBlank()) add(snapPrimary)
+                                if (snapFallback.isNotBlank() && !snapFallback.equals(snapPrimary, ignoreCase = true)) add(snapFallback)
                             }
-                            val df = async {
-                                try {
-                                    if (fallbackUrl.isNotBlank()) Aethermobile.pingEndpointWithIP(fallbackUrl, fIp, fSni) else -1L
-                                } catch (_: Throwable) { -1L }
+                            val reqArr = JSONArray()
+                            targets.forEach { urlStr ->
+                                val node = snapNodes.firstOrNull { it.url.trim().equals(urlStr, ignoreCase = true) }
+                                val useIp = node?.cfCleanIp?.trim()?.takeIf { it.isNotBlank() }
+                                    ?: if (!isPaasDirectUrl(urlStr)) snapCfg.cfCleanIp.trim() else ""
+                                val sni = node?.sniHost?.trim()?.takeIf { it.isNotBlank() } ?: snapCfg.sniHost.trim()
+                                val hh = node?.hostHeader?.trim()?.takeIf { it.isNotBlank() } ?: snapCfg.hostHeader.trim()
+                                reqArr.put(JSONObject().apply {
+                                    put("name", node?.name ?: fleetHostLabel(urlStr))
+                                    put("url", urlStr)
+                                    if (useIp.isNotBlank()) put("resolve_ip", useIp)
+                                    if (sni.isNotBlank()) put("sni_host", sni)
+                                    if (hh.isNotBlank()) put("host_header", hh)
+                                })
                             }
-                            dp.await() to df.await()
+                            val raw = try { Aethermobile.probeEndpoints(reqArr.toString()) } catch (_: Throwable) { "[]" }
+                            val out = mutableMapOf<String, Long>()
+                            runCatching {
+                                val arr = JSONArray(raw)
+                                for (i in 0 until arr.length()) {
+                                    val o = arr.optJSONObject(i) ?: continue
+                                    val idx = o.optInt("index", i)
+                                    if (idx in targets.indices) {
+                                        out[targets[idx].lowercase()] = if (o.optBoolean("ok", false)) o.optLong("rtt_ms", -1L) else -1L
+                                    }
+                                }
+                            }
+                            out
                         }
-                        primaryPingMs = pMs
-                        fallbackPingMs = fMs
+                        primaryPingMs = if (snapPrimary.isNotBlank()) pingMap[snapPrimary.lowercase()] ?: -1L else null
+                        fallbackPingMs = if (snapFallback.isNotBlank()) pingMap[snapFallback.lowercase()] ?: -1L else null
+                        val updatedNodePings = nodePings.toMutableMap()
+                        snapNodes.forEach { n ->
+                            pingMap[n.url.trim().lowercase()]?.let { ms -> updatedNodePings[n.id] = ms }
+                        }
+                        nodePings = updatedNodePings
                         pinging = false
                     }
                 }
@@ -358,21 +417,23 @@ fun NodesFleetScreen(
                     onAccent = onAccent,
                     modifier = Modifier.weight(1.3f)
                 ) {
+                    val snapNodes = nodes
+                    val snapCfg = latestCfg
                     racing = true
                     scope.launch {
                         val measured = withContext(Dispatchers.IO) {
                             val reqArr = JSONArray()
-                            nodes.forEach { n ->
+                            snapNodes.forEach { n ->
                                 val useIp = n.cfCleanIp.trim().ifBlank {
-                                    if (!isPaasDirectUrl(n.url)) cfCleanIp.trim() else ""
+                                    if (!isPaasDirectUrl(n.url)) snapCfg.cfCleanIp.trim() else ""
                                 }
                                 reqArr.put(JSONObject().apply {
                                     put("name", n.name)
                                     put("url", n.url)
                                     if (useIp.isNotBlank()) put("resolve_ip", useIp)
-                                    val sni = n.sniHost.ifBlank { cfg.sniHost }
+                                    val sni = n.sniHost.ifBlank { snapCfg.sniHost }
                                     if (sni.isNotBlank()) put("sni_host", sni)
-                                    val hh = n.hostHeader.ifBlank { cfg.hostHeader }
+                                    val hh = n.hostHeader.ifBlank { snapCfg.hostHeader }
                                     if (hh.isNotBlank()) put("host_header", hh)
                                 })
                             }
@@ -386,7 +447,7 @@ fun NodesFleetScreen(
                                     parsed[idx] = if (o.optBoolean("ok", false)) o.optLong("rtt_ms", -1L) else -1L
                                 }
                             }
-                            nodes.mapIndexed { idx, n -> n to (parsed[idx] ?: -1L) }
+                            snapNodes.mapIndexed { idx, n -> n to (parsed[idx] ?: -1L) }
                         }
                         nodePings = measured.associate { (n, ms) -> n.id to ms }
                         val ranked = measured.filter { it.second >= 0L }.sortedBy { it.second }
@@ -396,13 +457,21 @@ fun NodesFleetScreen(
                             nodes = sortedFleet
                             val best = ranked[0]
                             val second = ranked.getOrNull(1)
-                            primaryUrl = best.first.url
-                            primaryPingMs = best.second
-                            if (second != null) {
-                                fallbackUrl = second.first.url
-                                fallbackPingMs = second.second
+                            val nextPrimary = best.first.url.trim()
+                            val nextFallback = when {
+                                second != null && !second.first.url.trim().equals(nextPrimary, ignoreCase = true) -> second.first.url.trim()
+                                !fallbackUrl.trim().equals(nextPrimary, ignoreCase = true) -> fallbackUrl.trim()
+                                else -> sortedFleet.firstOrNull { !it.url.trim().equals(nextPrimary, ignoreCase = true) }?.url?.trim() ?: ""
                             }
-                            onSaveAndSync(buildConfig(pUrl = primaryUrl, fUrl = fallbackUrl, fleet = sortedFleet))
+                            primaryUrl = nextPrimary
+                            fallbackUrl = nextFallback
+                            primaryPingMs = best.second
+                            fallbackPingMs = if (second != null && nextFallback.equals(second.first.url.trim(), ignoreCase = true)) {
+                                second.second
+                            } else {
+                                sortedFleet.firstOrNull { it.url.trim().equals(nextFallback, ignoreCase = true) }?.let { nodePings[it.id] }
+                            }
+                            onSaveAndSync(latestCfg.copy(primaryUrl = nextPrimary, fallbackUrl = nextFallback, savedNodes = sortedFleet))
                             Toast.makeText(context, "Fastest: ${best.first.name} (${best.second} ms)", Toast.LENGTH_SHORT).show()
                         } else {
                             Toast.makeText(context, "No reachable nodes during race", Toast.LENGTH_SHORT).show()
@@ -580,24 +649,30 @@ fun NodesFleetScreen(
                                 modifier = Modifier.weight(1.1f)
                             ) {
                                 if (!isPrimary) {
-                                    val prevP = primaryUrl
-                                    primaryUrl = node.url
-                                    if (fallbackUrl.trim().equals(node.url.trim(), ignoreCase = true)) {
-                                        fallbackUrl = prevP
+                                    val prevP = primaryUrl.trim()
+                                    val nextP = node.url.trim()
+                                    val nextF = if (fallbackUrl.trim().equals(nextP, ignoreCase = true)) {
+                                        if (!prevP.equals(nextP, ignoreCase = true)) prevP else ""
+                                    } else {
+                                        fallbackUrl.trim()
                                     }
-                                    onSaveAndSync(buildConfig(pUrl = primaryUrl, fUrl = fallbackUrl))
+                                    primaryUrl = nextP
+                                    fallbackUrl = nextF
+                                    onSaveAndSync(latestCfg.copy(primaryUrl = nextP, fallbackUrl = nextF, savedNodes = nodes))
                                 }
                             }
                             FleetMiniChip(
                                 label = if (isFallback) "✓ Fallback" else "Set Fallback",
                                 active = isFallback,
+                                enabled = !isPrimary,
                                 accentBright = Color(0xFFFBBF24),
                                 borderColor = borderColor,
                                 modifier = Modifier.weight(1.1f)
                             ) {
                                 if (!isFallback && !isPrimary) {
-                                    fallbackUrl = node.url
-                                    onSaveAndSync(buildConfig(fUrl = fallbackUrl))
+                                    val nextF = node.url.trim()
+                                    fallbackUrl = nextF
+                                    onSaveAndSync(latestCfg.copy(fallbackUrl = nextF, savedNodes = nodes))
                                 }
                             }
                             FleetMiniChip(
@@ -619,9 +694,17 @@ fun NodesFleetScreen(
                             ) {
                                 val nextFleet = nodes.filterNot { it.id == node.id }
                                 nodes = nextFleet
-                                if (isPrimary) primaryUrl = nextFleet.firstOrNull()?.url ?: ""
-                                if (isFallback) fallbackUrl = nextFleet.firstOrNull { !it.url.equals(primaryUrl, ignoreCase = true) }?.url ?: ""
-                                onSaveAndSync(buildConfig(pUrl = primaryUrl, fUrl = fallbackUrl, fleet = nextFleet))
+                                var nextP = primaryUrl.trim()
+                                var nextF = fallbackUrl.trim()
+                                if (isPrimary) {
+                                    nextP = nextFleet.firstOrNull()?.url?.trim() ?: ""
+                                }
+                                if (isFallback || nextF.equals(nextP, ignoreCase = true)) {
+                                    nextF = nextFleet.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
+                                }
+                                primaryUrl = nextP
+                                fallbackUrl = nextF
+                                onSaveAndSync(latestCfg.copy(primaryUrl = nextP, fallbackUrl = nextF, savedNodes = nextFleet))
                             }
                         }
                     }
@@ -708,9 +791,9 @@ fun NodesFleetScreen(
                     modifier = Modifier.weight(1f)
                 ) {
                     val trimmed = cfCleanIp.trim()
-                    val updatedFleet = nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = trimmed) else it }
+                    val updatedFleet = applyGlobalCleanIpPreservingOverrides(nodes, latestCfg.cfCleanIp, trimmed)
                     nodes = updatedFleet
-                    onSaveAndSync(buildConfig(cIp = trimmed, fleet = updatedFleet))
+                    onSaveAndSync(latestCfg.copy(cfCleanIp = trimmed, savedNodes = updatedFleet))
                     Toast.makeText(
                         context,
                         if (trimmed.isBlank()) "Cleared Cloudflare Clean IP/Domain" else "Applied $trimmed to CF nodes",
@@ -729,10 +812,11 @@ fun NodesFleetScreen(
                         onAccent = onAccent,
                         modifier = Modifier.weight(0.65f)
                     ) {
+                        val prevGlobal = latestCfg.cfCleanIp
                         cfCleanIp = ""
-                        val updatedFleet = nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = "") else it }
+                        val updatedFleet = applyGlobalCleanIpPreservingOverrides(nodes, prevGlobal, "")
                         nodes = updatedFleet
-                        onSaveAndSync(buildConfig(cIp = "", fleet = updatedFleet))
+                        onSaveAndSync(latestCfg.copy(cfCleanIp = "", savedNodes = updatedFleet))
                     }
                 }
             }
@@ -854,10 +938,11 @@ fun NodesFleetScreen(
                         .background(if (activeIp) accent.copy(alpha = 0.16f) else recessedColor)
                         .border(1.dp, if (activeIp) accentBright else borderColor, RoundedCornerShape(10.dp))
                         .clickable {
+                            val prevGlobal = latestCfg.cfCleanIp
                             cfCleanIp = row.target
-                            val updatedFleet = nodes.map { if (!isPaasDirectUrl(it.url)) it.copy(cfCleanIp = row.target) else it }
+                            val updatedFleet = applyGlobalCleanIpPreservingOverrides(nodes, prevGlobal, row.target)
                             nodes = updatedFleet
-                            onSaveAndSync(buildConfig(cIp = row.target, fleet = updatedFleet))
+                            onSaveAndSync(latestCfg.copy(cfCleanIp = row.target, savedNodes = updatedFleet))
                             Toast.makeText(context, "Applied ${row.target} (${row.rttMs} ms)", Toast.LENGTH_SHORT).show()
                         }
                         .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -939,15 +1024,26 @@ fun NodesFleetScreen(
                 accent = accent,
                 onCheckedChange = { autoFastestNode = it }
             )
-            FleetTextField(
-                value = decoyUrl,
-                onValueChange = { decoyUrl = it },
-                label = "Active-Probe Decoy URL (Managed via Admin Dashboard)",
-                placeholder = "Set via Admin Dashboard",
-                recessedColor = recessedColor,
-                borderColor = borderColor,
-                accentBright = accentBright
-            )
+            if (cfg.decoyUrl.isNotBlank()) {
+                HorizontalDivider(color = borderColor, thickness = 1.dp)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "ACTIVE-PROBE DECOY URL (ADMIN MANAGED)",
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF9CA3AF)
+                    )
+                    Text(
+                        text = cfg.decoyUrl,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFFD4D4D8),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 
@@ -964,28 +1060,45 @@ fun NodesFleetScreen(
             onDismiss = { showNodeDialog = false },
             onSave = { saved ->
                 val old = editingNode
-                val updatedFleet = if (old != null) {
-                    nodes.map { if (it.id == old.id) saved else it }
-                } else {
-                    nodes + saved
+                val dupExisting = nodes.firstOrNull {
+                    it.url.trim().equals(saved.url.trim(), ignoreCase = true) && (old == null || it.id != old.id)
+                }
+                val updatedFleet = when {
+                    old != null -> {
+                        nodes
+                            .filterNot { dupExisting != null && it.id == dupExisting.id }
+                            .map { if (it.id == old.id) saved else it }
+                    }
+                    dupExisting != null -> {
+                        nodes.map { if (it.id == dupExisting.id) saved.copy(id = dupExisting.id) else it }
+                    }
+                    else -> nodes + saved
                 }
                 nodes = updatedFleet
+                var nextP = primaryUrl.trim()
+                var nextF = fallbackUrl.trim()
                 if (old != null) {
-                    if (primaryUrl.trim().equals(old.url.trim(), ignoreCase = true)) primaryUrl = saved.url
-                    if (fallbackUrl.trim().equals(old.url.trim(), ignoreCase = true)) fallbackUrl = saved.url
-                } else if (primaryUrl.isBlank()) {
-                    primaryUrl = saved.url
-                } else if (fallbackUrl.isBlank() && !primaryUrl.equals(saved.url, ignoreCase = true)) {
-                    fallbackUrl = saved.url
+                    if (nextP.equals(old.url.trim(), ignoreCase = true)) nextP = saved.url.trim()
+                    if (nextF.equals(old.url.trim(), ignoreCase = true)) nextF = saved.url.trim()
+                } else if (nextP.isBlank()) {
+                    nextP = saved.url.trim()
+                } else if (nextF.isBlank() && !nextP.equals(saved.url.trim(), ignoreCase = true)) {
+                    nextF = saved.url.trim()
                 }
+                if (nextF.equals(nextP, ignoreCase = true)) {
+                    nextF = updatedFleet.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
+                }
+                primaryUrl = nextP
+                fallbackUrl = nextF
                 showNodeDialog = false
-                onSaveAndSync(buildConfig(pUrl = primaryUrl, fUrl = fallbackUrl, cIp = cfCleanIp, fleet = updatedFleet))
+                onSaveAndSync(latestCfg.copy(primaryUrl = nextP, fallbackUrl = nextF, savedNodes = updatedFleet))
                 Toast.makeText(context, "Saved node ${saved.name}", Toast.LENGTH_SHORT).show()
             }
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NodeEditorDialog(
     initial: ServerNode?,
@@ -998,14 +1111,37 @@ private fun NodeEditorDialog(
     onDismiss: () -> Unit,
     onSave: (ServerNode) -> Unit
 ) {
-    var name by remember { mutableStateOf(initial?.name ?: "") }
-    var url by remember { mutableStateOf(initial?.url ?: "") }
-    var cleanIp by remember { mutableStateOf(initial?.cfCleanIp ?: "") }
-    var sniHost by remember { mutableStateOf(initial?.sniHost ?: "") }
-    var hostHeader by remember { mutableStateOf(initial?.hostHeader ?: "") }
-    var transport by remember { mutableStateOf(initial?.transport ?: "") }
-    var customPath by remember { mutableStateOf(initial?.customPath ?: "") }
-    var fingerprint by remember { mutableStateOf(initial?.fingerprint ?: "") }
+    val editKey = initial?.id ?: "__new__"
+    var name by remember(editKey) { mutableStateOf(initial?.name ?: "") }
+    var url by remember(editKey) { mutableStateOf(initial?.url ?: "") }
+    var cleanIp by remember(editKey) { mutableStateOf(initial?.cfCleanIp ?: "") }
+    var sniHost by remember(editKey) { mutableStateOf(initial?.sniHost ?: "") }
+    var hostHeader by remember(editKey) { mutableStateOf(initial?.hostHeader ?: "") }
+    var transport by remember(editKey) { mutableStateOf(normalizeTransport(initial?.transport ?: "", allowBlank = true)) }
+    var customPath by remember(editKey) { mutableStateOf(initial?.customPath ?: "") }
+    var fingerprint by remember(editKey) { mutableStateOf(initial?.fingerprint?.trim()?.lowercase() ?: "") }
+    val urlTrimmed = url.trim()
+    val urlValid = isValidEndpointUrl(urlTrimmed)
+
+    val transportChoices = listOf(
+        "" to "Inherit",
+        "quanta" to "Quanta",
+        "strata" to "Strata",
+        "phantom" to "PHANTOM",
+        "auto" to "Auto",
+        "vortex" to "Vortex",
+        "helix" to "Helix",
+        "ws" to "WS",
+        "h3" to "H3"
+    )
+    val fpChoices = listOf(
+        "" to "Inherit",
+        "chrome" to "Chrome",
+        "firefox" to "Firefox",
+        "safari" to "Safari",
+        "ios" to "iOS",
+        "randomized" to "Random"
+    )
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1032,12 +1168,73 @@ private fun NodeEditorDialog(
             )
             FleetTextField(name, { name = it }, "Node Display Name", "e.g. Cloudflare SG Edge", recessedColor, borderColor, accentBright)
             FleetTextField(url, { url = it }, "Endpoint URL (wss:// or https://)", "https://edge.example.com/ws/sync", recessedColor, borderColor, accentBright)
+            if (urlTrimmed.isNotEmpty() && !urlValid) {
+                Text(
+                    text = "URL must start with https:// or wss:// and include a valid host",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFFFB7185)
+                )
+            }
             FleetTextField(cleanIp, { cleanIp = it }, "Cloudflare Clean IP or Domain Override (Optional)", "e.g. 104.16.x.x or saas.sin.fan", recessedColor, borderColor, accentBright)
             FleetTextField(sniHost, { sniHost = it }, "Custom SNI Override (Optional)", "Leave blank to inherit global SNI", recessedColor, borderColor, accentBright)
             FleetTextField(hostHeader, { hostHeader = it }, "Custom Host Header (Optional)", "Leave blank to inherit global Host", recessedColor, borderColor, accentBright)
-            FleetTextField(transport, { transport = it }, "Per-Node Transport Override (Optional)", "quanta, strata, phantom, auto, vortex, helix, ws, h3", recessedColor, borderColor, accentBright)
+
+            Text("PER-NODE TRANSPORT OVERRIDE", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = Color(0xFF9CA3AF))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                transportChoices.forEach { (key, label) ->
+                    val sel = transport.equals(key, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (sel) accentBright.copy(alpha = 0.16f) else Color(0xFF14151B))
+                            .border(1.dp, if (sel) accentBright.copy(alpha = 0.55f) else borderColor, RoundedCornerShape(9.dp))
+                            .clickable { transport = key }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                            color = if (sel) accentBright else Color(0xFFA1A1AA)
+                        )
+                    }
+                }
+            }
+
             FleetTextField(customPath, { customPath = it }, "Per-Node Path Override (Optional)", "/ws/sync", recessedColor, borderColor, accentBright)
-            FleetTextField(fingerprint, { fingerprint = it }, "Per-Node uTLS Fingerprint (Optional)", "chrome, firefox, safari, ios, randomized", recessedColor, borderColor, accentBright)
+
+            Text("PER-NODE uTLS FINGERPRINT OVERRIDE", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = Color(0xFF9CA3AF))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                fpChoices.forEach { (key, label) ->
+                    val sel = fingerprint.equals(key, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (sel) accentBright.copy(alpha = 0.16f) else Color(0xFF14151B))
+                            .border(1.dp, if (sel) accentBright.copy(alpha = 0.55f) else borderColor, RoundedCornerShape(9.dp))
+                            .clickable { fingerprint = key }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                            color = if (sel) accentBright else Color(0xFFA1A1AA)
+                        )
+                    }
+                }
+            }
 
             Spacer(Modifier.height(4.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1058,11 +1255,11 @@ private fun NodeEditorDialog(
                         .weight(1.3f)
                         .clip(RoundedCornerShape(14.dp))
                         .background(
-                            if (url.isNotBlank()) Brush.horizontalGradient(listOf(accent, accentBright))
+                            if (urlValid) Brush.horizontalGradient(listOf(accent, accentBright))
                             else Brush.horizontalGradient(listOf(Color(0xFF27272A), Color(0xFF27272A)))
                         )
-                        .clickable(enabled = url.isNotBlank()) {
-                            val cleanUrl = url.trim()
+                        .clickable(enabled = urlValid) {
+                            val cleanUrl = urlTrimmed
                             onSave(
                                 ServerNode(
                                     id = initial?.id ?: "node_${System.currentTimeMillis()}",
@@ -1071,7 +1268,7 @@ private fun NodeEditorDialog(
                                     cfCleanIp = cleanIp.trim(),
                                     sniHost = sniHost.trim(),
                                     hostHeader = hostHeader.trim(),
-                                    transport = transport.trim().lowercase(),
+                                    transport = normalizeTransport(transport, allowBlank = true),
                                     customPath = customPath.trim(),
                                     fingerprint = fingerprint.trim().lowercase()
                                 )
@@ -1084,7 +1281,7 @@ private fun NodeEditorDialog(
                         text = if (initial == null) "Add & Sync" else "Save & Sync",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (url.isNotBlank()) onAccent else Color(0xFF71717A)
+                        color = if (urlValid) onAccent else Color(0xFF71717A)
                     )
                 }
             }
@@ -1167,14 +1364,25 @@ private fun FleetMiniChip(
     accentBright: Color,
     borderColor: Color,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
+    val bg = when {
+        !enabled -> Color(0xFF101116)
+        active -> accentBright.copy(alpha = 0.16f)
+        else -> Color(0xFF14151B)
+    }
+    val bd = when {
+        !enabled -> borderColor.copy(alpha = 0.4f)
+        active -> accentBright.copy(alpha = 0.55f)
+        else -> borderColor
+    }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(if (active) accentBright.copy(alpha = 0.16f) else Color(0xFF14151B))
-            .border(1.dp, if (active) accentBright.copy(alpha = 0.55f) else borderColor, RoundedCornerShape(10.dp))
-            .clickable { onClick() }
+            .background(bg)
+            .border(1.dp, bd, RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled) { onClick() }
             .padding(vertical = 7.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -1182,7 +1390,11 @@ private fun FleetMiniChip(
             text = label,
             fontSize = 10.sp,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (active) accentBright else Color(0xFFA1A1AA),
+            color = when {
+                !enabled -> Color(0xFF52525B)
+                active -> accentBright
+                else -> Color(0xFFA1A1AA)
+            },
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis

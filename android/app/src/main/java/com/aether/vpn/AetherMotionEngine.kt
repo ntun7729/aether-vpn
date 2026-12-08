@@ -59,7 +59,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -68,7 +70,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -86,6 +90,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -115,6 +120,8 @@ fun rememberGyroParallax(enabled: Boolean): State<GyroTilt> {
 
         var smoothX = 0f
         var smoothY = 0f
+        var emittedX = 0f
+        var emittedY = 0f
         var registered = false
 
         val listener = object : SensorEventListener {
@@ -123,10 +130,14 @@ fun rememberGyroParallax(enabled: Boolean): State<GyroTilt> {
                 val gy = ((event.values.getOrNull(1) ?: 0f) - 4.5f) / 9.81f
                 val targetX = gx.coerceIn(-1f, 1f)
                 val targetY = gy.coerceIn(-1f, 1f)
-                // Gentle low-pass filter for buttery 120Hz parallax without jitter
+                // Gentle low-pass filter + deadband so a stationary phone triggers ZERO redraws!
                 smoothX += (targetX - smoothX) * 0.12f
                 smoothY += (targetY - smoothY) * 0.12f
-                tiltState.value = GyroTilt(smoothX, smoothY)
+                if (abs(smoothX - emittedX) > 0.006f || abs(smoothY - emittedY) > 0.006f) {
+                    emittedX = smoothX
+                    emittedY = smoothY
+                    tiltState.value = GyroTilt(smoothX, smoothY)
+                }
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -176,6 +187,17 @@ fun Modifier.tilt3D(
     cameraDistance = cameraDist * density
 }
 
+fun Modifier.tilt3D(
+    tiltState: State<GyroTilt>,
+    maxDegrees: Float = 5.5f,
+    cameraDist: Float = 14f
+): Modifier = this.graphicsLayer {
+    val tilt = tiltState.value
+    rotationY = (-tilt.x * maxDegrees).coerceIn(-maxDegrees, maxDegrees)
+    rotationX = (tilt.y * maxDegrees).coerceIn(-maxDegrees, maxDegrees)
+    cameraDistance = cameraDist * density
+}
+
 // ---------------------------------------------------------------------------
 // U4: LIVE GPU AGSL AURORA / PLASMA MESH SHADER (API 33+) + CANVAS FALLBACK
 // ---------------------------------------------------------------------------
@@ -220,13 +242,15 @@ fun AetherAuroraBackdrop(
     accent: Color,
     accentBright: Color,
     throughputMbps: Double,
-    tilt: GyroTilt,
+    tiltState: State<GyroTilt>,
     reducedMotion: Boolean,
     isHomeTab: Boolean,
     modifier: Modifier = Modifier
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
-    var isResumed by remember { mutableStateOf(true) }
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, ev ->
             if (ev == Lifecycle.Event.ON_RESUME) isResumed = true
@@ -236,6 +260,7 @@ fun AetherAuroraBackdrop(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
+    val safeMbps = if (throughputMbps.isFinite() && throughputMbps >= 0.0) throughputMbps else 0.0
     val targetColor = when {
         connecting -> Color(0xFFF59E0B)
         running -> accent
@@ -246,9 +271,9 @@ fun AetherAuroraBackdrop(
         running -> accentBright
         else -> Color(0xFF94A3B8)
     }
-    val animAccent by animateColorAsState(targetColor, tween(600), label = "auroraAccent")
-    val animBright by animateColorAsState(targetBright, tween(600), label = "auroraBright")
-    val animIntensity by animateFloatAsState(
+    val animAccentState = animateColorAsState(targetColor, tween(600), label = "auroraAccent")
+    val animBrightState = animateColorAsState(targetBright, tween(600), label = "auroraBright")
+    val animIntensityState = animateFloatAsState(
         targetValue = when {
             connecting -> if (isHomeTab) 0.92f else 0.45f
             running -> if (isHomeTab) 0.86f else 0.38f
@@ -257,17 +282,17 @@ fun AetherAuroraBackdrop(
         animationSpec = tween(550),
         label = "auroraInt"
     )
-    val energy by animateFloatAsState(
+    val energyState = animateFloatAsState(
         targetValue = when {
             connecting -> 1.15f
-            running -> (0.35f + (throughputMbps.toFloat() / 60f).coerceIn(0f, 1.25f))
+            running -> (0.35f + (safeMbps.toFloat() / 60f).coerceIn(0f, 1.25f))
             else -> 0.15f
         },
         animationSpec = tween(450),
         label = "auroraEnergy"
     )
 
-    var shaderTime by remember { mutableFloatStateOf(0f) }
+    val shaderTimeState = remember { mutableFloatStateOf(0f) }
     LaunchedEffect(reducedMotion, isResumed, isHomeTab, running, connecting) {
         // Save battery: pause 60-120Hz AGSL shader clock on Settings tabs or while disconnected!
         if (reducedMotion || !isResumed || !isHomeTab || (!running && !connecting)) return@LaunchedEffect
@@ -276,7 +301,7 @@ fun AetherAuroraBackdrop(
             withFrameNanos { ns ->
                 if (lastNs != 0L) {
                     val dt = ((ns - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    shaderTime += dt
+                    shaderTimeState.floatValue = (shaderTimeState.floatValue + dt) % 628.3185f
                 }
                 lastNs = ns
             }
@@ -291,16 +316,21 @@ fun AetherAuroraBackdrop(
                 null
             }
         }
-        if (runtimeShader != null) {
+        val shaderBrush = remember(runtimeShader) { runtimeShader?.let { ShaderBrush(it) } }
+        if (runtimeShader != null && shaderBrush != null) {
             Canvas(modifier = modifier.fillMaxSize()) {
+                if (size.isEmpty()) return@Canvas
+                val tilt = tiltState.value
+                val animAccent = animAccentState.value
+                val animBright = animBrightState.value
                 runtimeShader.setFloatUniform("uResolution", size.width, size.height)
-                runtimeShader.setFloatUniform("uTime", shaderTime)
+                runtimeShader.setFloatUniform("uTime", shaderTimeState.floatValue)
                 runtimeShader.setFloatUniform("uAccent", animAccent.red, animAccent.green, animAccent.blue)
                 runtimeShader.setFloatUniform("uAccentBright", animBright.red, animBright.green, animBright.blue)
-                runtimeShader.setFloatUniform("uIntensity", animIntensity)
-                runtimeShader.setFloatUniform("uEnergy", energy)
+                runtimeShader.setFloatUniform("uIntensity", animIntensityState.value)
+                runtimeShader.setFloatUniform("uEnergy", energyState.value)
                 runtimeShader.setFloatUniform("uTilt", tilt.x, tilt.y)
-                drawRect(brush = ShaderBrush(runtimeShader))
+                drawRect(brush = shaderBrush)
             }
             return
         }
@@ -308,6 +338,12 @@ fun AetherAuroraBackdrop(
 
     // Graceful Canvas Aurora fallback (API < 33 or Reduced Motion)
     Canvas(modifier = modifier.fillMaxSize()) {
+        if (size.isEmpty()) return@Canvas
+        val tilt = tiltState.value
+        val shaderTime = shaderTimeState.floatValue
+        val animAccent = animAccentState.value
+        val animBright = animBrightState.value
+        val animIntensity = animIntensityState.value
         val driftX = if (reducedMotion) 0f else sin(shaderTime * 0.55f) * size.width * 0.12f + tilt.x * size.width * 0.06f
         val driftY = if (reducedMotion) 0f else cos(shaderTime * 0.42f) * size.height * 0.05f + tilt.y * size.height * 0.04f
         val c1 = Offset(size.width * 0.5f + driftX, size.height * 0.24f + driftY)
@@ -330,7 +366,7 @@ fun AetherAuroraBackdrop(
 }
 
 // ---------------------------------------------------------------------------
-// U5: FROSTED LIQUID-GLASS CARD WITH SPECULAR EDGE SHIMMER
+// U5: FROSTED LIQUID-GLASS CARD WITH SPECULAR EDGE SHIMMER (DRAW-PHASE ONLY!)
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -340,39 +376,29 @@ fun LiquidGlassCard(
     borderColor: Color,
     accentBright: Color,
     highlightAccent: Boolean = false,
-    tilt: GyroTilt = GyroTilt(),
+    tiltState: State<GyroTilt>? = null,
     reducedMotion: Boolean = false,
     cornerRadius: Dp = 20.dp,
     contentPadding: Dp = 14.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(cornerRadius)
-    val shimmerPhase = if (!reducedMotion && highlightAccent) {
+    val shimmerState: State<Float>? = if (!reducedMotion && highlightAccent) {
         val inf = rememberInfiniteTransition(label = "glassShimmer")
-        val p by inf.animateFloat(
-            initialValue = -0.4f,
-            targetValue = 1.4f,
+        inf.animateFloat(
+            initialValue = -0.35f,
+            targetValue = 1.35f,
             animationSpec = infiniteRepeatable(
                 animation = tween(4200, easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Restart
             ),
             label = "shimmerP"
         )
-        p
     } else {
-        0.5f + tilt.x * 0.35f
+        null
     }
 
     val topGlow = if (highlightAccent) accentBright.copy(alpha = 0.52f) else Color.White.copy(alpha = 0.14f)
-    val borderBrush = Brush.linearGradient(
-        colors = listOf(
-            borderColor.copy(alpha = 0.70f),
-            topGlow,
-            borderColor.copy(alpha = 0.55f)
-        ),
-        start = Offset(shimmerPhase * 420f - 180f, 0f),
-        end = Offset(shimmerPhase * 420f + 220f, 340f)
-    )
 
     Column(
         modifier = modifier
@@ -392,7 +418,28 @@ fun LiquidGlassCard(
                     )
                 )
             )
-            .border(1.dp, borderBrush, shape)
+            // Read shimmerState & tiltState strictly in draw phase (ZERO 60-120Hz content recompositions!)
+            .drawWithContent {
+                drawContent()
+                val w = size.width.coerceAtLeast(1f)
+                val h = size.height.coerceAtLeast(1f)
+                val phase = shimmerState?.value ?: (0.5f + (tiltState?.value?.x ?: 0f) * 0.35f)
+                val borderBrush = Brush.linearGradient(
+                    colors = listOf(
+                        borderColor.copy(alpha = 0.70f),
+                        topGlow,
+                        borderColor.copy(alpha = 0.55f)
+                    ),
+                    start = Offset(w * (phase - 0.35f), 0f),
+                    end = Offset(w * (phase + 0.35f), h)
+                )
+                val cr = cornerRadius.toPx()
+                drawRoundRect(
+                    brush = borderBrush,
+                    cornerRadius = CornerRadius(cr, cr),
+                    style = Stroke(width = 1.dp.toPx())
+                )
+            }
             .padding(contentPadding),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         content = content
@@ -400,7 +447,7 @@ fun LiquidGlassCard(
 }
 
 // ---------------------------------------------------------------------------
-// U7: ODOMETER ROLLING DIGIT DISPLAY
+// U7: ODOMETER ROLLING DIGIT DISPLAY (RIGHT-ALIGNED STABLE KEYS)
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -429,26 +476,41 @@ fun OdometerText(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically
     ) {
+        val n = text.length
         text.forEachIndexed { idx, ch ->
-            AnimatedContent(
-                targetState = ch,
-                transitionSpec = {
-                    val dir = if (targetState >= initialState) 1 else -1
-                    (slideInVertically(tween(210, easing = FastOutSlowInEasing)) { h -> dir * h / 2 } +
-                        fadeIn(tween(170))) togetherWith
-                        (slideOutVertically(tween(210, easing = FastOutSlowInEasing)) { h -> -dir * h / 2 } +
-                            fadeOut(tween(150))) using SizeTransform(clip = false)
-                },
-                label = "odo_$idx"
-            ) { c ->
+            if (!ch.isDigit()) {
                 Text(
-                    text = c.toString(),
+                    text = ch.toString(),
                     color = color,
                     fontSize = fontSize,
                     fontWeight = fontWeight,
                     fontFamily = fontFamily,
                     maxLines = 1
                 )
+            } else {
+                // Key from the right edge so 9.9 -> 10.0 keeps decimal & ones slots aligned cleanly!
+                key(n - idx) {
+                    AnimatedContent(
+                        targetState = ch,
+                        transitionSpec = {
+                            val dir = if (targetState >= initialState) 1 else -1
+                            (slideInVertically(tween(200, easing = FastOutSlowInEasing)) { h -> dir * h / 2 } +
+                                fadeIn(tween(150))) togetherWith
+                                (slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { h -> -dir * h / 2 } +
+                                    fadeOut(tween(130))) using SizeTransform(clip = false)
+                        },
+                        label = "odo_${n - idx}"
+                    ) { c ->
+                        Text(
+                            text = c.toString(),
+                            color = color,
+                            fontSize = fontSize,
+                            fontWeight = fontWeight,
+                            fontFamily = fontFamily,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
     }
@@ -491,9 +553,15 @@ fun ConnectShockwaveOverlay(
     reducedMotion: Boolean,
     modifier: Modifier = Modifier
 ) {
-    if (reducedMotion || triggerKey <= 0) return
+    // Initialize lastSeenKey = triggerKey so returning to Home tab while already connected NEVER replays shockwave!
+    var lastSeenKey by remember { mutableIntStateOf(triggerKey) }
     val progress = remember { Animatable(1f) }
-    LaunchedEffect(triggerKey) {
+    LaunchedEffect(triggerKey, reducedMotion) {
+        if (reducedMotion || triggerKey <= 0 || triggerKey == lastSeenKey) {
+            lastSeenKey = triggerKey
+            return@LaunchedEffect
+        }
+        lastSeenKey = triggerKey
         progress.snapTo(0f)
         progress.animateTo(
             targetValue = 1f,
@@ -501,6 +569,7 @@ fun ConnectShockwaveOverlay(
         )
     }
 
+    if (reducedMotion) return
     val p = progress.value
     if (p >= 0.999f) return
 

@@ -161,15 +161,13 @@ func New(enabled bool, extra ...string) *Blocker {
 // Domains matching allowSuffixes are ALWAYS permitted even if listed in DefaultBlockedSuffixes.
 func NewWithRules(enabled bool, extraBlock, allow []string) *Blocker {
 	b := &Blocker{
-		enabled:       enabled,
 		suffixes:      make(map[string]struct{}, len(DefaultBlockedSuffixes)+len(extraBlock)),
 		allowSuffixes: make(map[string]struct{}, len(allow)),
 	}
-	if !enabled {
-		return b
-	}
-	for _, s := range DefaultBlockedSuffixes {
-		b.suffixes[strings.ToLower(strings.TrimSuffix(s, "."))] = struct{}{}
+	if enabled {
+		for _, s := range DefaultBlockedSuffixes {
+			b.suffixes[strings.ToLower(strings.TrimSuffix(s, "."))] = struct{}{}
+		}
 	}
 	for _, s := range extraBlock {
 		s = normalizeDomainRule(s)
@@ -183,6 +181,7 @@ func NewWithRules(enabled bool, extraBlock, allow []string) *Blocker {
 			b.allowSuffixes[s] = struct{}{}
 		}
 	}
+	b.enabled = enabled || len(b.suffixes) > 0
 	return b
 }
 

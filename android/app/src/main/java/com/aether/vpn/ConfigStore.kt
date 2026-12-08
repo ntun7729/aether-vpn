@@ -18,6 +18,37 @@ data class ServerNode(
     val fingerprint: String = ""   // optional per-node uTLS fingerprint override
 )
 
+private val RULE_SPLIT_REGEX = Regex("[,;\\s]+")
+
+fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
+    if (isNull(key)) fallback else optString(key, fallback)
+
+fun JSONObject.parseStringOrArray(key: String, fallback: String): String {
+    if (isNull(key)) return fallback
+    val arr = optJSONArray(key)
+    if (arr != null) {
+        return (0 until arr.length())
+            .mapNotNull { idx -> if (arr.isNull(idx)) null else arr.optString(idx, "").trim().takeIf { it.isNotBlank() } }
+            .joinToString(", ")
+    }
+    return optString(key, fallback).trim()
+}
+
+private fun normalizeRuleTokens(raw: String): List<String> =
+    raw.split(RULE_SPLIT_REGEX).map { it.trim() }.filter { it.isNotEmpty() }
+
+private fun normalizeDomainSet(raw: String): Set<String> =
+    normalizeRuleTokens(raw).map { it.lowercase(Locale.US) }.toSet()
+
+private fun normalizeCustomPath(raw: String, fallback: String = "/ws/sync"): String {
+    val clean = raw.trim().trimEnd('/')
+    if (clean.isBlank() || clean.equals("/health", ignoreCase = true)) return fallback
+    return if (clean.startsWith("/")) clean else "/$clean"
+}
+
+private fun isPaasDirectHost(url: String): Boolean =
+    url.contains("railway.app", ignoreCase = true) || url.contains("onrender.com", ignoreCase = true)
+
 fun defaultSavedNodes(
     primaryUrl: String = "",
     fallbackUrl: String = "",
@@ -31,7 +62,8 @@ fun defaultSavedNodes(
             ServerNode(
                 id = "node_primary",
                 name = label,
-                url = u
+                url = u,
+                cfCleanIp = if (!isPaasDirectHost(u)) cfCleanIp.trim() else ""
             )
         )
     }
@@ -43,7 +75,7 @@ fun defaultSavedNodes(
                 id = "node_fallback",
                 name = label,
                 url = u,
-                cfCleanIp = cfCleanIp.trim()
+                cfCleanIp = if (!isPaasDirectHost(u)) cfCleanIp.trim() else ""
             )
         )
     }
@@ -52,16 +84,17 @@ fun defaultSavedNodes(
 
 fun encodeSavedNodes(nodes: List<ServerNode>): String {
     val arr = JSONArray()
-    nodes.forEach { n ->
+    nodes.forEachIndexed { idx, n ->
         if (n.url.isNotBlank()) {
             arr.put(JSONObject().apply {
-                put("id", n.id.ifBlank { "node_${n.url.hashCode()}" })
+                put("id", n.id.ifBlank { "node_${n.url.hashCode().toUInt().toString(16)}_$idx" })
                 put("name", n.name.ifBlank { n.url })
                 put("url", n.url.trim())
                 if (n.cfCleanIp.isNotBlank()) put("cf_clean_ip", n.cfCleanIp.trim())
                 if (n.sniHost.isNotBlank()) put("sni_host", n.sniHost.trim())
                 if (n.hostHeader.isNotBlank()) put("host_header", n.hostHeader.trim())
-                if (n.transport.isNotBlank()) put("transport", n.transport.trim())
+                val normTr = normalizeTransport(n.transport, allowBlank = true)
+                if (normTr.isNotBlank()) put("transport", normTr)
                 if (n.customPath.isNotBlank()) put("custom_path", n.customPath.trim())
                 if (n.fingerprint.isNotBlank()) put("fingerprint", n.fingerprint.trim())
             })
@@ -79,19 +112,19 @@ fun decodeSavedNodes(raw: String?, primaryUrl: String, fallbackUrl: String, cfCl
         val out = mutableListOf<ServerNode>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val u = o.optString("url", "").trim()
+            val u = o.optNonNullString("url", "").trim()
             if (u.isBlank()) continue
             out.add(
                 ServerNode(
-                    id = o.optString("id", "node_$i").ifBlank { "node_$i" },
-                    name = o.optString("name", u).ifBlank { u },
+                    id = o.optNonNullString("id", "node_$i").ifBlank { "node_$i" },
+                    name = o.optNonNullString("name", u).ifBlank { u },
                     url = u,
-                    cfCleanIp = o.optString("cf_clean_ip", o.optString("resolve_ip", "")).trim(),
-                    sniHost = o.optString("sni_host", "").trim(),
-                    hostHeader = o.optString("host_header", "").trim(),
-                    transport = o.optString("transport", "").trim(),
-                    customPath = o.optString("custom_path", "").trim(),
-                    fingerprint = o.optString("fingerprint", "").trim()
+                    cfCleanIp = o.optNonNullString("cf_clean_ip", o.optNonNullString("resolve_ip", "")).trim(),
+                    sniHost = o.optNonNullString("sni_host", "").trim(),
+                    hostHeader = o.optNonNullString("host_header", "").trim(),
+                    transport = normalizeTransport(o.optNonNullString("transport", ""), allowBlank = true),
+                    customPath = o.optNonNullString("custom_path", "").trim(),
+                    fingerprint = o.optNonNullString("fingerprint", "").trim()
                 )
             )
         }
@@ -254,14 +287,19 @@ data class AetherConfig(
             protocolProfile = "fast",
             cipher = "none",
             transport = "ws",
+            pqEnabled = false,
+            pqLevel = "off",
             fingerprint = "chrome",
             paddingMode = "off",
             fragmentMode = "off",
             recordSplit = false,
             wireMask = false,
             morphMode = "off",
+            redundantCtrl = false,
             fecMode = "off",
             totpPaths = false,
+            zeroRtt = true,
+            asymmetricSwarm = false,
             windowProfile = "max",
             stripedMode = "pinned",
             carriers = 4
@@ -270,14 +308,19 @@ data class AetherConfig(
             protocolProfile = "ghost",
             cipher = "xchacha20-poly1305",
             transport = "vortex",
+            pqEnabled = true,
+            pqLevel = "768",
             fingerprint = "randomized",
             paddingMode = "stealth",
             fragmentMode = "strict",
             recordSplit = true,
             wireMask = true,
             morphMode = "https",
+            redundantCtrl = false,
             fecMode = "auto",
             totpPaths = false,
+            zeroRtt = true,
+            asymmetricSwarm = false,
             windowProfile = "balanced",
             stripedMode = "smart",
             carriers = 4
@@ -286,14 +329,19 @@ data class AetherConfig(
             protocolProfile = "mux",
             cipher = "xchacha20-poly1305",
             transport = "auto",
+            pqEnabled = true,
+            pqLevel = "768",
             fingerprint = "chrome",
             paddingMode = "balanced",
             fragmentMode = "off",
             recordSplit = false,
             wireMask = false,
             morphMode = "off",
+            redundantCtrl = false,
             fecMode = "auto",
             totpPaths = false,
+            zeroRtt = true,
+            asymmetricSwarm = true,
             windowProfile = "auto",
             stripedMode = "smart",
             carriers = 4
@@ -331,7 +379,8 @@ data class AetherConfig(
             val effectiveCleanIp = (matchedNode?.cfCleanIp?.ifBlank { cfCleanIp } ?: cfCleanIp).trim()
             val effectiveSni = (matchedNode?.sniHost?.ifBlank { globalSni } ?: globalSni).trim()
             val effectiveHost = (matchedNode?.hostHeader?.ifBlank { globalHost } ?: globalHost).trim()
-            val effectiveTr = (matchedNode?.transport?.ifBlank { tr } ?: tr).trim()
+            val nodeTr = normalizeTransport(matchedNode?.transport.orEmpty(), allowBlank = true)
+            val effectiveTr = nodeTr.ifBlank { normalizeTransport(tr) }
             val effectiveFp = (matchedNode?.fingerprint?.ifBlank { fp } ?: fp).trim()
             val nodePathRaw = matchedNode?.customPath?.trim().orEmpty()
                 .let { if (it.isNotBlank() && !it.startsWith("/")) "/$it" else it }
@@ -372,7 +421,7 @@ data class AetherConfig(
             endpoints.put(buildEndpoint(fallbackUrl, "fallback", 1))
         }
         fun splitRules(raw: String): JSONArray =
-            JSONArray(raw.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() })
+            JSONArray(normalizeRuleTokens(raw))
 
         return JSONObject().apply {
             put("psk", psk.trim())
@@ -421,8 +470,8 @@ data class AetherConfig(
         if (customDns.isNotBlank()) put("custom_dns", customDns.trim())
         put("block_dot", blockDot)
         put("adblock_sni", adblockSni)
-        put("adblock_block", JSONArray(adblockBlock.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() }))
-        put("adblock_allow", JSONArray(adblockAllow.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() }))
+        put("adblock_block", JSONArray(normalizeRuleTokens(adblockBlock)))
+        put("adblock_allow", JSONArray(normalizeRuleTokens(adblockAllow)))
         put("filter_aaaa", filterAaaa)
         put("cipher", cipher.ifBlank { "xchacha20-poly1305" })
         put("transport", transport.ifBlank { "auto" })
@@ -463,8 +512,11 @@ data class AetherConfig(
         put("session_ttl_sec", sessionTtlSec.coerceIn(30, 600))
         put("idle_power", idlePower)
         put("carriers", carriers.coerceIn(1, 8))
-        if (includeFallback && fallbackUrl.isNotBlank() && !fallbackUrl.contains("railway.app", ignoreCase = true)) {
-            put("fallback_url", fallbackUrl.trim())
+        if (includeFallback) {
+            val cleanFb = fallbackUrl.trim()
+            if (cleanFb.isBlank() || !isPaasDirectHost(cleanFb)) {
+                put("fallback_url", cleanFb)
+            }
         }
     }.toString()
 
@@ -514,116 +566,91 @@ data class AetherConfig(
             customDns == other.customDns &&
             blockDot == other.blockDot &&
             adblockSni == other.adblockSni &&
-            adblockBlock == other.adblockBlock &&
-            adblockAllow == other.adblockAllow &&
+            normalizeDomainSet(adblockBlock) == normalizeDomainSet(other.adblockBlock) &&
+            normalizeDomainSet(adblockAllow) == normalizeDomainSet(other.adblockAllow) &&
             fallbackUrl == other.fallbackUrl
 
     fun mergeFromServerSync(rawJson: String, force: Boolean = false): Pair<AetherConfig, Boolean> {
         return try {
             val j = JSONObject(rawJson)
             val srvUpdated = j.optLong("updated_at", 0L)
-            if (!force && srvUpdated > 0L && srvUpdated == configUpdatedAt) {
+            // Monotonic guard: ignore equal OR older server broadcasts so stale pushes never roll back newer local edits!
+            if (!force && srvUpdated > 0L && configUpdatedAt > 0L && srvUpdated <= configUpdatedAt) {
                 return this to false
             }
-            val nextProfile = j.optString("protocol_profile", protocolProfile).ifBlank { protocolProfile }
+            val nextProfile = j.optNonNullString("protocol_profile", protocolProfile).ifBlank { protocolProfile }
                 .let { if (it.equals("prism", ignoreCase = true)) "strata" else it }
-            val nextCipher = j.optString("cipher", cipher).ifBlank { cipher }
-            val rawTransport = j.optString("transport", transport).ifBlank { transport }
+            val nextCipher = j.optNonNullString("cipher", cipher).ifBlank { cipher }
+            val rawTransport = j.optNonNullString("transport", transport).ifBlank { transport }
             val nextTransport = normalizeTransport(rawTransport)
-            val nextEchEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", echEnabled) else echEnabled
-            val nextEchDomain = if (j.has("ech_domain")) j.optString("ech_domain", echDomain).trim().ifBlank { "auto" } else echDomain
-            val nextPqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", pqEnabled) else pqEnabled
+            val nextEchEnabled = if (!j.isNull("ech_enabled")) j.optBoolean("ech_enabled", echEnabled) else echEnabled
+            val nextEchDomain = if (!j.isNull("ech_domain")) j.optNonNullString("ech_domain", echDomain).trim().ifBlank { "auto" } else echDomain
+            val nextPqEnabled = if (!j.isNull("pq_enabled")) j.optBoolean("pq_enabled", pqEnabled) else pqEnabled
             val nextPqLevel = when {
-                j.has("pq_level") -> j.optString("pq_level", pqLevel).trim().ifBlank { if (nextPqEnabled) "768" else "off" }
-                j.has("pq_enabled") -> if (nextPqEnabled) pqLevel.takeIf { it != "off" && it.isNotBlank() } ?: "768" else "off"
+                !j.isNull("pq_level") -> j.optNonNullString("pq_level", pqLevel).trim().ifBlank { if (nextPqEnabled) "768" else "off" }
+                !j.isNull("pq_enabled") -> if (nextPqEnabled) pqLevel.takeIf { it != "off" && it.isNotBlank() } ?: "768" else "off"
                 else -> pqLevel
             }
-            val nextFakeIp = if (j.has("fake_ip")) j.optBoolean("fake_ip", fakeIp) else fakeIp
-            val nextFingerprint = j.optString("fingerprint", fingerprint).ifBlank { fingerprint }
-            val nextPadding = j.optString("padding_mode", paddingMode).ifBlank { paddingMode }
-            val nextFragment = j.optString("fragment_mode", fragmentMode).ifBlank { fragmentMode }
-            val nextFragDelay = if (j.has("frag_delay_ms")) j.optInt("frag_delay_ms", fragDelayMs).coerceIn(0, 100) else fragDelayMs
-            val nextRecordSplit = if (j.has("record_split")) j.optBoolean("record_split", recordSplit) else recordSplit
-            val nextWireMask = if (j.has("wire_mask")) j.optBoolean("wire_mask", wireMask) else wireMask
-            val nextMorphMode = if (j.has("morph_mode")) j.optString("morph_mode", morphMode).ifBlank { "off" } else morphMode
-            val nextRedundantCtrl = if (j.has("redundant_ctrl")) j.optBoolean("redundant_ctrl", redundantCtrl) else redundantCtrl
-            val nextFecMode = if (j.has("fec_mode")) j.optString("fec_mode", fecMode).ifBlank { "auto" } else fecMode
-            val nextTotpPaths = if (j.has("totp_paths")) j.optBoolean("totp_paths", totpPaths) else totpPaths
-            val nextZeroRtt = if (j.has("zero_rtt")) j.optBoolean("zero_rtt", zeroRtt) else zeroRtt
-            val nextAsymmetricSwarm = if (j.has("asymmetric_swarm")) j.optBoolean("asymmetric_swarm", asymmetricSwarm) else asymmetricSwarm
-            val nextUa = j.optString("ua_profile", uaProfile).ifBlank { uaProfile }
-            val nextRef = if (j.has("custom_referer")) j.optString("custom_referer", customReferer).trim() else customReferer
-            val nextAlpn = j.optString("alpn_mode", alpnMode).ifBlank { alpnMode }
-            val nextQuic = j.optString("quic_mode", quicMode).ifBlank { quicMode }
-            val nextWindow = j.optString("window_profile", windowProfile).ifBlank { windowProfile }
-            val nextStriped = j.optString("striped_mode", stripedMode).ifBlank { stripedMode }
-            val nextPath = j.optString("custom_path", customPath).trim().trimEnd('/').let {
-                when {
-                    it.isBlank() || it == "/health" -> customPath
-                    it.startsWith("/") -> it
-                    else -> "/$it"
-                }
-            }
-            val nextSni = if (j.has("sni_host")) j.optString("sni_host", sniHost).trim() else sniHost
-            val nextHostHeader = if (j.has("host_header")) j.optString("host_header", hostHeader).trim() else hostHeader
-            val nextRotatePaths = if (j.has("rotate_paths")) j.optBoolean("rotate_paths", rotatePaths) else rotatePaths
-            val nextChaff = j.optString("chaff_mode", chaffMode).ifBlank { chaffMode }
-            val nextConnRotate = if (j.has("conn_rotate_sec")) j.optInt("conn_rotate_sec", connRotateSec) else connRotateSec
-            val nextPing = if (j.has("ping_interval_sec")) j.optInt("ping_interval_sec", pingIntervalSec).coerceIn(5, 120) else pingIntervalSec
-            val nextRekey = if (j.has("rekey_interval_min")) j.optInt("rekey_interval_min", rekeyIntervalMin) else rekeyIntervalMin
-            val nextDialTimeout = if (j.has("dial_timeout_sec")) j.optInt("dial_timeout_sec", dialTimeoutSec).coerceIn(3, 30) else dialTimeoutSec
-            val nextAutoReturn = if (j.has("auto_return_primary")) j.optBoolean("auto_return_primary", autoReturnPrimary) else autoReturnPrimary
-            val nextFilterAaaa = if (j.has("filter_aaaa")) j.optBoolean("filter_aaaa", filterAaaa) else filterAaaa
-            val nextSessionTtl = if (j.has("session_ttl_sec")) j.optInt("session_ttl_sec", sessionTtlSec).coerceIn(30, 600) else sessionTtlSec
-            val nextDecoy = if (j.has("decoy_url")) j.optString("decoy_url", decoyUrl).trim() else decoyUrl
-            val nextIdlePower = if (j.has("idle_power")) j.optBoolean("idle_power", idlePower) else idlePower
+            val nextFakeIp = if (!j.isNull("fake_ip")) j.optBoolean("fake_ip", fakeIp) else fakeIp
+            val nextFingerprint = j.optNonNullString("fingerprint", fingerprint).ifBlank { fingerprint }
+            val nextPadding = j.optNonNullString("padding_mode", paddingMode).ifBlank { paddingMode }
+            val nextFragment = j.optNonNullString("fragment_mode", fragmentMode).ifBlank { fragmentMode }
+            val nextFragDelay = if (!j.isNull("frag_delay_ms")) j.optInt("frag_delay_ms", fragDelayMs).coerceIn(0, 100) else fragDelayMs
+            val nextRecordSplit = if (!j.isNull("record_split")) j.optBoolean("record_split", recordSplit) else recordSplit
+            val nextWireMask = if (!j.isNull("wire_mask")) j.optBoolean("wire_mask", wireMask) else wireMask
+            val nextMorphMode = if (!j.isNull("morph_mode")) j.optNonNullString("morph_mode", morphMode).ifBlank { "off" } else morphMode
+            val nextRedundantCtrl = if (!j.isNull("redundant_ctrl")) j.optBoolean("redundant_ctrl", redundantCtrl) else redundantCtrl
+            val nextFecMode = if (!j.isNull("fec_mode")) j.optNonNullString("fec_mode", fecMode).ifBlank { "auto" } else fecMode
+            val nextTotpPaths = if (!j.isNull("totp_paths")) j.optBoolean("totp_paths", totpPaths) else totpPaths
+            val nextZeroRtt = if (!j.isNull("zero_rtt")) j.optBoolean("zero_rtt", zeroRtt) else zeroRtt
+            val nextAsymmetricSwarm = if (!j.isNull("asymmetric_swarm")) j.optBoolean("asymmetric_swarm", asymmetricSwarm) else asymmetricSwarm
+            val nextUa = j.optNonNullString("ua_profile", uaProfile).ifBlank { uaProfile }
+            val nextRef = if (!j.isNull("custom_referer")) j.optNonNullString("custom_referer", customReferer).trim() else customReferer
+            val nextAlpn = j.optNonNullString("alpn_mode", alpnMode).ifBlank { alpnMode }
+            val nextQuic = j.optNonNullString("quic_mode", quicMode).ifBlank { quicMode }
+            val nextWindow = j.optNonNullString("window_profile", windowProfile).ifBlank { windowProfile }
+            val nextStriped = j.optNonNullString("striped_mode", stripedMode).ifBlank { stripedMode }
+            val nextPath = normalizeCustomPath(j.optNonNullString("custom_path", customPath), fallback = customPath)
+            val nextSni = if (!j.isNull("sni_host")) j.optNonNullString("sni_host", sniHost).trim() else sniHost
+            val nextHostHeader = if (!j.isNull("host_header")) j.optNonNullString("host_header", hostHeader).trim() else hostHeader
+            val nextRotatePaths = if (!j.isNull("rotate_paths")) j.optBoolean("rotate_paths", rotatePaths) else rotatePaths
+            val nextChaff = j.optNonNullString("chaff_mode", chaffMode).ifBlank { chaffMode }
+            val nextConnRotate = if (!j.isNull("conn_rotate_sec")) j.optInt("conn_rotate_sec", connRotateSec) else connRotateSec
+            val nextPing = if (!j.isNull("ping_interval_sec")) j.optInt("ping_interval_sec", pingIntervalSec).coerceIn(5, 120) else pingIntervalSec
+            val nextRekey = if (!j.isNull("rekey_interval_min")) j.optInt("rekey_interval_min", rekeyIntervalMin) else rekeyIntervalMin
+            val nextDialTimeout = if (!j.isNull("dial_timeout_sec")) j.optInt("dial_timeout_sec", dialTimeoutSec).coerceIn(3, 30) else dialTimeoutSec
+            val nextAutoReturn = if (!j.isNull("auto_return_primary")) j.optBoolean("auto_return_primary", autoReturnPrimary) else autoReturnPrimary
+            val nextFilterAaaa = if (!j.isNull("filter_aaaa")) j.optBoolean("filter_aaaa", filterAaaa) else filterAaaa
+            val nextSessionTtl = if (!j.isNull("session_ttl_sec")) j.optInt("session_ttl_sec", sessionTtlSec).coerceIn(30, 600) else sessionTtlSec
+            val nextDecoy = if (!j.isNull("decoy_url")) j.optNonNullString("decoy_url", decoyUrl).trim() else decoyUrl
+            val nextIdlePower = if (!j.isNull("idle_power")) j.optBoolean("idle_power", idlePower) else idlePower
             val nextCarriers = j.optInt("carriers", carriers).coerceIn(1, 8)
-            val nextDns = j.optString("dns_preset", dnsPreset).ifBlank { dnsPreset }
+            val nextDns = j.optNonNullString("dns_preset", dnsPreset).ifBlank { dnsPreset }
             val nextCustomDns = when {
-                j.has("custom_dns") -> j.optString("custom_dns", "").trim()
+                !j.isNull("custom_dns") -> j.optNonNullString("custom_dns", "").trim()
                 nextDns != "custom" -> ""
                 else -> customDns
             }
-            val nextBlockDot = if (j.has("block_dot")) j.optBoolean("block_dot", blockDot) else blockDot
-            val nextAdblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", adblockSni) else adblockSni
-            val nextAdblockBlock = if (j.has("adblock_block")) {
-                val arr = j.optJSONArray("adblock_block")
-                if (arr != null) {
-                    (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.joinToString(", ")
-                } else {
-                    j.optString("adblock_block", "").trim()
-                }
-            } else adblockBlock
-            val nextAdblockAllow = if (j.has("adblock_allow")) {
-                val arr = j.optJSONArray("adblock_allow")
-                if (arr != null) {
-                    (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.joinToString(", ")
-                } else {
-                    j.optString("adblock_allow", "").trim()
-                }
-            } else adblockAllow
-            val nextFallback = if (j.has("fallback_url")) {
-                val rawFb = j.optString("fallback_url").trim()
+            val nextBlockDot = if (!j.isNull("block_dot")) j.optBoolean("block_dot", blockDot) else blockDot
+            val nextAdblockSni = if (!j.isNull("adblock_sni")) j.optBoolean("adblock_sni", adblockSni) else adblockSni
+            val nextAdblockBlock = j.parseStringOrArray("adblock_block", adblockBlock)
+            val nextAdblockAllow = j.parseStringOrArray("adblock_allow", adblockAllow)
+            // Single-endpoint Cloudflare Tunnel support: allow clearing fallback_url to "" and never set fallback == primary
+            // or silently resurrect dead URLs into savedNodes!
+            val nextFallback = if (!j.isNull("fallback_url")) {
+                val rawFb = j.optNonNullString("fallback_url", "").trim()
                 when {
-                    rawFb.isBlank() -> fallbackUrl
-                    !rawFb.equals(primaryUrl.trim(), ignoreCase = true) -> rawFb
-                    else -> fallbackUrl
+                    rawFb.isBlank() -> ""
+                    rawFb.equals(primaryUrl.trim(), ignoreCase = true) -> ""
+                    else -> rawFb
                 }
             } else {
                 fallbackUrl
             }
-            val nextSavedNodes = if (nextFallback.isNotBlank() && savedNodes.none { it.url.trim().equals(nextFallback, ignoreCase = true) }) {
-                savedNodes + ServerNode(
-                    id = "node_sync_fb_${System.currentTimeMillis()}",
-                    name = hostLabel(nextFallback, "Fallback"),
-                    url = nextFallback
-                )
-            } else {
-                savedNodes
-            }
+            val nextSavedNodes = savedNodes
 
-            val curPathNorm = customPath.trim().trimEnd('/').ifBlank { "/ws/sync" }
-            val nextPathNorm = nextPath.trim().trimEnd('/').ifBlank { "/ws/sync" }
+            val curPathNorm = normalizeCustomPath(customPath)
+            val nextPathNorm = normalizeCustomPath(nextPath)
 	// Note: Do NOT trigger reconnect on server-echoed fallback_url differences (breaks non-admin sync double-reconnect loop!).
 	val needsReconnect = nextCipher != cipher ||
                 nextTransport != transport ||
@@ -782,6 +809,7 @@ data class AetherConfig(
             put("rekey_interval_min", rekeyIntervalMin)
             put("dial_timeout_sec", dialTimeoutSec)
             put("auto_return_primary", autoReturnPrimary)
+            put("session_ttl_sec", sessionTtlSec)
             put("idle_power", idlePower)
             put("carriers", carriers)
             if (directDomains.isNotBlank()) put("direct_domains", directDomains.trim())
@@ -809,13 +837,18 @@ data class AetherConfig(
             val trimmed = uri.trim()
             if (!trimmed.startsWith("aether://", ignoreCase = true)) return null
             return try {
-                val b64 = trimmed.substring(9).substringBefore('#')
+                val b64 = trimmed.substring(9)
+                    .substringBefore('#')
+                    .substringBefore('?')
+                    .replace(Regex("\\s+"), "")
+                    .replace('+', '-')
+                    .replace('/', '_')
                 val raw = String(
-                    Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING),
+                    Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP),
                     Charsets.UTF_8
                 )
                 val j = JSONObject(raw)
-                val importedPsk = j.optString("psk", "").trim()
+                val importedPsk = j.optNonNullString("psk", "").trim()
 
                 // Parse unified endpoints[] (Desktop/v7) AND legacy primary_url / fallback_url
                 val importedNodes = mutableListOf<ServerNode>()
@@ -823,45 +856,47 @@ data class AetherConfig(
                 if (epsArr != null) {
                     for (i in 0 until epsArr.length()) {
                         val o = epsArr.optJSONObject(i) ?: continue
-                        val u = o.optString("url", "").trim()
+                        val u = o.optNonNullString("url", "").trim()
                         if (u.isBlank()) continue
                         val hostLabel = try { java.net.URI(u).host?.takeIf { it.isNotBlank() } ?: u } catch (_: Exception) { u }
-                        val rawNodeTr = o.optString("transport", "").trim()
+                        val rawNodeTr = o.optNonNullString("transport", "").trim()
                         val normNodeTr = normalizeTransport(rawNodeTr, allowBlank = true)
                         importedNodes.add(
                             ServerNode(
                                 id = "node_imp_${System.currentTimeMillis()}_$i",
-                                name = o.optString("name", hostLabel).ifBlank { hostLabel },
+                                name = o.optNonNullString("name", hostLabel).ifBlank { hostLabel },
                                 url = u,
-                                cfCleanIp = o.optString("resolve_ip", o.optString("cf_clean_ip", "")).trim(),
-                                sniHost = o.optString("sni_host", "").trim(),
-                                hostHeader = o.optString("host_header", "").trim(),
+                                cfCleanIp = o.optNonNullString("resolve_ip", o.optNonNullString("cf_clean_ip", "")).trim(),
+                                sniHost = o.optNonNullString("sni_host", "").trim(),
+                                hostHeader = o.optNonNullString("host_header", "").trim(),
                                 transport = normNodeTr,
-                                customPath = o.optString("custom_path", "").trim(),
-                                fingerprint = o.optString("fingerprint", "").trim()
+                                customPath = o.optNonNullString("custom_path", "").trim(),
+                                fingerprint = o.optNonNullString("fingerprint", "").trim()
                             )
                         )
                     }
                 }
-                val rawPrimary = j.optString("primary_url", "").trim()
-                val rawFallback = j.optString("fallback_url", "").trim()
+                val rawPrimary = j.optNonNullString("primary_url", "").trim()
+                val rawFallback = j.optNonNullString("fallback_url", "").trim()
                 val importedCleanIp = when {
-                    j.has("cf_clean_ip") -> j.optString("cf_clean_ip", "").trim()
+                    !j.isNull("cf_clean_ip") -> j.optNonNullString("cf_clean_ip", "").trim()
                     importedNodes.isNotEmpty() -> ""
                     else -> current.cfCleanIp
                 }
 
+                val hasImportedEndpoints = importedNodes.isNotEmpty() || rawPrimary.isNotBlank()
                 val nextPrimary = when {
                     rawPrimary.isNotBlank() -> rawPrimary
                     importedNodes.isNotEmpty() -> importedNodes[0].url
                     else -> current.primaryUrl
                 }
-                val nextFallback = when {
+                val rawNextFallback = when {
                     rawFallback.isNotBlank() -> rawFallback
                     importedNodes.size > 1 -> importedNodes[1].url
-                    j.has("fallback_url") -> ""
+                    hasImportedEndpoints || !j.isNull("fallback_url") -> ""
                     else -> current.fallbackUrl
                 }
+                val nextFallback = if (rawNextFallback.equals(nextPrimary, ignoreCase = true)) "" else rawNextFallback
 
                 // Merge imported nodes with primary/fallback so Saved Nodes list stays in sync immediately!
                 val mergedNodes = mutableListOf<ServerNode>()
@@ -876,36 +911,24 @@ data class AetherConfig(
                 }
                 if (rawPrimary.isNotBlank()) {
                     val lbl = try { java.net.URI(rawPrimary).host?.takeIf { it.isNotBlank() } ?: "Primary" } catch (_: Exception) { "Primary" }
-                    appendNode(ServerNode(id = "node_imp_p_${System.currentTimeMillis()}", name = lbl, url = rawPrimary))
+                    val pCleanIp = if (!isPaasDirectHost(rawPrimary)) importedCleanIp else ""
+                    appendNode(ServerNode(id = "node_imp_p_${System.currentTimeMillis()}", name = lbl, url = rawPrimary, cfCleanIp = pCleanIp))
                 }
                 if (rawFallback.isNotBlank()) {
                     val lbl = try { java.net.URI(rawFallback).host?.takeIf { it.isNotBlank() } ?: "Fallback" } catch (_: Exception) { "Fallback" }
-                    appendNode(ServerNode(id = "node_imp_f_${System.currentTimeMillis()}", name = lbl, url = rawFallback, cfCleanIp = importedCleanIp))
+                    val fCleanIp = if (!isPaasDirectHost(rawFallback)) importedCleanIp else ""
+                    appendNode(ServerNode(id = "node_imp_f_${System.currentTimeMillis()}", name = lbl, url = rawFallback, cfCleanIp = fCleanIp))
                 }
                 current.savedNodes.forEach { appendNode(it) }
 
-                val parsedPqEnabled = if (j.has("pq_enabled")) j.optBoolean("pq_enabled", current.pqEnabled) else current.pqEnabled
+                val parsedPqEnabled = if (!j.isNull("pq_enabled")) j.optBoolean("pq_enabled", current.pqEnabled) else current.pqEnabled
                 val parsedPqLevel = when {
-                    j.has("pq_level") -> j.optString("pq_level", current.pqLevel).trim().ifBlank { if (parsedPqEnabled) "768" else "off" }
-                    j.has("pq_enabled") -> if (parsedPqEnabled) current.pqLevel.takeIf { it != "off" && it.isNotBlank() } ?: "768" else "off"
+                    !j.isNull("pq_level") -> j.optNonNullString("pq_level", current.pqLevel).trim().ifBlank { if (parsedPqEnabled) "768" else "off" }
+                    !j.isNull("pq_enabled") -> if (parsedPqEnabled) current.pqLevel.takeIf { it != "off" && it.isNotBlank() } ?: "768" else "off"
                     else -> current.pqLevel
                 }
-                val parsedAdblockBlock = if (j.has("adblock_block")) {
-                    val arr = j.optJSONArray("adblock_block")
-                    if (arr != null) {
-                        (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.joinToString(", ")
-                    } else {
-                        j.optString("adblock_block", "").trim()
-                    }
-                } else current.adblockBlock
-                val parsedAdblockAllow = if (j.has("adblock_allow")) {
-                    val arr = j.optJSONArray("adblock_allow")
-                    if (arr != null) {
-                        (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.joinToString(", ")
-                    } else {
-                        j.optString("adblock_allow", "").trim()
-                    }
-                } else current.adblockAllow
+                val parsedAdblockBlock = j.parseStringOrArray("adblock_block", current.adblockBlock)
+                val parsedAdblockAllow = j.parseStringOrArray("adblock_allow", current.adblockAllow)
 
                 current.copy(
                     psk = if (importedPsk.isNotBlank()) importedPsk else current.psk,
@@ -913,57 +936,60 @@ data class AetherConfig(
                     fallbackUrl = nextFallback,
                     savedNodes = mergedNodes,
                     cfCleanIp = importedCleanIp,
-                    protocolProfile = j.optString("protocol_profile", current.protocolProfile).ifBlank { current.protocolProfile },
-                    transport = normalizeTransport(j.optString("transport", current.transport).ifBlank { current.transport }),
-                    echEnabled = if (j.has("ech_enabled")) j.optBoolean("ech_enabled", current.echEnabled) else current.echEnabled,
-                    echDomain = if (j.has("ech_domain")) j.optString("ech_domain", current.echDomain).trim().ifBlank { "auto" } else current.echDomain,
+                    protocolProfile = j.optNonNullString("protocol_profile", current.protocolProfile)
+                        .ifBlank { current.protocolProfile }
+                        .let { if (it.equals("prism", ignoreCase = true)) "strata" else it },
+                    transport = normalizeTransport(j.optNonNullString("transport", current.transport).ifBlank { current.transport }),
+                    echEnabled = if (!j.isNull("ech_enabled")) j.optBoolean("ech_enabled", current.echEnabled) else current.echEnabled,
+                    echDomain = if (!j.isNull("ech_domain")) j.optNonNullString("ech_domain", current.echDomain).trim().ifBlank { "auto" } else current.echDomain,
                     pqEnabled = parsedPqEnabled,
                     pqLevel = parsedPqLevel,
-                    recordSplit = if (j.has("record_split")) j.optBoolean("record_split", current.recordSplit) else current.recordSplit,
-                    wireMask = if (j.has("wire_mask")) j.optBoolean("wire_mask", current.wireMask) else current.wireMask,
-                    morphMode = if (j.has("morph_mode")) j.optString("morph_mode", current.morphMode).trim().ifBlank { "off" } else current.morphMode,
-                    redundantCtrl = if (j.has("redundant_ctrl")) j.optBoolean("redundant_ctrl", current.redundantCtrl) else current.redundantCtrl,
-                    fecMode = if (j.has("fec_mode")) j.optString("fec_mode", current.fecMode).trim().ifBlank { "auto" } else current.fecMode,
-                    totpPaths = if (j.has("totp_paths")) j.optBoolean("totp_paths", current.totpPaths) else current.totpPaths,
-                    zeroRtt = if (j.has("zero_rtt")) j.optBoolean("zero_rtt", current.zeroRtt) else current.zeroRtt,
-                    asymmetricSwarm = if (j.has("asymmetric_swarm")) j.optBoolean("asymmetric_swarm", current.asymmetricSwarm) else current.asymmetricSwarm,
-                    fakeIp = if (j.has("fake_ip")) j.optBoolean("fake_ip", current.fakeIp) else current.fakeIp,
-                    filterAaaa = if (j.has("filter_aaaa")) j.optBoolean("filter_aaaa", current.filterAaaa) else current.filterAaaa,
-                    blockDot = if (j.has("block_dot")) j.optBoolean("block_dot", current.blockDot) else current.blockDot,
-                    adblockSni = if (j.has("adblock_sni")) j.optBoolean("adblock_sni", current.adblockSni) else current.adblockSni,
+                    recordSplit = if (!j.isNull("record_split")) j.optBoolean("record_split", current.recordSplit) else current.recordSplit,
+                    wireMask = if (!j.isNull("wire_mask")) j.optBoolean("wire_mask", current.wireMask) else current.wireMask,
+                    morphMode = if (!j.isNull("morph_mode")) j.optNonNullString("morph_mode", current.morphMode).trim().ifBlank { "off" } else current.morphMode,
+                    redundantCtrl = if (!j.isNull("redundant_ctrl")) j.optBoolean("redundant_ctrl", current.redundantCtrl) else current.redundantCtrl,
+                    fecMode = if (!j.isNull("fec_mode")) j.optNonNullString("fec_mode", current.fecMode).trim().ifBlank { "auto" } else current.fecMode,
+                    totpPaths = if (!j.isNull("totp_paths")) j.optBoolean("totp_paths", current.totpPaths) else current.totpPaths,
+                    zeroRtt = if (!j.isNull("zero_rtt")) j.optBoolean("zero_rtt", current.zeroRtt) else current.zeroRtt,
+                    asymmetricSwarm = if (!j.isNull("asymmetric_swarm")) j.optBoolean("asymmetric_swarm", current.asymmetricSwarm) else current.asymmetricSwarm,
+                    fakeIp = if (!j.isNull("fake_ip")) j.optBoolean("fake_ip", current.fakeIp) else current.fakeIp,
+                    filterAaaa = if (!j.isNull("filter_aaaa")) j.optBoolean("filter_aaaa", current.filterAaaa) else current.filterAaaa,
+                    blockDot = if (!j.isNull("block_dot")) j.optBoolean("block_dot", current.blockDot) else current.blockDot,
+                    adblockSni = if (!j.isNull("adblock_sni")) j.optBoolean("adblock_sni", current.adblockSni) else current.adblockSni,
                     adblockBlock = parsedAdblockBlock,
                     adblockAllow = parsedAdblockAllow,
-                    dnsPreset = j.optString("dns_preset", current.dnsPreset).ifBlank { current.dnsPreset },
-                    customDns = if (j.has("custom_dns")) j.optString("custom_dns", "").trim() else current.customDns,
-                    cipher = j.optString("cipher", current.cipher).ifBlank { current.cipher },
-                    fingerprint = j.optString("fingerprint", current.fingerprint).ifBlank { current.fingerprint },
-                    paddingMode = j.optString("padding_mode", current.paddingMode).ifBlank { current.paddingMode },
-                    fragmentMode = j.optString("fragment_mode", current.fragmentMode).ifBlank { current.fragmentMode },
+                    dnsPreset = j.optNonNullString("dns_preset", current.dnsPreset).ifBlank { current.dnsPreset },
+                    customDns = if (!j.isNull("custom_dns")) j.optNonNullString("custom_dns", "").trim() else current.customDns,
+                    cipher = j.optNonNullString("cipher", current.cipher).ifBlank { current.cipher },
+                    fingerprint = j.optNonNullString("fingerprint", current.fingerprint).ifBlank { current.fingerprint },
+                    paddingMode = j.optNonNullString("padding_mode", current.paddingMode).ifBlank { current.paddingMode },
+                    fragmentMode = j.optNonNullString("fragment_mode", current.fragmentMode).ifBlank { current.fragmentMode },
                     fragDelayMs = j.optInt("frag_delay_ms", current.fragDelayMs).coerceIn(0, 100),
-                    uaProfile = j.optString("ua_profile", current.uaProfile).ifBlank { current.uaProfile },
-                    customReferer = if (j.has("custom_referer")) j.optString("custom_referer", current.customReferer).trim() else current.customReferer,
-                    alpnMode = j.optString("alpn_mode", current.alpnMode).ifBlank { current.alpnMode },
-                    quicMode = j.optString("quic_mode", current.quicMode).ifBlank { current.quicMode },
-                    windowProfile = j.optString("window_profile", current.windowProfile).ifBlank { current.windowProfile },
-                    stripedMode = j.optString("striped_mode", current.stripedMode).ifBlank { current.stripedMode },
-                    customPath = j.optString("custom_path", current.customPath).trim().trimEnd('/').ifBlank { current.customPath },
-                    sniHost = if (j.has("sni_host")) j.optString("sni_host", current.sniHost).trim() else current.sniHost,
-                    hostHeader = if (j.has("host_header")) j.optString("host_header", current.hostHeader).trim() else current.hostHeader,
-                    rotatePaths = if (j.has("rotate_paths")) j.optBoolean("rotate_paths", current.rotatePaths) else current.rotatePaths,
-                    chaffMode = j.optString("chaff_mode", current.chaffMode).ifBlank { current.chaffMode },
+                    uaProfile = j.optNonNullString("ua_profile", current.uaProfile).ifBlank { current.uaProfile },
+                    customReferer = if (!j.isNull("custom_referer")) j.optNonNullString("custom_referer", current.customReferer).trim() else current.customReferer,
+                    alpnMode = j.optNonNullString("alpn_mode", current.alpnMode).ifBlank { current.alpnMode },
+                    quicMode = j.optNonNullString("quic_mode", current.quicMode).ifBlank { current.quicMode },
+                    windowProfile = j.optNonNullString("window_profile", current.windowProfile).ifBlank { current.windowProfile },
+                    stripedMode = j.optNonNullString("striped_mode", current.stripedMode).ifBlank { current.stripedMode },
+                    customPath = normalizeCustomPath(j.optNonNullString("custom_path", current.customPath), fallback = current.customPath),
+                    sniHost = if (!j.isNull("sni_host")) j.optNonNullString("sni_host", current.sniHost).trim() else current.sniHost,
+                    hostHeader = if (!j.isNull("host_header")) j.optNonNullString("host_header", current.hostHeader).trim() else current.hostHeader,
+                    rotatePaths = if (!j.isNull("rotate_paths")) j.optBoolean("rotate_paths", current.rotatePaths) else current.rotatePaths,
+                    chaffMode = j.optNonNullString("chaff_mode", current.chaffMode).ifBlank { current.chaffMode },
                     connRotateSec = j.optInt("conn_rotate_sec", current.connRotateSec),
                     pingIntervalSec = j.optInt("ping_interval_sec", current.pingIntervalSec).coerceIn(5, 120),
                     rekeyIntervalMin = j.optInt("rekey_interval_min", current.rekeyIntervalMin),
                     dialTimeoutSec = j.optInt("dial_timeout_sec", current.dialTimeoutSec).coerceIn(3, 30),
                     autoReturnPrimary = j.optBoolean("auto_return_primary", current.autoReturnPrimary),
+                    sessionTtlSec = j.optInt("session_ttl_sec", current.sessionTtlSec).coerceIn(30, 600),
                     idlePower = j.optBoolean("idle_power", current.idlePower),
                     carriers = j.optInt("carriers", current.carriers).coerceIn(1, 8),
-                    directDomains = if (j.has("direct_domains")) j.optString("direct_domains", "").trim() else current.directDomains,
-                    proxyDomains = if (j.has("proxy_domains")) j.optString("proxy_domains", "").trim() else current.proxyDomains,
-                    blockDomains = if (j.has("block_domains")) j.optString("block_domains", "").trim() else current.blockDomains,
-                    directCidrs = if (j.has("direct_cidrs")) j.optString("direct_cidrs", "").trim() else current.directCidrs,
-                    proxyCidrs = if (j.has("proxy_cidrs")) j.optString("proxy_cidrs", "").trim() else current.proxyCidrs,
-                    blockCidrs = if (j.has("block_cidrs")) j.optString("block_cidrs", "").trim() else current.blockCidrs,
+                    directDomains = j.parseStringOrArray("direct_domains", current.directDomains),
+                    proxyDomains = j.parseStringOrArray("proxy_domains", current.proxyDomains),
+                    blockDomains = j.parseStringOrArray("block_domains", current.blockDomains),
+                    directCidrs = j.parseStringOrArray("direct_cidrs", current.directCidrs),
+                    proxyCidrs = j.parseStringOrArray("proxy_cidrs", current.proxyCidrs),
+                    blockCidrs = j.parseStringOrArray("block_cidrs", current.blockCidrs),
                     configUpdatedAt = System.currentTimeMillis()
                 )
             } catch (_: Exception) {
@@ -988,7 +1014,9 @@ object ConfigStore {
             primaryUrl = primary,
             fallbackUrl = fallback,
             cfCleanIp = cleanIp,
-            protocolProfile = p.getString("protocol_profile", "mux") ?: "mux",
+            protocolProfile = (p.getString("protocol_profile", "mux") ?: "mux").let {
+                if (it.equals("prism", ignoreCase = true)) "strata" else it
+            },
             transport = normalizeTransport(p.getString("transport", "auto") ?: "auto"),
             echEnabled = p.getBoolean("ech_enabled", false),
             echDomain = p.getString("ech_domain", "auto") ?: "auto",

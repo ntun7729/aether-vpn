@@ -4,26 +4,38 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import android.util.Log
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
-        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
+        val isBoot = action == Intent.ACTION_BOOT_COMPLETED
+        val isUpdated = action == Intent.ACTION_MY_PACKAGE_REPLACED
+        if (!isBoot && !isUpdated) {
             return
         }
+        AetherWidgetProvider.updateAllWidgets(context)
         val cfg = ConfigStore.load(context)
-        if (!cfg.autoConnectBoot || cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())) {
+        val wasConnected = try {
+            context.getSharedPreferences("aether_vpn_prefs", Context.MODE_PRIVATE)
+                .getBoolean("was_connected_before_update", false)
+        } catch (_: Throwable) {
+            false
+        }
+        val shouldStart = if (isBoot) cfg.autoConnectBoot else (cfg.autoConnectBoot || wasConnected)
+        if (!shouldStart || cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())) {
             return
         }
         if (VpnService.prepare(context) != null) {
             return
         }
         val svcIntent = Intent(context, AetherVpnService::class.java).apply {
-            this.action = AetherVpnService.ACTION_BOOT_START
+            this.action = if (isBoot) AetherVpnService.ACTION_BOOT_START else AetherVpnService.ACTION_START
         }
         try {
             context.startForegroundService(svcIntent)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w("AetherVPN", "BootReceiver could not start VPN service: ${t.message}")
         }
     }
 }

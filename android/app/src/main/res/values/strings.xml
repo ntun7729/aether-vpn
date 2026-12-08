@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">AetherVPN</string>
+    <string name="widget_description">One-tap VPN toggle and live throughput monitor</string>
 </resources>

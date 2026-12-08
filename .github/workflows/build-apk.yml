@@ -42,6 +42,7 @@ jobs:
       - name: Build Go tunnel core (.aar)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          CGO_LDFLAGS: "-Wl,-z,max-page-size=16384"
         run: |
           export PATH="$HOME/go/bin:$PATH"
           mkdir -p android/app/libs
@@ -49,7 +50,24 @@ jobs:
           go get gvisor.dev/gvisor@go
           go get -tool golang.org/x/mobile/cmd/gobind
           go mod tidy
-          gomobile bind -v -androidapi 26 -target=android/arm64 -ldflags="-s -w" -o ../android/app/libs/aether.aar .
+          gomobile bind -v -androidapi 26 -target=android/arm64 -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" -o ../android/app/libs/aether.aar .
+
+      - name: Verify 16 KB ELF Page-Size Alignment (Android 15+)
+        run: |
+          TMPDIR_SO="$(mktemp -d)"
+          unzip -j -o android/app/libs/aether.aar "jni/arm64-v8a/libgojni.so" -d "$TMPDIR_SO"
+          READELF="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$READELF" -lW "$TMPDIR_SO/libgojni.so" | tee "$TMPDIR_SO/readelf.out"
+          python3 - "$TMPDIR_SO/readelf.out" <<'PY'
+          import re, sys
+          text = open(sys.argv[1]).read()
+          loads = re.findall(r'^\s*LOAD\s+.*?(0x[0-9a-fA-F]+)\s*$', text, re.M)
+          assert loads, "No ELF LOAD segments found in libgojni.so"
+          bad = [a for a in loads if int(a, 16) < 0x4000]
+          assert not bad, f"Found ELF LOAD segments with alignment < 16KB: {bad}"
+          print(f"Verified {len(loads)} ELF LOAD segments aligned >= 16KB: {loads}")
+          PY
+          rm -rf "$TMPDIR_SO"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
@@ -76,7 +94,7 @@ jobs:
           AETHER_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleRelease
 
-      - name: Verify APK Release Signature
+      - name: Verify APK Release Signature & Generate SHA256SUMS
         run: |
           APK="android/app/build/outputs/apk/release/app-release.apk"
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
@@ -85,10 +103,22 @@ jobs:
             echo "ERROR: APK is NOT signed with the persistent AetherVPN release certificate!" >&2
             exit 1
           }
-          rm -f "$RUNNER_TEMP/aether-release.p12"
+          VER="$(grep -E 'versionName\s*=' android/app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          OUT_DIR="android/app/build/outputs/apk/release"
+          cp "$APK" "$OUT_DIR/AetherVPN-v${VER}-android-arm64.apk"
+          (cd "$OUT_DIR" && sha256sum "AetherVPN-v${VER}-android-arm64.apk" > SHA256SUMS.txt)
+          cat "$OUT_DIR/SHA256SUMS.txt"
 
-      - name: Upload APK Artifact
+      - name: Clean Up Keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aether-release.p12"
+
+      - name: Upload APK & Checksum Artifact
         uses: actions/upload-artifact@v6
         with:
           name: AetherVPN-Android-APK
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/apk/release/AetherVPN-v*-android-arm64.apk
+            android/app/build/outputs/apk/release/SHA256SUMS.txt
+            android/app/build/outputs/mapping/release/mapping.txt

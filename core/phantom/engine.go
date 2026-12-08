@@ -118,6 +118,7 @@ type laneConn struct {
 	activeStreams atomic.Int32
 	txBytes       atomic.Uint64
 	rxBytes       atomic.Uint64
+	sessTx        *atomic.Uint64
 	degraded      atomic.Bool
 	closed        atomic.Bool
 	closeOnce     sync.Once
@@ -163,7 +164,7 @@ func deriveLaneCiphers(keys SessionKeys, laneID uint32, isClient bool) (sendC, r
 
 var nextLaneGlobalID atomic.Uint64
 
-func newLaneConn(laneID uint32, raw RawLane, sendC, recvC *CellCipher, laneRoot [32]byte, isClient bool, onClose func(*laneConn)) *laneConn {
+func newLaneConn(laneID uint32, raw RawLane, sendC, recvC *CellCipher, laneRoot [32]byte, isClient bool, sessTx *atomic.Uint64, onClose func(*laneConn)) *laneConn {
 	lc := &laneConn{
 		id:          nextLaneGlobalID.Add(1),
 		laneID:      laneID,
@@ -176,6 +177,7 @@ func newLaneConn(laneID uint32, raw RawLane, sendC, recvC *CellCipher, laneRoot 
 		p1Ch:        make(chan outboundCell, 128),
 		p2Ch:        make(chan outboundCell, 24),
 		pacer:       newLanePacer(),
+		sessTx:      sessTx,
 		closeCh:     make(chan struct{}),
 		onClose:     onClose,
 	}
@@ -230,6 +232,9 @@ func (lc *laneConn) writerLoop() {
 			return false
 		}
 		lc.txBytes.Add(uint64(len(frame)))
+		if lc.sessTx != nil {
+			lc.sessTx.Add(uint64(len(frame)))
+		}
 		wb := lc.winBytes.Add(uint64(len(frame)))
 		nowNs := time.Now().UnixNano()
 		prevStart := lc.winStartNs.Load()
@@ -334,9 +339,11 @@ type Stream struct {
 	readBuf      bytes.Buffer
 	nextRecvSeq  uint32
 	finSeq       uint32
-	reorderBuf   map[uint32][]byte
-	reorderBytes int
-	remoteEOF    bool
+	reorderBuf     map[uint32][]byte
+	reorderBytes   int
+	reorderTimer   *time.Timer
+	reorderWaitSeq uint32
+	remoteEOF      bool
 	resetErr     error
 	consumed     int
 	recvWindow   int
@@ -455,6 +462,9 @@ func (s *Stream) deliverSeqData(seq uint32, data []byte, fin bool) {
 			}
 			s.nextRecvSeq++
 		}
+		if len(s.reorderBuf) == 0 && (s.finSeq == 0 || s.nextRecvSeq > s.finSeq) {
+			s.stopReorderTimerLocked()
+		}
 		if s.finSeq > 0 && s.nextRecvSeq > s.finSeq {
 			s.remoteEOF = true
 		}
@@ -464,6 +474,7 @@ func (s *Stream) deliverSeqData(seq uint32, data []byte, fin bool) {
 	if s.readBuf.Len()+s.reorderBytes+len(data) > maxPhantomStreamBuf {
 		s.resetErr = errors.New("phantom: stream reorder buffer overflow")
 		s.remoteEOF = true
+		s.stopReorderTimerLocked()
 		s.readCond.Broadcast()
 		return
 	}
@@ -479,6 +490,56 @@ func (s *Stream) deliverSeqData(seq uint32, data []byte, fin bool) {
 	if fin {
 		s.finSeq = seq
 	}
+	s.armReorderTimerLocked()
+}
+
+const phantomReorderStallTimeout = 4 * time.Second
+
+func (s *Stream) armReorderTimerLocked() {
+	if s.reorderTimer != nil {
+		return
+	}
+	waitSeq := s.nextRecvSeq
+	s.reorderWaitSeq = waitSeq
+	s.reorderTimer = time.AfterFunc(phantomReorderStallTimeout, func() {
+		s.checkReorderStall(waitSeq)
+	})
+}
+
+func (s *Stream) stopReorderTimerLocked() {
+	if s.reorderTimer != nil {
+		s.reorderTimer.Stop()
+		s.reorderTimer = nil
+	}
+}
+
+func (s *Stream) checkReorderStall(expectedSeq uint32) {
+	s.readMu.Lock()
+	s.reorderTimer = nil
+	if s.remoteEOF || s.resetErr != nil {
+		s.readMu.Unlock()
+		return
+	}
+	hasGap := len(s.reorderBuf) > 0 || (s.finSeq > 0 && s.nextRecvSeq <= s.finSeq)
+	if hasGap && s.nextRecvSeq == expectedSeq {
+		s.resetErr = errors.New("phantom: stream reorder stall")
+		s.remoteEOF = true
+		s.readBuf.Reset()
+		s.reorderBuf = nil
+		s.reorderBytes = 0
+		s.readCond.Broadcast()
+		s.readMu.Unlock()
+		s.writeMu.Lock()
+		s.writeClosed = true
+		s.writeCond.Broadcast()
+		s.writeMu.Unlock()
+		_ = s.sess.sendOnStreamLane(s, 0, Cell{Type: CellReset, StreamID: s.id}, 0)
+		return
+	}
+	if hasGap {
+		s.armReorderTimerLocked()
+	}
+	s.readMu.Unlock()
 }
 
 func (s *Stream) addSendCredit(delta int) {
@@ -493,13 +554,17 @@ func (s *Stream) addSendCredit(delta int) {
 
 func (s *Stream) abort(err error) {
 	if err == nil {
-		err = io.ErrClosedPipe
+		err = net.ErrClosed
 	}
 	s.readMu.Lock()
 	if s.resetErr == nil {
 		s.resetErr = err
 	}
 	s.remoteEOF = true
+	s.stopReorderTimerLocked()
+	s.readBuf.Reset()
+	s.reorderBuf = nil
+	s.reorderBytes = 0
 	s.readCond.Broadcast()
 	s.readMu.Unlock()
 
@@ -792,6 +857,10 @@ func (s *Stream) Close() error {
 		if s.resetErr == nil {
 			s.resetErr = net.ErrClosed
 		}
+		s.stopReorderTimerLocked()
+		s.readBuf.Reset()
+		s.reorderBuf = nil
+		s.reorderBytes = 0
 		s.readCond.Broadcast()
 		s.readMu.Unlock()
 
@@ -908,8 +977,10 @@ type Session struct {
 	lastActiveNs atomic.Int64
 	echAccepted  atomic.Bool
 	echOuterSNI  atomic.Value // string
-	recentMu     sync.Mutex
-	recent       []ConnRecord
+	recentMu         sync.Mutex
+	recent           []ConnRecord
+	unknownRstMu     sync.Mutex
+	unknownRstLast   map[uint32]int64
 
 	// Receiver-side DNS/UDP deduplication ring (prevents redundant_ctrl from duplicating UDP packets!)
 	udpDedupMu   sync.Mutex
@@ -1239,7 +1310,7 @@ func (s *Session) AddLane(laneID uint32, raw RawLane, onLaneClosed func()) error
 		_ = raw.Close()
 		return err
 	}
-	lc := newLaneConn(laneID, raw, sendC, recvC, laneRoot, s.isClient, func(closedLane *laneConn) {
+	lc := newLaneConn(laneID, raw, sendC, recvC, laneRoot, s.isClient, &s.txBytes, func(closedLane *laneConn) {
 		s.lanesMu.Lock()
 		for i, item := range s.lanes {
 			if item == closedLane {
@@ -1629,9 +1700,21 @@ func (s *Session) SendUDP(flowID uint32, host string, port uint16, payload []byt
 	binary.BigEndian.PutUint32(buf[:4], flowID)
 	copy(buf[4:], addrBytes)
 	copy(buf[4+len(addrBytes):], payload)
-	// Only mirror small DNS queries (matching V5 session.go:2035) — never duplicate QUIC/gaming UDP!
-	allowRedundant := port == 53 && len(payload) <= 512
-	return s.sendControl(Cell{Type: CellUDP, Payload: buf}, allowRedundant)
+	// DNS (port 53) rides P0 control with optional mirroring; small gaming/VoIP UDP rides P1;
+	// bulk UDP/443 QUIC video (YouTube/Instagram) rides P2 bulk so it never starves DNS, web, or images!
+	if port == 53 {
+		allowRedundant := len(payload) <= 512
+		return s.sendControl(Cell{Type: CellUDP, Payload: buf}, allowRedundant)
+	}
+	prio := 2
+	if port != 443 && len(payload) <= 600 {
+		prio = 1
+	}
+	lc, _ := s.pickLane(prio < 2, false)
+	if lc == nil {
+		return net.ErrClosed
+	}
+	return lc.enqueue(prio, outboundCell{cell: Cell{Type: CellUDP, Payload: buf}})
 }
 
 // SendConfigSync sends a live bidirectional JSON config update over CellSync.
@@ -1911,6 +1994,25 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 			} else {
 				st.deliverData(payload, fin)
 			}
+		} else if cell.StreamID != 0 {
+			// Stream already closed locally: send rate-limited CellReset back to stop zombie downloads!
+			now := time.Now().UnixNano()
+			shouldRst := false
+			s.unknownRstMu.Lock()
+			if s.unknownRstLast == nil {
+				s.unknownRstLast = make(map[uint32]int64, 32)
+			}
+			if len(s.unknownRstLast) > 256 {
+				clear(s.unknownRstLast)
+			}
+			if prev := s.unknownRstLast[cell.StreamID]; now-prev >= int64(250*time.Millisecond) {
+				s.unknownRstLast[cell.StreamID] = now
+				shouldRst = true
+			}
+			s.unknownRstMu.Unlock()
+			if shouldRst {
+				_ = lc.enqueue(0, outboundCell{cell: Cell{Type: CellReset, StreamID: cell.StreamID}})
+			}
 		}
 
 	case CellFlow:
@@ -1930,7 +2032,7 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 		delete(s.streams, cell.StreamID)
 		s.streamsMu.Unlock()
 		if st != nil {
-			st.abort(io.EOF)
+			st.abort(net.ErrClosed)
 		}
 
 	case CellUDP:
@@ -2251,6 +2353,17 @@ func (s *Session) recordConn(rec ConnRecord) {
 	s.recentMu.Unlock()
 }
 
+func (s *Session) RecordBlockedConn(host string, port uint16) {
+	s.recordConn(ConnRecord{
+		ID:        s.nextSID.Add(1),
+		Host:      host,
+		Port:      port,
+		Transport: "phantom",
+		Status:    "BLOCKED",
+		StartedAt: time.Now().Unix(),
+	})
+}
+
 func (s *Session) RecentConns() []ConnRecord {
 	s.recentMu.Lock()
 	out := make([]ConnRecord, len(s.recent))
@@ -2326,8 +2439,8 @@ func (s *Session) Stats(failovers uint64) EngineStats {
 		ActiveLanes:    len(laneList),
 		ActiveStreams:  activeStreams,
 		RTTMs:          bestRTT,
-		TxBytes:        txSum,
-		RxBytes:        rxSum,
+		TxBytes:        s.txBytes.Load(),
+		RxBytes:        s.rxBytes.Load(),
 		Failovers:      failovers,
 		FECRecovered:   fecRec,
 		FECActiveK:     fecK,

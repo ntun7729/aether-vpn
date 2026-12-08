@@ -49,7 +49,8 @@ type ServerSession struct {
 	morphMode     string
 	windowProfile string
 
-	ctrlSendCh   chan ctrlMsg
+	ctrlHiCh     chan ctrlMsg // High-priority: Pong, Sync, RekeyAck, DNS (53), small gaming/VoIP UDP
+	ctrlSendCh   chan ctrlMsg // Bulk UDP (e.g. YouTube QUIC UDP/443)
 	ctrlCancelMu sync.Mutex
 	ctrlCancel   context.CancelFunc
 
@@ -116,8 +117,12 @@ func (ss *ServerSession) SendUDP(flowID uint32, host string, port uint16, payloa
 		return errors.New("quanta: udp reply too large")
 	}
 	ss.txBytes.Add(uint64(len(payload)))
+	ch := ss.ctrlSendCh
+	if port == 53 || (port != 443 && len(payload) <= 600) {
+		ch = ss.ctrlHiCh
+	}
 	select {
-	case ss.ctrlSendCh <- ctrlMsg{msgType: CtrlUDP, payload: buf}:
+	case ch <- ctrlMsg{msgType: CtrlUDP, payload: buf}:
 		return nil
 	default:
 		return nil
@@ -130,13 +135,29 @@ func (ss *ServerSession) SendConfigSync(payload []byte) error {
 	}
 	cp := append([]byte(nil), payload...)
 	select {
-	case ss.ctrlSendCh <- ctrlMsg{msgType: CtrlSync, payload: cp}:
+	case ss.ctrlHiCh <- ctrlMsg{msgType: CtrlSync, payload: cp}:
 		return nil
 	case <-ss.ctx.Done():
 		return ErrSessionClosed
 	default:
 		return nil
 	}
+}
+
+func (ss *ServerSession) RecordBlockedConn(host string, port uint16) {
+	tr := "quanta-h3"
+	if v, ok := ss.activeProto.Load().(string); ok && v != "" {
+		tr = v
+	}
+	rec := &connRecEntry{
+		id:        ss.streamSeq.Add(1),
+		host:      host,
+		port:      port,
+		transport: tr,
+		startedAt: time.Now().Unix(),
+	}
+	rec.status.Store(2)
+	ss.recordConn(rec)
 }
 
 func (ss *ServerSession) recordConn(rec *connRecEntry) {
@@ -154,8 +175,11 @@ func (ss *ServerSession) RecentConns() []ConnRecord {
 	for i := len(ss.records) - 1; i >= 0; i-- {
 		r := ss.records[i]
 		st := "open"
-		if r.status.Load() != 0 {
+		switch r.status.Load() {
+		case 1:
 			st = "closed"
+		case 2:
+			st = "BLOCKED"
 		}
 		out = append(out, ConnRecord{
 			ID:        r.id,
@@ -384,6 +408,7 @@ func (sv *Server) handleControlStream(w http.ResponseWriter, r *http.Request, fl
 			paddingMode:     "balanced",
 			morphMode:       "off",
 			windowProfile:   "auto",
+			ctrlHiCh:        make(chan ctrlMsg, 128),
 			ctrlSendCh:      make(chan ctrlMsg, 128),
 		}
 		if req.Tuning.Present {
@@ -431,26 +456,48 @@ func (sv *Server) handleControlStream(w http.ResponseWriter, r *http.Request, fl
 	writeDone := make(chan struct{})
 	go func() {
 		defer close(writeDone)
+		writeMsg := func(msg ctrlMsg) bool {
+			frame := make([]byte, 1+len(msg.payload))
+			frame[0] = msg.msgType
+			copy(frame[1:], msg.payload)
+			wire, cerr := sc.EncodeChunk(nil, frame, 0, 0)
+			if cerr != nil {
+				ctrlCancel()
+				return false
+			}
+			if _, werr := w.Write(wire); werr != nil {
+				ctrlCancel()
+				return false
+			}
+			flusher.Flush()
+			return true
+		}
 		for {
 			select {
 			case <-ctrlCtx.Done():
 				return
 			case <-sess.ctx.Done():
 				return
+			case msg := <-sess.ctrlHiCh:
+				if !writeMsg(msg) {
+					return
+				}
+				continue
+			default:
+			}
+			select {
+			case <-ctrlCtx.Done():
+				return
+			case <-sess.ctx.Done():
+				return
+			case msg := <-sess.ctrlHiCh:
+				if !writeMsg(msg) {
+					return
+				}
 			case msg := <-sess.ctrlSendCh:
-				frame := make([]byte, 1+len(msg.payload))
-				frame[0] = msg.msgType
-				copy(frame[1:], msg.payload)
-				wire, cerr := sc.EncodeChunk(nil, frame, 0, 0)
-				if cerr != nil {
-					ctrlCancel()
+				if !writeMsg(msg) {
 					return
 				}
-				if _, werr := w.Write(wire); werr != nil {
-					ctrlCancel()
-					return
-				}
-				flusher.Flush()
 			}
 		}
 	}()
@@ -482,7 +529,7 @@ func (sv *Server) handleServerCtrlMsg(sess *ServerSession, msgType byte, body []
 		if len(body) == 8 {
 			echo := append([]byte(nil), body...)
 			select {
-			case sess.ctrlSendCh <- ctrlMsg{msgType: CtrlPong, payload: echo}:
+			case sess.ctrlHiCh <- ctrlMsg{msgType: CtrlPong, payload: echo}:
 			default:
 			}
 		}
@@ -523,7 +570,7 @@ func (sv *Server) handleServerCtrlMsg(sess *ServerSession, msgType byte, body []
 			var ack [4]byte
 			binary.BigEndian.PutUint32(ack[:], newEpoch)
 			select {
-			case sess.ctrlSendCh <- ctrlMsg{msgType: CtrlRekeyAck, payload: ack[:]}:
+			case sess.ctrlHiCh <- ctrlMsg{msgType: CtrlRekeyAck, payload: ack[:]}:
 			default:
 			}
 		}

@@ -1429,7 +1429,11 @@ func (s *Server) serveClientSyncRoute(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	bodySum := sha256.Sum256(body)
+	nonce := strings.TrimSpace(r.Header.Get("X-Sync-Nonce"))
 	msg := "aether-http-sync-v1:" + r.Method + ":" + tsStr + ":" + hex.EncodeToString(bodySum[:])
+	if nonce != "" {
+		msg += ":" + nonce
+	}
 	mac := hmac.New(sha256.New, s.psk)
 	mac.Write([]byte(msg))
 	expected := mac.Sum(nil)
@@ -1946,7 +1950,6 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *session.Stream, addr proto.Address) error {
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	adblockSNI := s.adblockSNI
 	blocker := s.blocker
 	dialTimeoutSec := s.dialTimeoutSec
 	s.cfgMu.RUnlock()
@@ -1959,7 +1962,7 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 	}
 
 	var firstChunk []byte
-	if adblockSNI && blocker != nil {
+	if blocker != nil && blocker.Enabled() {
 		if blocker.IsBlocked(addr.Host) {
 			ss.sess.RecordBlockedConn(addr.Host, addr.Port)
 			return errors.New("blocked by adblock")
@@ -2006,7 +2009,13 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 		defer wg.Done()
 		bufPtr := session.CopyBufPool.Get().(*[]byte)
 		defer session.CopyBufPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(remote, st, *bufPtr)
+		_, cerr := io.CopyBuffer(remote, st, *bufPtr)
+		if cerr != nil {
+			// Client sent FrameStreamRst (e.g. left browser mid-speedtest) -> kill remote immediately!
+			_ = remote.Close()
+			_ = st.Close()
+			return
+		}
 		if tc, ok := remote.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -2016,7 +2025,12 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 		defer wg.Done()
 		bufPtr := session.CopyBufPool.Get().(*[]byte)
 		defer session.CopyBufPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(st, remote, *bufPtr)
+		_, cerr := io.CopyBuffer(st, remote, *bufPtr)
+		if cerr != nil {
+			_ = remote.Close()
+			_ = st.Close()
+			return
+		}
 		_ = st.CloseWrite()
 	}()
 
@@ -2040,11 +2054,10 @@ func (s *Server) resolveUDP53Reply(query []byte, upstreams []string, onBlocked f
 
 	s.cfgMu.RLock()
 	filterAAAA := s.filterAAAA
-	adblockSNI := s.adblockSNI
 	blocker := s.blocker
 	s.cfgMu.RUnlock()
 
-	if adblockSNI && blocker != nil {
+	if blocker != nil && blocker.Enabled() {
 		if qname, ok := adblock.ExtractDNSQueryName(query); ok && blocker.IsBlocked(qname) {
 			if onBlocked != nil {
 				onBlocked(qname)
@@ -2199,7 +2212,6 @@ func (s *Server) refreshUDP53Background(query []byte, upstreams []string) {
 func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Address, payload []byte) {
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	adblockSNI := s.adblockSNI
 	blocker := s.blocker
 	upstreams := s.upstreamDNS
 	quicMode := s.quicMode
@@ -2219,7 +2231,7 @@ func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Ad
 		return
 	}
 
-	if adblockSNI && blocker != nil && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
+	if blocker != nil && blocker.Enabled() && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
 		ss.sess.RecordBlockedConn(addr.Host, addr.Port)
 		return
 	}

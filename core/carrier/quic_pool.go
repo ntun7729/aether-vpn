@@ -338,8 +338,8 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 	}
 	quicCfg := &quic.Config{
 		HandshakeIdleTimeout:           hsTO,
-		MaxIdleTimeout:                 75 * time.Second,
-		KeepAlivePeriod:                15 * time.Second,
+		MaxIdleTimeout:                 45 * time.Second,
+		KeepAlivePeriod:                10 * time.Second,
 		EnableDatagrams:                true,
 		InitialPacketSize:              quicInitialPacketSize(ep),
 		InitialStreamReceiveWindow:     2 * 1024 * 1024,

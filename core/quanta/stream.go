@@ -51,6 +51,7 @@ type Stream struct {
 	leftover     []byte
 	eof          bool
 	readDeadline atomic.Int64 // UnixNano, 0 = none
+	readDeadCh   chan struct{}
 	reqBody      io.Reader    // server side
 
 	// Client-side 0-RTT open & response state
@@ -111,6 +112,7 @@ func newClientStream(
 		epochKey:   epochKey,
 		salt:       salt,
 		respReady:  make(chan struct{}),
+		readDeadCh: make(chan struct{}, 1),
 	}
 	// If app opens a server-speaks-first protocol and neither Reads nor Writes immediately,
 	// flush the 0-RTT Open Header after 12ms so server dials immediately.
@@ -289,6 +291,14 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 			resp, rtErr = h2Lease.RoundTrip(req)
 		}
 		if rtErr != nil {
+			if !s.closed.Load() && s.ctx.Err() == nil {
+				if h3Lease != nil {
+					h3Lease.MarkBroken()
+				}
+				if h2Lease != nil {
+					h2Lease.MarkBroken()
+				}
+			}
 			_ = pr.CloseWithError(rtErr)
 			s.setResp(nil, rtErr)
 			return
@@ -446,24 +456,59 @@ func (s *Stream) waitClientResponse() (io.ReadCloser, error) {
 		}
 	}
 
-	var timer *time.Timer
-	var timerCh <-chan time.Time
-	if dlNs := s.readDeadline.Load(); dlNs > 0 {
-		rem := time.Until(time.Unix(0, dlNs))
-		if rem <= 0 {
-			return nil, osTimeoutErr{}
-		}
-		timer = time.NewTimer(rem)
-		timerCh = timer.C
-		defer timer.Stop()
-	}
+	// Quanta server ALWAYS flushes HTTP 200 + 4-byte "QS1\x01" immediately upon receiving OpenHeader
+	// (before dialing the remote destination). If headers haven't arrived within 12s, the pooled
+	// QUIC/H2 connection died silently — abort and evict it instead of hanging 75s!
+	hdrWatch := time.NewTimer(12 * time.Second)
+	defer hdrWatch.Stop()
 
-	select {
-	case <-s.respReady:
-	case <-timerCh:
-		return nil, osTimeoutErr{}
-	case <-s.ctx.Done():
-		return nil, net.ErrClosed
+	for {
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if dlNs := s.readDeadline.Load(); dlNs > 0 {
+			rem := time.Until(time.Unix(0, dlNs))
+			if rem <= 0 {
+				return nil, osTimeoutErr{}
+			}
+			timer = time.NewTimer(rem)
+			timerCh = timer.C
+		}
+
+		select {
+		case <-s.respReady:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-s.readDeadCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			continue
+		case <-timerCh:
+			return nil, osTimeoutErr{}
+		case <-hdrWatch.C:
+			if timer != nil {
+				timer.Stop()
+			}
+			s.openMu.Lock()
+			h3L := s.h3Lease
+			h2L := s.h2Lease
+			s.openMu.Unlock()
+			if h3L != nil {
+				h3L.MarkBroken()
+			}
+			if h2L != nil {
+				h2L.MarkBroken()
+			}
+			_ = s.Close()
+			return nil, osTimeoutErr{}
+		case <-s.ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return nil, net.ErrClosed
+		}
+		break
 	}
 
 	s.respMu.Lock()
@@ -524,12 +569,33 @@ func (s *Stream) Read(p []byte) (int, error) {
 	}
 
 	for {
-		if dlNs := s.readDeadline.Load(); dlNs > 0 && time.Now().UnixNano() >= dlNs {
+		dlNs := s.readDeadline.Load()
+		if dlNs > 0 && time.Now().UnixNano() >= dlNs {
 			return 0, osTimeoutErr{}
 		}
+		var deadTimer *time.Timer
+		var timedOut atomic.Bool
+		if !s.isServer && dlNs > 0 {
+			rem := time.Until(time.Unix(0, dlNs))
+			if rem <= 0 {
+				return 0, osTimeoutErr{}
+			}
+			deadTimer = time.AfterFunc(rem, func() {
+				if s.readDeadline.Load() == dlNs && !s.closed.Load() {
+					timedOut.Store(true)
+					_ = s.Close()
+				}
+			})
+		}
 		payload, flags, newScratch, err := s.sc.ReadChunk(reader, s.rxScratch)
+		if deadTimer != nil {
+			deadTimer.Stop()
+		}
 		s.rxScratch = newScratch
 		if err != nil {
+			if timedOut.Load() {
+				return 0, osTimeoutErr{}
+			}
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				s.eof = true
 				return 0, io.EOF
@@ -616,6 +682,12 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 		s.readDeadline.Store(0)
 	} else {
 		s.readDeadline.Store(t.UnixNano())
+	}
+	if s.readDeadCh != nil {
+		select {
+		case s.readDeadCh <- struct{}{}:
+		default:
+		}
 	}
 	if s.isServer && s.rw != nil {
 		err := http.NewResponseController(s.rw).SetReadDeadline(t)

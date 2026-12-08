@@ -147,7 +147,9 @@ type ClientSession struct {
 	ctrlMu       sync.Mutex
 	ctrl         *ctrlPipe
 	reconnecting atomic.Bool
-	ctrlSendCh   chan ctrlMsg
+	ctrlHiCh     chan ctrlMsg // High-priority: Ping, Pong, Sync, Rekey, DNS (53), small gaming/VoIP UDP
+	ctrlSendCh   chan ctrlMsg // Bulk UDP (e.g. YouTube QUIC UDP/443)
+	lastCtrlRxNs atomic.Int64
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -299,6 +301,7 @@ func DialSession(
 		morphMode:        "off",
 		windowProfile:    "auto",
 		rekeyIntervalMin: 5,
+		ctrlHiCh:         make(chan ctrlMsg, 128),
 		ctrlSendCh:       make(chan ctrlMsg, 128),
 		ctx:              sctx,
 		cancel:           scancel,
@@ -341,6 +344,7 @@ func DialSession(
 			sess.useH3.Store(tryH3)
 			sess.activeTransport.Store(protoTag)
 			sess.ctrl = cp
+			sess.lastCtrlRxNs.Store(time.Now().UnixNano())
 
 			go sess.ctrlReadLoop(cp)
 			go sess.ctrlWriteLoop()
@@ -370,25 +374,27 @@ func DialSession(
 
 // ProbeEndpoint performs a lightweight 1-RTT Quanta control-stream handshake + ping RTT measurement
 // for the 7-protocol Diagnostic Benchmarker, then closes cleanly.
-func ProbeEndpoint(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig, timeout time.Duration) (rttMs int64, mode string, err error) {
+// ProbeEndpointDetail dials Quanta and returns real handshake RTT, mode, negotiated PQ, and ECH state.
+func ProbeEndpointDetail(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig, timeout time.Duration) (rttMs int64, mode string, pqActive, echAccepted bool, err error) {
 	t0 := time.Now()
 	sess, err := DialSession(ctx, ep, hsCfg, timeout, nil)
 	if err != nil {
-		return 0, "", err
+		return 0, "", false, false, err
 	}
 	defer sess.Close()
 	mode = sess.ActiveTransport()
+	pqActive = sess.pqActive
+	echAccepted, _ = sess.ECHInfo()
 
-	// Send an immediate ping and wait up to 1.5s for CtrlPong (falls back to handshake time if pong slower)
 	_ = sess.sendPingNow()
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if r := sess.rttMs.Load(); r > 0 {
-			return r, mode, nil
+			return r, mode, pqActive, echAccepted, nil
 		}
 		select {
 		case <-ctx.Done():
-			return time.Since(t0).Milliseconds(), mode, nil
+			return time.Since(t0).Milliseconds(), mode, pqActive, echAccepted, nil
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
@@ -396,7 +402,12 @@ func ProbeEndpoint(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConf
 	if ms < 1 {
 		ms = time.Since(t0).Milliseconds()
 	}
-	return ms, mode, nil
+	return ms, mode, pqActive, echAccepted, nil
+}
+
+func ProbeEndpoint(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig, timeout time.Duration) (rttMs int64, mode string, err error) {
+	rttMs, mode, _, _, err = ProbeEndpointDetail(ctx, ep, hsCfg, timeout)
+	return rttMs, mode, err
 }
 
 func (s *ClientSession) ctrlURL() string {
@@ -693,6 +704,9 @@ func (s *ClientSession) OpenStream(ctx context.Context, host string, port uint16
 	if s.closed.Load() {
 		return nil, ErrSessionClosed
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.epochMu.RLock()
 	ep := s.curEpoch
 	epKey := s.epochs[ep]
@@ -747,26 +761,40 @@ func (s *ClientSession) recordConn(rec *connRecEntry) {
 }
 
 func (s *ClientSession) ctrlWriteLoop() {
+	sendMsg := func(msg ctrlMsg) {
+		s.ctrlMu.Lock()
+		cp := s.ctrl
+		s.ctrlMu.Unlock()
+		if cp == nil {
+			return
+		}
+		if err := cp.writeFrame(msg.msgType, msg.payload); err != nil {
+			cp.close()
+			go s.reconnectControl(false)
+			return
+		}
+		// Proactive Make-Before-Break control stream rollover before CF Free 100 MB POST cap
+		if !s.isDirect && cp.txBytes.Load() >= CtrlRolloverBytes {
+			go s.reconnectControl(true)
+		}
+	}
 	for {
+		// Strictly prioritize Ping/Pong/Sync/Rekey/DNS ahead of bulk UDP/443 (YouTube QUIC)!
 		select {
 		case <-s.ctx.Done():
 			return
+		case msg := <-s.ctrlHiCh:
+			sendMsg(msg)
+			continue
+		default:
+		}
+		select {
+		case <-s.ctx.Done():
+			return
+		case msg := <-s.ctrlHiCh:
+			sendMsg(msg)
 		case msg := <-s.ctrlSendCh:
-			s.ctrlMu.Lock()
-			cp := s.ctrl
-			s.ctrlMu.Unlock()
-			if cp == nil {
-				continue
-			}
-			if err := cp.writeFrame(msg.msgType, msg.payload); err != nil {
-				cp.close()
-				go s.reconnectControl(false)
-				continue
-			}
-			// Proactive Make-Before-Break control stream rollover before CF Free 100 MB POST cap
-			if !s.isDirect && cp.txBytes.Load() >= CtrlRolloverBytes {
-				go s.reconnectControl(true)
-			}
+			sendMsg(msg)
 		}
 	}
 }
@@ -789,6 +817,7 @@ func (s *ClientSession) ctrlReadLoop(cp *ctrlPipe) {
 		if len(payload) == 0 {
 			continue
 		}
+		s.lastCtrlRxNs.Store(time.Now().UnixNano())
 		msgType := payload[0]
 		body := payload[1:]
 		s.handleCtrlMessage(msgType, body)
@@ -864,19 +893,27 @@ func (s *ClientSession) handleCtrlMessage(msgType byte, body []byte) {
 }
 
 func (s *ClientSession) enqueueCtrl(msgType byte, payload []byte, dropOnFull bool) error {
+	return s.enqueueCtrlPrio(msgType, payload, dropOnFull, true)
+}
+
+func (s *ClientSession) enqueueCtrlPrio(msgType byte, payload []byte, dropOnFull bool, highPrio bool) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
 	}
+	ch := s.ctrlSendCh
+	if highPrio {
+		ch = s.ctrlHiCh
+	}
 	if dropOnFull {
 		select {
-		case s.ctrlSendCh <- ctrlMsg{msgType: msgType, payload: payload}:
+		case ch <- ctrlMsg{msgType: msgType, payload: payload}:
 			return nil
 		default:
 			return nil
 		}
 	}
 	select {
-	case s.ctrlSendCh <- ctrlMsg{msgType: msgType, payload: payload}:
+	case ch <- ctrlMsg{msgType: msgType, payload: payload}:
 		return nil
 	case <-s.ctx.Done():
 		return ErrSessionClosed
@@ -888,20 +925,38 @@ func (s *ClientSession) enqueueCtrl(msgType byte, payload []byte, dropOnFull boo
 func (s *ClientSession) sendPingNow() error {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], uint64(time.Now().UnixNano()))
-	return s.enqueueCtrl(CtrlPing, b[:], true)
+	return s.enqueueCtrlPrio(CtrlPing, b[:], true, true)
 }
 
 func (s *ClientSession) pingAndRekeyLoop() {
 	// Immediate initial ping so UI gets live RTT within ~50ms of connect!
 	_ = s.sendPingNow()
 
-	ticker := time.NewTicker(18 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
+			// Fast dead-control detection: if no control frame/pong arrived for 25s, evict stale
+			// QUIC/H2 connection and reconnect control proactively instead of stalling for 75s!
+			if lastRx := s.lastCtrlRxNs.Load(); lastRx > 0 && time.Since(time.Unix(0, lastRx)) > 25*time.Second {
+				s.ctrlMu.Lock()
+				cp := s.ctrl
+				s.ctrlMu.Unlock()
+				if cp != nil {
+					if cp.h3Lease != nil {
+						cp.h3Lease.MarkBroken()
+					}
+					if cp.h2Lease != nil {
+						cp.h2Lease.MarkBroken()
+					}
+					cp.close()
+				}
+				go s.reconnectControl(false)
+				continue
+			}
 			_ = s.sendPingNow()
 
 			s.knobMu.RLock()
@@ -1008,7 +1063,8 @@ func (s *ClientSession) SendUDP(flowID uint32, host string, port uint16, payload
 		return errors.New("quanta: udp packet too large")
 	}
 	s.txBytes.Add(uint64(len(payload)))
-	return s.enqueueCtrl(CtrlUDP, buf, true)
+	highPrio := port == 53 || (port != 443 && len(payload) <= 600)
+	return s.enqueueCtrlPrio(CtrlUDP, buf, true, highPrio)
 }
 
 // SendConfigSync sends a JSON ConfigSync message over the Quanta control stream.

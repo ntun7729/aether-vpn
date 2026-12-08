@@ -288,6 +288,8 @@ type Session struct {
 	closedStreamRing [256]uint32
 	closedStreamPos  int
 	nextStreamID     atomic.Uint32
+	lastUnknownRstMu sync.Mutex
+	lastUnknownRst   map[uint32]int64
 
 	// Telemetry
 	txBytes         atomic.Uint64
@@ -2161,6 +2163,29 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 	case proto.FrameStreamData:
 		if st := s.getStream(f.StreamID); st != nil {
 			st.deliverData(f.Seq, f.Payload)
+		} else if f.StreamID != 0 {
+			// Stream was already closed locally (e.g. user left browser mid-speedtest/download!):
+			// immediately send a rate-limited Express FrameStreamRst back so the peer stops blasting dead bytes!
+			now := time.Now().UnixNano()
+			shouldRst := false
+			s.lastUnknownRstMu.Lock()
+			if s.lastUnknownRst == nil {
+				s.lastUnknownRst = make(map[uint32]int64, 32)
+			}
+			if len(s.lastUnknownRst) > 256 {
+				clear(s.lastUnknownRst)
+			}
+			if prev := s.lastUnknownRst[f.StreamID]; now-prev >= int64(250*time.Millisecond) {
+				s.lastUnknownRst[f.StreamID] = now
+				shouldRst = true
+			}
+			s.lastUnknownRstMu.Unlock()
+			if shouldRst {
+				_ = s.sendOnCarrier(src, &proto.Frame{
+					Type:     proto.FrameStreamRst,
+					StreamID: f.StreamID,
+				}, 0, true)
+			}
 		}
 
 	case proto.FrameStreamFin:
@@ -2389,7 +2414,11 @@ func (s *Session) SendUDP(flowID uint32, host string, port uint16, payload []byt
 		Seq:      dedupSeq,
 		Payload:  proto.EncodeUDPPacket(host, port, payload),
 	}
-	err := s.sendOnCarrier(c, frame, 0, true)
+	// Only DNS (port 53) and small interactive/gaming/VoIP UDP (non-443, <= 600B) ride the
+	// Express highPrio lane; bulk UDP/443 QUIC video (YouTube/Instagram) rides bulk so it never
+	// starves DNS, web loading, or image opens!
+	highPrio := port == 53 || (port != 443 && len(payload) <= 600)
+	err := s.sendOnCarrier(c, frame, 0, highPrio)
 	if err == nil && redundant {
 		if backup := s.pickBackupCarrier(c.CarrierID()); backup != nil {
 			_ = s.sendOnCarrier(backup, frame, 0, true)
@@ -3316,18 +3345,10 @@ func (st *Stream) Close() error {
 	st.winCond.Broadcast()
 	st.winMu.Unlock()
 
-	if !st.writeClosed.Swap(true) {
-		st.writeMu.Lock()
-		st.nextSendSeq++
-		finSeq := st.nextSendSeq
-		st.writeMu.Unlock()
-		_ = st.sess.sendOnCarrier(st.getPinnedOrHealthy(), &proto.Frame{
-			Type:     proto.FrameStreamFin,
-			StreamID: st.ID,
-			Seq:      finSeq,
-		}, 0, false)
-	}
+	wasWriteClosed := st.writeClosed.Swap(true)
 	st.readMu.Lock()
+	wasReadEOF := st.readEOF
+	wasPeerReset := st.readReset.Load()
 	st.readEOF = true
 	st.stopReorderTimerLocked()
 	if st.readTimer != nil {
@@ -3339,6 +3360,27 @@ func (st *Stream) Close() error {
 	st.reorderBytes = 0
 	st.readCond.Broadcast()
 	st.readMu.Unlock()
+
+	// CRITICAL ZOMBIE-STREAM KILL: If we closed locally BEFORE the peer finished sending (!wasReadEOF)
+	// and the peer didn't already reset us (!wasPeerReset), ALWAYS send Express FrameStreamRst
+	// (even if CloseWrite() already sent FrameStreamFin!) so the server immediately kills any
+	// ongoing speedtest/YouTube/browser download instead of saturating Wi-Fi until completion!
+	if !wasPeerReset && !wasReadEOF {
+		_ = st.sess.sendOnCarrier(st.getPinnedOrHealthy(), &proto.Frame{
+			Type:     proto.FrameStreamRst,
+			StreamID: st.ID,
+		}, 0, true)
+	} else if !wasWriteClosed {
+		st.writeMu.Lock()
+		st.nextSendSeq++
+		finSeq := st.nextSendSeq
+		st.writeMu.Unlock()
+		_ = st.sess.sendOnCarrier(st.getPinnedOrHealthy(), &proto.Frame{
+			Type:     proto.FrameStreamFin,
+			StreamID: st.ID,
+			Seq:      finSeq,
+		}, 0, false)
+	}
 	return nil
 }
 

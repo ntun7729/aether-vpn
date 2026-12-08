@@ -64,3 +64,23 @@ func TestExtractTLSSNI(t *testing.T) {
 		t.Fatalf("expected SNI ads.doubleclick.net, got %q ok=%v", sni, ok)
 	}
 }
+
+func TestCustomBlocklistWithBuiltinDisabled(t *testing.T) {
+	b := NewWithRules(false, []string{"custom-tracker.example", "bad.domain.test"}, []string{"safe.custom-tracker.example"})
+	if !b.Enabled() {
+		t.Fatal("expected blocker to be enabled when custom block rules exist even with built-in list off")
+	}
+	if !b.IsBlocked("sub.custom-tracker.example") {
+		t.Fatal("expected custom blocked domain to match")
+	}
+	if b.IsBlocked("safe.custom-tracker.example") {
+		t.Fatal("expected allowlist entry to override custom blocklist")
+	}
+	if b.IsBlocked("pagead2.googlesyndication.com") {
+		t.Fatal("built-in list must remain disabled when enabled=false")
+	}
+	empty := NewWithRules(false, nil, nil)
+	if empty.Enabled() {
+		t.Fatal("expected empty blocker with enabled=false to report Enabled()==false")
+	}
+}

@@ -356,3 +356,177 @@ func TestChaffShapingAndExpressLane(t *testing.T) {
 		}
 	}
 }
+
+func TestZombieDownloadAbortedAfterCloseWrite(t *testing.T) {
+	psk := "zombie-abort-psk"
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	serverDone := make(chan error, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		c := carrier.WrapConn(conn, carrier.Endpoint{Name: "zombie"})
+		helloBytes, err := c.ReadPacket()
+		if err != nil {
+			_ = c.Close()
+			return
+		}
+		ch, err := carrier.DecodeClientHello(helloBytes, []byte(psk))
+		if err != nil {
+			_ = c.Close()
+			return
+		}
+		kp, _ := acrypto.GenerateKeyPair()
+		ciph, _ := acrypto.DeriveSessionCipher([]byte(psk), kp.Private, ch.PubKey, ch.SessionID, true)
+		_ = c.WritePacket(carrier.EncodeServerHello(carrier.ServerHello{
+			Version: proto.Version, Status: carrier.StatusOK, PubKey: kp.Public,
+		}, ch.SessionID, []byte(psk)))
+
+		var sess *Session
+		sess = New(ch.SessionID, ciph, true,
+			func(ctx context.Context, st *Stream, addr proto.Address) error {
+				sess.ConfirmStreamOpen(st)
+				defer st.Close()
+				// Stream endlessly (like a speedtest/video download) until client aborts!
+				chunk := make([]byte, 16*1024)
+				for {
+					if _, werr := st.Write(chunk); werr != nil {
+						select {
+						case serverDone <- werr:
+						default:
+						}
+						return werr
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
+			},
+			nil,
+		)
+		sess.AttachCarrier(c, nil)
+	}))
+	defer srv.CloseClientConnections()
+	defer srv.Close()
+
+	mgr, err := NewClientManager(ClientConfig{
+		PSK:      psk,
+		Carriers: 1,
+		Endpoints: []carrier.Endpoint{
+			{Name: "primary", URL: "ws" + strings.TrimPrefix(srv.URL, "http"), Priority: 0},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	defer mgr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	st, err := mgr.OpenStream(ctx, "speed.cloudflare.com", 443)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	// Simulate HTTP GET finishing its request body (CloseWrite -> FIN) before receiving body
+	_, _ = st.Write([]byte("GET /__down HTTP/1.1\r\n\r\n"))
+	_ = st.CloseWrite()
+
+	buf := make([]byte, 4096)
+	if _, err := io.ReadFull(st, buf); err != nil {
+		t.Fatalf("initial read failed: %v", err)
+	}
+	// Now user leaves the browser mid-download -> local socket closes -> st.Close() MUST send FrameStreamRst!
+	_ = st.Close()
+
+	select {
+	case err := <-serverDone:
+		if err == nil {
+			t.Fatal("expected non-nil abort error on server download writer")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("zombie download kept streaming on server after client CloseWrite()+Close()!")
+	}
+}
+
+func TestUDPPriority443BulkVsDNSExpress(t *testing.T) {
+	dnsFrame := &proto.Frame{
+		Type:    proto.FrameUDPPacket,
+		Payload: make([]byte, 96),
+	}
+	if got := ClassifyFrameTier(dnsFrame, 0, true); got != TierInteractive || !IsHighPriorityTier(got) {
+		t.Fatalf("expected DNS UDP/53 to be TierInteractive (highPrio), got %v", got)
+	}
+
+	ytQuicFrame := &proto.Frame{
+		Type:    proto.FrameUDPPacket,
+		Payload: make([]byte, 1200),
+	}
+	if got := ClassifyFrameTier(ytQuicFrame, 0, false); got != TierBulk || IsHighPriorityTier(got) {
+		t.Fatalf("expected bulk UDP/443 QUIC video packet to be TierBulk (non-highPrio), got %v", got)
+	}
+}
+
+func TestFailoverPreservesMonotonicStats(t *testing.T) {
+	psk := "monotonic-failover-psk"
+	srv1, kill1 := startMockServer(t, psk)
+	srv2, kill2 := startMockServer(t, psk)
+	defer kill2()
+
+	mgr, err := NewClientManager(ClientConfig{
+		PSK:      psk,
+		Carriers: 2,
+		Endpoints: []carrier.Endpoint{
+			{Name: "primary", URL: "ws" + strings.TrimPrefix(srv1.URL, "http"), Priority: 0},
+			{Name: "fallback", URL: "ws" + strings.TrimPrefix(srv2.URL, "http"), Priority: 1},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	defer mgr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	st1, err := mgr.OpenStream(ctx, "example.com", 443)
+	if err != nil {
+		t.Fatalf("open stream 1: %v", err)
+	}
+	msg := bytes.Repeat([]byte("A"), 64*1024)
+	go func() {
+		_, _ = st1.Write(msg)
+		_ = st1.CloseWrite()
+	}()
+	if _, err := io.ReadAll(st1); err != nil {
+		t.Fatalf("read 1: %v", err)
+	}
+	_ = st1.Close()
+
+	before := mgr.Stats()
+	if before.TxBytes < uint64(len(msg)) || before.RxBytes < uint64(len(msg)) {
+		t.Fatalf("unexpected pre-failover stats: %+v", before)
+	}
+
+	// Kill primary server to force failover onto fallback session
+	kill1()
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		st := mgr.Stats()
+		if st.Failovers >= 1 && st.ActiveCarriers >= 1 {
+			if st.TxBytes < before.TxBytes || st.RxBytes < before.RxBytes {
+				t.Fatalf("stats went backwards on failover: before=%+v after=%+v", before, st)
+			}
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("did not complete failover within timeout; last stats=%+v", mgr.Stats())
+}

@@ -21,10 +21,18 @@ class AetherTileService : TileService() {
         syncTileStateAsync()
     }
 
+    private fun runOnTileExecutor(block: () -> Unit) {
+        if (tileExecutor.isShutdown) return
+        try {
+            tileExecutor.execute(block)
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onClick() {
         super.onClick()
         val performToggle = {
-            tileExecutor.execute {
+            runOnTileExecutor {
                 val running = try {
                     Aethermobile.isRunning()
                 } catch (_: Throwable) {
@@ -35,11 +43,17 @@ class AetherTileService : TileService() {
                     val intent = Intent(this, AetherVpnService::class.java).apply {
                         action = AetherVpnService.ACTION_STOP
                     }
-                    try {
+                    val ok = try {
                         startService(intent)
+                        true
                     } catch (_: Throwable) {
+                        false
                     }
-                    updateTileUi(active = false, subtitle = "Disconnected")
+                    if (ok) {
+                        updateTileUi(active = false, subtitle = "Disconnected")
+                    } else {
+                        syncTileStateAsync()
+                    }
                 } else {
                     val cfg = ConfigStore.load(this)
                     val needsSetup = cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())
@@ -64,16 +78,22 @@ class AetherTileService : TileService() {
                             } catch (_: Throwable) {
                             }
                         }
-                        return@execute
+                        return@runOnTileExecutor
                     }
                     val intent = Intent(this, AetherVpnService::class.java).apply {
                         action = AetherVpnService.ACTION_START
                     }
-                    try {
+                    val ok = try {
                         startForegroundService(intent)
+                        true
                     } catch (_: Throwable) {
+                        false
                     }
-                    updateTileUi(active = true, subtitle = "Connecting...")
+                    if (ok) {
+                        updateTileUi(active = true, subtitle = "Connecting...")
+                    } else {
+                        updateTileUi(active = false, subtitle = "Open app to start")
+                    }
                 }
             }
         }
@@ -86,7 +106,7 @@ class AetherTileService : TileService() {
     }
 
     private fun syncTileStateAsync() {
-        tileExecutor.execute {
+        runOnTileExecutor {
             val running = try {
                 Aethermobile.isRunning()
             } catch (_: Throwable) {
@@ -118,6 +138,7 @@ class AetherTileService : TileService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         tileExecutor.shutdownNow()
         super.onDestroy()
     }

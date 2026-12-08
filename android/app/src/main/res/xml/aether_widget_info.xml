@@ -6,5 +6,7 @@
     android:targetCellHeight="1"
     android:updatePeriodMillis="1800000"
     android:initialLayout="@layout/widget_aether"
-    android:resizeMode="horizontal"
+    android:previewLayout="@layout/widget_aether"
+    android:description="@string/widget_description"
+    android:resizeMode="horizontal|vertical"
     android:widgetCategory="home_screen" />

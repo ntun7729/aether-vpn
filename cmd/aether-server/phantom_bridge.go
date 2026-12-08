@@ -58,11 +58,10 @@ func (s *Server) initPhantomServer() {
 	})
 }
 
-func (s *Server) handlePhantomStream(ctx context.Context, _ *phantom.Session, st *phantom.Stream, addr phantom.Address, initData []byte) {
+func (s *Server) handlePhantomStream(ctx context.Context, sess *phantom.Session, st *phantom.Stream, addr phantom.Address, initData []byte) {
 	defer st.Close()
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	adblockSNI := s.adblockSNI
 	blocker := s.blocker
 	dialTimeoutSec := s.dialTimeoutSec
 	s.cfgMu.RUnlock()
@@ -70,6 +69,9 @@ func (s *Server) handlePhantomStream(ctx context.Context, _ *phantom.Session, st
 		dialTimeoutSec = 10
 	}
 	if blockDoT && addr.Port == 853 {
+		if sess != nil {
+			sess.RecordBlockedConn(addr.Host, addr.Port)
+		}
 		return
 	}
 
@@ -77,8 +79,11 @@ func (s *Server) handlePhantomStream(ctx context.Context, _ *phantom.Session, st
 	if len(initData) > 0 {
 		firstChunk = initData
 	}
-	if adblockSNI && blocker != nil {
+	if blocker != nil && blocker.Enabled() {
 		if blocker.IsBlocked(addr.Host) {
+			if sess != nil {
+				sess.RecordBlockedConn(addr.Host, addr.Port)
+			}
 			return
 		}
 		if addr.Port == 443 && net.ParseIP(addr.Host) != nil {
@@ -93,6 +98,9 @@ func (s *Server) handlePhantomStream(ctx context.Context, _ *phantom.Session, st
 				firstChunk = peekBuf[:n]
 			}
 			if sni, ok := adblock.ExtractTLSSNI(firstChunk); ok && blocker.IsBlocked(sni) {
+				if sess != nil {
+					sess.RecordBlockedConn(sni, addr.Port)
+				}
 				return
 			}
 		}
@@ -123,7 +131,13 @@ func (s *Server) handlePhantomStream(ctx context.Context, _ *phantom.Session, st
 		defer wg.Done()
 		bufPtr := session.CopyBufPool.Get().(*[]byte)
 		defer session.CopyBufPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(remote, st, *bufPtr)
+		_, cerr := io.CopyBuffer(remote, st, *bufPtr)
+		if cerr != nil {
+			// Client CellReset or write error -> immediately close remote to halt speedtest/video downloads!
+			_ = remote.Close()
+			_ = st.Close()
+			return
+		}
 		if tc, ok := remote.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -133,7 +147,12 @@ func (s *Server) handlePhantomStream(ctx context.Context, _ *phantom.Session, st
 		defer wg.Done()
 		bufPtr := session.CopyBufPool.Get().(*[]byte)
 		defer session.CopyBufPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(st, remote, *bufPtr)
+		_, cerr := io.CopyBuffer(st, remote, *bufPtr)
+		if cerr != nil {
+			_ = remote.Close()
+			_ = st.Close()
+			return
+		}
 		_ = st.CloseWrite()
 	}()
 
@@ -144,7 +163,6 @@ func (s *Server) handlePhantomStream(ctx context.Context, _ *phantom.Session, st
 func (s *Server) handlePhantomUDP(sess *phantom.Session, flowID uint32, addr phantom.Address, payload []byte) {
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	adblockSNI := s.adblockSNI
 	blocker := s.blocker
 	upstreams := s.upstreamDNS
 	quicMode := s.quicMode
@@ -156,16 +174,18 @@ func (s *Server) handlePhantomUDP(sess *phantom.Session, flowID uint32, addr pha
 
 	if addr.Port == 53 && len(upstreams) > 0 {
 		qCopy := append([]byte(nil), payload...)
-		go s.resolveUDP53Reply(qCopy, upstreams, nil, func(resp []byte) {
-			_ = sess.SendUDP(flowID, addr.Host, addr.Port, resp)
-		})
+		go s.resolveUDP53Reply(qCopy, upstreams,
+			func(qname string) { sess.RecordBlockedConn(qname, 53) },
+			func(resp []byte) { _ = sess.SendUDP(flowID, addr.Host, addr.Port, resp) },
+		)
 		return
 	}
 
 	if quicMode == "dns_only" || (quicMode == "force_tcp" && addr.Port == 443) {
 		return
 	}
-	if adblockSNI && blocker != nil && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
+	if blocker != nil && blocker.Enabled() && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
+		sess.RecordBlockedConn(addr.Host, addr.Port)
 		return
 	}
 

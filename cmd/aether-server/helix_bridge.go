@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -50,10 +51,19 @@ func (s *Server) serveHelixRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.xhttpMu.Lock()
+	tooMany := len(s.helixMap) >= maxActiveCarriers && s.helixMap[hid] == nil
+	s.xhttpMu.Unlock()
+	if tooMany {
+		s.serveDecoy(w, r)
+		return
+	}
+
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	hc, err := carrier.NewServerHelixCarrier(conn, s.psk, hid, carrier.Endpoint{
 		Name:      r.RemoteAddr,
 		Transport: "helix",

@@ -226,9 +226,9 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	}
 
 	sni := effectiveSNI(ep, host)
-	keepAlive := 15 * time.Second
+	keepAlive := 10 * time.Second
 	if mobileTurbo {
-		keepAlive = 10 * time.Second
+		keepAlive = 8 * time.Second
 	}
 
 	var echList []byte
@@ -253,7 +253,7 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		}
 		quicCfg := &quic.Config{
 			HandshakeIdleTimeout:           hsTimeout,
-			MaxIdleTimeout:                 90 * time.Second,
+			MaxIdleTimeout:                 45 * time.Second,
 			KeepAlivePeriod:                keepAlive,
 			EnableDatagrams:                true,
 			MaxIncomingStreams:             256,

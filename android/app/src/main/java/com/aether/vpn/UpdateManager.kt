@@ -1,5 +1,6 @@
 package com.aether.vpn
 
+import aethermobile.Aethermobile
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -38,6 +39,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -128,7 +133,10 @@ object AetherUpdateManager {
             val cv = c.getOrElse(i) { 0 }
             if (rv != cv) return rv > cv
         }
-        return false
+        // Final release (no pre-release suffix) is newer than same-version pre-release (e.g. 16.0.1 > 16.0.1-rc1)
+        val remotePre = remote.trim().substringBefore("+").contains("-")
+        val curPre = current.trim().substringBefore("+").contains("-")
+        return curPre && !remotePre
     }
 
     private fun openWithRedirects(
@@ -141,24 +149,37 @@ object AetherUpdateManager {
         var currentUrl = rawUrl
         var redirects = 0
         while (redirects < 6) {
+            if (!currentUrl.startsWith("https://", ignoreCase = true)) {
+                throw IllegalStateException("Refused non-HTTPS URL/redirect")
+            }
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 requestMethod = "GET"
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
                 setRequestProperty("Accept", accept)
+                setRequestProperty("Accept-Encoding", "identity")
                 setRequestProperty("User-Agent", userAgent)
             }
-            val code = conn.responseCode
+            val code = try {
+                conn.responseCode
+            } catch (t: Throwable) {
+                conn.disconnect()
+                throw t
+            }
             if (code in listOf(301, 302, 303, 307, 308)) {
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
                 if (loc.isNullOrBlank()) throw IllegalStateException("Redirect without Location header")
-                currentUrl = if (loc.startsWith("http://") || loc.startsWith("https://")) {
+                val nextUrl = if (loc.startsWith("http://", ignoreCase = true) || loc.startsWith("https://", ignoreCase = true)) {
                     loc
                 } else {
                     URL(URL(currentUrl), loc).toString()
                 }
+                if (!nextUrl.startsWith("https://", ignoreCase = true)) {
+                    throw IllegalStateException("Refused HTTPS -> HTTP downgrade redirect")
+                }
+                currentUrl = nextUrl
                 redirects++
                 continue
             }
@@ -167,74 +188,97 @@ object AetherUpdateManager {
         throw IllegalStateException("Too many redirects")
     }
 
+    private fun fetchTextTunnelAware(rawUrl: String, accept: String, currentVersion: String): String {
+        val tunnelRunning = try { Aethermobile.isRunning() } catch (_: Throwable) { false }
+        if (tunnelRunning) {
+            val viaTunnel = try {
+                Aethermobile.fetchURLViaTunnel(rawUrl, 15_000L)
+            } catch (_: Throwable) {
+                null
+            }
+            if (!viaTunnel.isNullOrBlank()) return viaTunnel
+        }
+        val conn = openWithRedirects(
+            rawUrl = rawUrl,
+            accept = accept,
+            userAgent = "AetherVPN-Android/$currentVersion"
+        )
+        try {
+            val code = conn.responseCode
+            if (code != 200) {
+                throw IllegalStateException("HTTP $code")
+            }
+            return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     suspend fun checkForUpdate(
         context: Context,
         currentVersion: String
     ): UpdateUiState = withContext(Dispatchers.IO) {
         try {
-            val conn = openWithRedirects(
+            val body = fetchTextTunnelAware(
                 rawUrl = REPO_LATEST_API,
                 accept = "application/vnd.github+json",
-                userAgent = "AetherVPN-Android/$currentVersion"
+                currentVersion = currentVersion
             )
-            try {
-                val code = conn.responseCode
-                if (code != 200) {
-                    return@withContext UpdateUiState.Error("GitHub API HTTP $code")
-                }
-                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                val j = JSONObject(body)
-                val tag = j.optString("tag_name", "").trim()
-                val version = tag.removePrefix("v").removePrefix("V")
-                if (version.isBlank()) {
-                    return@withContext UpdateUiState.Error("Invalid release metadata")
-                }
+            val j = JSONObject(body)
+            val tag = j.optNonNullString("tag_name", "").trim()
+            val version = tag.removePrefix("v").removePrefix("V")
+            if (version.isBlank()) {
+                return@withContext UpdateUiState.Error("Invalid release metadata")
+            }
+            if (!isNewerVersion(version, currentVersion)) {
                 markChecked(context)
-                if (!isNewerVersion(version, currentVersion)) {
-                    return@withContext UpdateUiState.UpToDate(currentVersion)
-                }
+                return@withContext UpdateUiState.UpToDate(currentVersion)
+            }
 
-                val assets = j.optJSONArray("assets")
-                var apkUrl = ""
-                var apkName = ""
-                var apkSize = 0L
-                var shaUrl = ""
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val a = assets.optJSONObject(i) ?: continue
-                        val name = a.optString("name", "")
-                        val dl = a.optString("browser_download_url", "")
-                        val sz = a.optLong("size", 0L)
-                        if (name.endsWith(".apk", ignoreCase = true) && (apkUrl.isBlank() || name.contains("arm64", ignoreCase = true))) {
-                            apkUrl = dl
-                            apkName = name
-                            apkSize = sz
-                        }
-                        if (name.equals("SHA256SUMS.txt", ignoreCase = true) || name.endsWith(".sha256", ignoreCase = true)) {
-                            shaUrl = dl
-                        }
+            val assets = j.optJSONArray("assets")
+            var apkUrl = ""
+            var apkName = ""
+            var apkSize = 0L
+            var exactSumsUrl = ""
+            var apkShaUrl = ""
+            var fallbackShaUrl = ""
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val name = a.optNonNullString("name", "")
+                    val dl = a.optNonNullString("browser_download_url", "")
+                    val sz = a.optLong("size", 0L)
+                    if (name.endsWith(".apk", ignoreCase = true) && (apkUrl.isBlank() || name.contains("arm64", ignoreCase = true))) {
+                        apkUrl = dl
+                        apkName = name
+                        apkSize = sz
+                    }
+                    when {
+                        name.equals("SHA256SUMS.txt", ignoreCase = true) -> exactSumsUrl = dl
+                        name.endsWith(".apk.sha256", ignoreCase = true) -> apkShaUrl = dl
+                        name.endsWith(".sha256", ignoreCase = true) && fallbackShaUrl.isBlank() -> fallbackShaUrl = dl
                     }
                 }
-                if (apkUrl.isBlank()) {
-                    return@withContext UpdateUiState.Error("Release $tag has no Android APK asset yet")
-                }
-
-                UpdateUiState.Available(
-                    AetherReleaseInfo(
-                        tagName = tag,
-                        versionName = version,
-                        title = j.optString("name", tag).ifBlank { tag },
-                        changelog = j.optString("body", "").trim(),
-                        apkUrl = apkUrl,
-                        apkName = apkName,
-                        apkSizeBytes = apkSize,
-                        sha256Url = shaUrl,
-                        htmlUrl = j.optString("html_url", "https://github.com/ntun7729/aether-vpn/releases")
-                    )
-                )
-            } finally {
-                conn.disconnect()
             }
+            val shaUrl = exactSumsUrl.ifBlank { apkShaUrl }.ifBlank { fallbackShaUrl }
+            if (apkUrl.isBlank()) {
+                return@withContext UpdateUiState.Error("Release $tag has no Android APK asset yet")
+            }
+            markChecked(context)
+
+            UpdateUiState.Available(
+                AetherReleaseInfo(
+                    tagName = tag,
+                    versionName = version,
+                    title = j.optNonNullString("name", tag).ifBlank { tag },
+                    changelog = j.optNonNullString("body", "").trim(),
+                    apkUrl = apkUrl,
+                    apkName = apkName,
+                    apkSizeBytes = apkSize,
+                    sha256Url = shaUrl,
+                    htmlUrl = j.optNonNullString("html_url", "https://github.com/ntun7729/aether-vpn/releases")
+                )
+            )
         } catch (t: Throwable) {
             UpdateUiState.Error(t.message ?: "Update check failed")
         }
@@ -258,77 +302,91 @@ object AetherUpdateManager {
         val finalFile = File(updatesDir, safeName)
         tmpFile.delete()
 
+        val hex64 = Regex("^[0-9a-fA-F]{64}$")
+
         try {
-            // 1. Fetch expected SHA-256 checksum from GitHub Release SHA256SUMS.txt
-            val expectedSha = run {
-                val c = openWithRedirects(
-                    rawUrl = release.sha256Url,
-                    accept = "text/plain",
-                    userAgent = "AetherVPN-Android/$currentVersion"
-                )
-                try {
-                    if (c.responseCode != 200) {
-                        throw IllegalStateException("Could not download SHA256SUMS.txt (HTTP ${c.responseCode})")
+            // 1. Fetch expected SHA-256 checksum (tunnel-aware so updates work on censored ISPs!)
+            val shaBody = fetchTextTunnelAware(release.sha256Url, "text/plain", currentVersion)
+            val lines = shaBody.lineSequence().toList()
+            var exactMatch = ""
+            val apkMatches = mutableListOf<String>()
+            for (line in lines) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 2 && hex64.matches(parts[0])) {
+                    val fname = parts.last().removePrefix("*").substringAfterLast('/')
+                    val digest = parts[0].lowercase(Locale.US)
+                    if (fname.equals(release.apkName, ignoreCase = true)) {
+                        exactMatch = digest
+                        break
+                    } else if (fname.endsWith(".apk", ignoreCase = true)) {
+                        apkMatches.add(digest)
                     }
-                    val lines = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readLines() }
-                    var matched = ""
-                    for (line in lines) {
-                        val parts = line.trim().split(Regex("\\s+"))
-                        if (parts.size >= 2 && parts[0].length == 64) {
-                            val fname = parts.last().removePrefix("*")
-                            if (fname.equals(release.apkName, ignoreCase = true) || fname.endsWith(".apk", ignoreCase = true)) {
-                                matched = parts[0].lowercase(Locale.US)
-                                break
-                            }
-                        }
-                    }
-                    matched
-                } finally {
-                    c.disconnect()
                 }
             }
+            val expectedSha = exactMatch.ifBlank { if (apkMatches.size == 1) apkMatches[0] else "" }
             if (expectedSha.length != 64) {
-                return@withContext UpdateUiState.Error("No valid SHA-256 digest found in SHA256SUMS.txt", release)
+                return@withContext UpdateUiState.Error("No valid SHA-256 digest matching ${release.apkName} in SHA256SUMS.txt", release)
             }
 
-            // 2. Stream APK download and compute SHA-256 on the fly
-            val conn = openWithRedirects(
-                rawUrl = release.apkUrl,
-                accept = "application/vnd.android.package-archive, application/octet-stream",
-                userAgent = "AetherVPN-Android/$currentVersion",
-                connectTimeoutMs = 15_000,
-                readTimeoutMs = 60_000
-            )
-            val actualSha: String
-            try {
-                if (conn.responseCode != 200) {
-                    return@withContext UpdateUiState.Error("APK download failed (HTTP ${conn.responseCode})", release)
-                }
-                val total = conn.contentLengthLong.takeIf { it > 0L } ?: release.apkSizeBytes
-                val md = MessageDigest.getInstance("SHA-256")
-                var downloaded = 0L
-                var lastEmit = 0L
-                BufferedInputStream(conn.inputStream, 32 * 1024).use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buf = ByteArray(32 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            md.update(buf, 0, n)
-                            downloaded += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmit >= 120L || downloaded == total) {
-                                lastEmit = now
-                                onProgress(downloaded, total)
-                            }
+            // 2. Download APK (route through active VPN tunnel when connected, else direct HTTPS)
+            val tunnelRunning = try { Aethermobile.isRunning() } catch (_: Throwable) { false }
+            val actualSha: String = if (tunnelRunning) {
+                val pollJob = launch(Dispatchers.IO) {
+                    while (true) {
+                        delay(150L)
+                        try {
+                            val pj = JSONObject(Aethermobile.getDownloadProgressJSON())
+                            val d = pj.optLong("bytes", 0L)
+                            val tot = pj.optLong("total", -1L).takeIf { it > 0L } ?: release.apkSizeBytes
+                            withContext(Dispatchers.Main.immediate) { onProgress(d, tot) }
+                        } catch (_: Throwable) {
                         }
-                        output.flush()
                     }
                 }
-                actualSha = md.digest().joinToString("") { "%02x".format(it) }
-            } finally {
-                conn.disconnect()
+                try {
+                    Aethermobile.downloadFileViaTunnel(release.apkUrl, tmpFile.absolutePath, 180_000L)
+                } finally {
+                    pollJob.cancel()
+                }
+            } else {
+                val conn = openWithRedirects(
+                    rawUrl = release.apkUrl,
+                    accept = "application/vnd.android.package-archive, application/octet-stream",
+                    userAgent = "AetherVPN-Android/$currentVersion",
+                    connectTimeoutMs = 15_000,
+                    readTimeoutMs = 60_000
+                )
+                try {
+                    if (conn.responseCode != 200) {
+                        return@withContext UpdateUiState.Error("APK download failed (HTTP ${conn.responseCode})", release)
+                    }
+                    val total = conn.contentLengthLong.takeIf { it > 0L } ?: release.apkSizeBytes
+                    val md = MessageDigest.getInstance("SHA-256")
+                    var downloaded = 0L
+                    var lastEmit = 0L
+                    BufferedInputStream(conn.inputStream, 32 * 1024).use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                output.write(buf, 0, n)
+                                md.update(buf, 0, n)
+                                downloaded += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmit >= 120L || downloaded == total) {
+                                    lastEmit = now
+                                    withContext(Dispatchers.Main.immediate) { onProgress(downloaded, total) }
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+                    md.digest().joinToString("") { String.format(Locale.US, "%02x", it) }
+                } finally {
+                    conn.disconnect()
+                }
             }
 
             // 3. Strict cryptographic SHA-256 verification before install
@@ -359,28 +417,35 @@ object AetherUpdateManager {
     }
 
     fun launchApkInstaller(context: Context, apkFile: File): Boolean {
-        if (!context.packageManager.canRequestPackageInstalls()) {
-            val permIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")
-            ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(permIntent)
+        if (!apkFile.exists() || apkFile.length() <= 0L) {
             return false
         }
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile
-        )
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            return runCatching {
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(permIntent)
+                false
+            }.getOrDefault(false)
         }
-        context.startActivity(installIntent)
-        return true
+        return runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(installIntent)
+            true
+        }.getOrDefault(false)
     }
 }
 

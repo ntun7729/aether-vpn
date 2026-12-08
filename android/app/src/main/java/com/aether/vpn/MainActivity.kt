@@ -19,6 +19,7 @@ import android.util.LruCache
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -61,13 +62,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -99,6 +104,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -114,6 +120,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -141,9 +148,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -153,6 +157,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -367,7 +372,11 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(this, AetherVpnService::class.java).apply {
             action = AetherVpnService.ACTION_START
         }
-        startForegroundService(intent)
+        try {
+            startForegroundService(intent)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Could not start VPN service: ${t.message ?: "system blocked"}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun reconnectVpnService() {
@@ -379,7 +388,11 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(this, AetherVpnService::class.java).apply {
             action = AetherVpnService.ACTION_RECONNECT
         }
-        startForegroundService(intent)
+        try {
+            startForegroundService(intent)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Could not reconnect VPN service: ${t.message ?: "system blocked"}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun stopVpnService() {
@@ -405,17 +418,23 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
+            val initialCfg = remember { ConfigStore.load(this) }
             AetherApp(
-                initial = ConfigStore.load(this),
+                initial = initialCfg,
                 deepLinkUri = pendingDeepLinkUri.value,
                 onDeepLinkHandled = { pendingDeepLinkUri.value = null },
-                onSave = { ConfigStore.save(this, it) },
+                onSave = {
+                    ConfigStore.save(this, it)
+                    AetherWidgetProvider.updateAllWidgets(this)
+                },
                 onConnect = { cfg ->
                     ConfigStore.save(this, cfg)
+                    AetherWidgetProvider.updateAllWidgets(this)
                     requestAndStartVpn()
                 },
                 onReconnect = { cfg ->
                     ConfigStore.save(this, cfg)
+                    AetherWidgetProvider.updateAllWidgets(this)
                     reconnectVpnService()
                 },
                 onDisconnect = { stopVpnService() }
@@ -700,12 +719,20 @@ private fun hmacSha256HexLower(key: String, msg: String): String {
     return sb.toString()
 }
 
+private val syncNonceRng = SecureRandom()
+
 private fun applySyncAuthHeaders(conn: HttpURLConnection, method: String, psk: String, body: ByteArray) {
     val ts = (System.currentTimeMillis() / 1000L).toString()
+    val nonceBytes = ByteArray(8)
+    syncNonceRng.nextBytes(nonceBytes)
+    val nonce = buildString(16) {
+        for (b in nonceBytes) append(String.format(Locale.US, "%02x", b.toInt() and 0xff))
+    }
     val bodyHex = sha256HexLower(body)
-    val msg = "aether-http-sync-v1:$method:$ts:$bodyHex"
+    val msg = "aether-http-sync-v1:$method:$ts:$nonce:$bodyHex"
     val sig = hmacSha256HexLower(psk.trim(), msg)
     conn.setRequestProperty("X-Sync-Ts", ts)
+    conn.setRequestProperty("X-Sync-Nonce", nonce)
     conn.setRequestProperty("X-Sync-Auth", sig)
 }
 
@@ -721,11 +748,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "16.0.1"
+    val name = pi.versionName ?: "16.1.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "16.0.1" to 54L
+    "16.1.0" to 55L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -859,6 +886,93 @@ private fun AetherApp(
     var floatingSave by remember { mutableStateOf<FloatingSaveState?>(null) }
     val (curAppVersion, _) = remember { appVersionInfo(context) }
 
+    // Hoisted Diagnostics session state so switching tabs/screens never loses an active Speedtest, Security Check, or Benchmark!
+    var diagState by remember { mutableStateOf(DiagSessionState()) }
+    var speedTestJob by remember { mutableStateOf<Job?>(null) }
+    var secCheckJob by remember { mutableStateOf<Job?>(null) }
+    var benchJob by remember { mutableStateOf<Job?>(null) }
+    var updateDownloadJob by remember { mutableStateOf<Job?>(null) }
+
+    fun clearPrimaryNodeTransportOverride(c: AetherConfig): AetherConfig {
+        val p = c.primaryUrl.trim()
+        if (p.isBlank() || c.savedNodes.isEmpty()) return c
+        val updatedNodes = c.savedNodes.map { n ->
+            if (n.url.trim().equals(p, ignoreCase = true) && n.transport.isNotBlank()) {
+                n.copy(transport = "")
+            } else n
+        }
+        return if (updatedNodes != c.savedNodes) c.copy(savedNodes = updatedNodes) else c
+    }
+
+    fun runDiagnosticsSpeedTest() {
+        if (diagState.testingSpeed) return
+        speedTestJob?.cancel()
+        diagState = diagState.copy(testingSpeed = true)
+        speedTestJob = scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                try {
+                    parseSpeedTestJson(Aethermobile.runSpeedTest())
+                } catch (t: Throwable) {
+                    SpeedTestState(ok = false, error = t.message ?: "Speed test failed")
+                }
+            }
+            diagState = diagState.copy(testingSpeed = false, speedResult = res)
+        }
+    }
+
+    fun cancelDiagnosticsSpeedTest() {
+        speedTestJob?.cancel()
+        speedTestJob = null
+        scope.launch(Dispatchers.IO) {
+            try { Aethermobile.cancelSpeedTest() } catch (_: Throwable) {}
+        }
+        diagState = diagState.copy(testingSpeed = false)
+    }
+
+    fun runDiagnosticsSecurityCheck() {
+        if (diagState.checkingSecurity) return
+        secCheckJob?.cancel()
+        diagState = diagState.copy(checkingSecurity = true)
+        secCheckJob = scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                try {
+                    parseSecurityCheckJson(Aethermobile.runSecurityCheck())
+                } catch (t: Throwable) {
+                    SecurityCheckState(ok = false, error = t.message ?: "Security check failed")
+                }
+            }
+            diagState = diagState.copy(checkingSecurity = false, secResult = res)
+        }
+    }
+
+    fun runDiagnosticsBenchmark() {
+        if (diagState.benchingProtos) return
+        benchJob?.cancel()
+        diagState = diagState.copy(benchingProtos = true, benchError = "")
+        val coreJson = latestCfg.toCoreJson()
+        benchJob = scope.launch {
+            val (list, err) = withContext(Dispatchers.IO) {
+                try {
+                    val raw = Aethermobile.benchmarkProtocols(coreJson)
+                    val trimmed = raw.trim()
+                    if (trimmed.startsWith("{")) {
+                        val obj = JSONObject(trimmed)
+                        emptyList<ProtoRankItem>() to obj.optNonNullString("error", "Benchmark failed")
+                    } else {
+                        parseProtoBenchJson(trimmed) to ""
+                    }
+                } catch (t: Throwable) {
+                    emptyList<ProtoRankItem>() to (t.message ?: "Benchmark failed")
+                }
+            }
+            diagState = diagState.copy(
+                benchingProtos = false,
+                protoRankings = if (list.isNotEmpty()) list else diagState.protoRankings,
+                benchError = err
+            )
+        }
+    }
+
     fun reconnectTunnel(nextCfg: AetherConfig) {
         onSave(nextCfg)
         onReconnect(nextCfg)
@@ -892,21 +1006,21 @@ private fun AetherApp(
                             false
                         }
                     }
-                    // When connected and in-tunnel push succeeded:
-                    // - If reconnecting, wait briefly for the frame to reach Railway and reconnect immediately
-                    //   (never stall 20-45s on direct-ISP HTTPS /cfg which may be blocked on censored networks!).
-                    // - If disconnected or in-tunnel push failed, sync over uTLS HTTPS /cfg.
                     if (pushed) {
                         // pushConfigJSON already waited for confirmed SyncAck from server!
                         if (shouldReconnect) {
                             delay(40L)
                         }
                         true
-                    } else if (shouldReconnect) {
-                        // Never block ACTION_RECONNECT for 20-45s on serial direct-ISP HTTPS /cfg!
-                        // Handshake RuntimeTuning TLV applies settings on connect immediately; sync in background.
+                    } else if (runningNow && shouldReconnect) {
+                        // Never block an active-tunnel reconnect on slow direct-ISP HTTPS /cfg;
+                        // RuntimeTuning TLV applies settings on connect immediately, while HTTPS sync runs in background.
+                        scope.launch(Dispatchers.IO) {
+                            try { postConfigOverHttps(stamped, includeFallback = includeFallback) } catch (_: Throwable) {}
+                        }
                         false
                     } else {
+                        // Disconnected OR live-only change where in-tunnel push failed: sync over uTLS HTTPS /cfg.
                         val ts = postConfigOverHttps(stamped, includeFallback = includeFallback)
                         if (ts != null) {
                             serverUpdatedAt = ts
@@ -928,7 +1042,7 @@ private fun AetherApp(
 
             Toast.makeText(
                 context,
-                if (synced) "Saved & synced with Railway" else "Saved locally",
+                if (synced) "Saved & synced with server" else "Saved locally",
                 Toast.LENGTH_SHORT
             ).show()
 
@@ -982,8 +1096,26 @@ private fun AetherApp(
         }
     }
 
-    // 1-second telemetry & live bidirectional server sync loop (paused automatically in background)
+    // Live telemetry & bidirectional server sync loop (paused automatically in background)
     val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+
+    // Refresh "Install unknown apps" permission status when user returns from Android Settings
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val st = updateState
+                if (st is UpdateUiState.ReadyToInstall && st.needsUnknownSourcesPerm) {
+                    val canInstall = runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+                    if (canInstall) {
+                        updateState = st.copy(needsUnknownSourcesPerm = false)
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
     LaunchedEffect(lifecycleOwner) {
         var prevTx = 0L
         var prevRx = 0L
@@ -996,128 +1128,157 @@ private fun AetherApp(
 
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-            val curReloadGen = AetherVpnService.configReloadGen
-            if (curReloadGen != lastReloadGen) {
-                lastReloadGen = curReloadGen
-                val reloaded = ConfigStore.load(context)
-                val cur = latestCfg
-                if (reloaded.primaryUrl != cur.primaryUrl || reloaded.fallbackUrl != cur.fallbackUrl) {
-                    cfg = cur.copy(primaryUrl = reloaded.primaryUrl, fallbackUrl = reloaded.fallbackUrl)
-                }
-            }
-            val isConnectingNow = AetherVpnService.isConnecting
-            val isRun = withContext(Dispatchers.IO) {
-                try {
-                    Aethermobile.isRunning()
-                } catch (_: Throwable) {
-                    false
-                }
-            }
-            errorText = AetherVpnService.lastError
-
-            if (isRun) {
-                val nowMs = SystemClock.elapsedRealtime()
-                val svcStart = AetherVpnService.connectedSinceElapsedMs
-                if (svcStart > 0L) {
-                    startElapsedMs = svcStart
-                } else if (startElapsedMs == 0L) {
-                    startElapsedMs = nowMs
-                }
-
-                try {
-                    val statsRaw = withContext(Dispatchers.IO) {
-                        Aethermobile.getStatsJSON()
+                val curReloadGen = AetherVpnService.configReloadGen
+                if (curReloadGen != lastReloadGen) {
+                    lastReloadGen = curReloadGen
+                    val reloaded = withContext(Dispatchers.IO) { ConfigStore.load(context) }
+                    val cur = latestCfg
+                    if (reloaded.primaryUrl != cur.primaryUrl || reloaded.fallbackUrl != cur.fallbackUrl) {
+                        cfg = cur.copy(primaryUrl = reloaded.primaryUrl, fallbackUrl = reloaded.fallbackUrl)
                     }
-                    val j = JSONObject(statsRaw)
-                    val tx = j.optLong("tx_bytes")
-                    val rx = j.optLong("rx_bytes")
-
-                    val dtSec = if (prevElapsedMs > 0L) (nowMs - prevElapsedMs) / 1000.0 else 0.0
-                    if (prevElapsedMs > 0L && dtSec in 0.4..2.5) {
-                        val rawDownMbps = ((rx - prevRx).coerceAtLeast(0L) * 8.0) / (dtSec * 1_000_000.0)
-                        val rawUpMbps = ((tx - prevTx).coerceAtLeast(0L) * 8.0) / (dtSec * 1_000_000.0)
-                        smoothDown = 0.65 * rawDownMbps + 0.35 * smoothDown
-                        smoothUp = 0.65 * rawUpMbps + 0.35 * smoothUp
-                    } else if (prevElapsedMs > 0L && dtSec > 2.5) {
-                        // Discard background-resume spike bursts when dtSec > 2.5s
-                        smoothDown *= 0.35
-                        smoothUp *= 0.35
+                }
+                val isConnectingNow = AetherVpnService.isConnecting
+                // Single IO dispatch per tick: reads isRunning + getStatsJSON + syncedConfigSeq together.
+                val snapshot = withContext(Dispatchers.IO) {
+                    val run = try { Aethermobile.isRunning() } catch (_: Throwable) { false }
+                    if (!run) {
+                        Triple(false, "", 0L)
+                    } else {
+                        val stats = try { Aethermobile.getStatsJSON() } catch (_: Throwable) { "" }
+                        val seq = try { Aethermobile.getSyncedConfigSeq() } catch (_: Throwable) { 0L }
+                        Triple(true, stats, seq)
                     }
-                    prevTx = tx
-                    prevRx = rx
-                    prevElapsedMs = nowMs
+                }
+                val (isRun, statsRaw, seq) = snapshot
+                errorText = AetherVpnService.lastError
 
-                    val samplePeak = max(smoothDown, smoothUp)
-                    if (samplePeak > peakMbps) peakMbps = samplePeak
+                if (isRun) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val svcStart = AetherVpnService.connectedSinceElapsedMs
+                    if (svcStart > 0L) {
+                        startElapsedMs = svcStart
+                    } else if (startElapsedMs == 0L) {
+                        startElapsedMs = nowMs
+                    }
 
-                    downHistory = downHistory.drop(1) + smoothDown.toFloat()
-                    upHistory = upHistory.drop(1) + smoothUp.toFloat()
+                    if (statsRaw.isNotBlank()) {
+                        try {
+                            val j = JSONObject(statsRaw)
+                            val tx = j.optLong("tx_bytes")
+                            val rx = j.optLong("rx_bytes")
 
-                    val parsedCarriers = try {
-                        val cArr = j.optJSONArray("carriers")
-                        if (cArr != null) {
-                            List(cArr.length()) { ci ->
-                                val co = cArr.getJSONObject(ci)
-                                HomeCarrierPulse(
-                                    id = co.optLong("id"),
-                                    transport = co.optString("transport", "ws"),
-                                    rttMs = co.optLong("rtt_ms", 0L),
-                                    jitterMs = co.optLong("jitter_ms", 0L),
-                                    queueLen = co.optInt("queue_len", 0),
-                                    degraded = co.optBoolean("degraded", false),
-                                    txBytes = co.optLong("tx_bytes", 0L),
-                                    rxBytes = co.optLong("rx_bytes", 0L)
-                                )
+                            val hasCoreRates = j.has("down_mbps") && j.has("up_mbps")
+                            val coreDown = j.optDouble("down_mbps", 0.0).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
+                            val coreUp = j.optDouble("up_mbps", 0.0).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
+                            val corePeak = j.optDouble("peak_mbps", 0.0).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
+
+                            if (hasCoreRates) {
+                                smoothDown = coreDown
+                                smoothUp = coreUp
+                                prevTx = tx
+                                prevRx = rx
+                                prevElapsedMs = nowMs
+                            } else {
+                                val dtSec = if (prevElapsedMs > 0L) (nowMs - prevElapsedMs) / 1000.0 else 0.0
+                                if (prevElapsedMs == 0L) {
+                                    prevTx = tx
+                                    prevRx = rx
+                                    prevElapsedMs = nowMs
+                                } else if (dtSec in 0.4..2.5) {
+                                    val rawDownMbps = ((rx - prevRx).coerceAtLeast(0L) * 8.0) / (dtSec * 1_000_000.0)
+                                    val rawUpMbps = ((tx - prevTx).coerceAtLeast(0L) * 8.0) / (dtSec * 1_000_000.0)
+                                    smoothDown = 0.65 * rawDownMbps + 0.35 * smoothDown
+                                    smoothUp = 0.65 * rawUpMbps + 0.35 * smoothUp
+                                    prevTx = tx
+                                    prevRx = rx
+                                    prevElapsedMs = nowMs
+                                } else if (dtSec > 2.5) {
+                                    smoothDown *= 0.35
+                                    smoothUp *= 0.35
+                                    prevTx = tx
+                                    prevRx = rx
+                                    prevElapsedMs = nowMs
+                                }
+                                // Note: when dtSec < 0.4s, keep prevTx/prevRx/prevElapsedMs intact so bytes aren't lost!
                             }
-                        } else emptyList()
-                    } catch (_: Throwable) {
-                        emptyList()
+
+                            val samplePeak = max(corePeak, max(smoothDown, smoothUp))
+                            if (samplePeak > peakMbps) peakMbps = samplePeak
+
+                            val dArr = j.optJSONArray("down_history")
+                            val uArr = j.optJSONArray("up_history")
+                            if (dArr != null && dArr.length() >= 2 && uArr != null && uArr.length() >= 2) {
+                                downHistory = List(dArr.length()) { idx ->
+                                    val v = dArr.optDouble(idx, 0.0)
+                                    if (v.isFinite() && v >= 0.0) v.toFloat() else 0f
+                                }
+                                upHistory = List(uArr.length()) { idx ->
+                                    val v = uArr.optDouble(idx, 0.0)
+                                    if (v.isFinite() && v >= 0.0) v.toFloat() else 0f
+                                }
+                            } else {
+                                downHistory = downHistory.drop(1) + smoothDown.toFloat()
+                                upHistory = upHistory.drop(1) + smoothUp.toFloat()
+                            }
+
+                            val parsedCarriers = try {
+                                val cArr = j.optJSONArray("carriers")
+                                if (cArr != null) {
+                                    List(cArr.length()) { ci ->
+                                        val co = cArr.getJSONObject(ci)
+                                        HomeCarrierPulse(
+                                            id = co.optLong("id"),
+                                            transport = co.optNonNullString("transport", "ws"),
+                                            rttMs = co.optLong("rtt_ms", 0L),
+                                            jitterMs = co.optLong("jitter_ms", 0L),
+                                            queueLen = co.optInt("queue_len", 0),
+                                            degraded = co.optBoolean("degraded", false),
+                                            txBytes = co.optLong("tx_bytes", 0L),
+                                            rxBytes = co.optLong("rx_bytes", 0L)
+                                        )
+                                    }
+                                } else emptyList()
+                            } catch (_: Throwable) {
+                                emptyList()
+                            }
+
+                            telemetry = LiveTelemetry(
+                                running = true,
+                                connecting = false,
+                                endpoint = j.optNonNullString("endpoint", "connected"),
+                                carriers = j.optInt("active_carriers"),
+                                streams = j.optInt("active_streams"),
+                                rttMs = j.optLong("rtt_ms"),
+                                txBytes = tx,
+                                rxBytes = rx,
+                                failovers = j.optLong("failovers"),
+                                downMbps = smoothDown,
+                                upMbps = smoothUp,
+                                connectedSec = ((nowMs - startElapsedMs) / 1000L).coerceAtLeast(0L),
+                                activeTransport = j.optNonNullString("active_transport", ""),
+                                pqActive = j.optBoolean("pq_active", false),
+                                pqLevel = j.optNonNullString("pq_level", ""),
+                                transcriptBound = j.optBoolean("transcript_bound", false),
+                                echAccepted = j.optBoolean("ech_accepted", false),
+                                fakeIpActive = j.optBoolean("fake_ip_active", false),
+                                fakeIpEntries = j.optInt("fake_ip_entries", 0),
+                                handshakeMs = j.optLong("handshake_ms", 0L),
+                                protocolVersion = j.optInt("protocol_version", 1),
+                                ratchetEpoch = j.optInt("ratchet_epoch", 0),
+                                zeroRttUsed = j.optBoolean("zero_rtt_used", false),
+                                fecRecovered = j.optLong("fec_recovered", 0L),
+                                sackRetransmits = j.optLong("sack_retransmits", 0L),
+                                carrierList = parsedCarriers
+                            )
+                        } catch (_: Throwable) {
+                            telemetry = telemetry.copy(running = true, connecting = false)
+                        }
                     }
 
-                    telemetry = LiveTelemetry(
-                        running = true,
-                        connecting = false,
-                        endpoint = j.optString("endpoint", "connected"),
-                        carriers = j.optInt("active_carriers"),
-                        streams = j.optInt("active_streams"),
-                        rttMs = j.optLong("rtt_ms"),
-                        txBytes = tx,
-                        rxBytes = rx,
-                        failovers = j.optLong("failovers"),
-                        downMbps = smoothDown,
-                        upMbps = smoothUp,
-                        connectedSec = ((nowMs - startElapsedMs) / 1000L).coerceAtLeast(0L),
-                        activeTransport = j.optString("active_transport", ""),
-                        pqActive = j.optBoolean("pq_active", false),
-                        pqLevel = j.optString("pq_level", ""),
-                        transcriptBound = j.optBoolean("transcript_bound", false),
-                        echAccepted = j.optBoolean("ech_accepted", false),
-                        fakeIpActive = j.optBoolean("fake_ip_active", false),
-                        fakeIpEntries = j.optInt("fake_ip_entries", 0),
-                        handshakeMs = j.optLong("handshake_ms", 0L),
-                        protocolVersion = j.optInt("protocol_version", 1),
-                        ratchetEpoch = j.optInt("ratchet_epoch", 0),
-                        zeroRttUsed = j.optBoolean("zero_rtt_used", false),
-                        fecRecovered = j.optLong("fec_recovered", 0L),
-                        sackRetransmits = j.optLong("sack_retransmits", 0L),
-                        carrierList = parsedCarriers
-                    )
-                } catch (_: Throwable) {
-                    telemetry = telemetry.copy(running = true, connecting = false)
-                }
-
-                // Auto-apply live config updates pushed from Railway over the encrypted tunnel
-                val seq = withContext(Dispatchers.IO) {
-                    try {
-                        Aethermobile.getSyncedConfigSeq()
-                    } catch (_: Throwable) {
-                        0L
-                    }
-                }
-                if (seq > lastSyncSeq) {
-                    lastSyncSeq = seq
+                    // Auto-apply live config updates pushed from server over the encrypted tunnel
                     val current = latestCfg
-                    if (current.autoSync) {
+                    if (current.autoSync && seq > lastSyncSeq) {
+                        lastSyncSeq = seq
                         val rawSync = withContext(Dispatchers.IO) {
                             try {
                                 Aethermobile.getSyncedConfigJSON()
@@ -1132,7 +1293,7 @@ private fun AetherApp(
                                 onSave(merged)
                                 dnsPullGen++
                                 floatingSave = null
-                                Toast.makeText(context, "Synced settings from Railway", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Synced settings from server", Toast.LENGTH_SHORT).show()
                                 if (needsReconnect) {
                                     reconnectTunnel(merged)
                                 }
@@ -1142,39 +1303,38 @@ private fun AetherApp(
                             }
                         }
                     }
+                } else {
+                    prevTx = 0L
+                    prevRx = 0L
+                    prevElapsedMs = 0L
+                    startElapsedMs = 0L
+                    smoothDown = 0.0
+                    smoothUp = 0.0
+                    lastSyncSeq = 0L
+                    if (peakMbps != 0.0) peakMbps = 0.0
+                    if (downHistory.any { it > 0f }) downHistory = List(30) { 0f }
+                    if (upHistory.any { it > 0f }) upHistory = List(30) { 0f }
+                    telemetry = LiveTelemetry(
+                        running = false,
+                        connecting = isConnectingNow
+                    )
                 }
-            } else {
-                prevTx = 0L
-                prevRx = 0L
-                prevElapsedMs = 0L
-                startElapsedMs = 0L
-                smoothDown = 0.0
-                smoothUp = 0.0
-                lastSyncSeq = 0L
-                if (peakMbps != 0.0) peakMbps = 0.0
-                if (downHistory.any { it > 0f }) downHistory = List(30) { 0f }
-                if (upHistory.any { it > 0f }) upHistory = List(30) { 0f }
-                telemetry = LiveTelemetry(
-                    running = false,
-                    connecting = isConnectingNow
-                )
-            }
 
-            delay(if (isConnectingNow && !isRun) 200L else 600L)
+                delay(if (isConnectingNow && !isRun) 200L else 600L)
             }
         }
     }
 
-    val dynPrimary = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cfg.accentTheme.equals("dynamic", ignoreCase = true)) {
-        dynamicDarkColorScheme(context).primary
-    } else null
-    val dynSecondary = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cfg.accentTheme.equals("dynamic", ignoreCase = true)) {
-        dynamicDarkColorScheme(context).tertiary
-    } else null
-    val targetPalette = remember(cfg.accentTheme, cfg.amoledBlack, dynPrimary, dynSecondary) {
-        buildAetherPalette(cfg.accentTheme, cfg.amoledBlack, dynPrimary, dynSecondary)
+    val dynScheme = remember(context, cfg.accentTheme) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cfg.accentTheme.equals("dynamic", ignoreCase = true)) {
+            dynamicDarkColorScheme(context)
+        } else null
     }
-    val gyroTilt by rememberGyroParallax(enabled = !cfg.reducedMotion && tab == 0)
+    val targetPalette = remember(cfg.accentTheme, cfg.amoledBlack, dynScheme) {
+        buildAetherPalette(cfg.accentTheme, cfg.amoledBlack, dynScheme?.primary, dynScheme?.tertiary)
+    }
+    // Never read gyroTiltState.value in root AetherApp composition — pass State<GyroTilt> down so tilt only redraws graphicsLayer/Canvas!
+    val gyroTiltState = rememberGyroParallax(enabled = !cfg.reducedMotion && tab == 0)
     var shockwaveTrigger by remember { mutableIntStateOf(0) }
     var wasRunningPrev by remember { mutableStateOf(false) }
     LaunchedEffect(telemetry.running) {
@@ -1247,7 +1407,8 @@ private fun AetherApp(
     }
 
     fun startUpdateDownload(release: AetherReleaseInfo) {
-        scope.launch {
+        if (updateDownloadJob?.isActive == true) return
+        updateDownloadJob = scope.launch {
             updateState = UpdateUiState.Downloading(release, 0L, release.apkSizeBytes)
             val res = AetherUpdateManager.downloadAndVerifyApk(
                 context = context,
@@ -1354,7 +1515,7 @@ private fun AetherApp(
                         accent = livePalette.accent,
                         accentBright = livePalette.accentBright,
                         throughputMbps = telemetry.downMbps + telemetry.upMbps,
-                        tilt = gyroTilt,
+                        tiltState = gyroTiltState,
                         reducedMotion = cfg.reducedMotion,
                         isHomeTab = tab == 0
                     )
@@ -1365,9 +1526,10 @@ private fun AetherApp(
                             .align(Alignment.TopCenter)
                     ) {
                         if (tab == 0) {
+                            val tilt = gyroTiltState.value
                             val step = 22.dp.toPx()
-                            val cx = size.width * 0.5f + gyroTilt.x * 14.dp.toPx()
-                            val cy = size.height * 0.44f + gyroTilt.y * 10.dp.toPx()
+                            val cx = size.width * 0.5f + tilt.x * 14.dp.toPx()
+                            val cy = size.height * 0.44f + tilt.y * 10.dp.toPx()
                             val maxR = size.width * 0.52f
                             val dotR = 1.dp.toPx()
                             var y = step
@@ -1405,6 +1567,7 @@ private fun AetherApp(
                         TopBrandBar(
                             running = telemetry.running,
                             connecting = telemetry.connecting,
+                            reducedMotion = cfg.reducedMotion,
                             updateTag = updateTagAvailable,
                             onTapUpdate = { showUpdateDialog = true }
                         )
@@ -1461,7 +1624,7 @@ private fun AetherApp(
                                             downHistory = downHistory,
                                             upHistory = upHistory,
                                             peakMbps = peakMbps,
-                                            gyroTilt = gyroTilt,
+                                            gyroTiltState = gyroTiltState,
                                             shockwaveTrigger = shockwaveTrigger,
                                             errorText = errorText,
                                             onDismissError = {
@@ -1469,25 +1632,30 @@ private fun AetherApp(
                                                 errorText = null
                                             },
                                             onCycleNode = { delta ->
-                                                val nodes = cfg.savedNodes
+                                                val cur = latestCfg
+                                                val nodes = cur.savedNodes
                                                 if (nodes.size >= 2) {
-                                                    val curIdx = nodes.indexOfFirst { it.url.trim().equals(cfg.primaryUrl.trim(), ignoreCase = true) }.coerceAtLeast(0)
+                                                    val curIdx = nodes.indexOfFirst { it.url.trim().equals(cur.primaryUrl.trim(), ignoreCase = true) }.coerceAtLeast(0)
                                                     val nextIdx = (curIdx + delta + nodes.size) % nodes.size
                                                     val nextNode = nodes[nextIdx]
-                                                    val updated = cfg.copy(
-                                                        primaryUrl = nextNode.url,
-                                                        fallbackUrl = if (cfg.primaryUrl.isNotBlank() && !cfg.primaryUrl.equals(nextNode.url, ignoreCase = true)) cfg.primaryUrl else cfg.fallbackUrl
-                                                    )
+                                                    val nextP = nextNode.url.trim()
+                                                    val nextF = when {
+                                                        cur.primaryUrl.isNotBlank() && !cur.primaryUrl.trim().equals(nextP, ignoreCase = true) -> cur.primaryUrl.trim()
+                                                        cur.fallbackUrl.isNotBlank() && !cur.fallbackUrl.trim().equals(nextP, ignoreCase = true) -> cur.fallbackUrl.trim()
+                                                        else -> nodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
+                                                    }
+                                                    val updated = cur.copy(primaryUrl = nextP, fallbackUrl = nextF)
                                                     cfg = updated
                                                     onSave(updated)
                                                     Toast.makeText(context, "Switched node → ${nextNode.name}", Toast.LENGTH_SHORT).show()
-                                                    if (telemetry.running) {
+                                                    if (telemetry.running || telemetry.connecting) {
                                                         reconnectTunnel(updated)
                                                     }
                                                 }
                                             },
                                             onQuickRaceFastest = { onDone ->
-                                                val nodes = cfg.savedNodes
+                                                val snapCfg = latestCfg
+                                                val nodes = snapCfg.savedNodes
                                                 if (nodes.size < 2) {
                                                     Toast.makeText(context, "Add 2+ saved nodes to race", Toast.LENGTH_SHORT).show()
                                                     onDone()
@@ -1497,41 +1665,62 @@ private fun AetherApp(
                                                             val req = JSONArray()
                                                             nodes.forEach { n ->
                                                                 val useIp = if (!n.url.contains("railway.app", true) && !n.url.contains("onrender.com", true)) {
-                                                                    n.cfCleanIp.ifBlank { cfg.cfCleanIp }.trim()
+                                                                    n.cfCleanIp.ifBlank { snapCfg.cfCleanIp }.trim()
                                                                 } else ""
                                                                 req.put(JSONObject().apply {
                                                                     put("name", n.name)
                                                                     put("url", n.url)
                                                                     if (useIp.isNotBlank()) put("resolve_ip", useIp)
-                                                                    val sni = n.sniHost.ifBlank { cfg.sniHost }
+                                                                    val sni = n.sniHost.ifBlank { snapCfg.sniHost }
                                                                     if (sni.isNotBlank()) put("sni_host", sni)
+                                                                    val hh = n.hostHeader.ifBlank { snapCfg.hostHeader }
+                                                                    if (hh.isNotBlank()) put("host_header", hh)
                                                                 })
                                                             }
                                                             val raw = try { Aethermobile.probeEndpoints(req.toString()) } catch (_: Throwable) { "[]" }
                                                             var bestNode: ServerNode? = null
                                                             var bestMs = Long.MAX_VALUE
+                                                            var secondNode: ServerNode? = null
+                                                            var secondMs = Long.MAX_VALUE
                                                             try {
                                                                 val arr = JSONArray(raw)
                                                                 for (i in 0 until arr.length()) {
                                                                     val o = arr.optJSONObject(i) ?: continue
                                                                     val idx = o.optInt("index", i)
                                                                     val ms = o.optLong("rtt_ms", -1L)
-                                                                    if (o.optBoolean("ok", false) && ms >= 0L && ms < bestMs && idx in nodes.indices) {
-                                                                        bestMs = ms
-                                                                        bestNode = nodes[idx]
+                                                                    if (o.optBoolean("ok", false) && ms >= 0L && idx in nodes.indices) {
+                                                                        if (ms < bestMs) {
+                                                                            secondNode = bestNode
+                                                                            secondMs = bestMs
+                                                                            bestMs = ms
+                                                                            bestNode = nodes[idx]
+                                                                        } else if (ms < secondMs) {
+                                                                            secondMs = ms
+                                                                            secondNode = nodes[idx]
+                                                                        }
                                                                     }
                                                                 }
                                                             } catch (_: Throwable) {}
-                                                            bestNode?.let { it to bestMs }
+                                                            bestNode?.let { Triple(it, bestMs, secondNode) }
                                                         }
                                                         if (bestPair != null) {
-                                                            val (best, ms) = bestPair
-                                                            val changed = !best.url.trim().equals(cfg.primaryUrl.trim(), ignoreCase = true)
-                                                            val updated = if (changed) cfg.copy(primaryUrl = best.url, fallbackUrl = cfg.primaryUrl) else cfg
+                                                            val (best, ms, second) = bestPair
+                                                            val cur = latestCfg
+                                                            val nextP = best.url.trim()
+                                                            val changed = !nextP.equals(cur.primaryUrl.trim(), ignoreCase = true)
+                                                            val nextF = when {
+                                                                second != null && !second.url.trim().equals(nextP, ignoreCase = true) -> second.url.trim()
+                                                                !cur.primaryUrl.trim().equals(nextP, ignoreCase = true) && cur.primaryUrl.isNotBlank() -> cur.primaryUrl.trim()
+                                                                !cur.fallbackUrl.trim().equals(nextP, ignoreCase = true) -> cur.fallbackUrl.trim()
+                                                                else -> cur.savedNodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
+                                                            }
+                                                            val updated = if (changed || nextF != cur.fallbackUrl.trim()) {
+                                                                cur.copy(primaryUrl = nextP, fallbackUrl = nextF)
+                                                            } else cur
                                                             cfg = updated
                                                             onSave(updated)
                                                             Toast.makeText(context, "Fastest: ${best.name} (${ms}ms)", Toast.LENGTH_SHORT).show()
-                                                            if (changed && telemetry.running) reconnectTunnel(updated)
+                                                            if (changed && (telemetry.running || telemetry.connecting)) reconnectTunnel(updated)
                                                         } else {
                                                             Toast.makeText(context, "No reachable nodes during race", Toast.LENGTH_SHORT).show()
                                                         }
@@ -1674,7 +1863,9 @@ private fun AetherApp(
                                                     accentBright = livePalette.accentBright,
                                                     onAccent = livePalette.onAccent,
                                                     onSaveAndSync = { updated ->
-                                                        val reconnect = updated.toCoreJson() != cfg.toCoreJson()
+                                                        val cur = latestCfg
+                                                        // Exclude live-only autoReturnPrimary so "Save Policy Live" never forces VPN reconnect
+                                                        val reconnect = updated.copy(autoReturnPrimary = cur.autoReturnPrimary).toCoreJson() != cur.toCoreJson()
                                                         syncToRailway(updated, reconnectIfNeeded = reconnect)
                                                     },
                                                     onFloatingChange = { lbl, _, act ->
@@ -1688,19 +1879,24 @@ private fun AetherApp(
                                             MenuRoute.PROTOCOL -> ProtocolSubScreen(
                                                 cfg = cfg,
                                                 pullGen = dnsPullGen,
-                                                onApplyAndSync = { updated ->
-                                                    val reconnect = updated.transport != cfg.transport ||
-                                                        updated.carriers != cfg.carriers ||
-                                                        updated.cipher != cfg.cipher ||
-                                                        updated.pqEnabled != cfg.pqEnabled ||
-                                                        updated.pqLevel != cfg.pqLevel ||
-                                                        updated.fingerprint != cfg.fingerprint ||
-                                                        updated.fragmentMode != cfg.fragmentMode ||
-                                                        updated.recordSplit != cfg.recordSplit ||
-                                                        updated.wireMask != cfg.wireMask ||
-                                                        updated.totpPaths != cfg.totpPaths ||
-                                                        updated.zeroRtt != cfg.zeroRtt ||
-                                                        updated.customPath != cfg.customPath
+                                                onApplyAndSync = { updatedRaw ->
+                                                    val cur = latestCfg
+                                                    val updated = if (updatedRaw.transport != cur.transport || updatedRaw.protocolProfile != cur.protocolProfile) {
+                                                        clearPrimaryNodeTransportOverride(updatedRaw)
+                                                    } else updatedRaw
+                                                    val reconnect = updated.transport != cur.transport ||
+                                                        updated.savedNodes != cur.savedNodes ||
+                                                        updated.carriers != cur.carriers ||
+                                                        updated.cipher != cur.cipher ||
+                                                        updated.pqEnabled != cur.pqEnabled ||
+                                                        updated.pqLevel != cur.pqLevel ||
+                                                        updated.fingerprint != cur.fingerprint ||
+                                                        updated.fragmentMode != cur.fragmentMode ||
+                                                        updated.recordSplit != cur.recordSplit ||
+                                                        updated.wireMask != cur.wireMask ||
+                                                        updated.totpPaths != cur.totpPaths ||
+                                                        updated.zeroRtt != cur.zeroRtt ||
+                                                        updated.customPath != cur.customPath
                                                     syncToRailway(updated, reconnectIfNeeded = reconnect)
                                                 },
                                                 onFloatingSave = { floatingSave = it }
@@ -1737,26 +1933,24 @@ private fun AetherApp(
                                                 cfg = cfg,
                                                 pullGen = dnsPullGen,
                                                 onSyncToRailway = { updated ->
-                                                    val fakeChanged = updated.fakeIp != cfg.fakeIp
-                                                    val autoSyncChanged = updated.autoSync != cfg.autoSync
-                                                    val onlyLocalChanged = updated.sameEffectiveSettings(cfg)
-                                                    if (telemetry.running) {
-                                                        if (fakeChanged) {
-                                                            scope.launch(Dispatchers.IO) {
-                                                                try { Aethermobile.setFakeIP(updated.fakeIp) } catch (_: Throwable) {}
-                                                            }
-                                                        }
-                                                        if (autoSyncChanged) {
+                                                    val cur = latestCfg
+                                                    val autoSyncChanged = updated.autoSync != cur.autoSync
+                                                    val onlyLocalChanged = updated.sameEffectiveSettings(cur)
+                                                    if (onlyLocalChanged) {
+                                                        cfg = updated
+                                                        onSave(updated)
+                                                        if (telemetry.running && autoSyncChanged) {
                                                             scope.launch(Dispatchers.IO) {
                                                                 try { Aethermobile.pushConfigJSON("{\"auto_sync\":${updated.autoSync}}") } catch (_: Throwable) {}
                                                             }
                                                         }
-                                                    }
-                                                    if (onlyLocalChanged) {
-                                                        cfg = updated
-                                                        onSave(updated)
                                                         Toast.makeText(context, "Saved local preferences", Toast.LENGTH_SHORT).show()
                                                     } else {
+                                                        if (telemetry.running && autoSyncChanged) {
+                                                            scope.launch(Dispatchers.IO) {
+                                                                try { Aethermobile.pushConfigJSON("{\"auto_sync\":${updated.autoSync}}") } catch (_: Throwable) {}
+                                                            }
+                                                        }
                                                         syncToRailway(updated, reconnectIfNeeded = false)
                                                     }
                                                 },
@@ -1798,6 +1992,8 @@ private fun AetherApp(
                                             MenuRoute.DIAGNOSTICS -> DiagnosticsSubScreen(
                                                 cfg = cfg,
                                                 isRunning = telemetry.running,
+                                                liveCarriers = telemetry.carrierList,
+                                                diagState = diagState,
                                                 palette = DiagPalette(
                                                     accent = SignalEmerald,
                                                     accentBright = SignalEmeraldBright,
@@ -1811,11 +2007,14 @@ private fun AetherApp(
                                                     amber = SignalAmber,
                                                     rose = SignalRose
                                                 ),
+                                                onRunSpeedTest = { runDiagnosticsSpeedTest() },
+                                                onCancelSpeedTest = { cancelDiagnosticsSpeedTest() },
+                                                onRunSecurityCheck = { runDiagnosticsSecurityCheck() },
+                                                onRunBenchmark = { runDiagnosticsBenchmark() },
                                                 onSelectTransport = { tr ->
-                                                    val next = cfg.copy(transport = tr)
+                                                    val next = clearPrimaryNodeTransportOverride(latestCfg.copy(transport = tr))
                                                     val updated = next.copy(protocolProfile = inferProtocolProfile(next))
                                                     syncToRailway(updated, reconnectIfNeeded = true)
-                                                    Toast.makeText(context, "Switched transport to ${transportLabel(tr)}", Toast.LENGTH_SHORT).show()
                                                 }
                                             )
 
@@ -1967,6 +2166,7 @@ private fun AetherApp(
 private fun TopBrandBar(
     running: Boolean,
     connecting: Boolean = false,
+    reducedMotion: Boolean = false,
     updateTag: String? = null,
     onTapUpdate: () -> Unit = {}
 ) {
@@ -2039,7 +2239,7 @@ private fun TopBrandBar(
             }
         }
         Spacer(Modifier.width(8.dp))
-        StatusBadge(running = running, connecting = connecting)
+        StatusBadge(running = running, connecting = connecting, reducedMotion = reducedMotion)
     }
 }
 
@@ -2087,17 +2287,19 @@ private fun SubPageTopBar(
 }
 
 @Composable
-private fun StatusBadge(running: Boolean, connecting: Boolean = false) {
-    val infinite = rememberInfiniteTransition(label = "badgePulse")
-    val dotAlpha by infinite.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.35f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "dotAlpha"
-    )
+private fun StatusBadge(running: Boolean, connecting: Boolean = false, reducedMotion: Boolean = false) {
+    val dotAlphaState: State<Float>? = if ((running || connecting) && !reducedMotion) {
+        val infinite = rememberInfiniteTransition(label = "badgePulse")
+        infinite.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.35f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "dotAlpha"
+        )
+    } else null
 
     val bg by animateColorAsState(
         targetValue = when {
@@ -2126,6 +2328,11 @@ private fun StatusBadge(running: Boolean, connecting: Boolean = false) {
         animationSpec = tween(350),
         label = "badgeText"
     )
+    val baseDotColor = when {
+        running -> SignalEmeraldBright
+        connecting -> SignalAmber
+        else -> TextDim
+    }
 
     Row(
         modifier = Modifier
@@ -2139,14 +2346,10 @@ private fun StatusBadge(running: Boolean, connecting: Boolean = false) {
         Box(
             modifier = Modifier
                 .size(7.dp)
-                .clip(CircleShape)
-                .background(
-                    when {
-                        running -> SignalEmeraldBright.copy(alpha = dotAlpha)
-                        connecting -> SignalAmber.copy(alpha = dotAlpha)
-                        else -> TextDim
-                    }
-                )
+                .drawBehind {
+                    val alpha = if (running || connecting) (dotAlphaState?.value ?: 1f) else 1f
+                    drawCircle(color = baseDotColor.copy(alpha = alpha))
+                }
         )
         Text(
             text = when {
@@ -2167,6 +2370,7 @@ private fun StatusBadge(running: Boolean, connecting: Boolean = false) {
 // TAB 0: TUNNEL (Zero-Scroll Hero Instrument Screen)
 // ---------------------------------------------------------------------------
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TunnelTab(
     cfg: AetherConfig,
@@ -2174,7 +2378,7 @@ private fun TunnelTab(
     downHistory: List<Float>,
     upHistory: List<Float>,
     peakMbps: Double,
-    gyroTilt: GyroTilt,
+    gyroTiltState: State<GyroTilt>,
     shockwaveTrigger: Int,
     errorText: String?,
     onDismissError: () -> Unit,
@@ -2241,7 +2445,7 @@ private fun TunnelTab(
         Box(
             modifier = Modifier
                 .size(248.dp)
-                .tilt3D(gyroTilt, maxDegrees = if (cfg.reducedMotion) 0f else 6f),
+                .tilt3D(gyroTiltState, maxDegrees = if (cfg.reducedMotion) 0f else 6f),
             contentAlignment = Alignment.Center
         ) {
             ConnectShockwaveOverlay(
@@ -2264,6 +2468,7 @@ private fun TunnelTab(
                 MachinedPowerDial(
                     running = telemetry.running,
                     connecting = telemetry.connecting,
+                    reducedMotion = cfg.reducedMotion,
                     onToggle = onToggle
                 )
             }
@@ -2291,6 +2496,9 @@ private fun TunnelTab(
                     .clip(RoundedCornerShape(999.dp))
                     .background(SurfaceCard.copy(alpha = 0.88f))
                     .border(1.dp, if (telemetry.running) SignalEmerald.copy(alpha = 0.35f) else BorderHairline, RoundedCornerShape(999.dp))
+                    .clickable(enabled = telemetry.connecting && !telemetry.running) {
+                        onToggle()
+                    }
                     .pointerInput(cfg.savedNodes.size, cfg.primaryUrl) {
                         detectHorizontalDragGestures(
                             onDragStart = { swipeAccum = 0f },
@@ -2332,7 +2540,14 @@ private fun TunnelTab(
                             val liveTr = telemetry.activeTransport.ifBlank { cfg.transport }
                             "${telemetry.endpoint} · ${transportLabel(liveTr)} · ${fmtDuration(telemetry.connectedSec)}$swipeHint"
                         }
-                        telemetry.connecting -> "Dialing ${transportLabel(cfg.transport)} (${telemetry.carriers}/${cfg.carriers} carriers) · tap to cancel"
+                        telemetry.connecting -> {
+                            val dialLabel = if (cfg.transport.equals("quanta", ignoreCase = true)) {
+                                "1:1 zero-mux"
+                            } else {
+                                "${cfg.carriers}C pool"
+                            }
+                            "Dialing ${transportLabel(cfg.transport)} ($dialLabel) · tap to cancel"
+                        }
                         else -> "${extractHost(cfg.primaryUrl).ifBlank { "No node" }} · ${shortCipherName(cfg.cipher)} · ${transportLabel(cfg.transport)}$swipeHint"
                     },
                     fontSize = 10.5.sp,
@@ -2343,11 +2558,12 @@ private fun TunnelTab(
                 )
             }
 
-            // Live Cryptographic & Speed Engine Telemetry Badges (ML-KEM-1024/768, Transcript-v4, ECH, FakeIP)
+            // Live Cryptographic & Speed Engine Telemetry Badges (ML-KEM-1024/768, Transcript, ECH, FakeIP)
             if (telemetry.running) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     val pqBadge = when {
                         telemetry.pqLevel.contains("1024", ignoreCase = true) -> "ML-KEM-1024 ✓"
@@ -2356,7 +2572,7 @@ private fun TunnelTab(
                     }
                     val badges = buildList {
                         add(pqBadge)
-                        if (telemetry.transcriptBound) add("HKDF-v4")
+                        if (telemetry.transcriptBound) add("HKDF-v${telemetry.protocolVersion.coerceAtLeast(1)}")
                         if (telemetry.echAccepted) add("ECH ✓")
                         if (telemetry.fakeIpActive) add("FakeIP (${telemetry.fakeIpEntries})")
                         if (telemetry.rttMs > 0) add("${telemetry.rttMs}ms")
@@ -2428,6 +2644,7 @@ private fun TunnelTab(
             upHistory = upHistory,
             liveDownMbps = telemetry.downMbps,
             liveUpMbps = telemetry.upMbps,
+            sessionPeakMbps = peakMbps,
             cardColor = palette.card,
             recessedColor = palette.recessed,
             borderColor = palette.border,
@@ -2435,7 +2652,7 @@ private fun TunnelTab(
             accentBright = palette.accentBright,
             textPrimary = TextPrimary,
             textDim = TextDim,
-            tilt = gyroTilt,
+            tiltState = gyroTiltState,
             reducedMotion = cfg.reducedMotion
         )
 
@@ -2455,8 +2672,9 @@ private fun TunnelTab(
             onClickOpenDiag = onOpenDiagnostics
         )
 
-        // PHANTOM v5 Live Protocol Telemetry Strip (shown when active session negotiated v5)
+        // Live Protocol Telemetry Strip (shown when active session negotiated v5+)
         if (telemetry.running && telemetry.protocolVersion >= 5) {
+            val activeProtoTitle = transportLabel(telemetry.activeTransport.ifBlank { cfg.transport }).uppercase(Locale.US)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2472,7 +2690,7 @@ private fun TunnelTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "PHANTOM v${telemetry.protocolVersion}",
+                        text = "$activeProtoTitle v${telemetry.protocolVersion}",
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
@@ -2516,14 +2734,14 @@ private fun TunnelTab(
 
         // U6: Quantum Shield & Encryption Flow Pipeline Visualizer
         val pqShort = when {
-            telemetry.pqLevel.contains("1024", true) || cfg.pqLevel.equals("1024", true) -> "KEM-1024"
-            cfg.pqEnabled -> "KEM-768"
+            telemetry.pqLevel.contains("1024", true) || (!telemetry.running && cfg.pqLevel.equals("1024", true)) -> "KEM-1024"
+            (telemetry.running && telemetry.pqActive) || (!telemetry.running && cfg.pqEnabled) -> "KEM-768"
             else -> "X25519"
         }
         QuantumPipelineCard(
             running = telemetry.running,
             pqLabel = pqShort,
-            echActive = telemetry.echAccepted || cfg.echEnabled,
+            echActive = if (telemetry.running) telemetry.echAccepted else cfg.echEnabled,
             recordSplit = cfg.recordSplit || cfg.fragmentMode.equals("record", true),
             wireMask = cfg.wireMask,
             cipherShort = shortCipherName(cfg.cipher).take(8),
@@ -2536,8 +2754,9 @@ private fun TunnelTab(
             accentBright = palette.accentBright,
             textPrimary = TextPrimary,
             textDim = TextDim,
-            tilt = gyroTilt,
-            reducedMotion = cfg.reducedMotion
+            tiltState = gyroTiltState,
+            reducedMotion = cfg.reducedMotion,
+            protocolVersion = telemetry.protocolVersion
         )
     }
 }
@@ -2580,6 +2799,7 @@ private fun LinkingProgressStrip() {
 private fun MachinedPowerDial(
     running: Boolean,
     connecting: Boolean = false,
+    reducedMotion: Boolean = false,
     onToggle: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
@@ -2594,13 +2814,13 @@ private fun MachinedPowerDial(
         ),
         label = "dialPressScale"
     )
-    val animateDial = running || connecting
-    val sweepAngle: Float
-    val counterSweep: Float
-    val radarProgress: Float
+    val animateDial = (running || connecting) && !reducedMotion
+    val sweepAngleState: State<Float>?
+    val counterSweepState: State<Float>?
+    val radarProgressState: State<Float>?
     if (animateDial) {
         val infinite = rememberInfiniteTransition(label = "dialAnim")
-        sweepAngle = infinite.animateFloat(
+        sweepAngleState = infinite.animateFloat(
             initialValue = 0f,
             targetValue = 360f,
             animationSpec = infiniteRepeatable(
@@ -2608,8 +2828,8 @@ private fun MachinedPowerDial(
                 repeatMode = RepeatMode.Restart
             ),
             label = "sweepAngle"
-        ).value
-        counterSweep = infinite.animateFloat(
+        )
+        counterSweepState = infinite.animateFloat(
             initialValue = 360f,
             targetValue = 0f,
             animationSpec = infiniteRepeatable(
@@ -2617,8 +2837,8 @@ private fun MachinedPowerDial(
                 repeatMode = RepeatMode.Restart
             ),
             label = "counterSweep"
-        ).value
-        radarProgress = infinite.animateFloat(
+        )
+        radarProgressState = infinite.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
@@ -2626,11 +2846,11 @@ private fun MachinedPowerDial(
                 repeatMode = RepeatMode.Restart
             ),
             label = "radarProgress"
-        ).value
+        )
     } else {
-        sweepAngle = 0f
-        counterSweep = 0f
-        radarProgress = 0f
+        sweepAngleState = null
+        counterSweepState = null
+        radarProgressState = null
     }
 
     val glyphColor by animateColorAsState(
@@ -2692,16 +2912,19 @@ private fun MachinedPowerDial(
             val outerOrbRadius = size.minDimension * 0.492f
 
             if (running || connecting) {
+                val radarProgress = radarProgressState?.value ?: 0.5f
                 val baseR = size.minDimension * 0.34f
                 val maxR = size.minDimension * 0.498f
                 val waveR = baseR + (maxR - baseR) * radarProgress
                 val pulseColor = if (running) palette.accent else SignalAmber
-                drawCircle(
-                    color = pulseColor.copy(alpha = (1f - radarProgress) * 0.28f),
-                    radius = waveR,
-                    center = center,
-                    style = Stroke(width = 1.6.dp.toPx())
-                )
+                if (!reducedMotion) {
+                    drawCircle(
+                        color = pulseColor.copy(alpha = (1f - radarProgress) * 0.28f),
+                        radius = waveR,
+                        center = center,
+                        style = Stroke(width = 1.6.dp.toPx())
+                    )
+                }
             }
 
             val totalTicks = 36
@@ -2740,6 +2963,8 @@ private fun MachinedPowerDial(
             )
 
             if (running || connecting) {
+                val sweepAngle = sweepAngleState?.value ?: 90f
+                val counterSweep = counterSweepState?.value ?: 270f
                 val arcTopLeft = Offset(center.x - sweepRadius, center.y - sweepRadius)
                 val arcSize = Size(sweepRadius * 2f, sweepRadius * 2f)
                 val tailColor = if (running) palette.accent.copy(alpha = 0.36f) else SignalAmber.copy(alpha = 0.36f)
@@ -2962,7 +3187,7 @@ private fun MenuHubTab(
 
         MenuHubRow(
             title = "Diagnostics, Speedtest & Inspector",
-            subtitle = "In-app DL/UL + 24-img burst · 6-protocol ranker · DNS leak check",
+            subtitle = "In-app DL/UL + 24-img burst · 7-protocol ranker · DNS leak check",
             icon = { ProtocolIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.DIAGNOSTICS) }
         )
@@ -3086,7 +3311,8 @@ private fun ProtocolSubScreen(
     var selectedWindow by remember(cfg.windowProfile, pullGen) { mutableStateOf(cfg.windowProfile.ifBlank { "auto" }) }
     var selectedStriped by remember(cfg.stripedMode, pullGen) { mutableStateOf(cfg.stripedMode.ifBlank { "smart" }) }
     var selectedConnRotate by remember(cfg.connRotateSec, pullGen) { mutableIntStateOf(cfg.connRotateSec) }
-    var selectedPingSec by remember(cfg.pingIntervalSec, pullGen) { mutableIntStateOf(if (cfg.pingIntervalSec in listOf(10, 15, 30, 60)) cfg.pingIntervalSec else 15) }
+    val initialPingSec = if (cfg.pingIntervalSec in listOf(10, 15, 30, 60)) cfg.pingIntervalSec else 15
+    var selectedPingSec by remember(cfg.pingIntervalSec, pullGen) { mutableIntStateOf(initialPingSec) }
     var idlePower by remember(cfg.idlePower, pullGen) { mutableStateOf(cfg.idlePower) }
     var redundantCtrl by remember(cfg.redundantCtrl, pullGen) { mutableStateOf(cfg.redundantCtrl) }
     var selectedFecMode by remember(cfg.fecMode, pullGen) { mutableStateOf(cfg.fecMode.ifBlank { "auto" }) }
@@ -3121,7 +3347,7 @@ private fun ProtocolSubScreen(
         !selectedWindow.equals(cfg.windowProfile.ifBlank { "auto" }, ignoreCase = true) ||
         !selectedStriped.equals(cfg.stripedMode.ifBlank { "smart" }, ignoreCase = true) ||
         selectedConnRotate != cfg.connRotateSec ||
-        selectedPingSec != cfg.pingIntervalSec ||
+        selectedPingSec != initialPingSec ||
         idlePower != cfg.idlePower ||
         redundantCtrl != cfg.redundantCtrl ||
         !selectedFecMode.equals(cfg.fecMode.ifBlank { "auto" }, ignoreCase = true) ||
@@ -3570,7 +3796,8 @@ private fun EncryptionSubScreen(
             }
         )
     }
-    var selectedRekeyMin by remember(cfg.rekeyIntervalMin, pullGen) { mutableIntStateOf(cfg.rekeyIntervalMin) }
+    val initialRekeyMin = if (cfg.rekeyIntervalMin <= 0) -1 else cfg.rekeyIntervalMin
+    var selectedRekeyMin by remember(cfg.rekeyIntervalMin, pullGen) { mutableIntStateOf(initialRekeyMin) }
 
     // Unified Browser Persona (locks uTLS JA4 + HTTP JA4H together unless explicitly overridden in Advanced)
     var selectedFingerprint by remember(cfg.fingerprint, pullGen) { mutableStateOf(cfg.fingerprint.ifBlank { "chrome" }) }
@@ -3586,7 +3813,8 @@ private fun EncryptionSubScreen(
         }
     }
     var selectedFragment by remember(initialTlsShield, pullGen) { mutableStateOf(initialTlsShield) }
-    var selectedFragDelay by remember(cfg.fragDelayMs, pullGen) { mutableIntStateOf(if (cfg.fragDelayMs in listOf(0, 5, 20)) cfg.fragDelayMs else 0) }
+    val initialFragDelay = if (cfg.fragDelayMs in listOf(0, 5, 20)) cfg.fragDelayMs else 0
+    var selectedFragDelay by remember(cfg.fragDelayMs, pullGen) { mutableIntStateOf(initialFragDelay) }
     var echEnabled by remember(cfg.echEnabled, pullGen) { mutableStateOf(cfg.echEnabled) }
     var echDomainDraft by remember(cfg.echDomain, pullGen) { mutableStateOf(cfg.echDomain.ifBlank { "auto" }) }
     var probingEch by remember { mutableStateOf(false) }
@@ -3656,7 +3884,12 @@ private fun EncryptionSubScreen(
         val effPqEnabled = !overridePq.equals("off", ignoreCase = true)
         val effRecordSplit = !overrideFrag.equals("off", ignoreCase = true)
         val effDelay = if (overrideFrag == "balanced" || overrideFrag == "strict") overrideFragDelay else 0
-        val (effPad, effMorph) = shapeToFields(overrideShape)
+        // Preserve existing padding/morph when shape chip was not touched (prevents mutating PHANTOM balanced+phantom!)
+        val (effPad, effMorph) = if (overrideShape == initialShape) {
+            cfg.paddingMode.ifBlank { "balanced" } to cfg.morphMode.ifBlank { "off" }
+        } else {
+            shapeToFields(overrideShape)
+        }
         val effTotp = overridePathMode == "totp"
         val effRotate = overridePathMode == "rotate"
         val next = cfg.copy(
@@ -3705,11 +3938,11 @@ private fun EncryptionSubScreen(
     }
     val isDirty = !selectedCipher.equals(cfg.cipher.ifBlank { "xchacha20-poly1305" }, ignoreCase = true) ||
         !selectedPqLevel.equals(initialPqLevel, ignoreCase = true) ||
-        selectedRekeyMin != cfg.rekeyIntervalMin ||
+        selectedRekeyMin != initialRekeyMin ||
         !selectedFingerprint.equals(cfg.fingerprint.ifBlank { "chrome" }, ignoreCase = true) ||
         !selectedUa.equals(cfg.uaProfile.ifBlank { "auto" }, ignoreCase = true) ||
         selectedFragment != initialTlsShield ||
-        (if (selectedFragment == "balanced" || selectedFragment == "strict") selectedFragDelay else 0) != cfg.fragDelayMs ||
+        (if (selectedFragment == "balanced" || selectedFragment == "strict") selectedFragDelay else 0) != (if (initialTlsShield == "balanced" || initialTlsShield == "strict") initialFragDelay else 0) ||
         echEnabled != cfg.echEnabled ||
         !echDomainDraft.trim().ifBlank { "auto" }.equals(cfg.echDomain.ifBlank { "auto" }, ignoreCase = true) ||
         selectedShape != initialShape ||
@@ -4153,7 +4386,7 @@ private fun EncryptionSubScreen(
                                 try {
                                     Aethermobile.probeECHDomain(target)
                                 } catch (t: Throwable) {
-                                    "{\"ok\":false,\"error\":\"${t.message}\"}"
+                                    JSONObject().put("ok", false).put("error", t.message ?: "ECH probe failed").toString()
                                 }
                             }
                             echProbeHint = try {
@@ -4518,7 +4751,7 @@ private fun DnsShieldSubScreen(
     LaunchedEffect(isDirty, selectedDns, customDns, selectedQuic, blockDot, adblockSni, adblockBlock, adblockAllow, filterAaaa, fakeIp, autoConnectBoot, autoSync, cfg) {
         onFloatingSave(
             if (isDirty) {
-                FloatingSaveState("Sync to Railway") {
+                FloatingSaveState("Sync to Server") {
                     onSyncToRailway(
                         cfg.copy(
                             dnsPreset = selectedDns,
@@ -4601,21 +4834,8 @@ private fun DnsShieldSubScreen(
                         selected = selectedQuic.equals(key, ignoreCase = true),
                         onClick = {
                             selectedQuic = key
-                            onSyncToRailway(
-                                cfg.copy(
-                                    dnsPreset = selectedDns,
-                                    customDns = customDns.trim(),
-                                    quicMode = key,
-                                    blockDot = blockDot,
-                                    adblockSni = adblockSni,
-                                    adblockBlock = adblockBlock.trim(),
-                                    adblockAllow = adblockAllow.trim(),
-                                    filterAaaa = filterAaaa,
-                                    fakeIp = fakeIp,
-                                    autoConnectBoot = autoConnectBoot,
-                                    autoSync = autoSync
-                                )
-                            )
+                            // Patch ONLY quicMode on saved cfg so uncommitted DNS/AdBlock drafts are never silently committed!
+                            onSyncToRailway(cfg.copy(quicMode = key))
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -4670,13 +4890,22 @@ private fun DnsShieldSubScreen(
                 )
             }
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
-            val batteryExempt = remember {
-                try {
-                    val pm = killSwitchCtx.getSystemService(android.os.PowerManager::class.java)
-                    pm?.isIgnoringBatteryOptimizations(killSwitchCtx.packageName) == true
-                } catch (_: Throwable) {
-                    false
+            val dnsLifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current
+            fun readBatteryExempt(): Boolean = try {
+                val pm = killSwitchCtx.getSystemService(android.os.PowerManager::class.java)
+                pm?.isIgnoringBatteryOptimizations(killSwitchCtx.packageName) == true
+            } catch (_: Throwable) {
+                false
+            }
+            var batteryExempt by remember { mutableStateOf(readBatteryExempt()) }
+            DisposableEffect(dnsLifecycle) {
+                val obs = LifecycleEventObserver { _, ev ->
+                    if (ev == Lifecycle.Event.ON_RESUME) {
+                        batteryExempt = readBatteryExempt()
+                    }
                 }
+                dnsLifecycle.lifecycle.addObserver(obs)
+                onDispose { dnsLifecycle.lifecycle.removeObserver(obs) }
             }
             Row(
                 modifier = Modifier
@@ -4732,7 +4961,7 @@ private fun DnsShieldSubScreen(
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "SNI & Local 0ms AdBlock",
-                subtitle = "Blocks ad/tracker DNS locally in <0.1ms AND drops ad TLS SNI on Railway",
+                subtitle = "Blocks ad/tracker DNS locally in <0.1ms AND drops ad TLS SNI on exit server",
                 checked = adblockSni,
                 onCheckedChange = { adblockSni = it }
             )
@@ -4759,7 +4988,7 @@ private fun DnsShieldSubScreen(
             )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
-                title = "Auto-Sync with Railway",
+                title = "Auto-Sync with Server",
                 subtitle = "Auto-apply live config changes pushed from dashboard",
                 checked = autoSync,
                 onCheckedChange = { autoSync = it }
@@ -4767,7 +4996,7 @@ private fun DnsShieldSubScreen(
         }
 
         PrimaryActionButton(
-            label = "Sync to Railway",
+            label = "Sync to Server",
             onClick = {
                 onSyncToRailway(
                     cfg.copy(
@@ -4806,7 +5035,7 @@ private fun DnsShieldSubScreen(
             SyncArrowsIcon(color = SignalEmeraldBright, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(8.dp))
             Text(
-                text = if (pulling) "Pulling from Railway..." else "Pull from Railway",
+                text = if (pulling) "Pulling from Server..." else "Pull from Server",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = TextPrimary
@@ -4822,10 +5051,26 @@ private fun DnsShieldSubScreen(
 private fun classifyRulesToDomainsAndCidrs(raw: String): Pair<String, String> {
     val domains = mutableListOf<String>()
     val cidrs = mutableListOf<String>()
-    raw.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() }.forEach { tok ->
-        val isCidrOrIp = tok.contains("/") || tok.contains(":") ||
-            tok.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))
-        if (isCidrOrIp) cidrs.add(tok) else domains.add(tok)
+    val ipv4Regex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}(/\\d{1,2})?$")
+    val ipv6Regex = Regex("^[0-9a-fA-F:]+(/\\d{1,3})?$")
+    raw.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() }.forEach { rawTok ->
+        // Strip pasted URL schemes/paths so "https://example.com/foo" becomes "example.com" instead of being misclassified as a CIDR!
+        val tok = if (rawTok.contains("://")) {
+            try {
+                URI(rawTok).host?.trim().orEmpty().ifBlank { rawTok }
+            } catch (_: Exception) {
+                rawTok.substringAfter("://").substringBefore("/").substringBefore(":")
+            }
+        } else {
+            rawTok
+        }
+        val isCidrOrIp = ipv4Regex.matches(tok) || (tok.contains(":") && ipv6Regex.matches(tok))
+        if (isCidrOrIp) {
+            cidrs.add(tok)
+        } else {
+            val cleanDomain = tok.substringBefore("/").substringBefore(":").trim().lowercase(Locale.US)
+            if (cleanDomain.isNotEmpty()) domains.add(cleanDomain)
+        }
     }
     return domains.joinToString(", ") to cidrs.joinToString(", ")
 }
@@ -5079,20 +5324,33 @@ private fun BypassAppsSubScreen(
                         )
                         onUpdateBypass(nextCfg)
                         if (running) {
-                            scope.launch(Dispatchers.IO) {
-                                fun toArr(s: String) = JSONArray(s.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() })
-                                val patch = JSONObject().apply {
-                                    put("direct_domains", toArr(dd))
-                                    put("proxy_domains", toArr(pd))
-                                    put("block_domains", toArr(bd))
-                                    put("direct_cidrs", toArr(dc))
-                                    put("proxy_cidrs", toArr(pc))
-                                    put("block_cidrs", toArr(bc))
-                                }.toString()
-                                try { Aethermobile.pushConfigJSON(patch) } catch (_: Throwable) {}
+                            scope.launch {
+                                val applied = withContext(Dispatchers.IO) {
+                                    fun toArr(s: String) = JSONArray(s.split(",", "\n", ";", " ").map { it.trim() }.filter { it.isNotEmpty() })
+                                    val patch = JSONObject().apply {
+                                        put("direct_domains", toArr(dd))
+                                        put("proxy_domains", toArr(pd))
+                                        put("block_domains", toArr(bd))
+                                        put("direct_cidrs", toArr(dc))
+                                        put("proxy_cidrs", toArr(pc))
+                                        put("block_cidrs", toArr(bc))
+                                    }.toString()
+                                    try {
+                                        Aethermobile.pushConfigJSON(patch)
+                                        true
+                                    } catch (_: Throwable) {
+                                        false
+                                    }
+                                }
+                                Toast.makeText(
+                                    context,
+                                    if (applied) "Split rules applied live" else "Split rules saved (reconnect to apply)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             }
+                        } else {
+                            Toast.makeText(context, "Split rules saved", Toast.LENGTH_SHORT).show()
                         }
-                        Toast.makeText(context, if (running) "Split rules applied live" else "Split rules saved", Toast.LENGTH_SHORT).show()
                         showRulesEditor = false
                     }
                 )
@@ -5236,11 +5494,12 @@ private fun BypassAppsSubScreen(
                 )
             }
         } else {
+            val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(top = 2.dp, bottom = 116.dp),
+                contentPadding = PaddingValues(top = 2.dp, bottom = 116.dp + navBottomPad),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(filteredApps, key = { it.packageName }) { app ->
@@ -5587,7 +5846,12 @@ private fun AccessKeySubScreen(
             PrimaryActionButton(
                 label = "Save Key",
                 onClick = {
-                    onSaveKey(cfg.copy(psk = pskDraft.trim()))
+                    val trimmedKey = pskDraft.trim()
+                    if (trimmedKey.isEmpty()) {
+                        Toast.makeText(updCtx, "Secret key cannot be empty", Toast.LENGTH_SHORT).show()
+                    } else {
+                        onSaveKey(cfg.copy(psk = trimmedKey))
+                    }
                 }
             )
         }

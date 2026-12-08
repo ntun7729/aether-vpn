@@ -328,3 +328,95 @@ func TestPHANTOMIPv6AddressEncodeDecode(t *testing.T) {
 		}
 	}
 }
+
+func TestPHANTOMZombieStreamAbortAndMonotonicStats(t *testing.T) {
+	psk := []byte("phantom-zombie-monotonic-psk-32b")
+	serverStopped := make(chan error, 1)
+
+	srv := NewServer(
+		psk,
+		func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) },
+		func(ctx context.Context, sess *Session, st *Stream, addr Address, initData []byte) {
+			defer st.Close()
+			chunk := make([]byte, 12*1024)
+			for {
+				if _, err := st.Write(chunk); err != nil {
+					select {
+					case serverStopped <- err:
+					default:
+					}
+					return
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		},
+		nil, nil,
+		func() time.Duration { return 30 * time.Second },
+	)
+	defer srv.CloseAll()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	ep := carrier.Endpoint{Name: "phantom-z", URL: ts.URL + "/ws/sync", Transport: "phantom"}
+	sess, err := DialSession(ctx, ep, HandshakeConfig{
+		PSK: psk, CipherID: CipherXChaCha20, PQLevel: "768",
+	}, false, 5*time.Second, nil, [32]byte{}, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer sess.Close()
+	if err := AttachLane(ctx, sess, ep, psk, 1, false, 5*time.Second, nil); err != nil {
+		t.Fatalf("AttachLane: %v", err)
+	}
+
+	st, err := sess.OpenStream(ctx, "speed.cloudflare.com", 443)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	_, _ = st.Write([]byte("GET /__down HTTP/1.1\r\n\r\n"))
+	_ = st.CloseWrite()
+
+	buf := make([]byte, 4096)
+	if _, err := io.ReadFull(st, buf); err != nil {
+		t.Fatalf("initial read: %v", err)
+	}
+	statsBefore := sess.Stats(0)
+	if statsBefore.TxBytes == 0 || statsBefore.RxBytes == 0 {
+		t.Fatalf("expected non-zero PHANTOM stats, got %+v", statsBefore)
+	}
+
+	// Abort download mid-flight -> server writer MUST terminate promptly!
+	_ = st.Close()
+	select {
+	case err := <-serverStopped:
+		if err == nil {
+			t.Fatal("expected non-nil error on server stream after client abort")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("PHANTOM server kept streaming after client CloseWrite()+Close()!")
+	}
+
+	// Drop lane 1 and verify session TxBytes/RxBytes stay monotonic (never drop to 0 on lane rotation!)
+	sess.lanesMu.RLock()
+	var lane1 *laneConn
+	for _, l := range sess.lanes {
+		if l.laneID == 1 {
+			lane1 = l
+			break
+		}
+	}
+	sess.lanesMu.RUnlock()
+	if lane1 != nil {
+		lane1.close()
+		time.Sleep(50 * time.Millisecond)
+	}
+	statsAfter := sess.Stats(0)
+	if statsAfter.TxBytes < statsBefore.TxBytes || statsAfter.RxBytes < statsBefore.RxBytes {
+		t.Fatalf("PHANTOM stats went backwards after lane close: before=%+v after=%+v", statsBefore, statsAfter)
+	}
+}
