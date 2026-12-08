@@ -47,7 +47,7 @@ jobs:
           export PATH="$HOME/go/bin:$PATH"
           mkdir -p android/app/libs
           cd mobile
-          go get gvisor.dev/gvisor@go
+          go get gvisor.dev/gvisor@v0.0.0-20261204015318-5244d889b4f6
           go get -tool golang.org/x/mobile/cmd/gobind
           go mod tidy
           gomobile bind -v -androidapi 26 -target=android/arm64 -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" -o ../android/app/libs/aether.aar .
