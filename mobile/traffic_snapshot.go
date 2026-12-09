@@ -24,7 +24,7 @@ import (
 // AppUidResolver is implemented in Kotlin (AetherVpnService.kt) on Android 10+ (API 29+)
 // using ConnectivityManager.getConnectionOwnerUid() to attribute flows to friendly app names.
 type AppUidResolver interface {
-	ResolveApp(ipProto int, srcIP string, srcPort int, dstIP string, dstPort int) string
+	ResolveApp(ipProto int64, srcIP string, srcPort int64, dstIP string, dstPort int64) string
 }
 
 var (
@@ -46,7 +46,7 @@ func resolveAppLabel(ipProto int, srcIP string, srcPort int, dstIP string, dstPo
 	if r == nil {
 		return ""
 	}
-	lbl := strings.TrimSpace(r.ResolveApp(ipProto, srcIP, srcPort, dstIP, dstPort))
+	lbl := strings.TrimSpace(r.ResolveApp(int64(ipProto), srcIP, int64(srcPort), dstIP, int64(dstPort)))
 	if len(lbl) > 48 {
 		lbl = lbl[:48]
 	}

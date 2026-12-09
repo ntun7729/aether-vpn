@@ -52,13 +52,13 @@ func PresetURLs(preset string) []string {
 	switch NormalizePreset(preset) {
 	case PresetHageziLight:
 		return []string{
-			"https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/domains/light.txt",
-			"https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/light.txt",
+			"https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/light-onlydomains.txt",
+			"https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt",
 		}
 	case PresetHageziPro:
 		return []string{
-			"https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/domains/pro.txt",
-			"https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/pro.txt",
+			"https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro-onlydomains.txt",
+			"https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt",
 		}
 	case PresetOISDSmall:
 		return []string{
