@@ -69,10 +69,11 @@ const (
 	VisionOpeningPackets = 5
 
 	// Wire bounds.
-	MaxChunkPayload  = 32768
-	MaxChunkPad      = 2048
-	MaxCtrlPayload   = 65536
-	maxEnvelopeWire  = 4096
+	MaxChunkPayload       = 32768
+	MaxChunkPad           = 2048
+	MaxCtrlPayload        = 65536
+	MaxZeroRTTInitialData = 2560 // Covers modern PQ TLS 1.3 ClientHellos (~1.5KB) inside maxEnvelopeWire=4096
+	maxEnvelopeWire       = 4096
 	maxHandshakeSkew = 120 * time.Second
 
 	// Address wire types.
@@ -778,8 +779,8 @@ func BuildStreamOpenEnvelope(psk []byte, kind byte, sid [16]byte, epoch uint32, 
 	}
 	plain = append(plain, byte(padLen))
 	plain = append(plain, pad...)
-	if len(initialData) > 1024 {
-		initialData = initialData[:1024]
+	if len(initialData) > MaxZeroRTTInitialData {
+		initialData = initialData[:MaxZeroRTTInitialData]
 	}
 	plain = binary.BigEndian.AppendUint16(plain, uint16(len(initialData)))
 	plain = append(plain, initialData...)

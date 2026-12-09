@@ -299,11 +299,11 @@ func AcquireSharedH3WithLimit(ctx context.Context, ep Endpoint, host, port strin
 		sharedH3Mu.Unlock()
 
 		sfTimeout := timeout
-		if sfTimeout < 4*time.Second {
-			sfTimeout = 4 * time.Second
+		if sfTimeout < 5*time.Second {
+			sfTimeout = 5 * time.Second
 		}
-		if sfTimeout > 8*time.Second {
-			sfTimeout = 8 * time.Second
+		if sfTimeout > 9*time.Second {
+			sfTimeout = 9 * time.Second
 		}
 		go func(epCopy Endpoint, dialTO time.Duration, epoch uint64, waiter *sharedH3Waiter) {
 			sfCtx, sfCancel := context.WithTimeout(context.Background(), dialTO)
@@ -364,9 +364,9 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		}
 	}
 
-	targetAddr := net.JoinHostPort(host, port)
-	if resolved := ResolveEndpointDialAddr(ctx, ep, host, port); resolved != "" {
-		targetAddr = resolved
+	candidates := ResolveEndpointDialCandidates(ctx, ep, host, port, 2)
+	if len(candidates) == 0 {
+		candidates = []string{net.JoinHostPort(host, port)}
 	}
 
 	hsTO := 3500 * time.Millisecond
@@ -375,13 +375,6 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 	}
 	dctx, dcancel := context.WithTimeout(ctx, hsTO)
 	defer dcancel()
-
-	rAddr, err := resolveUDPAddrContext(dctx, targetAddr)
-	if err != nil {
-		_ = qtr.Close()
-		_ = udpConn.Close()
-		return nil, err
-	}
 
 	quicCfg := &quic.Config{
 		HandshakeIdleTimeout:           hsTO,
@@ -402,34 +395,135 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		EncryptedClientHelloConfigList: echList,
 	}
 
-	qc, derr := qtr.DialEarly(dctx, rAddr, tlsCfg, quicCfg)
-	if derr != nil && len(tlsCfg.EncryptedClientHelloConfigList) > 0 {
-		var rej *tls.ECHRejectionError
-		if errors.As(derr, &rej) && len(rej.RetryConfigList) > 0 {
-			UpdateECHCache(ep.ECHDomain, rej.RetryConfigList)
-			retryTLS := tlsCfg.Clone()
-			retryTLS.EncryptedClientHelloConfigList = rej.RetryConfigList
-			qc, derr = qtr.DialEarly(dctx, rAddr, retryTLS, quicCfg)
+	dialOne := func(attemptCtx context.Context, targetAddr string) (*quic.Conn, error) {
+		rAddr, err := resolveUDPAddrContext(attemptCtx, targetAddr)
+		if err != nil {
+			return nil, err
 		}
-		// Only negative-cache ECH and retry plain QUIC on actual TLS/ECH handshake rejection,
-		// NEVER on UDP-blocked timeouts (which would poison ECH cache and double dial latency).
-		var ne net.Error
-		isTimeout := (errors.As(derr, &ne) && ne.Timeout()) ||
-			errors.Is(derr, context.DeadlineExceeded) || errors.Is(derr, context.Canceled)
-		if derr != nil && !isTimeout && dctx.Err() == nil {
-			markECHNegCached(sni)
-			plainTLS := tlsCfg.Clone()
-			plainTLS.EncryptedClientHelloConfigList = nil
-			qc, derr = qtr.DialEarly(dctx, rAddr, plainTLS, quicCfg)
+		tCfg := tlsCfg.Clone()
+		qc, derr := qtr.DialEarly(attemptCtx, rAddr, tCfg, quicCfg)
+		if derr != nil && len(tCfg.EncryptedClientHelloConfigList) > 0 {
+			var rej *tls.ECHRejectionError
+			if errors.As(derr, &rej) && len(rej.RetryConfigList) > 0 {
+				UpdateECHCache(ep.ECHDomain, rej.RetryConfigList)
+				retryTLS := tCfg.Clone()
+				retryTLS.EncryptedClientHelloConfigList = rej.RetryConfigList
+				qc, derr = qtr.DialEarly(attemptCtx, rAddr, retryTLS, quicCfg)
+			}
+			// Only negative-cache ECH and retry plain QUIC on actual TLS/ECH handshake rejection,
+			// NEVER on UDP-blocked timeouts (which would poison ECH cache and double dial latency).
+			var ne net.Error
+			isTimeout := (errors.As(derr, &ne) && ne.Timeout()) ||
+				errors.Is(derr, context.DeadlineExceeded) || errors.Is(derr, context.Canceled)
+			if derr != nil && !isTimeout && attemptCtx.Err() == nil {
+				markECHNegCached(sni)
+				plainTLS := tCfg.Clone()
+				plainTLS.EncryptedClientHelloConfigList = nil
+				qc, derr = qtr.DialEarly(attemptCtx, rAddr, plainTLS, quicCfg)
+			}
 		}
+		if derr != nil {
+			if attemptCtx.Err() == nil || errors.Is(derr, context.DeadlineExceeded) {
+				ReportCleanIPFailure(targetAddr)
+			}
+			return nil, derr
+		}
+		ReportCleanIPSuccess(targetAddr)
+		return qc, nil
 	}
-	if derr != nil {
-		ReportCleanIPFailure(targetAddr)
+
+	var qc *quic.Conn
+	var derr error
+	if len(candidates) == 1 {
+		qc, derr = dialOne(dctx, candidates[0])
+	} else {
+		// Happy-Eyeballs QUIC race: start candidate[0] immediately; if it hasn't completed
+		// within 250ms (e.g. ISP drops UDP/443 on one Cloudflare prefix), launch candidate[1]
+		// in parallel on the shared quic.Transport. First healthy QUIC connection wins!
+		raceCtx, raceCancel := context.WithCancel(dctx)
+		defer raceCancel()
+		type raceRes struct {
+			target string
+			qc     *quic.Conn
+			err    error
+		}
+		resCh := make(chan raceRes, len(candidates))
+		launch := func(addr string) {
+			go func() {
+				c, e := dialOne(raceCtx, addr)
+				resCh <- raceRes{target: addr, qc: c, err: e}
+			}()
+		}
+		launch(candidates[0])
+		launched := 1
+		finished := 0
+		stagger := time.NewTimer(250 * time.Millisecond)
+		defer stagger.Stop()
+
+		for finished < len(candidates) {
+			if launched < len(candidates) {
+				select {
+				case r := <-resCh:
+					finished++
+					if r.err == nil && r.qc != nil {
+						qc = r.qc
+						derr = nil
+						raceCancel()
+						goto raceDone
+					}
+					derr = r.err
+					// First candidate failed fast — launch second immediately!
+					stagger.Stop()
+					launch(candidates[launched])
+					launched++
+				case <-stagger.C:
+					launch(candidates[launched])
+					launched++
+				case <-dctx.Done():
+					derr = dctx.Err()
+					goto raceDone
+				}
+			} else {
+				select {
+				case r := <-resCh:
+					finished++
+					if r.err == nil && r.qc != nil {
+						qc = r.qc
+						derr = nil
+						raceCancel()
+						// Penalize sibling candidate if it lost to a clean handshake after stagger
+						for _, cand := range candidates {
+							if cand != r.target {
+								ReportCleanIPFailure(cand)
+							}
+						}
+						goto raceDone
+					}
+					derr = r.err
+				case <-dctx.Done():
+					derr = dctx.Err()
+					goto raceDone
+				}
+			}
+		}
+	raceDone:
+		// Drain any in-flight loser cleanly so we never leak an extra QUIC connection.
+		go func(pending int) {
+			for i := 0; i < pending; i++ {
+				if r := <-resCh; r.qc != nil {
+					_ = r.qc.CloseWithError(0, "race-lost")
+				}
+			}
+		}(launched - finished)
+	}
+	if derr != nil || qc == nil {
 		_ = qtr.Close()
 		_ = udpConn.Close()
+		if derr == nil {
+			derr = context.DeadlineExceeded
+		}
 		return nil, derr
 	}
-	ReportCleanIPSuccess(targetAddr)
 	if qc.ConnectionState().TLS.ECHAccepted {
 		RecordECHResult(sni, true, echPubName, ep.ECHDomain)
 	} else {

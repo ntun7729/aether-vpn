@@ -73,3 +73,18 @@ func TestResolveEndpointDialAddrSkipsLiteralsAndLocalhost(t *testing.T) {
 		t.Fatalf("expected empty override for localhost, got %q", got)
 	}
 }
+
+func TestIsCloudflareAnycastIP(t *testing.T) {
+	cfIPs := []string{"172.67.191.26:443", "104.21.76.76", "162.159.135.42:443", "[2606:4700:3030::6815:4c4c]:443"}
+	for _, ip := range cfIPs {
+		if !IsCloudflareAnycastIP(ip) {
+			t.Fatalf("expected %s to be recognized as Cloudflare Anycast IP", ip)
+		}
+	}
+	nonCF := []string{"1.1.1.1:443", "8.8.8.8", "127.0.0.1:443", "45.32.100.10:443", "152.55.188.45"}
+	for _, ip := range nonCF {
+		if IsCloudflareAnycastIP(ip) {
+			t.Fatalf("expected %s NOT to be recognized as Cloudflare Anycast IP", ip)
+		}
+	}
+}

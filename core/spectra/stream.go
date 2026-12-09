@@ -51,7 +51,7 @@ type Stream struct {
 	txRaw       bool
 	txChunks    uint32
 	txBuf       []byte
-	pw          *io.PipeWriter
+	pipe        *asyncPipe
 	rw          http.ResponseWriter
 	flusher     http.Flusher
 
@@ -76,7 +76,6 @@ type Stream struct {
 	openErr       error
 	openTimer     *time.Timer
 	initWriteDone chan struct{}
-	pr            *io.PipeReader
 	h3Lease       *carrier.SharedH3Lease
 	h2Lease       *carrier.SharedH2Lease
 
@@ -233,7 +232,9 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 	}
 
 	var initEmbed []byte
-	if len(initialPayload) > 0 && len(initialPayload) <= 1024 {
+	// Allow up to 2560B 0-RTT piggybacking so modern PQ TLS 1.3 ClientHellos (~1.5KB)
+	// ride inside the opening envelope in a single flight (fits cleanly inside maxEnvelopeWire=4096).
+	if len(initialPayload) > 0 && len(initialPayload) <= MaxZeroRTTInitialData {
 		initEmbed = initialPayload
 	}
 	envWire, err := BuildStreamOpenEnvelope(
@@ -278,17 +279,16 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 		return nil
 	}
 
-	// Branch 2: HTTP/3, HTTP/2, or REALITY H2 full-duplex streaming POST
-	pr, pw := io.Pipe()
-	st.pr = pr
-	st.pw = pw
+	// Branch 2: HTTP/3, HTTP/2, or REALITY H2 full-duplex streaming POST with 256KB buffered upload pipe
+	ap := newAsyncPipe(256 * 1024)
+	st.pipe = ap
 	st.opened = true
 	st.openedFlag.Store(true)
 	st.openMu.Unlock()
 
-	go st.clientSess.launchHTTPDataStream(st, pr)
+	go st.clientSess.launchHTTPDataStream(st, ap)
 
-	if _, werr := pw.Write(envWire); werr != nil {
+	if _, werr := ap.Write(envWire); werr != nil {
 		close(st.initWriteDone)
 		_ = st.Close()
 		return werr
@@ -318,9 +318,9 @@ func (st *Stream) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	// 0-RTT piggyback on client's first write if <= 1024 bytes!
+	// 0-RTT piggyback on client's first write if <= MaxZeroRTTInitialData (covers PQ TLS 1.3 ClientHello)!
 	if !st.isServer && !st.openedFlag.Load() {
-		if len(p) <= 1024 {
+		if len(p) <= MaxZeroRTTInitialData {
 			if err := st.ensureOpened(p); err != nil {
 				return 0, err
 			}
@@ -410,7 +410,7 @@ func (st *Stream) writeFramedBytesLocked(wire []byte) error {
 		st.flusher.Flush()
 		return nil
 	}
-	n, err := st.pw.Write(wire)
+	n, err := st.pipe.Write(wire)
 	if n > 0 && st.onTx != nil {
 		st.onTx(int64(n))
 	}
@@ -435,7 +435,7 @@ func (st *Stream) writeRawLocked(p []byte) (int, error) {
 		}
 		return n, err
 	}
-	n, err := st.pw.Write(p)
+	n, err := st.pipe.Write(p)
 	if n > 0 && st.onTx != nil {
 		st.onTx(int64(n))
 	}
@@ -456,7 +456,7 @@ func (st *Stream) CloseWrite() error {
 		return nil
 	}
 	st.writeClosed = true
-	if !st.txRaw && st.sc != nil && (st.qStream != nil || st.isServer || st.pw != nil) {
+	if !st.txRaw && st.sc != nil && (st.qStream != nil || st.isServer || st.pipe != nil) {
 		if wire, err := st.sc.EncodeChunk(st.txBuf, nil, FlagFIN, 0); err == nil {
 			st.txBuf = wire[:0]
 			_ = st.writeFramedBytesLocked(wire)
@@ -464,8 +464,8 @@ func (st *Stream) CloseWrite() error {
 	}
 	if st.qStream != nil {
 		_ = st.qStream.Close()
-	} else if !st.isServer && st.pw != nil {
-		_ = st.pw.Close()
+	} else if !st.isServer && st.pipe != nil {
+		_ = st.pipe.CloseWrite()
 	}
 	st.writeMu.Unlock()
 	return nil
@@ -611,22 +611,23 @@ func (st *Stream) Close() error {
 			st.qStream.CancelWrite(0)
 			_ = st.qStream.Close()
 		}
-		if st.pw != nil {
-			_ = st.pw.Close()
-		}
-		if st.pr != nil {
-			_ = st.pr.Close()
+		if st.pipe != nil {
+			st.pipe.CloseBoth()
 		}
 		st.respMu.Lock()
 		if st.resp != nil && st.resp.Body != nil {
 			_ = st.resp.Body.Close()
 		}
+		h3L := st.h3Lease
+		st.h3Lease = nil
+		h2L := st.h2Lease
+		st.h2Lease = nil
 		st.respMu.Unlock()
-		if st.h3Lease != nil {
-			st.h3Lease.Release()
+		if h3L != nil {
+			h3L.Release()
 		}
-		if st.h2Lease != nil {
-			st.h2Lease.Release()
+		if h2L != nil {
+			h2L.Release()
 		}
 		if st.onClose != nil {
 			st.onClose()

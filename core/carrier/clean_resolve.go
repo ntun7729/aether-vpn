@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -97,6 +98,63 @@ func pickHealthyIP(entry *cleanDomainEntry) string {
 		}
 	}
 	return entry.ips[start%n]
+}
+
+var cfAnycastPrefixes = func() []netip.Prefix {
+	cidrs := []string{
+		// Official Cloudflare IPv4 Anycast ranges (https://www.cloudflare.com/ips-v4)
+		"173.245.48.0/20",
+		"103.21.244.0/22",
+		"103.22.200.0/22",
+		"103.31.4.0/22",
+		"141.101.64.0/18",
+		"108.162.192.0/18",
+		"190.93.240.0/20",
+		"188.114.96.0/20",
+		"197.234.240.0/22",
+		"198.41.128.0/17",
+		"162.158.0.0/15",
+		"104.16.0.0/13",
+		"104.24.0.0/14",
+		"172.64.0.0/13",
+		"131.0.72.0/22",
+		// Official Cloudflare IPv6 Anycast ranges (https://www.cloudflare.com/ips-v6)
+		"2400:cb00::/32",
+		"2606:4700::/32",
+		"2803:f800::/32",
+		"2405:b500::/32",
+		"2405:8100::/32",
+		"2a06:98c0::/29",
+		"2c0f:f248::/32",
+	}
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		if p, err := netip.ParsePrefix(c); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}()
+
+// IsCloudflareAnycastIP reports whether addrOrIP ("172.67.191.26" or "172.67.191.26:443")
+// belongs to Cloudflare's published Anycast edge IP ranges. Used by Aether-Spectra Auto mode
+// to skip Direct VPS QUIC/REALITY probes on custom Cloudflare domains (cutting connect from 6.8s -> <200ms).
+func IsCloudflareAnycastIP(addrOrIP string) bool {
+	ipStr := extractIPString(addrOrIP)
+	if ipStr == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range cfAnycastPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLocalOrNonPublicHost(host string) bool {
@@ -371,22 +429,129 @@ func ResolveEndpointDialAddr(ctx context.Context, ep Endpoint, host, port string
 	return ResolveCleanDialAddr(ctx, host, port, ep.BindInterface)
 }
 
-func lookupCleanDomainIPs(ctx context.Context, domain, bindIface string) []string {
-	// 1. Prefer encrypted DoH over direct bootstrap IPs (1.1.1.1 / 8.8.8.8) with bounded 1.6s budget
-	dohCtx, dohCancel := context.WithTimeout(ctx, 1600*time.Millisecond)
-	ips := lookupCleanDomainDoH(dohCtx, domain, bindIface)
-	dohCancel()
-	if len(ips) > 0 {
-		return ips
+// ResolveEndpointDialCandidates returns up to maxCount non-penalized "ip:port" candidates
+// for Happy-Eyeballs racing (e.g. when one Cloudflare IP passes TCP but drops UDP/443 QUIC).
+func ResolveEndpointDialCandidates(ctx context.Context, ep Endpoint, host, port string, maxCount int) []string {
+	if maxCount <= 0 {
+		maxCount = 2
 	}
-	if ctx.Err() != nil {
+	rawTarget := strings.TrimSpace(ep.ResolveIP)
+	if rawTarget == "" {
+		if net.ParseIP(strings.Trim(host, "[]")) != nil || isLocalOrNonPublicHost(host) {
+			return nil
+		}
+		rawTarget = host
+	}
+	// Ensure cache is populated via singleflight resolution.
+	firstIP, explicitPort := resolveCleanHostForPort(ctx, rawTarget, port, ep.BindInterface)
+	if firstIP == "" {
+		return nil
+	}
+	usePort := port
+	if explicitPort != "" {
+		usePort = explicitPort
+	}
+	if usePort == "" {
+		usePort = "443"
+	}
+
+	dom, _ := NormalizeCleanTarget(rawTarget)
+	cacheKey := strings.ToLower(dom) + "|" + usePort + "|" + ep.BindInterface
+	cleanDomainMu.RLock()
+	ent := cleanDomainCache[cacheKey]
+	var ips []string
+	if ent != nil && len(ent.ips) > 0 {
+		ips = append([]string(nil), ent.ips...)
+	}
+	cleanDomainMu.RUnlock()
+
+	if len(ips) <= 1 {
+		return []string{net.JoinHostPort(firstIP, usePort)}
+	}
+	now := time.Now()
+	out := make([]string, 0, maxCount)
+	seen := make(map[string]struct{}, maxCount)
+	addCand := func(ip string) {
+		if len(out) >= maxCount {
+			return
+		}
+		if _, dup := seen[ip]; dup {
+			return
+		}
+		seen[ip] = struct{}{}
+		out = append(out, net.JoinHostPort(ip, usePort))
+	}
+	if !isIPPenalized(firstIP, now) {
+		addCand(firstIP)
+	}
+	for _, ip := range ips {
+		if !isIPPenalized(ip, now) {
+			addCand(ip)
+		}
+	}
+	if len(out) == 0 {
+		addCand(firstIP)
+		for _, ip := range ips {
+			addCand(ip)
+		}
+	}
+	return out
+}
+
+func lookupCleanDomainIPs(ctx context.Context, domain, bindIface string) []string {
+	// Race encrypted DoH (preferred, 250ms head-start) against UDP/system DNS fallback
+	// so cold connects never stall 1.6s when DoH bootstrap IPs are throttled by an ISP.
+	rctx, rcancel := context.WithCancel(ctx)
+	defer rcancel()
+
+	dohCh := make(chan []string, 1)
+	go func() {
+		dCtx, dCancel := context.WithTimeout(rctx, 1400*time.Millisecond)
+		ips := lookupCleanDomainDoH(dCtx, domain, bindIface)
+		dCancel()
+		dohCh <- ips
+	}()
+
+	// Give encrypted DoH a 250ms head-start before launching fallback DNS.
+	select {
+	case ips := <-dohCh:
+		if len(ips) > 0 {
+			return ips
+		}
+	case <-time.After(250 * time.Millisecond):
+	case <-rctx.Done():
 		return nil
 	}
 
-	// 2. Fresh 1.2s budget for direct/system DNS fallback (never reuse expired DoH context!)
-	qctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-	defer cancel()
+	udpCh := make(chan []string, 1)
+	go func() {
+		qctx, qcancel := context.WithTimeout(rctx, 1200*time.Millisecond)
+		defer qcancel()
+		udpCh <- lookupCleanDomainSystemOrUDP(qctx, domain, bindIface)
+	}()
 
+	// Wait for the first non-empty result from either DoH or UDP/system DNS.
+	var dohDone, udpDone bool
+	for !dohDone || !udpDone {
+		select {
+		case ips := <-dohCh:
+			dohDone = true
+			if len(ips) > 0 {
+				return ips
+			}
+		case ips := <-udpCh:
+			udpDone = true
+			if len(ips) > 0 {
+				return ips
+			}
+		case <-rctx.Done():
+			return nil
+		}
+	}
+	return nil
+}
+
+func lookupCleanDomainSystemOrUDP(qctx context.Context, domain, bindIface string) []string {
 	var addrs []net.IPAddr
 	var err error
 	if bindIface != "" {
