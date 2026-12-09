@@ -274,6 +274,11 @@ func DialSession(
 	if err != nil {
 		return nil, err
 	}
+	if !isClear {
+		preCtx, preCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		_ = carrier.ResolveEndpointDialAddr(preCtx, ep, host, port)
+		preCancel()
+	}
 
 	var sid [16]byte
 	if _, err := rand.Read(sid[:]); err != nil {

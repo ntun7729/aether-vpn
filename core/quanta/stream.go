@@ -41,7 +41,7 @@ type Stream struct {
 	writeClosed bool
 	txChunks    uint32
 	txBuf       []byte
-	pw          *io.PipeWriter
+	pipe        *carrier.AsyncPipe
 	rw          http.ResponseWriter
 	flusher     http.Flusher
 
@@ -65,7 +65,6 @@ type Stream struct {
 	openErr       error
 	openTimer     *time.Timer
 	initWriteDone chan struct{}
-	pr            *io.PipeReader
 	h3Lease       *carrier.SharedH3Lease
 	h2Lease       *carrier.SharedH2Lease
 
@@ -247,11 +246,10 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 		return false, lerr
 	}
 
-	pr, pw := io.Pipe()
-	req, rerr := http.NewRequestWithContext(s.ctx, http.MethodPost, reqURL, pr)
+	ap := carrier.NewAsyncPipe(256 * 1024)
+	req, rerr := http.NewRequestWithContext(s.ctx, http.MethodPost, reqURL, ap)
 	if rerr != nil {
-		_ = pr.Close()
-		_ = pw.Close()
+		ap.CloseBoth()
 		if h3Lease != nil {
 			h3Lease.Release()
 		}
@@ -273,8 +271,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 	req.Header.Set("Cache-Control", "no-store, no-transform")
 
 	initDone := make(chan struct{})
-	s.pr = pr
-	s.pw = pw
+	s.pipe = ap
 	s.h3Lease = h3Lease
 	s.h2Lease = h2Lease
 	s.initWriteDone = initDone
@@ -299,7 +296,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 					h2Lease.MarkBroken()
 				}
 			}
-			_ = pr.CloseWithError(rtErr)
+			_ = ap.CloseWithError(rtErr)
 			s.setResp(nil, rtErr)
 			return
 		}
@@ -307,7 +304,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 	}()
 
 	// Write [OpenHeader (+ optional 0-RTT chunk #0)] OUTSIDE openMu so Close() can never deadlock!
-	_, werr := pw.Write(initWire)
+	_, werr := ap.Write(initWire)
 	close(initDone)
 	if werr != nil {
 		_ = s.Close()
@@ -384,7 +381,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 				return writtenPayload, werr
 			}
 		} else {
-			if _, werr := s.pw.Write(wire); werr != nil {
+			if _, werr := s.pipe.Write(wire); werr != nil {
 				return writtenPayload, werr
 			}
 		}
@@ -439,12 +436,12 @@ func (s *Stream) CloseWrite() error {
 			if s.flusher != nil {
 				s.flusher.Flush()
 			}
-		} else if s.pw != nil {
-			_, _ = s.pw.Write(finWire)
+		} else if s.pipe != nil {
+			_, _ = s.pipe.Write(finWire)
 		}
 	}
-	if !s.isServer && s.pw != nil {
-		return s.pw.Close()
+	if !s.isServer && s.pipe != nil {
+		return s.pipe.CloseWrite()
 	}
 	return nil
 }
@@ -634,19 +631,15 @@ func (s *Stream) Close() error {
 				s.openTimer.Stop()
 				s.openTimer = nil
 			}
-			pr := s.pr
-			pw := s.pw
+			ap := s.pipe
 			h3Lease := s.h3Lease
 			h2Lease := s.h2Lease
 			s.h3Lease = nil
 			s.h2Lease = nil
 			s.openMu.Unlock()
 
-			if pr != nil {
-				_ = pr.CloseWithError(net.ErrClosed)
-			}
-			if pw != nil {
-				_ = pw.CloseWithError(net.ErrClosed)
+			if ap != nil {
+				_ = ap.CloseWithError(net.ErrClosed)
 			}
 			s.respMu.Lock()
 			resp := s.resp

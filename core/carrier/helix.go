@@ -410,7 +410,19 @@ func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixC
 		return nil, err
 	}
 
-	wsA, err := dialHelixWS(ctx, ep, urlA, host, port, timeout)
+	firstTO := timeout / 2
+	if firstTO < 3*time.Second {
+		firstTO = timeout
+	} else if firstTO > 4*time.Second {
+		firstTO = 4 * time.Second
+	}
+	fctx, fcancel := context.WithTimeout(ctx, firstTO)
+	wsA, err := dialHelixWS(fctx, ep, urlA, host, port, firstTO)
+	fcancel()
+	if err != nil && ctx.Err() == nil && firstTO < timeout {
+		// Retry once on transient dropped SYN/TLS packet so Helix never burns the full dial timeout on one stall.
+		wsA, err = dialHelixWS(ctx, ep, urlA, host, port, timeout-firstTO)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("aether/helix strand-a dial %s: %w", ep.Name, err)
 	}

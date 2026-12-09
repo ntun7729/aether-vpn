@@ -498,6 +498,130 @@ func ResolveEndpointDialCandidates(ctx context.Context, ep Endpoint, host, port 
 	return out
 }
 
+// dialHappyEyeballsTCP dials TCP with a 250ms staggered race across up to 2 healthy resolved
+// candidates when dialing a multi-IP domain (e.g. Cloudflare returning 2 IPv4s where one stalls).
+// Single-IP, IP-literal, and localhost targets dial directly with zero extra overhead.
+func dialHappyEyeballsTCP(ctx context.Context, nd *net.Dialer, network string, ep Endpoint, target, fallbackHost string) (net.Conn, error) {
+	tHost, tPort, err := net.SplitHostPort(target)
+	if err != nil {
+		return nd.DialContext(ctx, network, target)
+	}
+	if tPort == "" {
+		tPort = "443"
+	}
+
+	candidates := []string{target}
+	// Discover sibling candidate IP if dialing a public hostname or a resolved IP of ep.URL/fallbackHost.
+	lookupHost := fallbackHost
+	if net.ParseIP(strings.Trim(tHost, "[]")) == nil && !isLocalOrNonPublicHost(tHost) {
+		lookupHost = tHost
+	}
+	if lookupHost != "" && net.ParseIP(strings.Trim(lookupHost, "[]")) == nil && !isLocalOrNonPublicHost(lookupHost) {
+		for _, c := range ResolveEndpointDialCandidates(ctx, ep, lookupHost, tPort, 2) {
+			if c != target && len(candidates) < 2 {
+				candidates = append(candidates, c)
+			}
+		}
+	}
+
+	if len(candidates) == 1 {
+		conn, derr := nd.DialContext(ctx, network, candidates[0])
+		if derr != nil {
+			ReportCleanIPFailure(candidates[0])
+		} else {
+			ReportCleanIPSuccess(candidates[0])
+		}
+		return conn, derr
+	}
+
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+	type res struct {
+		addr string
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan res, len(candidates))
+	launch := func(addr string) {
+		go func() {
+			c, e := nd.DialContext(raceCtx, network, addr)
+			ch <- res{addr: addr, conn: c, err: e}
+		}()
+	}
+
+	launch(candidates[0])
+	launched := 1
+	finished := 0
+	stagger := time.NewTimer(250 * time.Millisecond)
+	defer stagger.Stop()
+
+	var winner net.Conn
+	var lastErr error
+	for finished < len(candidates) {
+		if launched < len(candidates) {
+			select {
+			case r := <-ch:
+				finished++
+				if r.err == nil && r.conn != nil {
+					winner = r.conn
+					ReportCleanIPSuccess(r.addr)
+					raceCancel()
+					goto done
+				}
+				ReportCleanIPFailure(r.addr)
+				lastErr = r.err
+				stagger.Stop()
+				launch(candidates[launched])
+				launched++
+			case <-stagger.C:
+				launch(candidates[launched])
+				launched++
+			case <-ctx.Done():
+				lastErr = ctx.Err()
+				goto done
+			}
+		} else {
+			select {
+			case r := <-ch:
+				finished++
+				if r.err == nil && r.conn != nil {
+					winner = r.conn
+					ReportCleanIPSuccess(r.addr)
+					for _, cand := range candidates {
+						if cand != r.addr {
+							ReportCleanIPFailure(cand)
+						}
+					}
+					raceCancel()
+					goto done
+				}
+				ReportCleanIPFailure(r.addr)
+				lastErr = r.err
+			case <-ctx.Done():
+				lastErr = ctx.Err()
+				goto done
+			}
+		}
+	}
+done:
+	if pending := launched - finished; pending > 0 {
+		go func(n int) {
+			for i := 0; i < n; i++ {
+				if r := <-ch; r.conn != nil {
+					_ = r.conn.Close()
+				}
+			}
+		}(pending)
+	}
+	if winner != nil {
+		return winner, nil
+	}
+	if lastErr == nil {
+		lastErr = context.DeadlineExceeded
+	}
+	return nil, lastErr
+}
+
 func lookupCleanDomainIPs(ctx context.Context, domain, bindIface string) []string {
 	// Race encrypted DoH (preferred, 250ms head-start) against UDP/system DNS fallback
 	// so cold connects never stall 1.6s when DoH bootstrap IPs are throttled by an ISP.

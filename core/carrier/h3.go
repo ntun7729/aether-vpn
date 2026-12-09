@@ -267,37 +267,123 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 			TLSClientConfig:    tlsCfg,
 			QUICConfig:         quicCfg,
 			Dial: func(dctx context.Context, addr string, tcfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
-				dialTarget := addr
-				if resolved := ResolveEndpointDialAddr(dctx, ep, host, port); resolved != "" {
-					dialTarget = resolved
+				candidates := ResolveEndpointDialCandidates(dctx, ep, host, port, 2)
+				if len(candidates) == 0 {
+					candidates = []string{addr}
 				}
-				udpAddr, rerr := net.ResolveUDPAddr("udp", dialTarget)
-				if rerr != nil {
-					udpAddr, rerr = net.ResolveUDPAddr("udp4", dialTarget)
+				dialOne := func(attemptCtx context.Context, dialTarget string) (*quic.Conn, error) {
+					udpAddr, rerr := net.ResolveUDPAddr("udp", dialTarget)
 					if rerr != nil {
-						return nil, rerr
+						udpAddr, rerr = net.ResolveUDPAddr("udp4", dialTarget)
+						if rerr != nil {
+							return nil, rerr
+						}
 					}
+					tC := tcfg.Clone()
+					qconn, qerr := qtr.DialEarly(attemptCtx, udpAddr, tC, qcfg)
+					if qerr != nil && len(tC.EncryptedClientHelloConfigList) > 0 {
+						var echRej *tls.ECHRejectionError
+						if errors.As(qerr, &echRej) && len(echRej.RetryConfigList) >= 16 {
+							UpdateECHCache(ep.ECHDomain, echRej.RetryConfigList)
+							retryCfg := tC.Clone()
+							retryCfg.EncryptedClientHelloConfigList = echRej.RetryConfigList
+							qconn, qerr = qtr.DialEarly(attemptCtx, udpAddr, retryCfg, qcfg)
+						}
+						var ne net.Error
+						isTimeout := (errors.As(qerr, &ne) && ne.Timeout()) ||
+							errors.Is(qerr, context.DeadlineExceeded) || errors.Is(qerr, context.Canceled)
+						if qerr != nil && !isTimeout && attemptCtx.Err() == nil {
+							markECHNegCached(sni)
+							plainCfg := tC.Clone()
+							plainCfg.EncryptedClientHelloConfigList = nil
+							qconn, qerr = qtr.DialEarly(attemptCtx, udpAddr, plainCfg, qcfg)
+						}
+					}
+					if qerr == nil && qconn != nil {
+						ReportCleanIPSuccess(dialTarget)
+						return qconn, nil
+					}
+					if attemptCtx.Err() == nil || errors.Is(qerr, context.DeadlineExceeded) {
+						ReportCleanIPFailure(dialTarget)
+					}
+					return nil, qerr
 				}
-				qconn, qerr := qtr.DialEarly(dctx, udpAddr, tcfg, qcfg)
-				if qerr == nil {
-					ReportCleanIPSuccess(dialTarget)
+
+				var qconn *quic.Conn
+				var qerr error
+				if len(candidates) == 1 {
+					qconn, qerr = dialOne(dctx, candidates[0])
 				} else {
-					ReportCleanIPFailure(dialTarget)
-				}
-				if qerr != nil && len(tcfg.EncryptedClientHelloConfigList) > 0 {
-					var echRej *tls.ECHRejectionError
-					if errors.As(qerr, &echRej) && len(echRej.RetryConfigList) >= 16 {
-						UpdateECHCache(ep.ECHDomain, echRej.RetryConfigList)
-						retryCfg := tcfg.Clone()
-						retryCfg.EncryptedClientHelloConfigList = echRej.RetryConfigList
-						qconn, qerr = qtr.DialEarly(dctx, udpAddr, retryCfg, qcfg)
+					raceCtx, raceCancel := context.WithCancel(dctx)
+					defer raceCancel()
+					type res struct {
+						addr string
+						qc   *quic.Conn
+						err  error
 					}
-					if qerr != nil && dctx.Err() == nil {
-						// Non-ECH QUIC fallback before dropping all the way to TCP!
-						markECHNegCached(sni)
-						plainCfg := tcfg.Clone()
-						plainCfg.EncryptedClientHelloConfigList = nil
-						qconn, qerr = qtr.DialEarly(dctx, udpAddr, plainCfg, qcfg)
+					ch := make(chan res, len(candidates))
+					launch := func(a string) {
+						go func() {
+							c, e := dialOne(raceCtx, a)
+							ch <- res{addr: a, qc: c, err: e}
+						}()
+					}
+					launch(candidates[0])
+					launched := 1
+					finished := 0
+					stagger := time.NewTimer(250 * time.Millisecond)
+					defer stagger.Stop()
+					for finished < len(candidates) {
+						if launched < len(candidates) {
+							select {
+							case r := <-ch:
+								finished++
+								if r.err == nil && r.qc != nil {
+									qconn, qerr = r.qc, nil
+									raceCancel()
+									goto h3RaceDone
+								}
+								qerr = r.err
+								stagger.Stop()
+								launch(candidates[launched])
+								launched++
+							case <-stagger.C:
+								launch(candidates[launched])
+								launched++
+							case <-dctx.Done():
+								qerr = dctx.Err()
+								goto h3RaceDone
+							}
+						} else {
+							select {
+							case r := <-ch:
+								finished++
+								if r.err == nil && r.qc != nil {
+									qconn, qerr = r.qc, nil
+									for _, cand := range candidates {
+										if cand != r.addr {
+											ReportCleanIPFailure(cand)
+										}
+									}
+									raceCancel()
+									goto h3RaceDone
+								}
+								qerr = r.err
+							case <-dctx.Done():
+								qerr = dctx.Err()
+								goto h3RaceDone
+							}
+						}
+					}
+				h3RaceDone:
+					if pending := launched - finished; pending > 0 {
+						go func(n int) {
+							for i := 0; i < n; i++ {
+								if r := <-ch; r.qc != nil {
+									_ = r.qc.CloseWithError(0, "race-lost")
+								}
+							}
+						}(pending)
 					}
 				}
 				if qerr == nil && qconn != nil {

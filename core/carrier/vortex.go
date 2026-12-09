@@ -79,8 +79,8 @@ type VortexCarrier struct {
 	ulMask   *acrypto.WireMask
 	dlReader *bufio.Reader
 
-	// Stream-one pipe (Mode 1)
-	onePipeW *io.PipeWriter
+	// Stream-one pipe (Mode 1) — 256 KiB ring-buffer AsyncPipe avoids unbuffered io.Pipe upload stalls
+	onePipeW *AsyncPipe
 
 	// Split-mode auto-probe state (Mode 2 -> Mode 3 seamless self-selection)
 	gotDLActivity chan struct{}
@@ -215,7 +215,7 @@ func (c *VortexCarrier) Close() error {
 			c.runCancel()
 		}
 		if c.onePipeW != nil {
-			_ = c.onePipeW.Close()
+			c.onePipeW.CloseBoth()
 		}
 		if c.dlBody != nil {
 			_ = c.dlBody.Close()
@@ -521,11 +521,11 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	reqURL := RefreshTOTPURL(uCopy.String(), ep, vortexPathSuffix)
 
 	runCtx, runCancel := context.WithCancel(context.Background())
-	pr, pw := io.Pipe()
-	req, err := http.NewRequestWithContext(runCtx, http.MethodPost, reqURL, pr)
+	pw := NewAsyncPipe(256 * 1024)
+	req, err := http.NewRequestWithContext(runCtx, http.MethodPost, reqURL, pw)
 	if err != nil {
 		runCancel()
-		_ = pw.Close()
+		pw.CloseBoth()
 		h2Lease.Release()
 		return nil, err
 	}
@@ -658,11 +658,11 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	reqURL := RefreshTOTPURL(uCopy.String(), ep, vortexPathSuffix)
 
 	runCtx, runCancel := context.WithCancel(context.Background())
-	pr, pw := io.Pipe()
-	req, err := http.NewRequestWithContext(runCtx, http.MethodPost, reqURL, pr)
+	pw := NewAsyncPipe(256 * 1024)
+	req, err := http.NewRequestWithContext(runCtx, http.MethodPost, reqURL, pw)
 	if err != nil {
 		runCancel()
-		_ = pw.Close()
+		pw.CloseBoth()
 		lease.Release()
 		return nil, true, err
 	}
@@ -1104,17 +1104,17 @@ func (c *VortexCarrier) splitUplinkLoop(forceBurst bool) {
 					return
 				case <-c.closeCh:
 					timer.Stop()
-					_ = pw.Close()
+					pw.CloseBoth()
 					return
 				case <-timer.C:
-					// Edge POP buffers POST until EOF -> close pipe so ClientHello delivers immediately!
-					_ = pw.Close()
+					// Edge POP buffers POST until EOF -> close write side cleanly so ClientHello delivers immediately!
+					_ = pw.CloseWrite()
 					c.mode.Store("burst-0hol")
 					c.runZeroHoLBurstLoop(nil)
 					return
 				}
 			}
-			_ = pw.Close()
+			pw.CloseBoth()
 		}
 	}
 	if c.closed.Load() {
@@ -1125,7 +1125,7 @@ func (c *VortexCarrier) splitUplinkLoop(forceBurst bool) {
 	c.runZeroHoLBurstLoop(firstPkt)
 }
 
-func (c *VortexCarrier) openStreamUpPipe() (*io.PipeWriter, *acrypto.WireMask, error) {
+func (c *VortexCarrier) openStreamUpPipe() (*AsyncPipe, *acrypto.WireMask, error) {
 	seq := c.ulSeq.Add(1)
 	u, err := url.Parse(c.baseURL)
 	if err != nil {
@@ -1142,10 +1142,10 @@ func (c *VortexCarrier) openStreamUpPipe() (*io.PipeWriter, *acrypto.WireMask, e
 	u.RawQuery = q.Encode()
 	postURL := RefreshTOTPURL(u.String(), c.endpoint, vortexPathSuffix)
 
-	pr, pw := io.Pipe()
-	req, err := http.NewRequestWithContext(c.runCtx, http.MethodPost, postURL, pr)
+	pw := NewAsyncPipe(256 * 1024)
+	req, err := http.NewRequestWithContext(c.runCtx, http.MethodPost, postURL, pw)
 	if err != nil {
-		_ = pw.Close()
+		pw.CloseBoth()
 		return nil, nil, err
 	}
 	applyHostHeader(req, c.endpoint)
@@ -1161,7 +1161,7 @@ func (c *VortexCarrier) openStreamUpPipe() (*io.PipeWriter, *acrypto.WireMask, e
 	go func() {
 		resp, derr := c.httpClient.Do(req)
 		if derr != nil {
-			_ = pr.CloseWithError(derr)
+			_ = pw.CloseWithError(derr)
 			return
 		}
 		isDecoy := IsHTMLDecoyResponse(resp)
@@ -1175,10 +1175,10 @@ func (c *VortexCarrier) openStreamUpPipe() (*io.PipeWriter, *acrypto.WireMask, e
 }
 
 // runStreamUpLoop streams frames over a continuous POST pipe with Make-Before-Break rollover every 48 MB / 65s.
-func (c *VortexCarrier) runStreamUpLoop(pw *io.PipeWriter, mask *acrypto.WireMask, sentBytes int64, openedAt time.Time) {
+func (c *VortexCarrier) runStreamUpLoop(pw *AsyncPipe, mask *acrypto.WireMask, sentBytes int64, openedAt time.Time) {
 	defer func() {
 		if pw != nil {
-			_ = pw.Close()
+			_ = pw.CloseWrite()
 		}
 	}()
 
@@ -1202,7 +1202,7 @@ func (c *VortexCarrier) runStreamUpLoop(pw *io.PipeWriter, mask *acrypto.WireMas
 			mask.XORKeyStream(sentinel[:], sentinel[:])
 		}
 		_, _ = pw.Write(sentinel[:])
-		_ = pw.Close()
+		_ = pw.CloseWrite()
 		pw = nextPW
 		mask = nextMask
 		sentBytes = 0
@@ -1224,7 +1224,7 @@ func (c *VortexCarrier) runStreamUpLoop(pw *io.PipeWriter, mask *acrypto.WireMas
 		t0 := time.Now()
 		n, err := pw.Write(raw)
 		if err != nil {
-			_ = pw.Close()
+			pw.CloseBoth()
 			_ = c.Close()
 			return false
 		}

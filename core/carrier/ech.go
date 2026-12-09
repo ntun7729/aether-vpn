@@ -570,7 +570,7 @@ func dialTLSWithECHConfig(ctx context.Context, rawConn net.Conn, realSNI string,
 // Fetches ECHConfigList BEFORE dialing TCP so a DoH lookup failure never wastes an open TCP socket!
 func dialTCPWithTLS(ctx context.Context, nd *net.Dialer, network, target, realSNI string, ep Endpoint, alpn []string) (net.Conn, error) {
 	dialRaw := func() (net.Conn, error) {
-		rawConn, err := nd.DialContext(ctx, network, target)
+		rawConn, err := dialHappyEyeballsTCP(ctx, nd, network, ep, target, realSNI)
 		if err != nil {
 			return nil, err
 		}
