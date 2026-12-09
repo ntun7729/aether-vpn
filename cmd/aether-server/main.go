@@ -81,7 +81,7 @@ type udpRelay struct {
 type SyncConfig struct {
 	UpdatedAt         int64    `json:"updated_at"`
 	SyncAckSeq        int64    `json:"sync_ack_seq,omitempty"`
-	ProtocolProfile   string   `json:"protocol_profile"` // strata | phantom | mux | fast | ghost | custom
+	ProtocolProfile   string   `json:"protocol_profile"` // spectra | quanta | strata | phantom | mux | fast | ghost | custom
 	DNSPreset         string   `json:"dns_preset"`
 	UpstreamDNS       []string `json:"upstream_dns"`
 	CustomDNS         string   `json:"custom_dns,omitempty"`
@@ -109,6 +109,7 @@ type SyncConfig struct {
 	TOTPPaths         bool     `json:"totp_paths"`       // HMAC-TOTP 5-min rotating camouflage paths
 	ZeroRTT           bool     `json:"zero_rtt"`         // PHANTOM v5 0-RTT encrypted resumption tickets
 	AsymmetricSwarm   bool     `json:"asymmetric_swarm"` // Split UL/DL across separate swarm carriers
+	DirectZeroCopy    bool     `json:"direct_zero_copy"` // Opt-in Spectra Direct VPS Vision zero-copy
 	UAProfile         string   `json:"ua_profile"`       // auto | chrome | firefox | safari | ios | api_sdk | random
 	CustomReferer     string   `json:"custom_referer"`   // optional custom Referer / Origin
 	ALPNMode          string   `json:"alpn_mode"`        // auto | h2 | http/1.1 | h3
@@ -181,6 +182,7 @@ type SyncPatch struct {
 	TOTPPaths         *bool               `json:"totp_paths"`
 	ZeroRTT           *bool               `json:"zero_rtt"`
 	AsymmetricSwarm   *bool               `json:"asymmetric_swarm"`
+	DirectZeroCopy    *bool               `json:"direct_zero_copy"`
 	UAProfile         string              `json:"ua_profile"`
 	CustomReferer     *string             `json:"custom_referer"`
 	ALPNMode          string              `json:"alpn_mode"`
@@ -254,6 +256,7 @@ type Server struct {
 	totpPaths         bool
 	zeroRTT           bool
 	asymmetricSwarm   bool
+	directZeroCopy    bool
 	uaProfile         string
 	customReferer     string
 	alpnMode          string
@@ -766,6 +769,7 @@ func (s *Server) getSyncConfig() SyncConfig {
 		TOTPPaths:         s.totpPaths,
 		ZeroRTT:           s.zeroRTT,
 		AsymmetricSwarm:   s.asymmetricSwarm,
+		DirectZeroCopy:    s.directZeroCopy,
 		UAProfile:         s.uaProfile,
 		CustomReferer:     s.customReferer,
 		ALPNMode:          s.alpnMode,
@@ -1201,6 +1205,9 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	if patch.AsymmetricSwarm != nil {
 		s.asymmetricSwarm = *patch.AsymmetricSwarm
+	}
+	if patch.DirectZeroCopy != nil {
+		s.directZeroCopy = *patch.DirectZeroCopy
 	}
 	if patch.UAProfile != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.UAProfile)) {

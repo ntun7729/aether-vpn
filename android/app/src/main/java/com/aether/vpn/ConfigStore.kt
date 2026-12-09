@@ -535,6 +535,7 @@ data class AetherConfig(
         put("totp_paths", totpPaths)
         put("zero_rtt", zeroRtt)
         put("asymmetric_swarm", asymmetricSwarm)
+        put("direct_zero_copy", directZeroCopy)
         put("ua_profile", uaProfile.ifBlank { "auto" })
         put("custom_referer", customReferer.trim())
         put("alpn_mode", alpnMode.ifBlank { "auto" })
@@ -584,6 +585,7 @@ data class AetherConfig(
             totpPaths == other.totpPaths &&
             zeroRtt == other.zeroRtt &&
             asymmetricSwarm == other.asymmetricSwarm &&
+            directZeroCopy == other.directZeroCopy &&
             uaProfile == other.uaProfile &&
             customReferer == other.customReferer &&
             alpnMode == other.alpnMode &&
@@ -647,6 +649,7 @@ data class AetherConfig(
             val nextTotpPaths = if (!j.isNull("totp_paths")) j.optBoolean("totp_paths", totpPaths) else totpPaths
             val nextZeroRtt = if (!j.isNull("zero_rtt")) j.optBoolean("zero_rtt", zeroRtt) else zeroRtt
             val nextAsymmetricSwarm = if (!j.isNull("asymmetric_swarm")) j.optBoolean("asymmetric_swarm", asymmetricSwarm) else asymmetricSwarm
+            val nextDirectZeroCopy = if (!j.isNull("direct_zero_copy")) j.optBoolean("direct_zero_copy", directZeroCopy) else directZeroCopy
             val nextUa = j.optNonNullString("ua_profile", uaProfile).ifBlank { uaProfile }
             val nextRef = if (!j.isNull("custom_referer")) j.optNonNullString("custom_referer", customReferer).trim() else customReferer
             val nextAlpn = j.optNonNullString("alpn_mode", alpnMode).ifBlank { alpnMode }
@@ -715,6 +718,7 @@ data class AetherConfig(
                 nextRotatePaths != rotatePaths ||
                 nextTotpPaths != totpPaths ||
                 nextZeroRtt != zeroRtt ||
+                nextDirectZeroCopy != directZeroCopy ||
                 nextDialTimeout != dialTimeoutSec ||
                 nextCarriers != carriers
 
@@ -739,6 +743,7 @@ data class AetherConfig(
                 totpPaths = nextTotpPaths,
                 zeroRtt = nextZeroRtt,
                 asymmetricSwarm = nextAsymmetricSwarm,
+                directZeroCopy = nextDirectZeroCopy,
                 uaProfile = nextUa,
                 customReferer = nextRef,
                 alpnMode = nextAlpn,

@@ -2462,6 +2462,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-6">
             <legend class="field-label">Aether Protocol Profile (1-Tap)</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Aether protocol profile">
+              <label class="seg-pill"><input type="radio" name="protocol_profile" value="spectra" data-label="Aether-Spectra">Aether-Spectra</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="quanta" data-label="Aether-Quanta">Aether-Quanta</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="strata" data-label="Aether-Strata">Aether-Strata</label>
               <label class="seg-pill"><input type="radio" name="protocol_profile" value="phantom" data-label="PHANTOM">PHANTOM</label>
@@ -2486,6 +2487,7 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-3">
             <legend class="field-label">Transport Mode</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="Transport mode">
+              <label class="seg-pill"><input type="radio" name="transport" value="spectra" data-label="Aether-Spectra Dual-Mode">Spectra</label>
               <label class="seg-pill"><input type="radio" name="transport" value="quanta" data-label="Aether-Quanta 1:1 H3">Quanta</label>
               <label class="seg-pill"><input type="radio" name="transport" value="strata" data-label="Aether-Strata Swarm">Strata</label>
               <label class="seg-pill"><input type="radio" name="transport" value="phantom" data-label="PHANTOM Standalone">PHANTOM</label>
