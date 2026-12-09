@@ -9,13 +9,17 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-const cleanDomainCacheTTL = 5 * time.Minute
+const (
+	cleanDomainCacheTTL = 5 * time.Minute
+	deadIPPenaltyTTL    = 90 * time.Second
+)
 
 type cleanDomainEntry struct {
 	ips       []string
@@ -26,7 +30,82 @@ type cleanDomainEntry struct {
 var (
 	cleanDomainMu    sync.RWMutex
 	cleanDomainCache = make(map[string]*cleanDomainEntry, 32)
+
+	deadIPMu    sync.RWMutex
+	deadIPUntil = make(map[string]time.Time, 32)
 )
+
+// ReportCleanIPFailure marks a resolved IP as temporarily unreachable (90s cooldown)
+// so subsequent TCP and QUIC/H3 dials skip ISP-blackholed edge IPs immediately.
+func ReportCleanIPFailure(addrOrIP string) {
+	ip := extractIPString(addrOrIP)
+	if ip == "" {
+		return
+	}
+	deadIPMu.Lock()
+	deadIPUntil[ip] = time.Now().Add(deadIPPenaltyTTL)
+	deadIPMu.Unlock()
+}
+
+// ReportCleanIPSuccess clears any temporary failure penalty for a resolved IP.
+func ReportCleanIPSuccess(addrOrIP string) {
+	ip := extractIPString(addrOrIP)
+	if ip == "" {
+		return
+	}
+	deadIPMu.Lock()
+	delete(deadIPUntil, ip)
+	deadIPMu.Unlock()
+}
+
+func extractIPString(addrOrIP string) string {
+	s := strings.TrimSpace(addrOrIP)
+	if s == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	s = strings.Trim(s, "[]")
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
+func isIPPenalized(ip string, now time.Time) bool {
+	deadIPMu.RLock()
+	until, ok := deadIPUntil[ip]
+	deadIPMu.RUnlock()
+	return ok && now.Before(until)
+}
+
+func pickHealthyIP(entry *cleanDomainEntry) string {
+	if entry == nil || len(entry.ips) == 0 {
+		return ""
+	}
+	if len(entry.ips) == 1 {
+		return entry.ips[0]
+	}
+	now := time.Now()
+	n := uint64(len(entry.ips))
+	start := entry.rr.Add(1) - 1
+	for i := uint64(0); i < n; i++ {
+		cand := entry.ips[(start+i)%n]
+		if !isIPPenalized(cand, now) {
+			return cand
+		}
+	}
+	return entry.ips[start%n]
+}
+
+func isLocalOrNonPublicHost(host string) bool {
+	low := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return low == "" || low == "localhost" ||
+		strings.HasSuffix(low, ".local") ||
+		strings.HasSuffix(low, ".internal") ||
+		strings.HasSuffix(low, ".localhost")
+}
 
 // NormalizeCleanTarget parses a user-supplied Cloudflare Clean IP or Clean Domain entry.
 // Accepts raw IPv4/IPv6 ("104.16.1.1", "2606:4700::1"), host:port ("saas.sin.fan:443"),
@@ -68,11 +147,15 @@ func NormalizeCleanTarget(raw string) (host, explicitPort string) {
 //     5-minute cache and round-robin across all returned Cloudflare Anycast IPs so parallel
 //     carriers naturally distribute across multiple edge IPs.
 //
-// ClearCleanDomainCache flushes cached Clean Domain IP resolutions (called on disconnect & network change).
+// ClearCleanDomainCache flushes cached Clean Domain IP resolutions and dead-IP penalties
+// (called on disconnect & network change).
 func ClearCleanDomainCache() {
 	cleanDomainMu.Lock()
 	clear(cleanDomainCache)
 	cleanDomainMu.Unlock()
+	deadIPMu.Lock()
+	clear(deadIPUntil)
+	deadIPMu.Unlock()
 }
 
 type cleanInflightCall struct {
@@ -85,8 +168,100 @@ var (
 	cleanInflight   = make(map[string]*cleanInflightCall)
 )
 
-// ResolveCleanHost resolves a Clean IP or Clean Domain with singleflight deduplication and 5-minute caching.
+// probeHealthyIPs runs a fast parallel TCP reachability race across multiple resolved IPs
+// (e.g. Cloudflare returning 2 IPv4s where one is ISP-blackholed and the other is clean).
+// Once the fastest IP responds, waits up to 120ms for other healthy IPs, then returns only
+// reachable IPs sorted fastest-first (and marks timed-out IPs in deadIPUntil).
+// If every probe fails (e.g. transient offline), returns the original list unfiltered.
+func probeHealthyIPs(ctx context.Context, ips []string, port, bindIface string) []string {
+	if len(ips) <= 1 {
+		return ips
+	}
+	if port == "" {
+		port = "443"
+	}
+	maxProbes := len(ips)
+	if maxProbes > 6 {
+		maxProbes = 6
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 1100*time.Millisecond)
+	defer cancel()
+
+	type probeRes struct {
+		ip  string
+		rtt time.Duration
+		ok  bool
+	}
+	ch := make(chan probeRes, maxProbes)
+	for i := 0; i < maxProbes; i++ {
+		ip := ips[i]
+		go func(cand string) {
+			d := &net.Dialer{Timeout: 1000 * time.Millisecond}
+			setDialerInterface(d, bindIface)
+			t0 := time.Now()
+			c, err := d.DialContext(probeCtx, "tcp", net.JoinHostPort(cand, port))
+			if err != nil {
+				ch <- probeRes{ip: cand, ok: false}
+				return
+			}
+			_ = c.Close()
+			ch <- probeRes{ip: cand, rtt: time.Since(t0), ok: true}
+		}(ip)
+	}
+
+	var healthy []probeRes
+	var graceTimer *time.Timer
+	var graceCh <-chan time.Time
+	received := 0
+
+	for received < maxProbes {
+		select {
+		case r := <-ch:
+			received++
+			if r.ok {
+				healthy = append(healthy, r)
+				if len(healthy) == 1 {
+					graceTimer = time.NewTimer(150 * time.Millisecond)
+					graceCh = graceTimer.C
+				}
+			}
+		case <-graceCh:
+			cancel()
+			received = maxProbes
+		case <-probeCtx.Done():
+			received = maxProbes
+		}
+	}
+	if graceTimer != nil {
+		graceTimer.Stop()
+	}
+	if len(healthy) == 0 {
+		return ips
+	}
+	sort.Slice(healthy, func(i, j int) bool { return healthy[i].rtt < healthy[j].rtt })
+	healthySet := make(map[string]struct{}, len(healthy))
+	out := make([]string, 0, len(healthy))
+	for _, h := range healthy {
+		healthySet[h.ip] = struct{}{}
+		ReportCleanIPSuccess(h.ip)
+		out = append(out, h.ip)
+	}
+	// Penalize IPs that failed to answer while sibling IPs succeeded so they aren't picked immediately.
+	for i := 0; i < maxProbes; i++ {
+		if _, ok := healthySet[ips[i]]; !ok {
+			ReportCleanIPFailure(ips[i])
+		}
+	}
+	return out
+}
+
+// ResolveCleanHost resolves a Clean IP or Clean Domain with singleflight deduplication,
+// parallel reachability filtering, and 5-minute caching.
 func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolvedHost, explicitPort string) {
+	return resolveCleanHostForPort(ctx, rawClean, "443", bindIface)
+}
+
+func resolveCleanHostForPort(ctx context.Context, rawClean, defaultPort, bindIface string) (resolvedHost, explicitPort string) {
 	host, port := NormalizeCleanTarget(rawClean)
 	if host == "" {
 		return "", ""
@@ -94,15 +269,24 @@ func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolved
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.String(), port
 	}
+	if isLocalOrNonPublicHost(host) {
+		return host, port
+	}
+	probePort := port
+	if probePort == "" {
+		probePort = defaultPort
+	}
+	if probePort == "" {
+		probePort = "443"
+	}
 
-	cacheKey := strings.ToLower(host) + "|" + bindIface
+	cacheKey := strings.ToLower(host) + "|" + probePort + "|" + bindIface
 	now := time.Now()
 	cleanDomainMu.RLock()
 	entry := cleanDomainCache[cacheKey]
 	cleanDomainMu.RUnlock()
 	if entry != nil && len(entry.ips) > 0 && now.Before(entry.expiresAt) {
-		idx := entry.rr.Add(1) - 1
-		return entry.ips[idx%uint64(len(entry.ips))], port
+		return pickHealthyIP(entry), port
 	}
 
 	cleanInflightMu.Lock()
@@ -110,9 +294,12 @@ func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolved
 	if !ok {
 		call = &cleanInflightCall{done: make(chan struct{})}
 		cleanInflight[cacheKey] = call
-		go func(dom, iface, ck string, c *cleanInflightCall) {
-			sfCtx, sfCancel := context.WithTimeout(context.Background(), 3200*time.Millisecond)
+		go func(dom, pPort, iface, ck string, c *cleanInflightCall) {
+			sfCtx, sfCancel := context.WithTimeout(context.Background(), 4000*time.Millisecond)
 			ips := lookupCleanDomainIPs(sfCtx, dom, iface)
+			if len(ips) > 1 {
+				ips = probeHealthyIPs(sfCtx, ips, pPort, iface)
+			}
 			sfCancel()
 			if len(ips) > 0 {
 				newEntry := &cleanDomainEntry{
@@ -128,7 +315,7 @@ func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolved
 			delete(cleanInflight, ck)
 			cleanInflightMu.Unlock()
 			close(c.done)
-		}(host, bindIface, cacheKey, call)
+		}(host, probePort, bindIface, cacheKey, call)
 	}
 	cleanInflightMu.Unlock()
 
@@ -138,8 +325,7 @@ func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolved
 		ent := cleanDomainCache[cacheKey]
 		cleanDomainMu.RUnlock()
 		if ent != nil && len(ent.ips) > 0 {
-			idx := ent.rr.Add(1) - 1
-			return ent.ips[idx%uint64(len(ent.ips))], port
+			return pickHealthyIP(ent), port
 		}
 		if len(call.ips) > 0 {
 			return call.ips[0], port
@@ -158,7 +344,7 @@ func BindDialerInterface(d *net.Dialer, iface string) {
 
 // ResolveCleanDialAddr returns the "ip:port" (or "host:port") dial target for a Cloudflare Clean IP or Domain.
 func ResolveCleanDialAddr(ctx context.Context, rawClean, defaultPort, bindIface string) string {
-	host, explicitPort := ResolveCleanHost(ctx, rawClean, bindIface)
+	host, explicitPort := resolveCleanHostForPort(ctx, rawClean, defaultPort, bindIface)
 	if host == "" {
 		return ""
 	}
@@ -170,6 +356,19 @@ func ResolveCleanDialAddr(ctx context.Context, rawClean, defaultPort, bindIface 
 		port = "443"
 	}
 	return net.JoinHostPort(host, port)
+}
+
+// ResolveEndpointDialAddr resolves the fastest reachable "ip:port" for an Endpoint dial,
+// honoring ep.ResolveIP when set, and automatically filtering ISP-blackholed multi-A IPs
+// for public hostnames across both TCP and QUIC/H3 transports.
+func ResolveEndpointDialAddr(ctx context.Context, ep Endpoint, host, port string) string {
+	if strings.TrimSpace(ep.ResolveIP) != "" {
+		return ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface)
+	}
+	if net.ParseIP(strings.Trim(host, "[]")) != nil || isLocalOrNonPublicHost(host) {
+		return ""
+	}
+	return ResolveCleanDialAddr(ctx, host, port, ep.BindInterface)
 }
 
 func lookupCleanDomainIPs(ctx context.Context, domain, bindIface string) []string {

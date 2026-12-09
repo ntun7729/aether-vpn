@@ -95,21 +95,24 @@ func DialStealthTCP(ctx context.Context, ep Endpoint, network, addr, port string
 	}
 	setDialerInterface(d, ep.BindInterface)
 	target := addr
-	if ep.ResolveIP != "" {
+	if h, p, err := net.SplitHostPort(addr); err == nil {
+		if p == "" {
+			p = port
+		}
+		if resolved := ResolveEndpointDialAddr(ctx, ep, h, p); resolved != "" {
+			target = resolved
+		}
+	} else if ep.ResolveIP != "" {
 		if resolved := ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
 			target = resolved
 		}
-	} else if ep.BindInterface != "" {
-		if h, p, err := net.SplitHostPort(addr); err == nil && net.ParseIP(h) == nil {
-			if p == "" {
-				p = port
-			}
-			if resolved := ResolveCleanDialAddr(ctx, h, p, ep.BindInterface); resolved != "" {
-				target = resolved
-			}
-		}
 	}
 	conn, err := d.DialContext(ctx, network, target)
+	if err != nil {
+		ReportCleanIPFailure(target)
+	} else {
+		ReportCleanIPSuccess(target)
+	}
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
@@ -124,22 +127,20 @@ func DialStealthTLS(ctx context.Context, ep Endpoint, network, addr, host, port 
 	}
 	setDialerInterface(d, ep.BindInterface)
 	target := addr
-	if ep.ResolveIP != "" {
-		if resolved := ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-			target = resolved
-		}
-	} else if ep.BindInterface != "" {
-		resolveHost := host
-		if h, _, err := net.SplitHostPort(addr); err == nil && h != "" {
-			resolveHost = h
-		}
-		if net.ParseIP(resolveHost) == nil {
-			if resolved := ResolveCleanDialAddr(ctx, resolveHost, port, ep.BindInterface); resolved != "" {
-				target = resolved
-			}
-		}
+	resolveHost := host
+	if h, _, err := net.SplitHostPort(addr); err == nil && h != "" {
+		resolveHost = h
 	}
-	return dialTCPWithTLS(ctx, d, network, target, effectiveSNI(ep, host), ep, defaultALPN)
+	if resolved := ResolveEndpointDialAddr(ctx, ep, resolveHost, port); resolved != "" {
+		target = resolved
+	}
+	conn, err := dialTCPWithTLS(ctx, d, network, target, effectiveSNI(ep, host), ep, defaultALPN)
+	if err != nil {
+		ReportCleanIPFailure(target)
+	} else {
+		ReportCleanIPSuccess(target)
+	}
+	return conn, err
 }
 
 // BindUDPWithInterface creates a UDP socket bound to ep.BindInterface when set (used by PHANTOM H3 QUIC lanes).

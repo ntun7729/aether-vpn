@@ -315,12 +315,15 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 			WriteBufferSize:     256 * 1024,
 			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 				target := addr
-				if ep.ResolveIP != "" {
-					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-						target = resolved
-					}
+				if resolved := ResolveEndpointDialAddr(dctx, ep, host, port); resolved != "" {
+					target = resolved
 				}
 				rawConn, derr := netDialer.DialContext(dctx, network, target)
+				if derr != nil {
+					ReportCleanIPFailure(target)
+				} else {
+					ReportCleanIPSuccess(target)
+				}
 				if tc, ok := rawConn.(*net.TCPConn); ok {
 					_ = tc.SetNoDelay(true)
 				}
@@ -328,14 +331,18 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 			},
 			DialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 				target := addr
-				if ep.ResolveIP != "" {
-					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-						target = resolved
-					}
+				if resolved := ResolveEndpointDialAddr(dctx, ep, host, port); resolved != "" {
+					target = resolved
 				}
 				epH1 := ep
 				epH1.ALPNMode = "http/1.1"
-				return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), epH1, []string{"http/1.1"})
+				conn, derr := dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), epH1, []string{"http/1.1"})
+				if derr != nil {
+					ReportCleanIPFailure(target)
+				} else {
+					ReportCleanIPSuccess(target)
+				}
+				return conn, derr
 			},
 			TLSClientConfig: &tls.Config{ServerName: effectiveSNI(ep, host)},
 		}
@@ -350,10 +357,8 @@ func DialBurst(ctx context.Context, ep Endpoint, timeout time.Duration, prof Bur
 			PingTimeout:        10 * time.Second,
 			DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 				target := addr
-				if ep.ResolveIP != "" {
-					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-						target = resolved
-					}
+				if resolved := ResolveEndpointDialAddr(dctx, ep, host, port); resolved != "" {
+					target = resolved
 				}
 				if u.Scheme == "http" {
 					rawConn, derr := netDialer.DialContext(dctx, network, target)

@@ -365,14 +365,8 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 	}
 
 	targetAddr := net.JoinHostPort(host, port)
-	if ep.ResolveIP != "" {
-		if resolved := ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-			targetAddr = resolved
-		}
-	} else if ep.BindInterface != "" {
-		if resolved := ResolveCleanDialAddr(ctx, host, port, ep.BindInterface); resolved != "" {
-			targetAddr = resolved
-		}
+	if resolved := ResolveEndpointDialAddr(ctx, ep, host, port); resolved != "" {
+		targetAddr = resolved
 	}
 
 	hsTO := 3500 * time.Millisecond
@@ -430,10 +424,12 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		}
 	}
 	if derr != nil {
+		ReportCleanIPFailure(targetAddr)
 		_ = qtr.Close()
 		_ = udpConn.Close()
 		return nil, derr
 	}
+	ReportCleanIPSuccess(targetAddr)
 	if qc.ConnectionState().TLS.ECHAccepted {
 		RecordECHResult(sni, true, echPubName, ep.ECHDomain)
 	} else {

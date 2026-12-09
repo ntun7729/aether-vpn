@@ -420,10 +420,8 @@ func (s *ClientSession) dialDirectQUIC(ctx context.Context) error {
 	t0 := time.Now()
 	dPort := s.directTargetPort()
 	targetAddr := net.JoinHostPort(s.host, dPort)
-	if strings.TrimSpace(s.ep.ResolveIP) != "" {
-		if r := carrier.ResolveCleanDialAddr(ctx, s.ep.ResolveIP, dPort, s.ep.BindInterface); r != "" {
-			targetAddr = r
-		}
+	if r := carrier.ResolveEndpointDialAddr(ctx, s.ep, s.host, dPort); r != "" {
+		targetAddr = r
 	}
 	rAddr, err := net.ResolveUDPAddr("udp", targetAddr)
 	if err != nil {

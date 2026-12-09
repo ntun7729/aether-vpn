@@ -268,14 +268,8 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 			QUICConfig:         quicCfg,
 			Dial: func(dctx context.Context, addr string, tcfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
 				dialTarget := addr
-				if ep.ResolveIP != "" {
-					if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-						dialTarget = resolved
-					}
-				} else if ep.BindInterface != "" {
-					if resolved := ResolveCleanDialAddr(dctx, host, port, ep.BindInterface); resolved != "" {
-						dialTarget = resolved
-					}
+				if resolved := ResolveEndpointDialAddr(dctx, ep, host, port); resolved != "" {
+					dialTarget = resolved
 				}
 				udpAddr, rerr := net.ResolveUDPAddr("udp", dialTarget)
 				if rerr != nil {
@@ -285,6 +279,11 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 					}
 				}
 				qconn, qerr := qtr.DialEarly(dctx, udpAddr, tcfg, qcfg)
+				if qerr == nil {
+					ReportCleanIPSuccess(dialTarget)
+				} else {
+					ReportCleanIPFailure(dialTarget)
+				}
 				if qerr != nil && len(tcfg.EncryptedClientHelloConfigList) > 0 {
 					var echRej *tls.ECHRejectionError
 					if errors.As(qerr, &echRej) && len(echRej.RetryConfigList) >= 16 {

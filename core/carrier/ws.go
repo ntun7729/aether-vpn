@@ -1195,16 +1195,15 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 		EnableCompression: false,
 		NetDialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 			target := addr
-			if ep.ResolveIP != "" {
-				if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-					target = resolved
-				}
-			} else if ep.BindInterface != "" {
-				if resolved := ResolveCleanDialAddr(dctx, host, port, ep.BindInterface); resolved != "" {
-					target = resolved
-				}
+			if resolved := ResolveEndpointDialAddr(dctx, ep, host, port); resolved != "" {
+				target = resolved
 			}
 			conn, err := netDialer.DialContext(dctx, network, target)
+			if err != nil {
+				ReportCleanIPFailure(target)
+			} else {
+				ReportCleanIPSuccess(target)
+			}
 			if tc, ok := conn.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)
 			}
@@ -1212,19 +1211,19 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 		},
 		NetDialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 			target := addr
-			if ep.ResolveIP != "" {
-				if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
-					target = resolved
-				}
-			} else if ep.BindInterface != "" {
-				if resolved := ResolveCleanDialAddr(dctx, host, port, ep.BindInterface); resolved != "" {
-					target = resolved
-				}
+			if resolved := ResolveEndpointDialAddr(dctx, ep, host, port); resolved != "" {
+				target = resolved
 			}
 			// WebSocket RFC 6455 requires HTTP/1.1 Upgrade; never negotiate ALPN h2 on WS sockets.
 			epWS := ep
 			epWS.ALPNMode = "http/1.1"
-			return dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), epWS, []string{"http/1.1"})
+			conn, err := dialTCPWithTLS(dctx, netDialer, network, target, effectiveSNI(ep, host), epWS, []string{"http/1.1"})
+			if err != nil {
+				ReportCleanIPFailure(target)
+			} else {
+				ReportCleanIPSuccess(target)
+			}
+			return conn, err
 		},
 	}
 
