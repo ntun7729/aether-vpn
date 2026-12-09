@@ -468,6 +468,8 @@ func ResolveEndpointDialCandidates(ctx context.Context, ep Endpoint, host, port 
 	if len(ips) <= 1 {
 		return []string{net.JoinHostPort(firstIP, usePort)}
 	}
+	// Rank candidates using the active network's learned IP/RTT brain (Wi-Fi vs 4G/5G)!
+	ips = RankIPsForNetwork(dom, ips)
 	now := time.Now()
 	out := make([]string, 0, maxCount)
 	seen := make(map[string]struct{}, maxCount)
@@ -481,19 +483,19 @@ func ResolveEndpointDialCandidates(ctx context.Context, ep Endpoint, host, port 
 		seen[ip] = struct{}{}
 		out = append(out, net.JoinHostPort(ip, usePort))
 	}
-	if !isIPPenalized(firstIP, now) {
-		addCand(firstIP)
-	}
 	for _, ip := range ips {
 		if !isIPPenalized(ip, now) {
 			addCand(ip)
 		}
 	}
-	if len(out) == 0 {
+	if !isIPPenalized(firstIP, now) {
 		addCand(firstIP)
+	}
+	if len(out) == 0 {
 		for _, ip := range ips {
 			addCand(ip)
 		}
+		addCand(firstIP)
 	}
 	return out
 }
@@ -525,11 +527,14 @@ func dialHappyEyeballsTCP(ctx context.Context, nd *net.Dialer, network string, e
 	}
 
 	if len(candidates) == 1 {
+		t0 := time.Now()
 		conn, derr := nd.DialContext(ctx, network, candidates[0])
 		if derr != nil {
 			ReportCleanIPFailure(candidates[0])
+			RecordNetworkIPOutcome(lookupHost, candidates[0], 0, false)
 		} else {
 			ReportCleanIPSuccess(candidates[0])
+			RecordNetworkIPOutcome(lookupHost, candidates[0], time.Since(t0).Milliseconds(), true)
 		}
 		return conn, derr
 	}
@@ -537,15 +542,17 @@ func dialHappyEyeballsTCP(ctx context.Context, nd *net.Dialer, network string, e
 	raceCtx, raceCancel := context.WithCancel(ctx)
 	defer raceCancel()
 	type res struct {
-		addr string
-		conn net.Conn
-		err  error
+		addr  string
+		conn  net.Conn
+		rttMs int64
+		err   error
 	}
 	ch := make(chan res, len(candidates))
 	launch := func(addr string) {
 		go func() {
+			t0 := time.Now()
 			c, e := nd.DialContext(raceCtx, network, addr)
-			ch <- res{addr: addr, conn: c, err: e}
+			ch <- res{addr: addr, conn: c, rttMs: time.Since(t0).Milliseconds(), err: e}
 		}()
 	}
 
@@ -565,10 +572,12 @@ func dialHappyEyeballsTCP(ctx context.Context, nd *net.Dialer, network string, e
 				if r.err == nil && r.conn != nil {
 					winner = r.conn
 					ReportCleanIPSuccess(r.addr)
+					RecordNetworkIPOutcome(lookupHost, r.addr, r.rttMs, true)
 					raceCancel()
 					goto done
 				}
 				ReportCleanIPFailure(r.addr)
+				RecordNetworkIPOutcome(lookupHost, r.addr, 0, false)
 				lastErr = r.err
 				stagger.Stop()
 				launch(candidates[launched])
@@ -587,15 +596,18 @@ func dialHappyEyeballsTCP(ctx context.Context, nd *net.Dialer, network string, e
 				if r.err == nil && r.conn != nil {
 					winner = r.conn
 					ReportCleanIPSuccess(r.addr)
+					RecordNetworkIPOutcome(lookupHost, r.addr, r.rttMs, true)
 					for _, cand := range candidates {
 						if cand != r.addr {
 							ReportCleanIPFailure(cand)
+							RecordNetworkIPOutcome(lookupHost, cand, 0, false)
 						}
 					}
 					raceCancel()
 					goto done
 				}
 				ReportCleanIPFailure(r.addr)
+				RecordNetworkIPOutcome(lookupHost, r.addr, 0, false)
 				lastErr = r.err
 			case <-ctx.Done():
 				lastErr = ctx.Err()

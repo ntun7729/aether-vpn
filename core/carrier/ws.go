@@ -221,9 +221,17 @@ func applyStealthHeaders(h http.Header, ep Endpoint) {
 		if h.Get("Sec-Fetch-Site") == "" {
 			h.Set("Sec-Fetch-Site", "same-origin")
 		}
-		// HTTP/1.1 WebSocket Upgrade requests in Chrome never carry HTTP/2/3 Priority headers
-		if ep.Transport != "ws" && ep.Transport != "helix" && h.Get("Priority") == "" {
-			h.Set("Priority", "u=1, i")
+		// HTTP/1.1 WebSocket Upgrade requests in Chrome never carry HTTP/2/3 Priority or Fetch Mode/Dest headers
+		if ep.Transport != "ws" && ep.Transport != "helix" {
+			if h.Get("Priority") == "" {
+				h.Set("Priority", "u=1, i")
+			}
+			if h.Get("Sec-Fetch-Mode") == "" {
+				h.Set("Sec-Fetch-Mode", "cors")
+			}
+			if h.Get("Sec-Fetch-Dest") == "" {
+				h.Set("Sec-Fetch-Dest", "empty")
+			}
 		}
 	}
 	if ref := strings.TrimSpace(ep.CustomReferer); ref != "" {

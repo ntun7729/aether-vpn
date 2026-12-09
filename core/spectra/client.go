@@ -213,11 +213,15 @@ type ClientSession struct {
 	ctrlMu       sync.Mutex
 	ctrl         *ctrlPipe
 	udpLaneMu    sync.Mutex
-	udpLane      *ctrlPipe
+	udpLanes     [2]*ctrlPipe
+	udpTxSeq     atomic.Uint32
+	rxDedup      udpDedupWindow
+	gamingMode   atomic.Bool
 	reconnecting atomic.Bool
 	ctrlHiCh     chan ctrlMsg
-	udpSendCh    chan ctrlMsg
+	udpSendCh    [2]chan ctrlMsg
 	lastCtrlRxNs atomic.Int64
+	lastH3TryNs  atomic.Int64
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -364,7 +368,7 @@ func DialSession(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig
 		windowProfile:    "auto",
 		rekeyIntervalMin: 10,
 		ctrlHiCh:         make(chan ctrlMsg, 128),
-		udpSendCh:        make(chan ctrlMsg, 256),
+		udpSendCh:        [2]chan ctrlMsg{make(chan ctrlMsg, 256), make(chan ctrlMsg, 256)},
 		ctx:              sctx,
 		cancel:           scancel,
 		onDead:           onDead,
@@ -722,7 +726,8 @@ func (s *ClientSession) dialDirectReality(ctx context.Context) error {
 	s.lastCtrlRxNs.Store(time.Now().UnixNano())
 
 	go s.ctrlReadLoop(cp, resp.Body)
-	go s.openPriorityUDPLane()
+	go s.openPriorityUDPLane(0)
+	go s.openPriorityUDPLane(1)
 	return nil
 }
 
@@ -956,14 +961,16 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 
 	go s.ctrlReadLoop(cp, resp.Body)
 	if mode == ModeNewSession {
-		go s.openPriorityUDPLane()
+		go s.openPriorityUDPLane(0)
+		go s.openPriorityUDPLane(1)
 	}
 	return nil
 }
 
-// openPriorityUDPLane opens a dedicated H3/H2/REALITY stream exclusively for UDP traffic
-// so gaming/VoIP/DNS/YouTube UDP never shares head-of-line queue with bulk TCP or control sync!
-func (s *ClientSession) openPriorityUDPLane() {
+// openPriorityUDPLane opens one of 2 sharded dedicated H3/H2/REALITY streams exclusively for UDP traffic
+// so gaming/VoIP/DNS/YouTube UDP never shares head-of-line queue with bulk TCP or across flows!
+func (s *ClientSession) openPriorityUDPLane(slot int) {
+	slot = slot & 1
 	if s.closed.Load() || s.datagramActive.Load() {
 		return
 	}
@@ -976,6 +983,8 @@ func (s *ClientSession) openPriorityUDPLane() {
 	if _, err := rand.Read(salt[:]); err != nil {
 		return
 	}
+	// Encode lane slot in LSB of random salt (zero wire format change, 100% rolling-upgrade safe).
+	salt[0] = (salt[0] & 0xfe) | byte(slot)
 	envWire, err := BuildStreamOpenEnvelope(s.psk, EnvKindUDPLane, s.sid, epNum, salt, false, Address{}, nil)
 	if err != nil {
 		return
@@ -992,7 +1001,7 @@ func (s *ClientSession) openPriorityUDPLane() {
 
 	if s.realityH2 != nil {
 		rt = s.realityH2
-		reqURL = fmt.Sprintf("https://%s%s", net.JoinHostPort(s.realityCoverSNI(), s.directTargetPort()), RotatingEdgePaths[1])
+		reqURL = fmt.Sprintf("https://%s%s", net.JoinHostPort(s.realityCoverSNI(), s.directTargetPort()), RotatingEdgePaths[1+slot])
 	} else if s.useH3.Load() {
 		l, lerr := carrier.AcquireSharedH3WithLimit(s.ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn)
 		if lerr != nil {
@@ -1061,26 +1070,26 @@ func (s *ClientSession) openPriorityUDPLane() {
 		openedAt: time.Now(),
 	}
 	s.udpLaneMu.Lock()
-	old := s.udpLane
-	s.udpLane = lane
+	old := s.udpLanes[slot]
+	s.udpLanes[slot] = lane
 	s.udpLaneMu.Unlock()
 	if old != nil {
 		old.close()
 	}
 	s.udpMode.Store("priority-lane")
-	go s.udpLaneReadLoop(lane, resp.Body)
+	go s.udpLaneReadLoop(slot, lane, resp.Body)
 }
 
-func (s *ClientSession) udpLaneReadLoop(lane *ctrlPipe, r io.Reader) {
+func (s *ClientSession) udpLaneReadLoop(slot int, lane *ctrlPipe, r io.Reader) {
 	defer func() {
 		lane.close()
 		s.udpLaneMu.Lock()
-		if s.udpLane == lane {
-			s.udpLane = nil
+		if s.udpLanes[slot] == lane {
+			s.udpLanes[slot] = nil
 		}
 		s.udpLaneMu.Unlock()
 		if !s.closed.Load() && !s.datagramActive.Load() {
-			time.AfterFunc(300*time.Millisecond, s.openPriorityUDPLane)
+			time.AfterFunc(300*time.Millisecond, func() { s.openPriorityUDPLane(slot) })
 		}
 	}()
 	scratch := make([]byte, 8192)
@@ -1089,14 +1098,31 @@ func (s *ClientSession) udpLaneReadLoop(lane *ctrlPipe, r io.Reader) {
 		if err != nil {
 			return
 		}
-		if len(payload) < 6 || payload[0] != CtrlUDP {
+		if len(payload) < 6 {
 			continue
 		}
-		s.rxBytes.Add(uint64(len(payload)))
-		flowID := binary.BigEndian.Uint32(payload[1:5])
-		addr, n, derr := decodeAddress(payload[5:])
-		if derr == nil && s.onUDP != nil {
-			s.onUDP(flowID, addr, append([]byte(nil), payload[5+n:]...))
+		switch payload[0] {
+		case CtrlUDP:
+			s.rxBytes.Add(uint64(len(payload)))
+			flowID := binary.BigEndian.Uint32(payload[1:5])
+			addr, n, derr := decodeAddress(payload[5:])
+			if derr == nil && s.onUDP != nil {
+				s.onUDP(flowID, addr, append([]byte(nil), payload[5+n:]...))
+			}
+		case CtrlUDPDedup:
+			if len(payload) < 10 {
+				continue
+			}
+			seq := binary.BigEndian.Uint32(payload[1:5])
+			if !s.rxDedup.Accept(seq) {
+				continue
+			}
+			s.rxBytes.Add(uint64(len(payload)))
+			flowID := binary.BigEndian.Uint32(payload[5:9])
+			addr, n, derr := decodeAddress(payload[9:])
+			if derr == nil && s.onUDP != nil {
+				s.onUDP(flowID, addr, append([]byte(nil), payload[9+n:]...))
+			}
 		}
 	}
 }
@@ -1193,7 +1219,8 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body io.ReadCloser) {
 
 func (s *ClientSession) startBackgroundLoops() {
 	go s.ctrlWriteLoop()
-	go s.udpWriteLoop()
+	go s.udpWriteLoop(0)
+	go s.udpWriteLoop(1)
 	go s.maintenanceLoop()
 }
 
@@ -1216,24 +1243,28 @@ func (s *ClientSession) ctrlWriteLoop() {
 	}
 }
 
-func (s *ClientSession) udpWriteLoop() {
+func (s *ClientSession) udpWriteLoop(slot int) {
+	ch := s.udpSendCh[slot]
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case msg := <-s.udpSendCh:
+		case msg := <-ch:
 			s.udpLaneMu.Lock()
-			lane := s.udpLane
+			lane := s.udpLanes[slot]
+			if (lane == nil || lane.closed.Load()) && s.udpLanes[1-slot] != nil && !s.udpLanes[1-slot].closed.Load() {
+				lane = s.udpLanes[1-slot]
+			}
 			s.udpLaneMu.Unlock()
 			if lane != nil && !lane.closed.Load() {
 				if err := lane.writeFrame(msg.msgType, msg.payload); err == nil {
 					if !s.directMode && (lane.txBytes.Load() >= EdgeRolloverBytes || time.Since(lane.openedAt) >= EdgeRolloverAge) {
-						go s.openPriorityUDPLane()
+						go s.openPriorityUDPLane(slot)
 					}
 					continue
 				}
 			}
-			// Fallback to control stream if priority UDP lane is reconnecting
+			// Fallback to control stream if priority UDP lanes are reconnecting
 			s.ctrlMu.Lock()
 			cp := s.ctrl
 			s.ctrlMu.Unlock()
@@ -1293,6 +1324,18 @@ func (s *ClientSession) ctrlReadLoop(cp *ctrlPipe, r io.Reader) {
 					s.onUDP(flowID, addr, append([]byte(nil), body[4+n:]...))
 				}
 			}
+		case CtrlUDPDedup:
+			if len(body) >= 9 {
+				seq := binary.BigEndian.Uint32(body[0:4])
+				if s.rxDedup.Accept(seq) {
+					flowID := binary.BigEndian.Uint32(body[4:8])
+					addr, n, derr := decodeAddress(body[8:])
+					if derr == nil && s.onUDP != nil {
+						s.rxBytes.Add(uint64(len(body[8+n:])))
+						s.onUDP(flowID, addr, append([]byte(nil), body[8+n:]...))
+					}
+				}
+			}
 		case CtrlSync:
 			if s.onSync != nil && len(body) > 0 {
 				s.onSync(append([]byte(nil), body...))
@@ -1319,6 +1362,33 @@ func (s *ClientSession) ctrlReadLoop(cp *ctrlPipe, r io.Reader) {
 	}
 }
 
+// dialEdgeResumeAdaptive attempts fast ModeResume on the preferred protocol (H3 or H2) and,
+// if H3 stalls/drops mid-session (e.g. ISP UDP/443 throttling), seamlessly switches in-place to H2
+// without killing the active session or running a new ML-KEM handshake!
+func (s *ClientSession) dialEdgeResumeAdaptive(ctx context.Context, preferH3 bool) error {
+	if preferH3 {
+		h3Ctx, h3Cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := s.dialEdgeControl(h3Ctx, true, ModeResume)
+		h3Cancel()
+		if err == nil {
+			return nil
+		}
+		// Seamless in-place H3 -> H2 fallback!
+		if !s.closed.Load() && !strings.EqualFold(strings.TrimSpace(s.ep.ALPNMode), "h3") {
+			h2Ctx, h2Cancel := context.WithTimeout(ctx, 5*time.Second)
+			h2Err := s.dialEdgeControl(h2Ctx, false, ModeResume)
+			h2Cancel()
+			if h2Err == nil {
+				go s.openPriorityUDPLane(0)
+				go s.openPriorityUDPLane(1)
+				return nil
+			}
+		}
+		return err
+	}
+	return s.dialEdgeControl(ctx, false, ModeResume)
+}
+
 func (s *ClientSession) rolloverEdgeControl() {
 	if s.closed.Load() || s.directMode || !s.reconnecting.CompareAndSwap(false, true) {
 		return
@@ -1326,7 +1396,7 @@ func (s *ClientSession) rolloverEdgeControl() {
 	defer s.reconnecting.Store(false)
 	ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
 	defer cancel()
-	_ = s.dialEdgeControl(ctx, s.useH3.Load(), ModeResume)
+	_ = s.dialEdgeResumeAdaptive(ctx, s.useH3.Load())
 }
 
 func (s *ClientSession) handleCtrlDrop(dropped *ctrlPipe) {
@@ -1341,7 +1411,7 @@ func (s *ClientSession) handleCtrlDrop(dropped *ctrlPipe) {
 			defer s.reconnecting.Store(false)
 			ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
 			defer cancel()
-			if err := s.dialEdgeControl(ctx, s.useH3.Load(), ModeResume); err == nil {
+			if err := s.dialEdgeResumeAdaptive(ctx, s.useH3.Load()); err == nil {
 				return
 			}
 			if s.onDead != nil && !s.closed.Load() {
@@ -1352,6 +1422,27 @@ func (s *ClientSession) handleCtrlDrop(dropped *ctrlPipe) {
 	}
 	if s.onDead != nil && !s.closed.Load() {
 		s.onDead()
+	}
+}
+
+func (s *ClientSession) tryEdgeH3Upgrade() {
+	if s.closed.Load() || s.directMode || s.isCleartext || s.useH3.Load() || isDirectTCPOnlyPaaS(s.host) {
+		return
+	}
+	alpn := strings.ToLower(strings.TrimSpace(s.ep.ALPNMode))
+	if alpn == "h2" || alpn == "http/1.1" || alpn == "http1" || alpn == "h1" {
+		return
+	}
+	if !s.reconnecting.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.reconnecting.Store(false)
+	ctx, cancel := context.WithTimeout(s.ctx, 2500*time.Millisecond)
+	defer cancel()
+	if err := s.dialEdgeControl(ctx, true, ModeResume); err == nil {
+		// UDP/443 recovered — refresh both UDP lanes on native H3 seamlessly!
+		go s.openPriorityUDPLane(0)
+		go s.openPriorityUDPLane(1)
 	}
 }
 
@@ -1371,6 +1462,21 @@ func (s *ClientSession) maintenanceLoop() {
 			select {
 			case s.ctrlHiCh <- ctrlMsg{msgType: CtrlPing, payload: ts[:]}:
 			default:
+			}
+			// Seamless mid-session H3 <-> H2 watchdog:
+			// 1) If H3 control went silent (>32s without pong), proactively roll over (with automatic H2 fallback).
+			// 2) If currently on H2 edge, probe H3 every 45s so we auto-upgrade back to QUIC/H3 once UDP recovers!
+			if !s.directMode {
+				lastRx := s.lastCtrlRxNs.Load()
+				if lastRx > 0 && time.Since(time.Unix(0, lastRx)) > 32*time.Second {
+					go s.rolloverEdgeControl()
+				} else if !s.useH3.Load() && !s.isCleartext && !isDirectTCPOnlyPaaS(s.host) {
+					nowNs := time.Now().UnixNano()
+					if prev := s.lastH3TryNs.Load(); nowNs-prev >= int64(45*time.Second) {
+						s.lastH3TryNs.Store(nowNs)
+						go s.tryEdgeH3Upgrade()
+					}
+				}
 			}
 			// Periodic forward-secret epoch rekeying
 			s.knobMu.RLock()
@@ -1503,8 +1609,27 @@ func (s *ClientSession) SendUDP(flowID uint32, host string, port uint16, payload
 		return errors.New("spectra: udp payload too large")
 	}
 	s.txBytes.Add(uint64(len(payload)))
+	// Gaming Mode: mirror tiny critical UDP packets (<= 256B, non-DNS) across both H3/H2 UDP lanes
+	// with receiver-side sequence deduplication to neutralize mobile/edge packet loss!
+	if s.gamingMode.Load() && port != 53 && len(payload) <= 256 {
+		seq := s.udpTxSeq.Add(1)
+		dbuf := make([]byte, 4+len(buf))
+		binary.BigEndian.PutUint32(dbuf[0:4], seq)
+		copy(dbuf[4:], buf)
+		msg := ctrlMsg{msgType: CtrlUDPDedup, payload: dbuf}
+		select {
+		case s.udpSendCh[0] <- msg:
+		default:
+		}
+		select {
+		case s.udpSendCh[1] <- msg:
+		default:
+		}
+		return nil
+	}
+	slot := int(flowID & 1)
 	select {
-	case s.udpSendCh <- ctrlMsg{msgType: CtrlUDP, payload: buf}:
+	case s.udpSendCh[slot] <- ctrlMsg{msgType: CtrlUDP, payload: buf}:
 		return nil
 	default:
 		return nil
@@ -1551,8 +1676,15 @@ func (s *ClientSession) SetWindowProfile(w string) {
 	s.knobMu.Lock()
 	if strings.TrimSpace(w) != "" {
 		s.windowProfile = strings.ToLower(strings.TrimSpace(w))
+		if s.windowProfile == "gaming" {
+			s.gamingMode.Store(true)
+		}
 	}
 	s.knobMu.Unlock()
+}
+
+func (s *ClientSession) SetGamingMode(enabled bool) {
+	s.gamingMode.Store(enabled)
 }
 
 func (s *ClientSession) SetRekeyIntervalMin(min int) {
@@ -1575,8 +1707,22 @@ func (s *ClientSession) TriggerRoaming() {
 	if !s.directMode {
 		carrier.EvictSharedH3All()
 		carrier.EvictSharedH2All()
-		go s.rolloverEdgeControl()
-		go s.openPriorityUDPLane()
+		// Re-try H3 first on new interface (e.g. switched from UDP-blocked Wi-Fi to 5G!) with automatic H2 fallback.
+		go func() {
+			if s.closed.Load() || !s.reconnecting.CompareAndSwap(false, true) {
+				return
+			}
+			defer s.reconnecting.Store(false)
+			ctx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
+			defer cancel()
+			wantH3 := !s.isCleartext && !isDirectTCPOnlyPaaS(s.host) && !strings.EqualFold(strings.TrimSpace(s.ep.ALPNMode), "h2")
+			if err := s.dialEdgeResumeAdaptive(ctx, wantH3); err == nil {
+				go s.openPriorityUDPLane(0)
+				go s.openPriorityUDPLane(1)
+			} else if s.onDead != nil && !s.closed.Load() {
+				s.onDead()
+			}
+		}()
 	} else if s.onDead != nil {
 		// Direct mode: trigger fast session re-dial on new physical network interface
 		go s.onDead()
@@ -1682,11 +1828,14 @@ func (s *ClientSession) Close() error {
 			cp.close()
 		}
 		s.udpLaneMu.Lock()
-		ul := s.udpLane
-		s.udpLane = nil
+		ul0, ul1 := s.udpLanes[0], s.udpLanes[1]
+		s.udpLanes[0], s.udpLanes[1] = nil, nil
 		s.udpLaneMu.Unlock()
-		if ul != nil {
-			ul.close()
+		if ul0 != nil {
+			ul0.close()
+		}
+		if ul1 != nil {
+			ul1.close()
 		}
 		s.directMu.Lock()
 		qc, qtr, uc := s.directQC, s.directQTr, s.directUDPConn

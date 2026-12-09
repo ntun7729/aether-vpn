@@ -63,11 +63,15 @@ type ServerSession struct {
 	windowProfile string
 
 	ctrlHiCh     chan ctrlMsg
-	udpSendCh    chan ctrlMsg
+	udpSendCh    [2]chan ctrlMsg
+	udpTxSeq     atomic.Uint32
+	rxDedup      udpDedupWindow
+	gamingMode   atomic.Bool
 	ctrlCancelMu sync.Mutex
 	ctrlCancel   context.CancelFunc
 	udpCancelMu  sync.Mutex
-	udpCancel    context.CancelFunc
+	udpCancels   [2]context.CancelFunc
+	udpLaneUp    [2]atomic.Bool
 	hasUDPLane   atomic.Bool
 
 	lastActive    atomic.Int64
@@ -106,8 +110,15 @@ func (ss *ServerSession) SetWindowProfile(w string) {
 	ss.knobMu.Lock()
 	if strings.TrimSpace(w) != "" {
 		ss.windowProfile = strings.ToLower(strings.TrimSpace(w))
+		if ss.windowProfile == "gaming" {
+			ss.gamingMode.Store(true)
+		}
 	}
 	ss.knobMu.Unlock()
+}
+
+func (ss *ServerSession) SetGamingMode(enabled bool) {
+	ss.gamingMode.Store(enabled)
 }
 
 func (ss *ServerSession) currentShaper() PaddingShaper {
@@ -154,8 +165,30 @@ func (ss *ServerSession) SendUDP(flowID uint32, host string, port uint16, payloa
 	ss.txBytes.Add(uint64(len(payload)))
 
 	if ss.hasUDPLane.Load() {
+		// In Gaming Mode, mirror tiny critical UDP packets (<= 256B, non-DNS) across both lanes
+		// with sequence deduplication to eliminate packet-loss jitter over Cloudflare Edge!
+		if ss.gamingMode.Load() && port != 53 && len(payload) <= 256 && ss.udpLaneUp[0].Load() && ss.udpLaneUp[1].Load() {
+			seq := ss.udpTxSeq.Add(1)
+			dbuf := make([]byte, 4+len(buf))
+			binary.BigEndian.PutUint32(dbuf[0:4], seq)
+			copy(dbuf[4:], buf)
+			msg := ctrlMsg{msgType: CtrlUDPDedup, payload: dbuf}
+			select {
+			case ss.udpSendCh[0] <- msg:
+			default:
+			}
+			select {
+			case ss.udpSendCh[1] <- msg:
+			default:
+			}
+			return nil
+		}
+		slot := int(flowID & 1)
+		if !ss.udpLaneUp[slot].Load() && ss.udpLaneUp[1-slot].Load() {
+			slot = 1 - slot
+		}
 		select {
-		case ss.udpSendCh <- ctrlMsg{msgType: CtrlUDP, payload: buf}:
+		case ss.udpSendCh[slot] <- ctrlMsg{msgType: CtrlUDP, payload: buf}:
 			return nil
 		default:
 			return nil
@@ -275,8 +308,11 @@ func (ss *ServerSession) Close() error {
 		}
 		ss.ctrlCancelMu.Unlock()
 		ss.udpCancelMu.Lock()
-		if ss.udpCancel != nil {
-			ss.udpCancel()
+		for i := range ss.udpCancels {
+			if ss.udpCancels[i] != nil {
+				ss.udpCancels[i]()
+				ss.udpCancels[i] = nil
+			}
 		}
 		ss.udpCancelMu.Unlock()
 		ss.directMu.Lock()
@@ -557,32 +593,38 @@ func (sv *Server) handleHTTPUDPLane(w http.ResponseWriter, r *http.Request, flus
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	slot := int(openReq.StreamSalt[0] & 1)
 	lctx, lcancel := context.WithCancel(r.Context())
 	sess.udpCancelMu.Lock()
-	if sess.udpCancel != nil {
-		sess.udpCancel()
+	if sess.udpCancels[slot] != nil {
+		sess.udpCancels[slot]()
 	}
-	sess.udpCancel = lcancel
+	sess.udpCancels[slot] = lcancel
 	sess.udpCancelMu.Unlock()
+	sess.udpLaneUp[slot].Store(true)
 	sess.hasUDPLane.Store(true)
 	sess.udpMode.Store("priority-lane")
 
 	defer func() {
 		lcancel()
-		sess.hasUDPLane.Store(false)
+		sess.udpLaneUp[slot].Store(false)
+		if !sess.udpLaneUp[0].Load() && !sess.udpLaneUp[1].Load() {
+			sess.hasUDPLane.Store(false)
+		}
 	}()
 
 	var writeMu sync.Mutex
 	doneWrite := make(chan struct{})
 	go func() {
 		defer close(doneWrite)
+		laneCh := sess.udpSendCh[slot]
 		for {
 			select {
 			case <-lctx.Done():
 				return
 			case <-sess.ctx.Done():
 				return
-			case msg := <-sess.udpSendCh:
+			case msg := <-laneCh:
 				frame := make([]byte, 1+len(msg.payload))
 				frame[0] = msg.msgType
 				copy(frame[1:], msg.payload)
@@ -609,15 +651,33 @@ func (sv *Server) handleHTTPUDPLane(w http.ResponseWriter, r *http.Request, flus
 		if rerr != nil {
 			break
 		}
-		if len(payload) < 6 || payload[0] != CtrlUDP {
+		if len(payload) < 6 {
 			continue
 		}
-		sess.touch()
-		sess.rxBytes.Add(uint64(len(payload)))
-		flowID := binary.BigEndian.Uint32(payload[1:5])
-		addr, n, derr := decodeAddress(payload[5:])
-		if derr == nil && sv.onUDP != nil {
-			sv.onUDP(sess, flowID, addr, append([]byte(nil), payload[5+n:]...))
+		switch payload[0] {
+		case CtrlUDP:
+			sess.touch()
+			sess.rxBytes.Add(uint64(len(payload)))
+			flowID := binary.BigEndian.Uint32(payload[1:5])
+			addr, n, derr := decodeAddress(payload[5:])
+			if derr == nil && sv.onUDP != nil {
+				sv.onUDP(sess, flowID, addr, append([]byte(nil), payload[5+n:]...))
+			}
+		case CtrlUDPDedup:
+			if len(payload) < 10 {
+				continue
+			}
+			seq := binary.BigEndian.Uint32(payload[1:5])
+			if !sess.rxDedup.Accept(seq) {
+				continue
+			}
+			sess.touch()
+			sess.rxBytes.Add(uint64(len(payload)))
+			flowID := binary.BigEndian.Uint32(payload[5:9])
+			addr, n, derr := decodeAddress(payload[9:])
+			if derr == nil && sv.onUDP != nil {
+				sv.onUDP(sess, flowID, addr, append([]byte(nil), payload[9+n:]...))
+			}
 		}
 	}
 	lcancel()
@@ -918,7 +978,7 @@ func (sv *Server) createSession(
 		morphMode:       "off",
 		windowProfile:   "auto",
 		ctrlHiCh:        make(chan ctrlMsg, 128),
-		udpSendCh:       make(chan ctrlMsg, 256),
+		udpSendCh:       [2]chan ctrlMsg{make(chan ctrlMsg, 256), make(chan ctrlMsg, 256)},
 	}
 	sess.activeProto.Store(activeProto)
 	sess.udpMode.Store(udpMode)
@@ -1066,6 +1126,18 @@ func (sv *Server) runControlSessionLoop(parentCtx context.Context, sess *ServerS
 				if derr == nil && sv.onUDP != nil {
 					sess.rxBytes.Add(uint64(len(body[4+n:])))
 					sv.onUDP(sess, flowID, addr, append([]byte(nil), body[4+n:]...))
+				}
+			}
+		case CtrlUDPDedup:
+			if len(body) >= 9 {
+				seq := binary.BigEndian.Uint32(body[0:4])
+				if sess.rxDedup.Accept(seq) {
+					flowID := binary.BigEndian.Uint32(body[4:8])
+					addr, n, derr := decodeAddress(body[8:])
+					if derr == nil && sv.onUDP != nil {
+						sess.rxBytes.Add(uint64(len(body[8+n:])))
+						sv.onUDP(sess, flowID, addr, append([]byte(nil), body[8+n:]...))
+					}
 				}
 			}
 		case CtrlSync:
@@ -1250,6 +1322,18 @@ func (sv *Server) ApplyRuntimeSettings(paddingMode, morphMode, windowProfile str
 			sess.SetMorphMode(morphMode)
 			sess.SetWindowProfile(windowProfile)
 		}
+	}
+}
+
+func (sv *Server) ApplyGamingMode(enabled bool) {
+	sv.mu.RLock()
+	list := make([]*ServerSession, 0, len(sv.sessions))
+	for _, sess := range sv.sessions {
+		list = append(list, sess)
+	}
+	sv.mu.RUnlock()
+	for _, sess := range list {
+		sess.SetGamingMode(enabled)
 	}
 }
 

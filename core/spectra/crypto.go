@@ -59,6 +59,7 @@ const (
 	CtrlSync     byte = 0x04
 	CtrlRekey    byte = 0x05
 	CtrlRekeyAck byte = 0x06
+	CtrlUDPDedup byte = 0x07 // [4B seq][4B flowID][addr][payload] — mirrored anti-loss Gaming UDP
 
 	// Encrypted chunk flags.
 	FlagFIN       byte = 0x01

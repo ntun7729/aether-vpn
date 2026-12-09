@@ -35,6 +35,13 @@ Custom multi-path encrypted VPN (`Aether v1`: X25519 + XChaCha20-Poly1305 + PSK)
    - Exported functions/methods/structs in `package aethermobile` must use only `gomobile`-supported types (primitives, `string`, `[]byte`, exported structs/interfaces, `error` — no generics, maps, slices of structs, or `uint64` in exported signatures).
 6. **Dockerfile Scope:**
    - `Dockerfile` only copies `go.mod`, `go.sum*`, `core/`, and `cmd/aether-server/`. Do not make `cmd/aether-server` depend on `mobile/` or `cmd/aether-client/`.
+7. **Default Android-First Scope & Evidence-Only Audits:**
+   - Unless explicitly requested, keep changes scoped to `core/`, `cmd/aether-server/`, `mobile/`, and `android/` (leave `desktop/` and `cf-worker/` untouched).
+   - Report only 100% proven errors backed by compiler, test, log, or live-probe evidence — never speculative/instinct-only findings.
+8. **Full-Stack Config Sync & Dashboard Parity:**
+   - Any new protocol, profile, or setting toggle (e.g., `spectra`, `direct_zero_copy`) must be wired end-to-end across `android/.../ConfigStore.kt` (`toCoreJson`, `toSyncPatchJson`, `sameEffectiveSettings`, `mergeFromServerSync`, `toShareUri`/`fromShareUri`), `mobile/mobile.go`, `cmd/aether-server/main.go` (`SyncConfig`, `SyncPatch`, `getSyncConfig`, `applySyncPatch`), and `cmd/aether-server/dashboard.go` (web controls).
+9. **Keep `mobile/go.mod` Minimal:**
+   - Do not commit `go get` / `go mod tidy` mutations to `mobile/go.mod`; GitHub Actions `.github/workflows/build-apk.yml` pins `gvisor` and builds `aether.aar` + signed APK cleanly.
 
 ## Secrets & Sensitive Files
 
@@ -50,6 +57,8 @@ Run the relevant checks before claiming any change is complete:
 - **Build server & client:** `go build ./cmd/aether-server && go build ./cmd/aether-client`
 - **Verify mobile module compiles:** `cd mobile && go vet ./...` (full `.aar` + APK build runs in `.github/workflows/build-apk.yml`)
 - **Cloudflare Worker syntax/dry-run:** `cd cf-worker && npx wrangler deploy --dry-run` (or `node --check src/index.js`)
+- **Android APK builds:** Prefer GitHub Actions (`.github/workflows/build-apk.yml`) over installing Android SDK/NDK locally in WSL2.
+- **Local WSL2 Go verification:** Use `/home/nyan/.local/go/bin/go` for fast `go vet` and `go test -race ./core/... ./cmd/aether-server/...`.
 - If `go` or Android/Gradle toolchains are not installed in the current environment, state that explicitly rather than claiming tests passed.
 
 ## Code & Concurrency Conventions

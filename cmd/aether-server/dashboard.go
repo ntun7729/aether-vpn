@@ -17,7 +17,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "16.0.1"
+const serverVersion = "18.0.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -161,6 +161,15 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) bool {
 		s.dnsCache.Flush()
 		s.udpDNSCache.Flush()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return true
+
+	case subPath == "/api/adblock/refresh" && r.Method == http.MethodPost:
+		if s.adblockMgr != nil {
+			go func() {
+				_ = s.adblockMgr.RefreshNow(r.Context())
+			}()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "adblock_stats": s.adblockMgr.Stats()})
 		return true
 	}
 
@@ -517,6 +526,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		"dns_aaaa_filtered": dnsAAAA,
 		"dns_cache_size":    s.udpDNSCache.Size(),
 		"dns_cache_hit_pct": hitPct,
+		"adblock_stats":     s.adblockMgr.Stats(),
 		"ws_url":            wsURL,
 		"fallback_default":  sc.FallbackURL,
 		"psk_set":           len(s.psk) > 0,
@@ -528,8 +538,11 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"upstream_dns":        sc.UpstreamDNS,
 			"block_dot":           sc.BlockDoT,
 			"adblock_sni":         sc.AdblockSNI,
+			"adblock_preset":      sc.AdblockPreset,
+			"adblock_custom_urls": sc.AdblockCustomURLs,
 			"adblock_block":       sc.AdblockBlock,
 			"adblock_allow":       sc.AdblockAllow,
+			"gaming_mode":         sc.GamingMode,
 			"filter_aaaa":         sc.FilterAAAA,
 			"cipher":              sc.Cipher,
 			"transport":           sc.Transport,

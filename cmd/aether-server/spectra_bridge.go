@@ -35,8 +35,9 @@ func (s *Server) initSpectraServer() {
 		},
 	)
 	s.spectraSrv.SetOnSessionStart(func(sess *spectra.ServerSession) {
+		cfg := s.getSyncConfig()
+		sess.SetGamingMode(cfg.GamingMode)
 		if !sess.HasClientTuning() {
-			cfg := s.getSyncConfig()
 			sess.SetPaddingMode(cfg.PaddingMode)
 			sess.SetMorphMode(cfg.MorphMode)
 			sess.SetWindowProfile(cfg.WindowProfile)
@@ -89,9 +90,9 @@ func (s *Server) handleSpectraStream(ctx context.Context, sess *spectra.ServerSe
 	defer st.Close()
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	blocker := s.blocker
 	dialTimeoutSec := s.dialTimeoutSec
 	s.cfgMu.RUnlock()
+	blocker := s.activeBlocker()
 	if dialTimeoutSec < 3 {
 		dialTimeoutSec = 10
 	}
@@ -105,6 +106,7 @@ func (s *Server) handleSpectraStream(ctx context.Context, sess *spectra.ServerSe
 	var firstChunk []byte
 	if blocker != nil && blocker.Enabled() {
 		if blocker.IsBlocked(addr.Host) {
+			s.adblockMgr.RecordBlocked(addr.Host)
 			if sess != nil {
 				sess.RecordBlockedConn(addr.Host, addr.Port)
 			}
@@ -120,6 +122,7 @@ func (s *Server) handleSpectraStream(ctx context.Context, sess *spectra.ServerSe
 			}
 			firstChunk = peekBuf[:n]
 			if sni, ok := adblock.ExtractTLSSNI(firstChunk); ok && blocker.IsBlocked(sni) {
+				s.adblockMgr.RecordBlocked(sni)
 				if sess != nil {
 					sess.RecordBlockedConn(sni, addr.Port)
 				}
@@ -184,10 +187,10 @@ func (s *Server) handleSpectraStream(ctx context.Context, sess *spectra.ServerSe
 func (s *Server) handleSpectraUDP(sess *spectra.ServerSession, flowID uint32, addr spectra.Address, payload []byte) {
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	blocker := s.blocker
 	upstreams := s.upstreamDNS
 	quicMode := s.quicMode
 	s.cfgMu.RUnlock()
+	blocker := s.activeBlocker()
 
 	if blockDoT && addr.Port == 853 {
 		return
@@ -204,7 +207,31 @@ func (s *Server) handleSpectraUDP(sess *spectra.ServerSession, flowID uint32, ad
 		return
 	}
 	if blocker != nil && blocker.Enabled() && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
+		s.adblockMgr.RecordBlocked(addr.Host)
 		sess.RecordBlockedConn(addr.Host, addr.Port)
+		return
+	}
+
+	// Fast-path: reuse cached destination & Full-Cone NAT socket with zero goroutine spawn!
+	sid := sess.ID()
+	s.spectraUDPMu.Lock()
+	if flows := s.spectraUDP[sid]; flows != nil {
+		if relay, ok := flows[flowID]; ok && relay.dstAddr != nil && relay.dstHost == addr.Host && relay.dstPort == addr.Port {
+			relay.lastActive = time.Now()
+			dst := relay.dstAddr
+			conn := relay.conn
+			s.spectraUDPMu.Unlock()
+			_, _ = conn.WriteToUDP(payload, dst)
+			return
+		}
+	}
+	s.spectraUDPMu.Unlock()
+
+	if parsed := net.ParseIP(addr.Host); parsed != nil {
+		if !s.guard.AllowPrivate && netguard.IsBlockedIP(parsed) {
+			return
+		}
+		s.sendValidatedSpectraUDP(sess, flowID, addr.Host, addr.Port, parsed, payload)
 		return
 	}
 
@@ -212,18 +239,9 @@ func (s *Server) handleSpectraUDP(sess *spectra.ServerSession, flowID uint32, ad
 	go func() {
 		ctx, cancel := context.WithTimeout(sess.Context(), 4*time.Second)
 		defer cancel()
-		var ip net.IP
-		if parsed := net.ParseIP(addr.Host); parsed != nil {
-			if !s.guard.AllowPrivate && netguard.IsBlockedIP(parsed) {
-				return
-			}
-			ip = parsed
-		} else {
-			var err error
-			ip, err = s.guard.ResolveAndValidate(ctx, addr.Host)
-			if err != nil {
-				return
-			}
+		ip, err := s.guard.ResolveAndValidate(ctx, addr.Host)
+		if err != nil {
+			return
 		}
 		s.sendValidatedSpectraUDP(sess, flowID, addr.Host, addr.Port, ip, pktCopy)
 	}()
@@ -257,6 +275,8 @@ func (s *Server) sendValidatedSpectraUDP(sess *spectra.ServerSession, flowID uin
 			s.spectraUDPMu.Unlock()
 			return
 		}
+		_ = udpConn.SetReadBuffer(1 << 20)
+		_ = udpConn.SetWriteBuffer(1 << 20)
 		rctx, rcancel := context.WithCancel(sess.Context())
 		relay = &udpRelay{
 			conn:       udpConn,
@@ -305,6 +325,9 @@ func (s *Server) spectraUDPReadLoop(ctx context.Context, sess *spectra.ServerSes
 		n, src, err := relay.conn.ReadFromUDP(buf)
 		if err != nil {
 			return
+		}
+		if src == nil || (!s.guard.AllowPrivate && netguard.IsBlockedIP(src.IP)) {
+			continue
 		}
 		s.spectraUDPMu.Lock()
 		relay.lastActive = time.Now()

@@ -57,9 +57,9 @@ func (s *Server) handleQuantaStream(ctx context.Context, sess *quanta.ServerSess
 	defer st.Close()
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	blocker := s.blocker
 	dialTimeoutSec := s.dialTimeoutSec
 	s.cfgMu.RUnlock()
+	blocker := s.activeBlocker()
 	if dialTimeoutSec < 3 {
 		dialTimeoutSec = 10
 	}
@@ -73,6 +73,7 @@ func (s *Server) handleQuantaStream(ctx context.Context, sess *quanta.ServerSess
 	var firstChunk []byte
 	if blocker != nil && blocker.Enabled() {
 		if blocker.IsBlocked(addr.Host) {
+			s.adblockMgr.RecordBlocked(addr.Host)
 			if sess != nil {
 				sess.RecordBlockedConn(addr.Host, addr.Port)
 			}
@@ -88,6 +89,7 @@ func (s *Server) handleQuantaStream(ctx context.Context, sess *quanta.ServerSess
 			}
 			firstChunk = peekBuf[:n]
 			if sni, ok := adblock.ExtractTLSSNI(firstChunk); ok && blocker.IsBlocked(sni) {
+				s.adblockMgr.RecordBlocked(sni)
 				if sess != nil {
 					sess.RecordBlockedConn(sni, addr.Port)
 				}
@@ -154,10 +156,10 @@ func (s *Server) handleQuantaStream(ctx context.Context, sess *quanta.ServerSess
 func (s *Server) handleQuantaUDP(sess *quanta.ServerSession, flowID uint32, addr quanta.Address, payload []byte) {
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	blocker := s.blocker
 	upstreams := s.upstreamDNS
 	quicMode := s.quicMode
 	s.cfgMu.RUnlock()
+	blocker := s.activeBlocker()
 
 	if blockDoT && addr.Port == 853 {
 		return
@@ -174,7 +176,31 @@ func (s *Server) handleQuantaUDP(sess *quanta.ServerSession, flowID uint32, addr
 		return
 	}
 	if blocker != nil && blocker.Enabled() && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
+		s.adblockMgr.RecordBlocked(addr.Host)
 		sess.RecordBlockedConn(addr.Host, addr.Port)
+		return
+	}
+
+	// Fast-path: reuse cached destination & Full-Cone NAT socket with zero goroutine spawn!
+	sid := sess.ID()
+	s.quantaUDPMu.Lock()
+	if flows := s.quantaUDP[sid]; flows != nil {
+		if relay, ok := flows[flowID]; ok && relay.dstAddr != nil && relay.dstHost == addr.Host && relay.dstPort == addr.Port {
+			relay.lastActive = time.Now()
+			dst := relay.dstAddr
+			conn := relay.conn
+			s.quantaUDPMu.Unlock()
+			_, _ = conn.WriteToUDP(payload, dst)
+			return
+		}
+	}
+	s.quantaUDPMu.Unlock()
+
+	if parsed := net.ParseIP(addr.Host); parsed != nil {
+		if !s.guard.AllowPrivate && netguard.IsBlockedIP(parsed) {
+			return
+		}
+		s.sendValidatedQuantaUDP(sess, flowID, addr.Host, addr.Port, parsed, payload)
 		return
 	}
 
@@ -182,18 +208,9 @@ func (s *Server) handleQuantaUDP(sess *quanta.ServerSession, flowID uint32, addr
 	go func() {
 		ctx, cancel := context.WithTimeout(sess.Context(), 4*time.Second)
 		defer cancel()
-		var ip net.IP
-		if parsed := net.ParseIP(addr.Host); parsed != nil {
-			if !s.guard.AllowPrivate && netguard.IsBlockedIP(parsed) {
-				return
-			}
-			ip = parsed
-		} else {
-			var err error
-			ip, err = s.guard.ResolveAndValidate(ctx, addr.Host)
-			if err != nil {
-				return
-			}
+		ip, err := s.guard.ResolveAndValidate(ctx, addr.Host)
+		if err != nil {
+			return
 		}
 		s.sendValidatedQuantaUDP(sess, flowID, addr.Host, addr.Port, ip, pktCopy)
 	}()
@@ -227,6 +244,8 @@ func (s *Server) sendValidatedQuantaUDP(sess *quanta.ServerSession, flowID uint3
 			s.quantaUDPMu.Unlock()
 			return
 		}
+		_ = udpConn.SetReadBuffer(1 << 20)
+		_ = udpConn.SetWriteBuffer(1 << 20)
 		rctx, rcancel := context.WithCancel(sess.Context())
 		relay = &udpRelay{
 			conn:       udpConn,
@@ -275,6 +294,9 @@ func (s *Server) quantaUDPReadLoop(ctx context.Context, sess *quanta.ServerSessi
 		n, src, err := relay.conn.ReadFromUDP(buf)
 		if err != nil {
 			return
+		}
+		if src == nil || (!s.guard.AllowPrivate && netguard.IsBlockedIP(src.IP)) {
+			continue
 		}
 		s.quantaUDPMu.Lock()
 		relay.lastActive = time.Now()

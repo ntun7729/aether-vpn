@@ -160,13 +160,48 @@ func New(enabled bool, extra ...string) *Blocker {
 // NewWithRules creates a Blocker with default + custom blocked suffixes and allowlist overrides.
 // Domains matching allowSuffixes are ALWAYS permitted even if listed in DefaultBlockedSuffixes.
 func NewWithRules(enabled bool, extraBlock, allow []string) *Blocker {
+	return NewWithLists(enabled, extraBlock, allow, nil)
+}
+
+// NewWithLists creates a memory-compact Blocker combining optional built-in defaults,
+// custom block rules, allowlist overrides, and large remote filter-list domains (e.g. HaGeZi/OISD).
+// Large list domains are packed into a single backing string arena to minimize Go GC heap overhead.
+func NewWithLists(enabled bool, extraBlock, allow, listDomains []string) *Blocker {
+	capHint := len(extraBlock) + len(listDomains)
+	if enabled {
+		capHint += len(DefaultBlockedSuffixes)
+	}
 	b := &Blocker{
-		suffixes:      make(map[string]struct{}, len(DefaultBlockedSuffixes)+len(extraBlock)),
+		suffixes:      make(map[string]struct{}, capHint),
 		allowSuffixes: make(map[string]struct{}, len(allow)),
 	}
 	if enabled {
 		for _, s := range DefaultBlockedSuffixes {
 			b.suffixes[strings.ToLower(strings.TrimSuffix(s, "."))] = struct{}{}
+		}
+	}
+	if len(listDomains) > 0 {
+		// Pack all remote domains into a single contiguous string arena so 100k+ domains
+		// create 1 heap allocation instead of 100k separate string allocations!
+		totalBytes := 0
+		for _, d := range listDomains {
+			totalBytes += len(d)
+		}
+		var sb strings.Builder
+		sb.Grow(totalBytes)
+		offsets := make([]int, 0, len(listDomains))
+		lengths := make([]int, 0, len(listDomains))
+		for _, d := range listDomains {
+			if d == "" {
+				continue
+			}
+			offsets = append(offsets, sb.Len())
+			lengths = append(lengths, len(d))
+			sb.WriteString(d)
+		}
+		arena := sb.String()
+		for i, off := range offsets {
+			b.suffixes[arena[off:off+lengths[i]]] = struct{}{}
 		}
 	}
 	for _, s := range extraBlock {
@@ -183,6 +218,14 @@ func NewWithRules(enabled bool, extraBlock, allow []string) *Blocker {
 	}
 	b.enabled = enabled || len(b.suffixes) > 0
 	return b
+}
+
+// DomainCount returns the number of active blocked domain suffixes.
+func (b *Blocker) DomainCount() int {
+	if b == nil {
+		return 0
+	}
+	return len(b.suffixes)
 }
 
 func normalizeDomainRule(raw string) string {

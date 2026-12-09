@@ -130,6 +130,7 @@ type ClientConfig struct {
 	PQEnabled         *bool              `json:"pq_enabled"`                 // Post-Quantum Hybrid X25519 + ML-KEM-768/1024 (default true)
 	PQLevel           string             `json:"pq_level,omitempty"`         // "768" (default) | "1024" | "off"
 	IdlePower         bool               `json:"idle_power"`                 // Auto-scale carriers N->1 when idle >60s
+	GamingMode        bool               `json:"gaming_mode"`                // Anti-bufferbloat QoS + Spectra anti-loss Gaming UDP mirroring
 	DialTimeout       time.Duration      `json:"-"`
 	MaxPad            int                `json:"max_pad"`
 	OnConfigSync      ConfigSyncHandler  `json:"-"`
@@ -909,6 +910,36 @@ func (m *ClientManager) SetIdlePower(enabled bool) {
 	}
 }
 
+// SetGamingMode toggles Gaming / Anti-Bufferbloat QoS mode live across ALL protocols!
+func (m *ClientManager) SetGamingMode(enabled bool) {
+	m.mu.Lock()
+	m.cfg.GamingMode = enabled
+	wp := m.cfg.WindowProfile
+	if enabled {
+		wp = "gaming"
+	} else if wp == "" {
+		wp = "auto"
+	}
+	s := m.sess
+	ps := m.phantomSess
+	qs := m.quantaSess
+	ss := m.spectraSess
+	m.mu.Unlock()
+	if ss != nil {
+		ss.SetGamingMode(enabled)
+		ss.SetWindowProfile(wp)
+	}
+	if qs != nil {
+		qs.SetWindowProfile(wp)
+	}
+	if ps != nil {
+		ps.SetWindowProfile(wp)
+	}
+	if s != nil {
+		s.SetWindowProfile(wp)
+	}
+}
+
 // SendConfigSync pushes a live encrypted JSON config update to the server over the active session.
 func (m *ClientManager) SendConfigSync(payload []byte) error {
 	m.mu.RLock()
@@ -1077,10 +1108,21 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 
 	for i, ep := range eps {
 		normTr := carrier.NormalizeTransport(ep.Transport)
-		// Aether-Spectra: Dual-Mode Adaptive (Direct VPS Obfuscated Raw QUIC + REALITY TLS 1.3 / Edge Zero-Magic H3+H2)!
-		if normTr == "spectra" {
-			ss, serr := m.dialNewSpectraSession(ctx, ep)
+		// Aether-Spectra: Dual-Mode Adaptive (explicit "spectra" OR first-choice in "auto" mode!).
+		// In "auto" mode, if Spectra is unavailable/blocked on this edge or network, instantly fall through to Quanta -> Phantom -> V5!
+		if normTr == "spectra" || normTr == "auto" {
+			spCtx := ctx
+			var spCancel context.CancelFunc
+			if normTr == "auto" {
+				spCtx, spCancel = context.WithTimeout(ctx, 3800*time.Millisecond)
+			}
+			t0 := time.Now()
+			ss, serr := m.dialNewSpectraSession(spCtx, ep)
+			if spCancel != nil {
+				spCancel()
+			}
 			if serr == nil {
+				carrier.RecordNetworkTransportOutcome(ep.URL, "spectra", time.Since(t0).Milliseconds(), true)
 				m.mu.Lock()
 				if m.closed.Load() {
 					m.mu.Unlock()
@@ -1113,18 +1155,21 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 				}
 				return nil
 			}
+			carrier.RecordNetworkTransportOutcome(ep.URL, "spectra", 0, false)
 			lastErr = serr
-			if errors.Is(serr, spectra.ErrUnsupportedEdge) {
-				ep.Transport = "strata"
-				normTr = "strata"
-				m.mu.Lock()
-				if i < len(m.cfg.Endpoints) {
-					m.cfg.Endpoints[i].Transport = "strata"
+			if normTr == "spectra" {
+				if errors.Is(serr, spectra.ErrUnsupportedEdge) {
+					ep.Transport = "strata"
+					normTr = "strata"
+					m.mu.Lock()
+					if i < len(m.cfg.Endpoints) {
+						m.cfg.Endpoints[i].Transport = "strata"
+					}
+					m.mu.Unlock()
+				} else {
+					log.Printf("[aether] spectra endpoint %s (%s) failed: %v", ep.Name, ep.URL, serr)
+					continue
 				}
-				m.mu.Unlock()
-			} else {
-				log.Printf("[aether] spectra endpoint %s (%s) failed: %v", ep.Name, ep.URL, serr)
-				continue
 			}
 		}
 		// Aether-Quanta: 1:1 Zero-Mux Native QUIC/H3 & H2 Direct-Stream Protocol!

@@ -62,9 +62,9 @@ func (s *Server) handlePhantomStream(ctx context.Context, sess *phantom.Session,
 	defer st.Close()
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	blocker := s.blocker
 	dialTimeoutSec := s.dialTimeoutSec
 	s.cfgMu.RUnlock()
+	blocker := s.activeBlocker()
 	if dialTimeoutSec < 3 {
 		dialTimeoutSec = 10
 	}
@@ -81,6 +81,7 @@ func (s *Server) handlePhantomStream(ctx context.Context, sess *phantom.Session,
 	}
 	if blocker != nil && blocker.Enabled() {
 		if blocker.IsBlocked(addr.Host) {
+			s.adblockMgr.RecordBlocked(addr.Host)
 			if sess != nil {
 				sess.RecordBlockedConn(addr.Host, addr.Port)
 			}
@@ -98,6 +99,7 @@ func (s *Server) handlePhantomStream(ctx context.Context, sess *phantom.Session,
 				firstChunk = peekBuf[:n]
 			}
 			if sni, ok := adblock.ExtractTLSSNI(firstChunk); ok && blocker.IsBlocked(sni) {
+				s.adblockMgr.RecordBlocked(sni)
 				if sess != nil {
 					sess.RecordBlockedConn(sni, addr.Port)
 				}
@@ -163,7 +165,6 @@ func (s *Server) handlePhantomStream(ctx context.Context, sess *phantom.Session,
 func (s *Server) handlePhantomUDP(sess *phantom.Session, flowID uint32, addr phantom.Address, payload []byte) {
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	blocker := s.blocker
 	upstreams := s.upstreamDNS
 	quicMode := s.quicMode
 	s.cfgMu.RUnlock()
@@ -184,8 +185,33 @@ func (s *Server) handlePhantomUDP(sess *phantom.Session, flowID uint32, addr pha
 	if quicMode == "dns_only" || (quicMode == "force_tcp" && addr.Port == 443) {
 		return
 	}
+	blocker := s.activeBlocker()
 	if blocker != nil && blocker.Enabled() && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
+		s.adblockMgr.RecordBlocked(addr.Host)
 		sess.RecordBlockedConn(addr.Host, addr.Port)
+		return
+	}
+
+	// Fast-path: reuse cached destination & Full-Cone NAT socket with zero goroutine spawn!
+	sid := sess.ID()
+	s.phantomUDPMu.Lock()
+	if flows := s.phantomUDP[sid]; flows != nil {
+		if relay, ok := flows[flowID]; ok && relay.dstAddr != nil && relay.dstHost == addr.Host && relay.dstPort == addr.Port {
+			relay.lastActive = time.Now()
+			dst := relay.dstAddr
+			conn := relay.conn
+			s.phantomUDPMu.Unlock()
+			_, _ = conn.WriteToUDP(payload, dst)
+			return
+		}
+	}
+	s.phantomUDPMu.Unlock()
+
+	if parsed := net.ParseIP(addr.Host); parsed != nil {
+		if !s.guard.AllowPrivate && netguard.IsBlockedIP(parsed) {
+			return
+		}
+		s.sendValidatedPhantomUDP(sess, flowID, addr.Host, addr.Port, parsed, payload)
 		return
 	}
 
@@ -193,18 +219,9 @@ func (s *Server) handlePhantomUDP(sess *phantom.Session, flowID uint32, addr pha
 	go func() {
 		ctx, cancel := context.WithTimeout(sess.Context(), 4*time.Second)
 		defer cancel()
-		var ip net.IP
-		if parsed := net.ParseIP(addr.Host); parsed != nil {
-			if !s.guard.AllowPrivate && netguard.IsBlockedIP(parsed) {
-				return
-			}
-			ip = parsed
-		} else {
-			var err error
-			ip, err = s.guard.ResolveAndValidate(ctx, addr.Host)
-			if err != nil {
-				return
-			}
+		ip, err := s.guard.ResolveAndValidate(ctx, addr.Host)
+		if err != nil {
+			return
 		}
 		s.sendValidatedPhantomUDP(sess, flowID, addr.Host, addr.Port, ip, pktCopy)
 	}()
@@ -240,6 +257,8 @@ func (s *Server) sendValidatedPhantomUDP(sess *phantom.Session, flowID uint32, h
 			s.phantomUDPMu.Unlock()
 			return
 		}
+		_ = udpConn.SetReadBuffer(1 << 20)
+		_ = udpConn.SetWriteBuffer(1 << 20)
 		rctx, rcancel := context.WithCancel(sess.Context())
 		relay = &udpRelay{
 			conn:       udpConn,
@@ -288,6 +307,9 @@ func (s *Server) phantomUDPReadLoop(ctx context.Context, sess *phantom.Session, 
 		n, src, err := relay.conn.ReadFromUDP(buf)
 		if err != nil {
 			return
+		}
+		if src == nil || (!s.guard.AllowPrivate && netguard.IsBlockedIP(src.IP)) {
+			continue
 		}
 		s.phantomUDPMu.Lock()
 		relay.lastActive = time.Now()

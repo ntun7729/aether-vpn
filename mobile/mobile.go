@@ -111,6 +111,7 @@ type mobileConfig struct {
 	ProxyCIDRs        []string           `json:"proxy_cidrs,omitempty"`
 	BlockCIDRs        []string           `json:"block_cidrs,omitempty"`
 	IdlePower         bool               `json:"idle_power"`
+	GamingMode        bool               `json:"gaming_mode"`
 	AutoSync          *bool              `json:"auto_sync,omitempty"`
 	Endpoints         []carrier.Endpoint `json:"endpoints"`
 }
@@ -119,6 +120,12 @@ type udpFlowEntry struct {
 	conn           *gonet.UDPConn
 	isDNS          bool
 	pendingQueries map[uint16][]byte // keyed by 16-bit DNS TxID (prevents pipelined DNS cache poisoning!)
+	// Full-Cone NAT fields (RFC 4787 Endpoint-Independent Mapping):
+	// Multiple destinations sent from the same client (srcIP, srcPort) share ONE flowID!
+	natKey    string
+	clientIP  string
+	clientPrt uint16
+	subConns  map[string]*gonet.UDPConn // "dstIP:dstPort" -> gonet.UDPConn
 }
 
 type vpnInstance struct {
@@ -132,14 +139,17 @@ type vpnInstance struct {
 	cancel        context.CancelFunc
 	udpMu         sync.RWMutex
 	udpFlows      map[uint32]*udpFlowEntry
+	natFlowBySrc  map[string]uint32 // "srcIP:srcPort" -> shared flowID for Full-Cone NAT
 	nextFlow      atomic.Uint32
 	quicMode      atomic.Value // string: full | force_tcp | dns_only
 	filterAAAA    atomic.Bool
 	fakeIPEnabled atomic.Bool
 	blockDoT      atomic.Bool
 	adblockSNI    atomic.Bool
+	gamingMode    atomic.Bool
 	blocker       atomic.Pointer[adblock.Blocker]
 	router        atomic.Pointer[routing.Router]
+	trafficSnap   *trafficSnapshot
 	rulesMu       sync.Mutex
 	adblockBlock  []string
 	adblockAllow  []string
@@ -245,6 +255,8 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	runCtx, runCancel := context.WithCancel(context.Background())
 	inst := &vpnInstance{
 		udpFlows:       make(map[uint32]*udpFlowEntry),
+		natFlowBySrc:   make(map[string]uint32),
+		trafficSnap:    newTrafficSnapshot(),
 		dnsCache:       adns.NewUDPCache(60 * time.Second),
 		fakeIP:         adns.NewFakeIPPool(),
 		ctx:            runCtx,
@@ -286,6 +298,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	inst.fakeIPEnabled.Store(cfg.FakeIP == nil || *cfg.FakeIP)
 	inst.blockDoT.Store(cfg.BlockDoT == nil || *cfg.BlockDoT)
 	inst.autoSync.Store(cfg.AutoSync == nil || *cfg.AutoSync)
+	inst.gamingMode.Store(cfg.GamingMode)
 	inst.adblockSNI.Store(cfg.AdblockSNI)
 	inst.adblockBlock = adblock.ParseDomainList(cfg.AdblockBlock)
 	inst.adblockAllow = adblock.ParseDomainList(cfg.AdblockAllow)
@@ -329,6 +342,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		PQEnabled:         cfg.PQEnabled,
 		PQLevel:           cfg.PQLevel,
 		IdlePower:         cfg.IdlePower,
+		GamingMode:        cfg.GamingMode,
 		OnConfigSync: func(payload []byte) {
 			var ackMsg struct {
 				SyncAckSeq int64 `json:"sync_ack_seq"`
@@ -354,15 +368,36 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	}, func(flowID uint32, addr proto.Address, payload []byte) {
 		var conn *gonet.UDPConn
 		var matchedQuery []byte
+		var fallbackClientIP string
+		var fallbackClientPort uint16
+		var isFullCone bool
+
 		inst.udpMu.Lock()
 		entry, ok := inst.udpFlows[flowID]
-		if ok && entry.conn != nil {
-			conn = entry.conn
-			if entry.isDNS && len(payload) >= 12 && entry.pendingQueries != nil {
-				txID := binary.BigEndian.Uint16(payload[0:2])
-				if q, found := entry.pendingQueries[txID]; found {
-					matchedQuery = q
-					delete(entry.pendingQueries, txID)
+		if ok {
+			if entry.isDNS {
+				conn = entry.conn
+				if len(payload) >= 12 && entry.pendingQueries != nil {
+					txID := binary.BigEndian.Uint16(payload[0:2])
+					if q, found := entry.pendingQueries[txID]; found {
+						matchedQuery = q
+						delete(entry.pendingQueries, txID)
+					}
+				}
+			} else {
+				// Full-Cone NAT demux: match exact 4-tuple sub-socket first, else inject raw UDP packet
+				// directly to (clientIP, clientPort) so unsolicited peer replies work (NAT Type 2 / Open)!
+				peerKey := net.JoinHostPort(addr.Host, strconv.Itoa(int(addr.Port)))
+				if entry.subConns != nil {
+					conn = entry.subConns[peerKey]
+				}
+				if conn == nil {
+					isFullCone = true
+					fallbackClientIP = entry.clientIP
+					fallbackClientPort = entry.clientPrt
+					if entry.conn != nil && net.ParseIP(addr.Host) == nil {
+						conn = entry.conn
+					}
 				}
 			}
 		}
@@ -373,6 +408,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				inst.dnsCache.Put(matchedQuery, payload)
 			}
 			_, _ = conn.Write(payload)
+			return
+		}
+		if isFullCone && fallbackClientIP != "" && fallbackClientPort > 0 {
+			if inst.linkEP != nil && injectFullConeUDPv4(inst.linkEP, addr.Host, addr.Port, fallbackClientIP, fallbackClientPort, payload) {
+				return
+			}
 		}
 	})
 	if err != nil {
@@ -403,9 +444,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	}
 	instMu.Unlock()
 
-	// Build low-latency, memory-bounded gVisor TCP/IP stack (CUBIC + SACK + NoDelay + lean 256KB/1MB buffers
-	// so aborted browser uploads never leave multi-MB zombies draining for 15s after leaving the browser!)
-	linkEP := channel.New(2048, uint32(mtu), "")
+	// Build low-latency, memory-bounded gVisor TCP/IP stack (CUBIC + SACK + NoDelay + lean buffers).
+	// Larger channel queue (4096) prevents tail-drops during gigabit/Wi-Fi bursts.
+	linkEP := channel.New(4096, uint32(mtu), "")
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
@@ -417,9 +458,16 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &cc)
 	delay := tcpip.TCPDelayEnabled(false)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &delay)
-	rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: 1 << 20}
+	rcvMax := 1 << 20
+	sndMax := 2 << 20
+	if cfg.GamingMode {
+		// Anti-Bufferbloat: bound bulk TCP window so background updates never spike game/VoIP ping!
+		rcvMax = 256 * 1024
+		sndMax = 256 * 1024
+	}
+	rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: rcvMax}
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)
-	sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: 2 << 20}
+	sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: sndMax}
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)
 	modRcv := tcpip.TCPModerateReceiveBufferOption(true)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modRcv)
@@ -476,12 +524,16 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			}
 			routeAct = rtr.Match(dstHost, matchIP)
 		}
+		srcIP := id.RemoteAddress.String()
+		srcPort := int(id.RemotePort)
 		if routeAct == routing.ActionBlock {
+			inst.trafficSnap.Record(resolveAppLabel(6, srcIP, srcPort, dstIP, int(id.LocalPort)), dstHost, "BLOCK", "TCP", 0, 0)
 			r.Complete(true)
 			return
 		}
 		if routeAct != routing.ActionDirect && dstHost != dstIP {
 			if blk := inst.blocker.Load(); blk != nil && blk.IsBlocked(dstHost) {
+				inst.trafficSnap.Record(resolveAppLabel(6, srcIP, srcPort, dstIP, int(id.LocalPort)), dstHost, "ADBLOCK", "TCP", 0, 0)
 				r.Complete(true)
 				return
 			}
@@ -497,6 +549,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		localConn := gonet.NewTCPConn(&wq, ep)
 		go func() {
 			defer localConn.Close()
+			appLabel := resolveAppLabel(6, srcIP, srcPort, dstIP, int(id.LocalPort))
 			var peeked []byte
 			// When FakeIP is OFF, peek TLS ClientHello SNI on port 443 so local AdBlock & domain routing still work!
 			if dstHost == dstIP && id.LocalPort == 443 {
@@ -515,9 +568,11 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 								routeAct = rtr.Match(dstHost, dstIP)
 							}
 							if routeAct == routing.ActionBlock {
+								inst.trafficSnap.Record(appLabel, dstHost, "BLOCK", "TCP", 0, 0)
 								return
 							}
 							if routeAct != routing.ActionDirect && blk != nil && blk.IsBlocked(dstHost) {
+								inst.trafficSnap.Record(appLabel, dstHost, "ADBLOCK", "TCP", 0, 0)
 								return
 							}
 						}
@@ -527,6 +582,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				}
 			}
 			if routeAct == routing.ActionDirect {
+				inst.trafficSnap.Record(appLabel, dstHost, "DIRECT", "TCP", 0, 0)
 				dialer := &net.Dialer{Timeout: 10 * time.Second}
 				directConn, derr := dialer.DialContext(inst.ctx, "tcp", net.JoinHostPort(dstHost, strconv.Itoa(int(id.LocalPort))))
 				if derr != nil {
@@ -556,6 +612,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					n, cerr := io.CopyBuffer(directConn, localConn, *bufPtr)
 					if n > 0 {
 						inst.directTx.Add(uint64(n))
+						inst.trafficSnap.AddBytes(appLabel, dstHost, "DIRECT", uint64(n), 0)
 					}
 					if cerr != nil {
 						_ = directConn.Close()
@@ -573,6 +630,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					n, cerr := io.CopyBuffer(localConn, directConn, *bufPtr)
 					if n > 0 {
 						inst.directRx.Add(uint64(n))
+						inst.trafficSnap.AddBytes(appLabel, dstHost, "DIRECT", 0, uint64(n))
 					}
 					if cerr != nil {
 						_ = directConn.Close()
@@ -584,6 +642,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				wg.Wait()
 				return
 			}
+			inst.trafficSnap.Record(appLabel, dstHost, "PROXY", "TCP", 0, 0)
 			openCtx, openCancel := context.WithTimeout(inst.ctx, 15*time.Second)
 			st, err := mgr.OpenStream(openCtx, dstHost, id.LocalPort)
 			openCancel()
@@ -607,7 +666,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				defer wg.Done()
 				bufPtr := session.CopyBufPool.Get().(*[]byte)
 				defer session.CopyBufPool.Put(bufPtr)
-				_, cerr := io.CopyBuffer(st, localConn, *bufPtr)
+				n, cerr := io.CopyBuffer(st, localConn, *bufPtr)
+				if n > 0 {
+					inst.trafficSnap.AddBytes(appLabel, dstHost, "PROXY", uint64(n), 0)
+				}
 				if cerr != nil {
 					// Browser/app reset or closed socket (e.g. left browser mid-speedtest) -> abort BOTH directions immediately!
 					_ = st.Close()
@@ -620,7 +682,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				defer wg.Done()
 				bufPtr := session.CopyBufPool.Get().(*[]byte)
 				defer session.CopyBufPool.Put(bufPtr)
-				_, cerr := io.CopyBuffer(localConn, st, *bufPtr)
+				n, cerr := io.CopyBuffer(localConn, st, *bufPtr)
+				if n > 0 {
+					inst.trafficSnap.AddBytes(appLabel, dstHost, "PROXY", 0, uint64(n))
+				}
 				if cerr != nil {
 					// Local write failed (ECONNRESET when browser closed tab!) or remote reset -> IMMEDIATELY send
 					// RST via st.Close() so the server kills the upstream download/upload in 1 RTT!
@@ -754,14 +819,56 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			}()
 			return true
 		}
-		flowID := inst.nextFlow.Add(1)
-		entry := &udpFlowEntry{conn: localUDP, isDNS: isDNS}
+		var flowID uint32
+		var entry *udpFlowEntry
+		var peerKey string
+		clientSrcIP := id.RemoteAddress.String()
+		clientSrcPort := id.RemotePort
+		natKey := ""
+
 		if isDNS {
-			entry.pendingQueries = make(map[uint16][]byte, 4)
+			flowID = inst.nextFlow.Add(1)
+			entry = &udpFlowEntry{
+				conn:           localUDP,
+				isDNS:          true,
+				pendingQueries: make(map[uint16][]byte, 4),
+			}
+			inst.udpMu.Lock()
+			inst.udpFlows[flowID] = entry
+			inst.udpMu.Unlock()
+		} else {
+			// True Full-Cone NAT (RFC 4787 Endpoint-Independent Mapping):
+			// Reuse the SAME flowID for all destinations sent from this client (srcIP, srcPort)
+			// so aether-server uses ONE external UDP port for STUN, VoIP, and P2P multiplayer games!
+			natKey = net.JoinHostPort(clientSrcIP, strconv.Itoa(int(clientSrcPort)))
+			peerKey = net.JoinHostPort(dstIP, strconv.Itoa(int(id.LocalPort)))
+			inst.udpMu.Lock()
+			if existingID, ok := inst.natFlowBySrc[natKey]; ok {
+				if existingEnt := inst.udpFlows[existingID]; existingEnt != nil {
+					flowID = existingID
+					entry = existingEnt
+					if entry.subConns == nil {
+						entry.subConns = make(map[string]*gonet.UDPConn, 4)
+					}
+					entry.subConns[peerKey] = localUDP
+				}
+			}
+			if entry == nil {
+				flowID = inst.nextFlow.Add(1)
+				entry = &udpFlowEntry{
+					conn:      localUDP,
+					isDNS:     false,
+					natKey:    natKey,
+					clientIP:  clientSrcIP,
+					clientPrt: clientSrcPort,
+					subConns:  map[string]*gonet.UDPConn{peerKey: localUDP},
+				}
+				inst.udpFlows[flowID] = entry
+				inst.natFlowBySrc[natKey] = flowID
+			}
+			inst.udpMu.Unlock()
+			inst.trafficSnap.Record(resolveAppLabel(17, clientSrcIP, int(clientSrcPort), dstIP, int(id.LocalPort)), dstHost, "PROXY", "UDP", 0, 0)
 		}
-		inst.udpMu.Lock()
-		inst.udpFlows[flowID] = entry
-		inst.udpMu.Unlock()
 
 		idleTTL := udpIdleTTL
 		if isDNS {
@@ -774,7 +881,19 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			defer func() {
 				udpBufPool.Put(bufPtr)
 				inst.udpMu.Lock()
-				delete(inst.udpFlows, flowID)
+				if isDNS {
+					delete(inst.udpFlows, flowID)
+				} else if cur := inst.udpFlows[flowID]; cur != nil {
+					if cur.subConns != nil && cur.subConns[peerKey] == localUDP {
+						delete(cur.subConns, peerKey)
+					}
+					if len(cur.subConns) == 0 {
+						delete(inst.udpFlows, flowID)
+						if inst.natFlowBySrc[natKey] == flowID {
+							delete(inst.natFlowBySrc, natKey)
+						}
+					}
+				}
 				inst.udpMu.Unlock()
 				_ = localUDP.Close()
 			}()
@@ -802,6 +921,11 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 							}
 						}
 						if blocked {
+							act := "ADBLOCK"
+							if dnsAct == routing.ActionBlock {
+								act = "BLOCK"
+							}
+							inst.trafficSnap.Record("DNS", qname, act, "DNS", 0, 0)
 							if nx := adblock.BuildNXDomain(pkt); nx != nil {
 								_, _ = localUDP.Write(nx)
 							}
@@ -941,16 +1065,33 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		}
 	}()
 
-	// Pump packets: gVisor -> Android TUN
+	// Pump packets: gVisor -> Android TUN (Zero-Alloc Fast-Path: reuses a single flat scratch buffer
+	// via pkt.AsSlices() instead of pkt.ToView(), eliminating per-packet heap copies & GC pressure!)
 	go func() {
+		writeBuf := make([]byte, mtu+128)
 		for {
 			pkt := linkEP.ReadContext(ctx)
 			if pkt == nil {
 				return
 			}
-			view := pkt.ToView()
-			_, werr := tunFile.Write(view.AsSlice())
-			view.Release()
+			slices := pkt.AsSlices()
+			var werr error
+			if len(slices) == 1 {
+				_, werr = tunFile.Write(slices[0])
+			} else {
+				off := 0
+				for _, sl := range slices {
+					if off+len(sl) > len(writeBuf) {
+						next := make([]byte, off+len(sl)+128)
+						copy(next, writeBuf[:off])
+						writeBuf = next
+					}
+					off += copy(writeBuf[off:], sl)
+				}
+				if off > 0 {
+					_, werr = tunFile.Write(writeBuf[:off])
+				}
+			}
 			pkt.DecRef()
 			if werr != nil && ctx.Err() == nil {
 				if !errors.Is(werr, syscall.EAGAIN) && !errors.Is(werr, syscall.ENOBUFS) {
@@ -1123,16 +1264,18 @@ func OnNetworkChanged() {
 func GetStatsJSON() string {
 	type mobileStats struct {
 		session.Stats
-		FakeIPActive  bool      `json:"fake_ip_active"`
-		FakeIPEntries int       `json:"fake_ip_entries"`
-		ServerSynced  bool      `json:"server_synced"`
-		RxBps         float64   `json:"rx_bps"`
-		TxBps         float64   `json:"tx_bps"`
-		DownMbps      float64   `json:"down_mbps"`
-		UpMbps        float64   `json:"up_mbps"`
-		PeakMbps      float64   `json:"peak_mbps"`
-		DownHistory   []float64 `json:"down_history"`
-		UpHistory     []float64 `json:"up_history"`
+		FakeIPActive      bool      `json:"fake_ip_active"`
+		FakeIPEntries     int       `json:"fake_ip_entries"`
+		ServerSynced      bool      `json:"server_synced"`
+		GamingMode        bool      `json:"gaming_mode"`
+		LocalBlockedTotal uint64    `json:"local_blocked_total"`
+		RxBps             float64   `json:"rx_bps"`
+		TxBps             float64   `json:"tx_bps"`
+		DownMbps          float64   `json:"down_mbps"`
+		UpMbps            float64   `json:"up_mbps"`
+		PeakMbps          float64   `json:"peak_mbps"`
+		DownHistory       []float64 `json:"down_history"`
+		UpHistory         []float64 `json:"up_history"`
 	}
 	instMu.Lock()
 	inst := active
@@ -1160,17 +1303,19 @@ func GetStatsJSON() string {
 	inst.rateMu.RUnlock()
 
 	b, _ := json.Marshal(mobileStats{
-		Stats:         st,
-		FakeIPActive:  inst.fakeIPEnabled.Load(),
-		FakeIPEntries: inst.fakeIP.Size(),
-		ServerSynced:  inst.serverSynced.Load() && inst.ackedSyncSeq.Load() >= inst.pushSeqGen.Load(),
-		RxBps:         rxBps,
-		TxBps:         txBps,
-		DownMbps:      rxBps * 8.0 / 1_000_000.0,
-		UpMbps:        txBps * 8.0 / 1_000_000.0,
-		PeakMbps:      peak,
-		DownHistory:   dHist,
-		UpHistory:     uHist,
+		Stats:             st,
+		FakeIPActive:      inst.fakeIPEnabled.Load(),
+		FakeIPEntries:     inst.fakeIP.Size(),
+		ServerSynced:      inst.serverSynced.Load() && inst.ackedSyncSeq.Load() >= inst.pushSeqGen.Load(),
+		GamingMode:        inst.gamingMode.Load(),
+		LocalBlockedTotal: inst.trafficSnap.BlockedTotal(),
+		RxBps:             rxBps,
+		TxBps:             txBps,
+		DownMbps:          rxBps * 8.0 / 1_000_000.0,
+		UpMbps:            txBps * 8.0 / 1_000_000.0,
+		PeakMbps:          peak,
+		DownHistory:       dHist,
+		UpHistory:         uHist,
 	})
 	return string(b)
 }
@@ -1225,6 +1370,38 @@ func SetFakeIP(enabled bool) {
 	instMu.Unlock()
 	if inst != nil {
 		inst.fakeIPEnabled.Store(enabled)
+	}
+}
+
+// SetGamingMode toggles Gaming / Anti-Bufferbloat QoS live across ALL protocols without reconnecting!
+func SetGamingMode(enabled bool) {
+	instMu.Lock()
+	inst := active
+	instMu.Unlock()
+	if inst != nil {
+		inst.applyGamingModeLive(enabled)
+	}
+}
+
+func (inst *vpnInstance) applyGamingModeLive(enabled bool) {
+	if inst == nil {
+		return
+	}
+	inst.gamingMode.Store(enabled)
+	if inst.mgr != nil {
+		inst.mgr.SetGamingMode(enabled)
+	}
+	if inst.ipStack != nil {
+		rcvMax := 1 << 20
+		sndMax := 2 << 20
+		if enabled {
+			rcvMax = 256 * 1024
+			sndMax = 256 * 1024
+		}
+		rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: rcvMax}
+		_ = inst.ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)
+		sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: sndMax}
+		_ = inst.ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)
 	}
 }
 
@@ -1289,6 +1466,7 @@ func PushConfigJSON(configJSON string) error {
 		RekeyIntervalMin  *int     `json:"rekey_interval_min"`
 		AutoReturnPrimary *bool    `json:"auto_return_primary"`
 		IdlePower         *bool    `json:"idle_power"`
+		GamingMode        *bool    `json:"gaming_mode"`
 		AutoSync          *bool    `json:"auto_sync"`
 	}
 	var rawKeys map[string]json.RawMessage
@@ -1410,6 +1588,9 @@ func PushConfigJSON(configJSON string) error {
 		if p.IdlePower != nil {
 			inst.mgr.SetIdlePower(*p.IdlePower)
 		}
+		if p.GamingMode != nil {
+			inst.applyGamingModeLive(*p.GamingMode)
+		}
 		if p.AutoSync != nil {
 			inst.autoSync.Store(*p.AutoSync)
 		}
@@ -1487,6 +1668,7 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 		RekeyIntervalMin  *int     `json:"rekey_interval_min"`
 		AutoReturnPrimary *bool    `json:"auto_return_primary"`
 		IdlePower         *bool    `json:"idle_power"`
+		GamingMode        *bool    `json:"gaming_mode"`
 	}
 	if json.Unmarshal(payload, &p) != nil {
 		return
@@ -1577,6 +1759,9 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 		}
 		if p.IdlePower != nil {
 			m.SetIdlePower(*p.IdlePower)
+		}
+		if p.GamingMode != nil {
+			inst.applyGamingModeLive(*p.GamingMode)
 		}
 	}
 }

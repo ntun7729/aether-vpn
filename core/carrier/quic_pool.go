@@ -401,6 +401,7 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 			return nil, err
 		}
 		tCfg := tlsCfg.Clone()
+		t0 := time.Now()
 		qc, derr := qtr.DialEarly(attemptCtx, rAddr, tCfg, quicCfg)
 		if derr != nil && len(tCfg.EncryptedClientHelloConfigList) > 0 {
 			var rej *tls.ECHRejectionError
@@ -425,10 +426,12 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		if derr != nil {
 			if attemptCtx.Err() == nil || errors.Is(derr, context.DeadlineExceeded) {
 				ReportCleanIPFailure(targetAddr)
+				RecordNetworkIPOutcome(host, targetAddr, 0, false)
 			}
 			return nil, derr
 		}
 		ReportCleanIPSuccess(targetAddr)
+		RecordNetworkIPOutcome(host, targetAddr, time.Since(t0).Milliseconds(), true)
 		return qc, nil
 	}
 
@@ -495,6 +498,7 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 						for _, cand := range candidates {
 							if cand != r.target {
 								ReportCleanIPFailure(cand)
+								RecordNetworkIPOutcome(host, cand, 0, false)
 							}
 						}
 						goto raceDone

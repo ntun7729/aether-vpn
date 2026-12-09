@@ -35,6 +35,7 @@ func (m *ClientManager) applySpectraRuntimeKnobs(ss *spectra.ClientSession) {
 	pm := strings.TrimSpace(m.cfg.PaddingMode)
 	mm := strings.TrimSpace(m.cfg.MorphMode)
 	wp := strings.TrimSpace(m.cfg.WindowProfile)
+	gm := m.cfg.GamingMode
 	m.mu.RUnlock()
 	if pm == "" {
 		pm = "balanced"
@@ -44,10 +45,13 @@ func (m *ClientManager) applySpectraRuntimeKnobs(ss *spectra.ClientSession) {
 		mm = "off"
 	}
 	ss.SetMorphMode(mm)
-	if wp == "" {
+	if gm {
+		wp = "gaming"
+	} else if wp == "" {
 		wp = "auto"
 	}
 	ss.SetWindowProfile(wp)
+	ss.SetGamingMode(gm)
 	rekeyMin := int(m.rekeyIntervalMin.Load())
 	if rekeyMin < 0 {
 		rekeyMin = 0

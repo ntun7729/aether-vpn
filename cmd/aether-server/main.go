@@ -87,8 +87,13 @@ type SyncConfig struct {
 	CustomDNS         string   `json:"custom_dns,omitempty"`
 	BlockDoT          bool     `json:"block_dot"`
 	AdblockSNI        bool     `json:"adblock_sni"`
+	AdblockPreset     string   `json:"adblock_preset"` // off | hagezi_light | hagezi_pro | oisd_small | oisd_big
+	AdblockCustomURLs []string `json:"adblock_custom_urls,omitempty"`
+	AdblockDomains    int      `json:"adblock_domains,omitempty"`
+	AdblockBlocked    uint64   `json:"adblock_blocked,omitempty"`
 	AdblockBlock      []string `json:"adblock_block"`
 	AdblockAllow      []string `json:"adblock_allow"`
+	GamingMode        bool     `json:"gaming_mode"`
 	FilterAAAA        bool     `json:"filter_aaaa"`
 	Cipher            string   `json:"cipher"`
 	Transport         string   `json:"transport"`
@@ -160,8 +165,11 @@ type SyncPatch struct {
 	CustomDNS         string              `json:"custom_dns"`
 	BlockDoT          *bool               `json:"block_dot"`
 	AdblockSNI        *bool               `json:"adblock_sni"`
+	AdblockPreset     string              `json:"adblock_preset"`
+	AdblockCustomURLs *FlexibleStringList `json:"adblock_custom_urls"`
 	AdblockBlock      *FlexibleStringList `json:"adblock_block"`
 	AdblockAllow      *FlexibleStringList `json:"adblock_allow"`
+	GamingMode        *bool               `json:"gaming_mode"`
 	FilterAAAA        *bool               `json:"filter_aaaa"`
 	Cipher            string              `json:"cipher"`
 	Transport         string              `json:"transport"`
@@ -232,9 +240,13 @@ type Server struct {
 	customDNS         string
 	blockDoT          bool
 	adblockSNI        bool
+	adblockPreset     string
+	adblockCustomURLs []string
 	adblockBlock      []string
 	adblockAllow      []string
+	gamingMode        bool
 	filterAAAA        bool
+	adblockMgr        *adblock.ListManager
 	blocker           *adblock.Blocker
 	protocolProfile   string
 	cipherName        string
@@ -425,6 +437,44 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 	}
 	statePath := resolveStatePath()
 	fallback := strings.TrimSpace(os.Getenv("FALLBACK_URL"))
+	adblockPreset := adblock.PresetOff
+	if adblockSNI {
+		adblockPreset = adblock.DefaultPreset
+	}
+	if envPreset := adblock.NormalizePreset(os.Getenv("ADBLOCK_PRESET")); envPreset != "" {
+		adblockPreset = envPreset
+		adblockSNI = adblockPreset != adblock.PresetOff
+	}
+	adblockClient := &http.Client{
+		Timeout: 25 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				h, pStr, splitErr := net.SplitHostPort(addr)
+				if splitErr != nil {
+					return nil, splitErr
+				}
+				pNum, convErr := strconv.Atoi(pStr)
+				if convErr != nil || pNum <= 0 || pNum > 65535 {
+					return nil, errors.New("invalid filter list port")
+				}
+				return guard.DialTCP(ctx, h, uint16(pNum), 10*time.Second)
+			},
+			ResponseHeaderTimeout: 12 * time.Second,
+			IdleConnTimeout:       30 * time.Second,
+		},
+	}
+	adblockMgr := adblock.NewListManager(adblockClient, func(ctx context.Context, rawURL string) error {
+		u, err := url.Parse(rawURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+			return errors.New("invalid filter URL")
+		}
+		if _, err := guard.ResolveAndValidate(ctx, u.Hostname()); err != nil {
+			return err
+		}
+		return nil
+	})
+	adblockMgr.Configure(adblockPreset, nil, nil, nil, adblockSNI)
+
 	s := &Server{
 		psk:               []byte(strings.TrimSpace(psk)),
 		adminKey:          []byte(strings.TrimSpace(adminKey)),
@@ -441,8 +491,11 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		customDNS:         customDNS,
 		blockDoT:          blockDoT,
 		adblockSNI:        adblockSNI,
+		adblockPreset:     adblockPreset,
+		gamingMode:        false,
 		filterAAAA:        true,
-		blocker:           adblock.New(adblockSNI),
+		adblockMgr:        adblockMgr,
+		blocker:           adblockMgr.Blocker(),
 		protocolProfile:   "mux",
 		cipherName:        "xchacha20-poly1305",
 		transport:         "auto",
@@ -500,6 +553,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		sessions:     make(map[[16]byte]*serverSession),
 	}
 	s.loadPersistedConfig()
+	s.adblockMgr.Start(s.stopCh)
 	s.initPhantomServer()
 	s.initQuantaServer()
 	s.initSpectraServer()
@@ -732,13 +786,34 @@ func (s *Server) rateLoop() {
 	}
 }
 
+func (s *Server) activeBlocker() *adblock.Blocker {
+	if s.adblockMgr != nil {
+		if b := s.adblockMgr.Blocker(); b != nil {
+			return b
+		}
+	}
+	s.cfgMu.RLock()
+	b := s.blocker
+	s.cfgMu.RUnlock()
+	return b
+}
+
 func (s *Server) getSyncConfig() SyncConfig {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
+	adblockCustomURLs := make([]string, len(s.adblockCustomURLs))
+	copy(adblockCustomURLs, s.adblockCustomURLs)
 	adblockBlock := make([]string, len(s.adblockBlock))
 	copy(adblockBlock, s.adblockBlock)
 	adblockAllow := make([]string, len(s.adblockAllow))
 	copy(adblockAllow, s.adblockAllow)
+	var adDomains int
+	var adBlocked uint64
+	if s.adblockMgr != nil {
+		st := s.adblockMgr.Stats()
+		adDomains = st.DomainCount
+		adBlocked = st.BlockedTotal
+	}
 	return SyncConfig{
 		UpdatedAt:         s.cfgUpdated,
 		ProtocolProfile:   s.protocolProfile,
@@ -747,8 +822,13 @@ func (s *Server) getSyncConfig() SyncConfig {
 		CustomDNS:         s.customDNS,
 		BlockDoT:          s.blockDoT,
 		AdblockSNI:        s.adblockSNI,
+		AdblockPreset:     s.adblockPreset,
+		AdblockCustomURLs: adblockCustomURLs,
+		AdblockDomains:    adDomains,
+		AdblockBlocked:    adBlocked,
 		AdblockBlock:      adblockBlock,
 		AdblockAllow:      adblockAllow,
+		GamingMode:        s.gamingMode,
 		FilterAAAA:        s.filterAAAA,
 		Cipher:            s.cipherName,
 		Transport:         s.transport,
@@ -842,6 +922,7 @@ func (s *Server) broadcastSyncConfig(excludeID [16]byte, hasExclude bool) {
 	}
 	if s.spectraSrv != nil {
 		s.spectraSrv.ApplyRuntimeSettings(cfg.PaddingMode, cfg.MorphMode, cfg.WindowProfile)
+		s.spectraSrv.ApplyGamingMode(cfg.GamingMode)
 		var excl [16]byte
 		if hasExclude {
 			excl = excludeID
@@ -1091,8 +1172,23 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 		s.blockDoT = *patch.BlockDoT
 	}
 	adblockChanged := false
-	if patch.AdblockSNI != nil {
+	if patch.AdblockPreset != "" {
+		if norm := adblock.NormalizePreset(patch.AdblockPreset); norm != "" {
+			s.adblockPreset = norm
+			s.adblockSNI = norm != adblock.PresetOff
+			adblockChanged = true
+		}
+	} else if patch.AdblockSNI != nil {
 		s.adblockSNI = *patch.AdblockSNI
+		if !s.adblockSNI {
+			s.adblockPreset = adblock.PresetOff
+		} else if s.adblockPreset == "" || s.adblockPreset == adblock.PresetOff {
+			s.adblockPreset = adblock.DefaultPreset
+		}
+		adblockChanged = true
+	}
+	if patch.AdblockCustomURLs != nil {
+		s.adblockCustomURLs = adblock.ParseCustomURLs([]string(*patch.AdblockCustomURLs))
 		adblockChanged = true
 	}
 	if patch.AdblockBlock != nil {
@@ -1104,8 +1200,16 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 		adblockChanged = true
 	}
 	if adblockChanged {
-		s.blocker = adblock.NewWithRules(s.adblockSNI, s.adblockBlock, s.adblockAllow)
+		if s.adblockMgr != nil {
+			s.adblockMgr.Configure(s.adblockPreset, s.adblockCustomURLs, s.adblockBlock, s.adblockAllow, s.adblockSNI)
+			s.blocker = s.adblockMgr.Blocker()
+		} else {
+			s.blocker = adblock.NewWithRules(s.adblockSNI, s.adblockBlock, s.adblockAllow)
+		}
 		s.udpDNSCache.Flush()
+	}
+	if patch.GamingMode != nil {
+		s.gamingMode = *patch.GamingMode
 	}
 	if patch.FilterAAAA != nil {
 		s.filterAAAA = *patch.FilterAAAA
@@ -2022,9 +2126,9 @@ func (s *Server) serveCarrier(c carrier.Conn) {
 func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *session.Stream, addr proto.Address) error {
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	blocker := s.blocker
 	dialTimeoutSec := s.dialTimeoutSec
 	s.cfgMu.RUnlock()
+	blocker := s.activeBlocker()
 	if dialTimeoutSec < 3 {
 		dialTimeoutSec = 10
 	}
@@ -2036,6 +2140,7 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 	var firstChunk []byte
 	if blocker != nil && blocker.Enabled() {
 		if blocker.IsBlocked(addr.Host) {
+			s.adblockMgr.RecordBlocked(addr.Host)
 			ss.sess.RecordBlockedConn(addr.Host, addr.Port)
 			return errors.New("blocked by adblock")
 		}
@@ -2049,6 +2154,7 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 			}
 			firstChunk = peekBuf[:n]
 			if sni, ok := adblock.ExtractTLSSNI(firstChunk); ok && blocker.IsBlocked(sni) {
+				s.adblockMgr.RecordBlocked(sni)
 				ss.sess.RecordBlockedConn(sni, addr.Port)
 				return errors.New("blocked by sni adblock")
 			}
@@ -2126,11 +2232,12 @@ func (s *Server) resolveUDP53Reply(query []byte, upstreams []string, onBlocked f
 
 	s.cfgMu.RLock()
 	filterAAAA := s.filterAAAA
-	blocker := s.blocker
 	s.cfgMu.RUnlock()
+	blocker := s.activeBlocker()
 
 	if blocker != nil && blocker.Enabled() {
 		if qname, ok := adblock.ExtractDNSQueryName(query); ok && blocker.IsBlocked(qname) {
+			s.adblockMgr.RecordBlocked(qname)
 			if onBlocked != nil {
 				onBlocked(qname)
 			}
@@ -2284,10 +2391,10 @@ func (s *Server) refreshUDP53Background(query []byte, upstreams []string) {
 func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Address, payload []byte) {
 	s.cfgMu.RLock()
 	blockDoT := s.blockDoT
-	blocker := s.blocker
 	upstreams := s.upstreamDNS
 	quicMode := s.quicMode
 	s.cfgMu.RUnlock()
+	blocker := s.activeBlocker()
 
 	if blockDoT && addr.Port == 853 {
 		return
@@ -2304,6 +2411,7 @@ func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Ad
 	}
 
 	if blocker != nil && blocker.Enabled() && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
+		s.adblockMgr.RecordBlocked(addr.Host)
 		ss.sess.RecordBlockedConn(addr.Host, addr.Port)
 		return
 	}
@@ -2361,6 +2469,8 @@ func (s *Server) sendValidatedUDP(ss *serverSession, flowID uint32, host string,
 			ss.udpMu.Unlock()
 			return
 		}
+		_ = udpConn.SetReadBuffer(1 << 20)
+		_ = udpConn.SetWriteBuffer(1 << 20)
 		rctx, rcancel := context.WithCancel(context.Background())
 		relay = &udpRelay{
 			conn:       udpConn,
@@ -2406,6 +2516,9 @@ func (s *Server) udpReadLoop(ctx context.Context, ss *serverSession, flowID uint
 		n, src, err := relay.conn.ReadFromUDP(buf)
 		if err != nil {
 			return
+		}
+		if src == nil || (!s.guard.AllowPrivate && netguard.IsBlockedIP(src.IP)) {
+			continue
 		}
 		ss.udpMu.Lock()
 		relay.lastActive = time.Now()
@@ -2506,7 +2619,10 @@ func main() {
 		tunnelPath = "/" + tunnelPath
 	}
 	allowPrivate, _ := strconv.ParseBool(os.Getenv("ALLOW_PRIVATE"))
-	adblockSNI, _ := strconv.ParseBool(os.Getenv("ADBLOCK_SNI"))
+	adblockSNI := true
+	if v := os.Getenv("ADBLOCK_SNI"); v != "" {
+		adblockSNI, _ = strconv.ParseBool(v)
+	}
 	blockDoT := true
 	if v := os.Getenv("BLOCK_DOT"); v != "" {
 		blockDoT, _ = strconv.ParseBool(v)
