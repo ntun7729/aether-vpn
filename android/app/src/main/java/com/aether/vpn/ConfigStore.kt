@@ -214,9 +214,14 @@ data class AetherConfig(
     val dnsPreset: String = "adguard", // adguard | cloudflare | google | adguard_doh | cloudflare_doh | quad9_doh | adguard_doq | custom
     val customDns: String = "",
     val blockDot: Boolean = true,
-    val adblockSni: Boolean = false,
+    val adblockSni: Boolean = true,
+    val adblockPreset: String = "hagezi_light", // off | hagezi_light | hagezi_pro | oisd_small | oisd_big
+    val adblockCustomUrls: String = "", // optional custom server-side filter list URLs
+    val adblockDomainsCount: Int = 0, // read-only server AdBlock active domain count
+    val adblockBlockedCount: Long = 0L, // read-only server AdBlock blocked counter
     val adblockBlock: String = "", // comma/newline-separated custom blocked domains
     val adblockAllow: String = "", // comma/newline-separated custom allowlisted domains
+    val gamingMode: Boolean = false, // 1-tap Gaming / Anti-Bufferbloat QoS mode
     val autoSync: Boolean = true,
     val configUpdatedAt: Long = 0L,
     val bypassLan: Boolean = true,
@@ -502,6 +507,7 @@ data class AetherConfig(
             put("proxy_cidrs", splitRules(proxyCidrs))
             put("block_cidrs", splitRules(blockCidrs))
             put("idle_power", idlePower)
+            put("gaming_mode", gamingMode)
             put("auto_sync", autoSync)
             put("endpoints", endpoints)
         }.toString()
@@ -513,8 +519,11 @@ data class AetherConfig(
         if (customDns.isNotBlank()) put("custom_dns", customDns.trim())
         put("block_dot", blockDot)
         put("adblock_sni", adblockSni)
+        put("adblock_preset", adblockPreset.ifBlank { if (adblockSni) "hagezi_light" else "off" })
+        put("adblock_custom_urls", JSONArray(normalizeRuleTokens(adblockCustomUrls)))
         put("adblock_block", JSONArray(normalizeRuleTokens(adblockBlock)))
         put("adblock_allow", JSONArray(normalizeRuleTokens(adblockAllow)))
+        put("gaming_mode", gamingMode)
         put("filter_aaaa", filterAaaa)
         put("cipher", cipher.ifBlank { "xchacha20-poly1305" })
         put("transport", transport.ifBlank { "auto" })
@@ -611,8 +620,11 @@ data class AetherConfig(
             customDns == other.customDns &&
             blockDot == other.blockDot &&
             adblockSni == other.adblockSni &&
+            adblockPreset == other.adblockPreset &&
+            normalizeDomainSet(adblockCustomUrls) == normalizeDomainSet(other.adblockCustomUrls) &&
             normalizeDomainSet(adblockBlock) == normalizeDomainSet(other.adblockBlock) &&
             normalizeDomainSet(adblockAllow) == normalizeDomainSet(other.adblockAllow) &&
+            gamingMode == other.gamingMode &&
             fallbackUrl == other.fallbackUrl
 
     fun mergeFromServerSync(rawJson: String, force: Boolean = false): Pair<AetherConfig, Boolean> {
@@ -679,8 +691,15 @@ data class AetherConfig(
             }
             val nextBlockDot = if (!j.isNull("block_dot")) j.optBoolean("block_dot", blockDot) else blockDot
             val nextAdblockSni = if (!j.isNull("adblock_sni")) j.optBoolean("adblock_sni", adblockSni) else adblockSni
+            val nextAdblockPreset = if (!j.isNull("adblock_preset")) {
+                j.optNonNullString("adblock_preset", adblockPreset).trim().ifBlank { if (nextAdblockSni) "hagezi_light" else "off" }
+            } else adblockPreset
+            val nextAdblockCustomUrls = j.parseStringOrArray("adblock_custom_urls", adblockCustomUrls)
+            val nextAdblockDomainsCount = if (!j.isNull("adblock_domains")) j.optInt("adblock_domains", adblockDomainsCount) else adblockDomainsCount
+            val nextAdblockBlockedCount = if (!j.isNull("adblock_blocked")) j.optLong("adblock_blocked", adblockBlockedCount) else adblockBlockedCount
             val nextAdblockBlock = j.parseStringOrArray("adblock_block", adblockBlock)
             val nextAdblockAllow = j.parseStringOrArray("adblock_allow", adblockAllow)
+            val nextGamingMode = if (!j.isNull("gaming_mode")) j.optBoolean("gaming_mode", gamingMode) else gamingMode
             // Single-endpoint Cloudflare Tunnel support: allow clearing fallback_url to "" and never set fallback == primary
             // or silently resurrect dead URLs into savedNodes!
             val nextFallback = if (!j.isNull("fallback_url")) {
@@ -769,8 +788,13 @@ data class AetherConfig(
                 customDns = nextCustomDns,
                 blockDot = nextBlockDot,
                 adblockSni = nextAdblockSni,
+                adblockPreset = nextAdblockPreset,
+                adblockCustomUrls = nextAdblockCustomUrls,
+                adblockDomainsCount = nextAdblockDomainsCount,
+                adblockBlockedCount = nextAdblockBlockedCount,
                 adblockBlock = nextAdblockBlock,
                 adblockAllow = nextAdblockAllow,
+                gamingMode = nextGamingMode,
                 fallbackUrl = nextFallback,
                 savedNodes = nextSavedNodes,
                 configUpdatedAt = if (srvUpdated > 0L) srvUpdated else System.currentTimeMillis()
@@ -838,8 +862,11 @@ data class AetherConfig(
             put("filter_aaaa", filterAaaa)
             put("block_dot", blockDot)
             put("adblock_sni", adblockSni)
+            put("adblock_preset", adblockPreset)
+            if (adblockCustomUrls.isNotBlank()) put("adblock_custom_urls", adblockCustomUrls.trim())
             if (adblockBlock.isNotBlank()) put("adblock_block", adblockBlock.trim())
             if (adblockAllow.isNotBlank()) put("adblock_allow", adblockAllow.trim())
+            put("gaming_mode", gamingMode)
             put("dns_preset", dnsPreset)
             if (customDns.isNotBlank()) put("custom_dns", customDns.trim())
             put("cipher", cipher)
@@ -1014,8 +1041,11 @@ data class AetherConfig(
                     filterAaaa = if (!j.isNull("filter_aaaa")) j.optBoolean("filter_aaaa", current.filterAaaa) else current.filterAaaa,
                     blockDot = if (!j.isNull("block_dot")) j.optBoolean("block_dot", current.blockDot) else current.blockDot,
                     adblockSni = if (!j.isNull("adblock_sni")) j.optBoolean("adblock_sni", current.adblockSni) else current.adblockSni,
+                    adblockPreset = if (!j.isNull("adblock_preset")) j.optNonNullString("adblock_preset", current.adblockPreset).trim().ifBlank { "hagezi_light" } else current.adblockPreset,
+                    adblockCustomUrls = j.parseStringOrArray("adblock_custom_urls", current.adblockCustomUrls),
                     adblockBlock = parsedAdblockBlock,
                     adblockAllow = parsedAdblockAllow,
+                    gamingMode = if (!j.isNull("gaming_mode")) j.optBoolean("gaming_mode", current.gamingMode) else current.gamingMode,
                     dnsPreset = j.optNonNullString("dns_preset", current.dnsPreset).ifBlank { current.dnsPreset },
                     customDns = if (!j.isNull("custom_dns")) j.optNonNullString("custom_dns", "").trim() else current.customDns,
                     cipher = j.optNonNullString("cipher", current.cipher).ifBlank { current.cipher },
@@ -1121,9 +1151,14 @@ object ConfigStore {
             dnsPreset = p.getString("dns_preset", "adguard") ?: "adguard",
             customDns = p.getString("custom_dns", "") ?: "",
             blockDot = p.getBoolean("block_dot", true),
-            adblockSni = p.getBoolean("adblock_sni", false),
+            adblockSni = p.getBoolean("adblock_sni", true),
+            adblockPreset = p.getString("adblock_preset", "hagezi_light") ?: "hagezi_light",
+            adblockCustomUrls = p.getString("adblock_custom_urls", "") ?: "",
+            adblockDomainsCount = p.getInt("adblock_domains_count", 0),
+            adblockBlockedCount = p.getLong("adblock_blocked_count", 0L),
             adblockBlock = p.getString("adblock_block", "") ?: "",
             adblockAllow = p.getString("adblock_allow", "") ?: "",
+            gamingMode = p.getBoolean("gaming_mode", false),
             autoSync = p.getBoolean("auto_sync", true),
             configUpdatedAt = p.getLong("config_updated_at", 0L),
             bypassLan = p.getBoolean("bypass_lan", true),
@@ -1198,8 +1233,13 @@ object ConfigStore {
             .putString("custom_dns", cfg.customDns)
             .putBoolean("block_dot", cfg.blockDot)
             .putBoolean("adblock_sni", cfg.adblockSni)
+            .putString("adblock_preset", cfg.adblockPreset)
+            .putString("adblock_custom_urls", cfg.adblockCustomUrls)
+            .putInt("adblock_domains_count", cfg.adblockDomainsCount)
+            .putLong("adblock_blocked_count", cfg.adblockBlockedCount)
             .putString("adblock_block", cfg.adblockBlock)
             .putString("adblock_allow", cfg.adblockAllow)
+            .putBoolean("gaming_mode", cfg.gamingMode)
             .putBoolean("auto_sync", cfg.autoSync)
             .putLong("config_updated_at", cfg.configUpdatedAt)
             .putBoolean("bypass_lan", cfg.bypassLan)

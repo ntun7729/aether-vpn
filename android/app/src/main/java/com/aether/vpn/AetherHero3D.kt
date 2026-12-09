@@ -277,15 +277,22 @@ fun QuantumPipelineCard(
                 fontSize = 9.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp,
-                color = textDim
+                letterSpacing = 0.8.sp,
+                color = textDim,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
             Text(
                 text = if (running) "VERIFIED v${protocolVersion.coerceAtLeast(1)}" else "STANDBY",
                 fontSize = 9.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
-                color = if (running) accentBright else textDim
+                color = if (running) accentBright else textDim,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(start = 8.dp)
             )
         }
 
@@ -345,13 +352,13 @@ fun QuantumPipelineCard(
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            PipelineHopLabel("STEALTH", stealthTag, running && (echActive || recordSplit || wireMask), accentBright, textPrimary, textDim)
-            PipelineHopLabel("CRYPTO", "$pqLabel · $cipherShort", running, accentBright, textPrimary, textDim)
+            PipelineHopLabel("STEALTH", stealthTag, running && (echActive || recordSplit || wireMask), accentBright, textPrimary, textDim, Modifier.weight(1f))
+            PipelineHopLabel("CRYPTO", pqLabel, running, accentBright, textPrimary, textDim, Modifier.weight(1f))
             val muxText = if (running) "${activeCarriers.coerceAtLeast(0)}× POOL" else "${activeCarriers.coerceAtLeast(1)}× POOL"
-            PipelineHopLabel("MUX", muxText, running, accentBright, textPrimary, textDim)
-            PipelineHopLabel("EXIT", exitLabel.take(10), running, accentBright, textPrimary, textDim)
+            PipelineHopLabel("MUX", muxText, running, accentBright, textPrimary, textDim, Modifier.weight(1f))
+            PipelineHopLabel("EXIT", exitLabel.take(10), running, accentBright, textPrimary, textDim, Modifier.weight(1f))
         }
     }
 }
@@ -363,16 +370,23 @@ private fun PipelineHopLabel(
     active: Boolean,
     accentBright: Color,
     textPrimary: Color,
-    textDim: Color
+    textDim: Color,
+    modifier: Modifier = Modifier
 ) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         Text(
             text = title,
             fontSize = 7.5.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 0.6.sp,
-            color = textDim
+            letterSpacing = 0.5.sp,
+            color = textDim,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
         Text(
             text = value,
@@ -381,6 +395,7 @@ private fun PipelineHopLabel(
             fontWeight = FontWeight.SemiBold,
             color = if (active) accentBright else textPrimary.copy(alpha = 0.72f),
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
     }
@@ -428,14 +443,17 @@ fun CarrierHealthStrip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = "MULTI-PATH CARRIERS",
                 fontSize = 8.5.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 0.8.sp,
-                color = textDim
+                color = textDim,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
             val avgRtt = carriers.map { it.rttMs }.filter { it > 0 }.let { if (it.isEmpty()) 0L else it.average().toLong() }
             Text(
@@ -450,7 +468,10 @@ fun CarrierHealthStrip(
                 },
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (running) textPrimary else textDim
+                color = if (running) textPrimary else textDim,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
 

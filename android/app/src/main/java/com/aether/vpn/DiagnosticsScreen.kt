@@ -840,79 +840,120 @@ fun DiagnosticsSubScreen(
             }
         }
 
-        // 3. LIVE CONNECTION INSPECTOR (Auto-refreshing every 2s)
+        // 3. RECENT STREAMS SNAPSHOT (Calm manual refresh — zero auto-scrolling dizziness!)
+        var showRawStreams by remember { mutableStateOf(false) }
         DiagCard(
-            title = "LIVE CONNECTION INSPECTOR",
-            badge = "${liveConns.size} RECENT",
+            title = "RECENT TUNNEL STREAMS",
+            badge = if (showRawStreams) "${liveConns.size} SHOWN" else "TAP TO EXPAND",
             palette = palette
         ) {
-            if (!isRunning) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = "Connect the VPN to inspect real-time domains, transports, FakeIP resolutions, and byte counts.",
+                    text = "For calm App & Domain rules, use the Shield tab.",
                     fontSize = 11.sp,
-                    color = palette.textDim
+                    color = palette.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-            } else if (liveConns.isEmpty()) {
-                Text(
-                    text = "Waiting for tunnel traffic...",
-                    fontSize = 11.sp,
-                    color = palette.textDim
-                )
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    liveConns.take(35).forEachIndexed { idx, conn ->
-                        val stColor = when (conn.status) {
-                            "OPEN" -> palette.accentBright
-                            "BLOCKED" -> palette.rose
-                            else -> palette.textDim
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "${conn.host}:${conn.port}",
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${conn.transport.uppercase(Locale.US).ifBlank { "MUX" }} · ↓${diagFmtBytes(conn.rxBytes)} ↑${diagFmtBytes(conn.txBytes)}",
-                                    fontSize = 9.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = palette.textDim
-                                )
+                Box(
+                    modifier = Modifier
+                        .padding(start = 10.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(palette.recessed)
+                        .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                        .clickable { showRawStreams = !showRawStreams }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (showRawStreams) "Hide" else "Inspect",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accentBright,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+            if (showRawStreams) {
+                if (!isRunning) {
+                    Text(
+                        text = "Connect the VPN to inspect recent tunnel streams.",
+                        fontSize = 11.sp,
+                        color = palette.textDim
+                    )
+                } else if (liveConns.isEmpty()) {
+                    Text(
+                        text = "Waiting for tunnel traffic...",
+                        fontSize = 11.sp,
+                        color = palette.textDim
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        liveConns.take(25).forEachIndexed { idx, conn ->
+                            val stColor = when (conn.status) {
+                                "OPEN" -> palette.accentBright
+                                "BLOCKED" -> palette.rose
+                                else -> palette.textDim
                             }
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(stColor.copy(alpha = 0.14f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Box(
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${conn.host}:${conn.port}",
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${conn.transport.uppercase(Locale.US).ifBlank { "MUX" }} · ↓${diagFmtBytes(conn.rxBytes)} ↑${diagFmtBytes(conn.txBytes)}",
+                                        fontSize = 9.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.textDim,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     modifier = Modifier
-                                        .size(5.dp)
-                                        .clip(CircleShape)
-                                        .background(stColor)
-                                )
-                                Text(
-                                    text = conn.status,
-                                    fontSize = 8.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = stColor
-                                )
+                                        .padding(start = 8.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(stColor.copy(alpha = 0.14f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(5.dp)
+                                            .clip(CircleShape)
+                                            .background(stColor)
+                                    )
+                                    Text(
+                                        text = conn.status,
+                                        fontSize = 8.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = stColor,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
-                        }
-                        if (idx < minOf(liveConns.size, 35) - 1) {
-                            HorizontalDivider(color = palette.border, thickness = 0.7.dp)
+                            if (idx < minOf(liveConns.size, 25) - 1) {
+                                HorizontalDivider(color = palette.border, thickness = 0.7.dp)
+                            }
                         }
                     }
                 }
@@ -948,14 +989,21 @@ private fun DiagCard(
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 0.9.sp,
-                color = palette.textDim
+                color = palette.textDim,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
             Text(
                 text = badge,
                 fontSize = 9.5.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
-                color = palette.accentBright
+                color = palette.accentBright,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(start = 8.dp)
             )
         }
         content()
@@ -983,7 +1031,10 @@ private fun MetricMiniTile(
             fontSize = 8.5.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
-            color = palette.textDim
+            color = palette.textDim,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
         Text(
             text = value,
@@ -992,6 +1043,7 @@ private fun MetricMiniTile(
             fontWeight = FontWeight.Bold,
             color = valueColor,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
     }

@@ -1,6 +1,7 @@
 package com.aether.vpn
 
 import aethermobile.Aethermobile
+import aethermobile.AppUidResolver
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -28,7 +29,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -103,8 +106,69 @@ class AetherVpnService : VpnService() {
         )
     }
 
+    private val uidLabelCache = ConcurrentHashMap<Int, String>()
+
+    private fun buildNetworkProfileTag(cm: ConnectivityManager?, network: Network?): String {
+        if (cm == null || network == null) return "default"
+        val caps = try { cm.getNetworkCapabilities(network) } catch (_: Throwable) { null }
+        val lp = try { cm.getLinkProperties(network) } catch (_: Throwable) { null }
+        val kind = when {
+            caps == null -> "net"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "eth"
+            else -> "other"
+        }
+        val iface = lp?.interfaceName?.takeIf { it.isNotBlank() } ?: "default"
+        val dnsHint = lp?.dnsServers?.firstOrNull()?.hostAddress?.take(16).orEmpty()
+        return if (dnsHint.isNotBlank()) "$kind:$iface:$dnsHint" else "$kind:$iface"
+    }
+
+    private fun registerAppUidResolverIfSupported() {
+        try {
+            Aethermobile.configureCacheDir(filesDir.absolutePath)
+        } catch (_: Throwable) {
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val pm = packageManager
+        try {
+            Aethermobile.registerAppResolver(object : AppUidResolver {
+                override fun resolveApp(ipProto: Long, srcIP: String?, srcPort: Long, dstIP: String?, dstPort: Long): String {
+                    if (srcIP.isNullOrBlank() || dstIP.isNullOrBlank() || srcPort <= 0L || dstPort <= 0L) return ""
+                    return try {
+                        val uid = cm.getConnectionOwnerUid(
+                            ipProto.toInt(),
+                            InetSocketAddress(InetAddress.getByName(srcIP), srcPort.toInt()),
+                            InetSocketAddress(InetAddress.getByName(dstIP), dstPort.toInt())
+                        )
+                        if (uid <= 0) return ""
+                        uidLabelCache.computeIfAbsent(uid) { u ->
+                            try {
+                                val pkgs = pm.getPackagesForUid(u)
+                                val pkg = pkgs?.firstOrNull()
+                                if (pkg.isNullOrBlank()) {
+                                    "UID $u"
+                                } else {
+                                    val ai = pm.getApplicationInfo(pkg, 0)
+                                    pm.getApplicationLabel(ai).toString().ifBlank { pkg }
+                                }
+                            } catch (_: Throwable) {
+                                "UID $u"
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                }
+            })
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        registerAppUidResolverIfSupported()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.createNotificationChannel(
@@ -407,6 +471,10 @@ class AetherVpnService : VpnService() {
                 val c = try { preCm.getNetworkCapabilities(net) } catch (_: Throwable) { null }
                 c != null && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             }
+            try {
+                Aethermobile.setNetworkProfile(buildNetworkProfileTag(preCm, prePhysicalNet))
+            } catch (_: Throwable) {
+            }
 
             val builder = Builder()
                 .setSession("AetherVPN")
@@ -582,6 +650,8 @@ class AetherVpnService : VpnService() {
                 val tr = j.optString("active_transport", "").ifBlank { "auto" }.uppercase(Locale.US)
                 val pq = j.optBoolean("pq_active", false)
                 val ech = j.optBoolean("ech_accepted", false)
+                val gaming = j.optBoolean("gaming_mode", false)
+                val localBlocked = j.optLong("local_blocked_total", 0L)
                 val now = SystemClock.elapsedRealtime()
 
                 // Prefer core-sampled rx_bps/tx_bps (zero screen-wake distortion, zero tick-0 spikes!)
@@ -608,6 +678,7 @@ class AetherVpnService : VpnService() {
 
                 val badges = buildList {
                     add("$tr · ${carriers}C")
+                    if (gaming) add("GAME")
                     if (pq) add("PQ")
                     if (ech) add("ECH")
                     if (rtt > 0) add("${rtt}ms")
@@ -615,7 +686,7 @@ class AetherVpnService : VpnService() {
                 val dlStr = formatShortRate(dlBps)
                 val ulStr = formatShortRate(ulBps)
                 val nextTitle = "AetherVPN · $badges"
-                val nextText = "↓ $dlStr  ↑ $ulStr"
+                val nextText = if (localBlocked > 0L) "↓ $dlStr  ↑ $ulStr · $localBlocked blocked" else "↓ $dlStr  ↑ $ulStr"
                 val prevSub = liveTileSubtitle
                 liveTileSubtitle = "$tr · ↓$dlStr"
 
@@ -678,10 +749,11 @@ class AetherVpnService : VpnService() {
                 }
                 networkLostPending = false
                 val shouldRoam = wasActive && (wasLost || (prev != null && prev != network))
-                if (!shouldRoam) return
+                val netTag = buildNetworkProfileTag(cm, network)
                 vpnExecutor.execute {
                     try {
-                        if (Aethermobile.isRunning()) {
+                        Aethermobile.setNetworkProfile(netTag)
+                        if (shouldRoam && Aethermobile.isRunning()) {
                             Aethermobile.onNetworkChanged()
                         }
                     } catch (_: Throwable) {
@@ -692,8 +764,10 @@ class AetherVpnService : VpnService() {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (network == lastNetwork && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) && networkLostPending) {
                     networkLostPending = false
+                    val netTag = buildNetworkProfileTag(cm, network)
                     vpnExecutor.execute {
                         try {
+                            Aethermobile.setNetworkProfile(netTag)
                             if (Aethermobile.isRunning()) {
                                 Aethermobile.onNetworkChanged()
                             }

@@ -460,6 +460,7 @@ private data class LiveTelemetry(
     val carriers: Int = 0,
     val streams: Int = 0,
     val rttMs: Long = 0,
+    val jitterMs: Long = 0,
     val txBytes: Long = 0,
     val rxBytes: Long = 0,
     val failovers: Long = 0,
@@ -761,11 +762,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "16.1.0"
+    val name = pi.versionName ?: "18.0.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "16.1.0" to 55L
+    "18.0.0" to 57L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -880,10 +881,17 @@ private fun AetherApp(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var tab by remember { mutableIntStateOf(0) } // 0 = Tunnel, 1 = Menu
+    var tab by remember { mutableIntStateOf(0) } // 0 = Home, 1 = Shield, 2 = Settings
     var menuSubPage by remember { mutableStateOf<MenuRoute?>(null) }
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showProtocolPicker by remember { mutableStateOf(false) }
+    var showAdblockPicker by remember { mutableStateOf(false) }
+    var bannerMessage by remember { mutableStateOf<AetherBannerMessage?>(null) }
+
+    fun showBanner(text: String, tone: BannerTone = BannerTone.INFO) {
+        bannerMessage = AetherBannerMessage(id = System.nanoTime(), text = text, tone = tone)
+    }
 
     var cfg by remember { mutableStateOf(initial) }
     val latestCfg by rememberUpdatedState(cfg)
@@ -1053,11 +1061,10 @@ private fun AetherApp(
                 onSave(withServerTs)
             }
 
-            Toast.makeText(
-                context,
+            showBanner(
                 if (synced) "Saved & synced with server" else "Saved locally",
-                Toast.LENGTH_SHORT
-            ).show()
+                if (synced) BannerTone.SUCCESS else BannerTone.INFO
+            )
 
             if (shouldReconnect) {
                 pendingReconnect = false
@@ -1100,9 +1107,9 @@ private fun AetherApp(
         }
     }
 
-    // System back inside Menu sub-screens returns to Menu Hub; from Menu Hub returns to Tunnel tab
-    BackHandler(enabled = tab == 1) {
-        if (menuSubPage != null) {
+    // System back inside Settings sub-screens returns to Settings Hub; from Shield/Settings returns to Home
+    BackHandler(enabled = tab != 0) {
+        if (tab == 2 && menuSubPage != null) {
             menuSubPage = null
         } else {
             tab = 0
@@ -1262,6 +1269,7 @@ private fun AetherApp(
                                 carriers = j.optInt("active_carriers"),
                                 streams = j.optInt("active_streams"),
                                 rttMs = j.optLong("rtt_ms"),
+                                jitterMs = j.optLong("jitter_ms"),
                                 txBytes = tx,
                                 rxBytes = rx,
                                 failovers = j.optLong("failovers"),
@@ -1309,7 +1317,7 @@ private fun AetherApp(
                                 onSave(merged)
                                 dnsPullGen++
                                 floatingSave = null
-                                Toast.makeText(context, "Synced settings from server", Toast.LENGTH_SHORT).show()
+                                showBanner("Synced settings from server", BannerTone.SUCCESS)
                                 if (needsReconnect) {
                                     reconnectTunnel(merged)
                                 }
@@ -1535,13 +1543,13 @@ private fun AetherApp(
                         reducedMotion = cfg.reducedMotion,
                         isHomeTab = tab == 0
                     )
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(380.dp)
-                            .align(Alignment.TopCenter)
-                    ) {
-                        if (tab == 0) {
+                    if (tab == 0 && !cfg.reducedMotion) {
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(380.dp)
+                                .align(Alignment.TopCenter)
+                        ) {
                             val tilt = gyroTiltState.value
                             val step = 22.dp.toPx()
                             val cx = size.width * 0.5f + tilt.x * 14.dp.toPx()
@@ -1588,9 +1596,9 @@ private fun AetherApp(
                             onTapUpdate = { showUpdateDialog = true }
                         )
 
-                        // Pinned Back Bar for Menu Sub-Screens
+                        // Pinned Back Bar for Settings Sub-Screens
                         AnimatedVisibility(
-                            visible = tab == 1 && menuSubPage != null,
+                            visible = tab == 2 && menuSubPage != null,
                             enter = fadeIn(tween(150)) + slideInHorizontally(tween(200)) { it / 6 },
                             exit = fadeOut(tween(120))
                         ) {
@@ -1609,11 +1617,11 @@ private fun AetherApp(
                                 val (oldTab, oldSub) = initialState
                                 val (newTab, newSub) = targetState
                                 when {
-                                    oldTab == 1 && newTab == 1 && oldSub == null && newSub != null -> {
+                                    oldTab == 2 && newTab == 2 && oldSub == null && newSub != null -> {
                                         (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 3 } + fadeIn(tween(200)))
                                             .togetherWith(slideOutHorizontally(tween(180)) { -it / 6 } + fadeOut(tween(140)))
                                     }
-                                    oldTab == 1 && newTab == 1 && oldSub != null && newSub == null -> {
+                                    oldTab == 2 && newTab == 2 && oldSub != null && newSub == null -> {
                                         (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 4 } + fadeIn(tween(200)))
                                             .togetherWith(slideOutHorizontally(tween(180)) { it / 3 } + fadeOut(tween(140)))
                                     }
@@ -1647,6 +1655,26 @@ private fun AetherApp(
                                                 AetherVpnService.lastError = null
                                                 errorText = null
                                             },
+                                            onOpenProtocolPicker = { showProtocolPicker = true },
+                                            onToggleGamingMode = {
+                                                val nextGaming = !latestCfg.gamingMode
+                                                val nextCfg = latestCfg.copy(gamingMode = nextGaming)
+                                                cfg = nextCfg
+                                                onSave(nextCfg)
+                                                scope.launch(Dispatchers.IO) {
+                                                    try {
+                                                        if (Aethermobile.isRunning()) {
+                                                            Aethermobile.setGamingMode(nextGaming)
+                                                        }
+                                                    } catch (_: Throwable) {}
+                                                }
+                                                syncToRailway(nextCfg, reconnectIfNeeded = false)
+                                                showBanner(
+                                                    if (nextGaming) "Gaming Mode ON — Low-Ping QoS active" else "Gaming Mode OFF — Full throughput mode",
+                                                    if (nextGaming) BannerTone.SUCCESS else BannerTone.INFO
+                                                )
+                                            },
+                                            onOpenAdblockPicker = { showAdblockPicker = true },
                                             onCycleNode = { delta ->
                                                 val cur = latestCfg
                                                 val nodes = cur.savedNodes
@@ -1663,7 +1691,7 @@ private fun AetherApp(
                                                     val updated = cur.copy(primaryUrl = nextP, fallbackUrl = nextF)
                                                     cfg = updated
                                                     onSave(updated)
-                                                    Toast.makeText(context, "Switched node → ${nextNode.name}", Toast.LENGTH_SHORT).show()
+                                                    showBanner("Switched node → ${nextNode.name}", BannerTone.INFO)
                                                     if (telemetry.running || telemetry.connecting) {
                                                         reconnectTunnel(updated)
                                                     }
@@ -1673,7 +1701,7 @@ private fun AetherApp(
                                                 val snapCfg = latestCfg
                                                 val nodes = snapCfg.savedNodes
                                                 if (nodes.size < 2) {
-                                                    Toast.makeText(context, "Add 2+ saved nodes to race", Toast.LENGTH_SHORT).show()
+                                                    showBanner("Add 2+ saved nodes to race", BannerTone.WARNING)
                                                     onDone()
                                                 } else {
                                                     scope.launch {
@@ -1735,29 +1763,117 @@ private fun AetherApp(
                                                             } else cur
                                                             cfg = updated
                                                             onSave(updated)
-                                                            Toast.makeText(context, "Fastest: ${best.name} (${ms}ms)", Toast.LENGTH_SHORT).show()
+                                                            showBanner("Fastest: ${best.name} (${ms}ms)", BannerTone.SUCCESS)
                                                             if (changed && (telemetry.running || telemetry.connecting)) reconnectTunnel(updated)
                                                         } else {
-                                                            Toast.makeText(context, "No reachable nodes during race", Toast.LENGTH_SHORT).show()
+                                                            showBanner("No reachable nodes during race", BannerTone.WARNING)
                                                         }
                                                         onDone()
                                                     }
                                                 }
                                             },
                                             onOpenDiagnostics = {
-                                                tab = 1
+                                                tab = 2
                                                 menuSubPage = MenuRoute.DIAGNOSTICS
                                             },
                                             onToggle = {
                                                 if (telemetry.running || telemetry.connecting) {
                                                     onDisconnect()
                                                 } else if (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank()) {
-                                                    Toast.makeText(context, "Add a server node or import aether:// first", Toast.LENGTH_SHORT).show()
-                                                    tab = 1
+                                                    showBanner("Add a server node or import aether:// first", BannerTone.WARNING)
+                                                    tab = 2
                                                     menuSubPage = MenuRoute.ROUTES
                                                 } else {
                                                     onConnect(cfg)
                                                 }
+                                            }
+                                        )
+                                        Spacer(Modifier.height(104.dp))
+                                        Spacer(Modifier.navigationBarsPadding())
+                                    }
+                                }
+
+                                activeTab == 1 -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 20.dp)
+                                    ) {
+                                        Spacer(Modifier.height(4.dp))
+                                        ShieldStatsTab(
+                                            cfg = cfg,
+                                            running = telemetry.running,
+                                            cardColor = livePalette.card,
+                                            elevatedColor = livePalette.elevated,
+                                            recessedColor = livePalette.recessed,
+                                            borderColor = livePalette.border,
+                                            accent = livePalette.accent,
+                                            accentBright = livePalette.accentBright,
+                                            onSelectAdblockPreset = { presetId ->
+                                                val updated = latestCfg.copy(
+                                                    adblockPreset = presetId,
+                                                    adblockSni = !presetId.equals("off", ignoreCase = true)
+                                                )
+                                                syncToRailway(updated, reconnectIfNeeded = false)
+                                                showBanner("Server AdBlock → ${adblockPresetShortLabel(presetId)}", BannerTone.SUCCESS)
+                                            },
+                                            onSaveCustomFilterUrls = { urls ->
+                                                val updated = latestCfg.copy(adblockCustomUrls = urls)
+                                                syncToRailway(updated, reconnectIfNeeded = false)
+                                                showBanner("Custom server filter lists updated", BannerTone.SUCCESS)
+                                            },
+                                            onQuickRuleAction = { domain, action ->
+                                                val cur = latestCfg
+                                                val cleanDom = domain.trim().lowercase(Locale.US)
+                                                fun removeDom(raw: String): String =
+                                                    raw.split(Regex("[,;\\s]+")).map { it.trim() }
+                                                        .filter { it.isNotEmpty() && !it.equals(cleanDom, ignoreCase = true) }
+                                                        .joinToString(", ")
+                                                fun addDom(raw: String): String {
+                                                    val base = removeDom(raw)
+                                                    return if (base.isBlank()) cleanDom else "$base, $cleanDom"
+                                                }
+                                                val updated = when (action) {
+                                                    "DIRECT" -> cur.copy(
+                                                        directDomains = addDom(cur.directDomains),
+                                                        blockDomains = removeDom(cur.blockDomains),
+                                                        proxyDomains = removeDom(cur.proxyDomains)
+                                                    )
+                                                    "BLOCK" -> cur.copy(
+                                                        blockDomains = addDom(cur.blockDomains),
+                                                        directDomains = removeDom(cur.directDomains),
+                                                        proxyDomains = removeDom(cur.proxyDomains)
+                                                    )
+                                                    else -> cur.copy(
+                                                        proxyDomains = addDom(cur.proxyDomains),
+                                                        directDomains = removeDom(cur.directDomains),
+                                                        blockDomains = removeDom(cur.blockDomains)
+                                                    )
+                                                }
+                                                cfg = updated
+                                                onSave(updated)
+                                                if (telemetry.running) {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        try {
+                                                            val patch = JSONObject().apply {
+                                                                put("direct_domains", JSONArray(updated.directDomains.split(Regex("[,;\\s]+")).filter { it.isNotBlank() }))
+                                                                put("proxy_domains", JSONArray(updated.proxyDomains.split(Regex("[,;\\s]+")).filter { it.isNotBlank() }))
+                                                                put("block_domains", JSONArray(updated.blockDomains.split(Regex("[,;\\s]+")).filter { it.isNotBlank() }))
+                                                            }
+                                                            Aethermobile.pushConfigJSON(patch.toString())
+                                                        } catch (_: Throwable) {}
+                                                    }
+                                                }
+                                                showBanner("$cleanDom → $action (applied live)", BannerTone.SUCCESS)
+                                            },
+                                            onOpenDiagnostics = {
+                                                tab = 2
+                                                menuSubPage = MenuRoute.DIAGNOSTICS
+                                            },
+                                            onOpenDnsShield = {
+                                                tab = 2
+                                                menuSubPage = MenuRoute.DNS_SHIELD
                                             }
                                         )
                                         Spacer(Modifier.height(104.dp))
@@ -2059,7 +2175,7 @@ private fun AetherApp(
 
                     // Smart Floating Apply & Sync Bar (slides up cleanly whenever unsaved changes exist)
                     AnimatedVisibility(
-                        visible = floatingSave != null && tab == 1 && menuSubPage != null,
+                        visible = floatingSave != null && tab == 2 && menuSubPage != null,
                         enter = slideInVertically(
                             animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
                         ) { it } + fadeIn(tween(160)),
@@ -2123,7 +2239,7 @@ private fun AetherApp(
                         }
                     }
 
-                    // U14: Floating Liquid-Glass Pill Bottom Dock with Morphing Capsule & Live Status Dot
+                    // U14: Floating Liquid-Glass 3-Tab Pill Bottom Dock (Home · Shield · Settings)
                     Box(modifier = Modifier.align(Alignment.BottomCenter)) {
                         AetherFloatingDock(
                             selectedTab = tab,
@@ -2135,14 +2251,71 @@ private fun AetherApp(
                             accentBright = livePalette.accentBright,
                             textDim = TextDim,
                             onSelectTab = { target ->
-                                if (target == 1 && tab == 1 && menuSubPage != null) {
+                                if (target == 2 && tab == 2 && menuSubPage != null) {
                                     menuSubPage = null
                                 } else {
                                     tab = target
                                 }
                             },
-                            homeIcon = { col -> TunnelTabIcon(color = col, modifier = Modifier.size(18.dp)) },
-                            menuIcon = { col -> MenuHubIcon(color = col, modifier = Modifier.size(18.dp)) }
+                            homeIcon = { col -> TunnelTabIcon(color = col, modifier = Modifier.size(17.dp)) },
+                            shieldIcon = { col -> ShieldLockIcon(color = col, modifier = Modifier.size(17.dp)) },
+                            menuIcon = { col -> MenuHubIcon(color = col, modifier = Modifier.size(17.dp)) }
+                        )
+                    }
+
+                    // Sleek In-App Floating Pill Banner Host (replaces noisy Android Toast popups!)
+                    AetherFloatingBannerHost(
+                        message = bannerMessage,
+                        cardColor = livePalette.elevated,
+                        borderColor = livePalette.border,
+                        accent = livePalette.accent,
+                        accentBright = livePalette.accentBright,
+                        onDismiss = { bannerMessage = null },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 54.dp)
+                    )
+
+                    // 1-Tap Quick Protocol Picker Sheet
+                    if (showProtocolPicker) {
+                        ProtocolPickerDialog(
+                            currentTransport = cfg.transport,
+                            cardColor = livePalette.card,
+                            recessedColor = livePalette.recessed,
+                            borderColor = livePalette.border,
+                            accent = livePalette.accent,
+                            accentBright = livePalette.accentBright,
+                            onSelect = { selectedTr ->
+                                val nextBase = clearPrimaryNodeTransportOverride(latestCfg.copy(transport = selectedTr))
+                                val updated = nextBase.copy(protocolProfile = inferProtocolProfile(nextBase))
+                                val needsReconnect = updated.transport != latestCfg.transport || updated.savedNodes != latestCfg.savedNodes
+                                syncToRailway(updated, reconnectIfNeeded = needsReconnect)
+                                showBanner("Protocol → ${protocolShortDisplay(selectedTr)}", BannerTone.SUCCESS)
+                            },
+                            onDismiss = { showProtocolPicker = false }
+                        )
+                    }
+
+                    // 1-Tap Quick Server AdBlock Picker Sheet
+                    if (showAdblockPicker) {
+                        AdblockPresetDialog(
+                            currentPreset = cfg.adblockPreset,
+                            serverDomainCount = cfg.adblockDomainsCount,
+                            cardColor = livePalette.card,
+                            recessedColor = livePalette.recessed,
+                            borderColor = livePalette.border,
+                            accent = livePalette.accent,
+                            accentBright = livePalette.accentBright,
+                            onSelect = { presetId ->
+                                val updated = latestCfg.copy(
+                                    adblockPreset = presetId,
+                                    adblockSni = !presetId.equals("off", ignoreCase = true)
+                                )
+                                syncToRailway(updated, reconnectIfNeeded = false)
+                                showBanner("Server AdBlock → ${adblockPresetShortLabel(presetId)}", BannerTone.SUCCESS)
+                            },
+                            onDismiss = { showAdblockPicker = false }
                         )
                     }
 
@@ -2377,7 +2550,9 @@ private fun StatusBadge(running: Boolean, connecting: Boolean = false, reducedMo
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
             letterSpacing = 0.8.sp,
-            color = labelColor
+            color = labelColor,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -2398,6 +2573,9 @@ private fun TunnelTab(
     shockwaveTrigger: Int,
     errorText: String?,
     onDismissError: () -> Unit,
+    onOpenProtocolPicker: () -> Unit,
+    onToggleGamingMode: () -> Unit,
+    onOpenAdblockPicker: () -> Unit,
     onCycleNode: (Int) -> Unit,
     onQuickRaceFastest: (onDone: () -> Unit) -> Unit,
     onOpenDiagnostics: () -> Unit,
@@ -2623,6 +2801,31 @@ private fun TunnelTab(
                 LinkingProgressStrip()
             }
         }
+
+        // 1-Tap Quick Control Bar (Protocol · Gaming Mode · Server AdBlock — zero digging into menus!)
+        HomeQuickControlBar(
+            transport = cfg.transport,
+            activeTransport = telemetry.activeTransport,
+            running = telemetry.running,
+            gamingMode = cfg.gamingMode,
+            adblockPreset = cfg.adblockPreset,
+            cardColor = palette.card,
+            recessedColor = palette.recessed,
+            borderColor = palette.border,
+            accent = palette.accent,
+            accentBright = palette.accentBright,
+            onOpenProtocolPicker = onOpenProtocolPicker,
+            onToggleGaming = onToggleGamingMode,
+            onOpenAdblockPicker = onOpenAdblockPicker
+        )
+
+        // Compact In-App Gaming Latency Mini-HUD (shown when Gaming Mode is active & connected)
+        GamingLatencyPill(
+            visible = cfg.gamingMode && telemetry.running,
+            rttMs = telemetry.rttMs,
+            jitterMs = telemetry.jitterMs,
+            cardColor = palette.card
+        )
 
         // Inline Rose Error Banner (only when non-blank; tap to dismiss)
         if (!errorText.isNullOrBlank()) {
@@ -6042,7 +6245,10 @@ private fun BentoOptionTile(
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 0.6.sp,
-                    color = if (selected) SignalEmeraldBright else TextDim
+                    color = if (selected) SignalEmeraldBright else TextDim,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Box(
@@ -6072,6 +6278,7 @@ private fun BentoOptionTile(
             fontWeight = FontWeight.Bold,
             color = if (selected) SignalEmeraldBright else TextPrimary,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
         Text(
@@ -6079,6 +6286,7 @@ private fun BentoOptionTile(
             fontSize = 10.sp,
             color = TextSecondary,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
     }
@@ -6172,7 +6380,10 @@ private fun SelectableChip(
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             color = if (selected) SignalEmeraldBright else TextSecondary,
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 6.dp)
         )
     }
 }
@@ -6205,6 +6416,7 @@ private fun SegmentedChipWithSub(
             fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
             color = if (selected) SignalEmeraldBright else TextPrimary,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
         Text(
@@ -6214,6 +6426,7 @@ private fun SegmentedChipWithSub(
             fontWeight = FontWeight.Medium,
             color = if (selected) SignalEmeraldBright.copy(alpha = 0.9f) else TextDim,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
     }
@@ -6284,7 +6497,10 @@ private fun PrimaryActionButton(
             text = label,
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
-            color = OnEmeraldDark
+            color = OnEmeraldDark,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

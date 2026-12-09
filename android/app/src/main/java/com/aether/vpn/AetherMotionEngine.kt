@@ -83,6 +83,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -632,13 +633,14 @@ fun AetherFloatingDock(
     textDim: Color,
     onSelectTab: (Int) -> Unit,
     homeIcon: @Composable (Color) -> Unit,
+    shieldIcon: @Composable (Color) -> Unit,
     menuIcon: @Composable (Color) -> Unit
 ) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 36.dp, vertical = 10.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         val dockShape = RoundedCornerShape(28.dp)
@@ -656,8 +658,8 @@ fun AetherFloatingDock(
                 .background(
                     Brush.verticalGradient(
                         listOf(
-                            cardColor.copy(alpha = 0.92f),
-                            cardColor.copy(alpha = 0.84f)
+                            cardColor.copy(alpha = 0.94f),
+                            cardColor.copy(alpha = 0.86f)
                         )
                     )
                 )
@@ -673,9 +675,10 @@ fun AetherFloatingDock(
                 )
                 .padding(5.dp)
         ) {
-            val slotW = maxWidth / 2f
+            val slotW = maxWidth / 3f
+            val clampedTab = selectedTab.coerceIn(0, 2)
             val pillOffset by animateDpAsState(
-                targetValue = if (selectedTab == 0) 0.dp else slotW,
+                targetValue = slotW * clampedTab,
                 animationSpec = spring(
                     dampingRatio = Spring.DampingRatioNoBouncy,
                     stiffness = Spring.StiffnessMediumLow
@@ -706,11 +709,11 @@ fun AetherFloatingDock(
             )
 
             Row(modifier = Modifier.fillMaxSize()) {
-                val items = listOf(0 to "Home", 1 to "Settings")
+                val items = listOf(0 to "Home", 1 to "Shield", 2 to "Settings")
                 items.forEach { (idx, label) ->
-                    val sel = selectedTab == idx
+                    val sel = clampedTab == idx
                     val iconScale by animateFloatAsState(
-                        targetValue = if (sel) 1.08f else 0.94f,
+                        targetValue = if (sel) 1.06f else 0.94f,
                         animationSpec = spring(
                             dampingRatio = Spring.DampingRatioMediumBouncy,
                             stiffness = Spring.StiffnessMedium
@@ -730,7 +733,8 @@ fun AetherFloatingDock(
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
-                            ) { onSelectTab(idx) },
+                            ) { onSelectTab(idx) }
+                            .padding(horizontal = 4.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -740,21 +744,28 @@ fun AetherFloatingDock(
                                 scaleY = iconScale
                             }
                         ) {
-                            if (idx == 0) homeIcon(contentColor) else menuIcon(contentColor)
+                            when (idx) {
+                                0 -> homeIcon(contentColor)
+                                1 -> shieldIcon(contentColor)
+                                else -> menuIcon(contentColor)
+                            }
                         }
-                        Spacer(Modifier.width(7.dp))
+                        Spacer(Modifier.width(5.dp))
                         Text(
                             text = label,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                            color = contentColor
+                            color = contentColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                         if (idx == 0 && (running || connecting)) {
-                            Spacer(Modifier.width(5.dp))
+                            Spacer(Modifier.width(4.dp))
                             val dotColor = if (running) accentBright else Color(0xFFF59E0B)
                             Box(
                                 modifier = Modifier
-                                    .size(6.dp)
+                                    .size(5.5.dp)
                                     .clip(CircleShape)
                                     .background(dotColor)
                                     .drawBehind {
