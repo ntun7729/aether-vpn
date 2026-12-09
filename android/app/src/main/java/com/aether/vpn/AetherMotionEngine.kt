@@ -633,21 +633,20 @@ fun AetherFloatingDock(
     textDim: Color,
     onSelectTab: (Int) -> Unit,
     homeIcon: @Composable (Color) -> Unit,
-    shieldIcon: @Composable (Color) -> Unit,
     menuIcon: @Composable (Color) -> Unit
 ) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .padding(horizontal = 32.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         val dockShape = RoundedCornerShape(28.dp)
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(60.dp)
+                .height(58.dp)
                 .shadow(
                     elevation = 18.dp,
                     shape = dockShape,
@@ -675,8 +674,8 @@ fun AetherFloatingDock(
                 )
                 .padding(5.dp)
         ) {
-            val slotW = maxWidth / 3f
-            val clampedTab = selectedTab.coerceIn(0, 2)
+            val slotW = maxWidth / 2f
+            val clampedTab = selectedTab.coerceIn(0, 1)
             val pillOffset by animateDpAsState(
                 targetValue = slotW * clampedTab,
                 animationSpec = spring(
@@ -709,7 +708,7 @@ fun AetherFloatingDock(
             )
 
             Row(modifier = Modifier.fillMaxSize()) {
-                val items = listOf(0 to "Home", 1 to "Shield", 2 to "Settings")
+                val items = listOf(0 to "Home", 1 to "Settings")
                 items.forEach { (idx, label) ->
                     val sel = clampedTab == idx
                     val iconScale by animateFloatAsState(
@@ -734,7 +733,7 @@ fun AetherFloatingDock(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
                             ) { onSelectTab(idx) }
-                            .padding(horizontal = 4.dp),
+                            .padding(horizontal = 8.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -744,16 +743,12 @@ fun AetherFloatingDock(
                                 scaleY = iconScale
                             }
                         ) {
-                            when (idx) {
-                                0 -> homeIcon(contentColor)
-                                1 -> shieldIcon(contentColor)
-                                else -> menuIcon(contentColor)
-                            }
+                            if (idx == 0) homeIcon(contentColor) else menuIcon(contentColor)
                         }
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(7.dp))
                         Text(
                             text = label,
-                            fontSize = 11.5.sp,
+                            fontSize = 12.5.sp,
                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
                             color = contentColor,
                             maxLines = 1,
@@ -761,7 +756,7 @@ fun AetherFloatingDock(
                             overflow = TextOverflow.Ellipsis
                         )
                         if (idx == 0 && (running || connecting)) {
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(5.dp))
                             val dotColor = if (running) accentBright else Color(0xFFF59E0B)
                             Box(
                                 modifier = Modifier

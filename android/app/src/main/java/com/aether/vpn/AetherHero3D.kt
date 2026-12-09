@@ -793,3 +793,341 @@ fun InteractiveThroughputChart(
         }
     }
 }
+
+/**
+ * Compact unified Home Telemetry + Carrier Health card engineered for a zero-scroll Home screen.
+ * Combines live ↓/↑ odometer rates, scrubbable spline graph, and tappable per-carrier equalizer footer
+ * in one sleek frosted card (~164dp total height).
+ */
+@Composable
+fun CompactHomeTelemetryCard(
+    running: Boolean,
+    downHistory: List<Float>,
+    upHistory: List<Float>,
+    liveDownMbps: Double,
+    liveUpMbps: Double,
+    sessionPeakMbps: Double,
+    carriers: List<HomeCarrierPulse>,
+    fallbackCarrierCount: Int,
+    rttMs: Long,
+    jitterMs: Long,
+    gamingMode: Boolean,
+    cardColor: Color,
+    recessedColor: Color,
+    borderColor: Color,
+    accent: Color,
+    accentBright: Color,
+    textPrimary: Color,
+    textDim: Color,
+    tiltState: State<GyroTilt>,
+    reducedMotion: Boolean,
+    onClickOpenDiag: () -> Unit
+) {
+    val safeDown = remember(downHistory) { downHistory.map { if (it.isFinite() && it >= 0f) it else 0f } }
+    val safeUp = remember(upHistory) { upHistory.map { if (it.isFinite() && it >= 0f) it else 0f } }
+    val peakDown = remember(safeDown) { safeDown.maxOrNull() ?: 0f }
+    val peakUp = remember(safeUp) { safeUp.maxOrNull() ?: 0f }
+    val safeSessionPeak = if (sessionPeakMbps.isFinite() && sessionPeakMbps > 0.0) sessionPeakMbps else 0.0
+    val displayPeakMbps = max(safeSessionPeak, max(peakDown, peakUp).toDouble())
+
+    var scrubIdx by remember { mutableIntStateOf(-1) }
+    LaunchedEffect(running) {
+        if (!running) scrubIdx = -1
+    }
+
+    val displayDown = if (scrubIdx in safeDown.indices) safeDown[scrubIdx].toDouble() else liveDownMbps
+    val displayUp = if (scrubIdx in safeUp.indices) safeUp[scrubIdx].toDouble() else liveUpMbps
+    val (downNum, downUnit) = formatLiveRatePair(displayDown)
+    val (upNum, upUnit) = formatLiveRatePair(displayUp)
+    val (peakNum, peakUnit) = formatLiveRatePair(displayPeakMbps)
+
+    val upLinePath = remember { Path() }
+    val upFillPath = remember { Path() }
+    val downLinePath = remember { Path() }
+    val downFillPath = remember { Path() }
+
+    val count = if (carriers.isNotEmpty()) carriers.size else fallbackCarrierCount.coerceIn(if (running) 0 else 1, 8)
+    val pulseState: State<Float>? = if (!reducedMotion && running && count > 0) {
+        val inf = rememberInfiniteTransition(label = "compactEqPulse")
+        inf.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart),
+            label = "compactEqP"
+        )
+    } else null
+
+    LiquidGlassCard(
+        cardColor = cardColor,
+        borderColor = borderColor,
+        accentBright = accentBright,
+        highlightAccent = running,
+        tiltState = tiltState,
+        reducedMotion = reducedMotion,
+        cornerRadius = 20.dp,
+        contentPadding = 12.dp
+    ) {
+        // Row 1: Live ↓/↑ speeds + PEAK pill
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(Modifier.size(6.5.dp).clip(CircleShape).background(accentBright))
+                    OdometerText(
+                        text = "↓ $downNum",
+                        color = textPrimary,
+                        fontSize = 13.5.sp,
+                        reducedMotion = reducedMotion || scrubIdx >= 0
+                    )
+                    Text(downUnit, fontSize = 9.5.sp, color = textDim, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(Modifier.size(6.5.dp).clip(CircleShape).background(Color(0xFF93C5FD)))
+                    OdometerText(
+                        text = "↑ $upNum",
+                        color = textPrimary.copy(alpha = 0.88f),
+                        fontSize = 13.5.sp,
+                        reducedMotion = reducedMotion || scrubIdx >= 0
+                    )
+                    Text(upUnit, fontSize = 9.5.sp, color = textDim, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(recessedColor.copy(alpha = 0.85f))
+                    .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = if (scrubIdx >= 0) "#${scrubIdx + 1}" else "PEAK",
+                    fontSize = 8.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = textDim,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Text(
+                    text = "$peakNum $peakUnit",
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = if (running) accentBright else textDim,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+
+        // Row 2: Compact 74dp Scrubbable Dual-Stream Spline Graph
+        val chartShape = RoundedCornerShape(13.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(74.dp)
+                .clip(chartShape)
+                .background(recessedColor.copy(alpha = 0.72f))
+                .border(1.dp, borderColor.copy(alpha = 0.65f), chartShape)
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 8.dp, vertical = 8.dp)
+                    .pointerInput(safeDown.size) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            fun updateScrub(x: Float) {
+                                if (safeDown.isNotEmpty() && size.width > 0) {
+                                    val frac = (x / size.width.toFloat()).coerceIn(0f, 1f)
+                                    scrubIdx = (frac * (safeDown.size - 1)).roundToInt()
+                                }
+                            }
+                            updateScrub(down.position.x)
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull() ?: break
+                                if (!change.pressed) break
+                                updateScrub(change.position.x)
+                                change.consume()
+                            }
+                            scrubIdx = -1
+                        }
+                    }
+            ) {
+                val w = size.width
+                val h = size.height
+                if (w <= 1f || h <= 1f) return@Canvas
+                val maxVal = max(0.15f, max(peakDown, peakUp) * 1.18f)
+
+                for (g in 1..2) {
+                    val gy = h * (g / 3f)
+                    drawLine(
+                        color = borderColor.copy(alpha = 0.40f),
+                        start = Offset(0f, gy),
+                        end = Offset(w, gy),
+                        strokeWidth = 0.8.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
+                    )
+                }
+
+                fun fillSpline(values: List<Float>, line: Path, fill: Path) {
+                    line.reset()
+                    fill.reset()
+                    if (values.size < 2) return
+                    val step = w / (values.size - 1).toFloat()
+                    var prevX = 0f
+                    var prevY = h - (values[0] / maxVal).coerceIn(0f, 1f) * h
+                    line.moveTo(prevX, prevY)
+                    fill.moveTo(0f, h)
+                    fill.lineTo(prevX, prevY)
+                    for (i in 1 until values.size) {
+                        val x = i * step
+                        val y = h - (values[i] / maxVal).coerceIn(0f, 1f) * h
+                        val midX = (prevX + x) * 0.5f
+                        line.cubicTo(midX, prevY, midX, y, x, y)
+                        fill.cubicTo(midX, prevY, midX, y, x, y)
+                        prevX = x
+                        prevY = y
+                    }
+                    fill.lineTo(w, h)
+                    fill.close()
+                }
+
+                fillSpline(safeUp, upLinePath, upFillPath)
+                val upCol = Color(0xFF93C5FD)
+                drawPath(
+                    path = upFillPath,
+                    brush = Brush.verticalGradient(listOf(upCol.copy(alpha = 0.16f), Color.Transparent))
+                )
+                drawPath(
+                    path = upLinePath,
+                    color = upCol.copy(alpha = if (running) 0.78f else 0.35f),
+                    style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+
+                fillSpline(safeDown, downLinePath, downFillPath)
+                drawPath(
+                    path = downFillPath,
+                    brush = Brush.verticalGradient(listOf(accent.copy(alpha = if (running) 0.34f else 0.12f), Color.Transparent))
+                )
+                drawPath(
+                    path = downLinePath,
+                    color = if (running) accentBright else textDim.copy(alpha = 0.5f),
+                    style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+
+                if (scrubIdx in safeDown.indices && safeDown.size >= 2) {
+                    val sx = scrubIdx * (w / (safeDown.size - 1).toFloat())
+                    val syDown = h - (safeDown[scrubIdx] / maxVal).coerceIn(0f, 1f) * h
+                    drawLine(
+                        color = accentBright.copy(alpha = 0.75f),
+                        start = Offset(sx, 0f),
+                        end = Offset(sx, h),
+                        strokeWidth = 1.2.dp.toPx()
+                    )
+                    drawCircle(accentBright.copy(alpha = 0.35f), 7.dp.toPx(), Offset(sx, syDown))
+                    drawCircle(Color.White, 2.8.dp.toPx(), Offset(sx, syDown))
+                }
+            }
+        }
+
+        // Row 3: Integrated tappable Carrier Health & Diagnostics footer
+        val footerShape = RoundedCornerShape(11.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(footerShape)
+                .background(recessedColor.copy(alpha = 0.65f))
+                .border(1.dp, borderColor.copy(alpha = 0.6f), footerShape)
+                .clickable(onClick = onClickOpenDiag)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            val avgRtt = carriers.map { it.rttMs }.filter { it > 0 }.let {
+                if (it.isNotEmpty()) it.average().toLong() else rttMs
+            }
+            val statusText = when {
+                !running -> "$count lanes ready · Tap for Diagnostics"
+                count == 0 -> "Reconnecting carriers..."
+                gamingMode && avgRtt > 0 -> "$count lanes · ${avgRtt}ms · Jitter ${jitterMs.coerceAtLeast(0L)}ms"
+                avgRtt > 0 -> "$count lanes active · ${avgRtt}ms avg"
+                else -> "$count lanes active · healthy"
+            }
+            Text(
+                text = statusText,
+                fontSize = 10.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = if (running) textPrimary.copy(alpha = 0.90f) else textDim,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val barCount = count.coerceIn(1, 6)
+                val maxBytes = carriers.maxOfOrNull { it.rxBytes + it.txBytes }?.coerceAtLeast(1L) ?: 1L
+                Canvas(
+                    modifier = Modifier
+                        .width((barCount * 10 - 4).coerceAtLeast(6).dp)
+                        .height(16.dp)
+                ) {
+                    val pulse = pulseState?.value ?: 0f
+                    val barW = 6.dp.toPx()
+                    val gap = 4.dp.toPx()
+                    val maxH = 14.dp.toPx()
+                    val radius = 2.dp.toPx()
+                    for (i in 0 until barCount) {
+                        val c = carriers.getOrNull(i)
+                        val degraded = c?.degraded == true || (c != null && c.rttMs > 260L)
+                        val barCol = when {
+                            !running || count == 0 -> borderColor
+                            degraded -> Color(0xFFF59E0B)
+                            else -> if (i % 2 == 0) accentBright else accent
+                        }
+                        val baseRatio = if (!running || count == 0) {
+                            0.32f
+                        } else if (c != null) {
+                            val trafficRatio = ((c.rxBytes + c.txBytes).toFloat() / maxBytes.toFloat()).coerceIn(0.30f, 1f)
+                            val wave = if (reducedMotion) 0f else (sin(pulse + i * 0.9f) * 0.14f)
+                            (trafficRatio + wave).coerceIn(0.26f, 1f)
+                        } else {
+                            (0.55f + sin(pulse + i * 0.85f) * 0.25f).coerceIn(0.28f, 0.95f)
+                        }
+                        val bh = maxH * baseRatio
+                        drawRoundRect(
+                            color = barCol,
+                            topLeft = Offset(i * (barW + gap), size.height - bh),
+                            size = Size(barW, bh),
+                            cornerRadius = CornerRadius(radius, radius)
+                        )
+                    }
+                }
+                Text(
+                    text = "Diag →",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = accentBright,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}

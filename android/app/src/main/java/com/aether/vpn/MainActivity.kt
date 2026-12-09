@@ -448,7 +448,7 @@ private enum class MenuRoute(val title: String) {
     ROUTES("Server & Routes"),
     PROTOCOL("Protocol & Transport"),
     ENCRYPTION("Encryption & Stealth"),
-    DNS_SHIELD("DNS & Shield"),
+    DNS_SHIELD("DNS & AdBlock"),
     BYPASS_APPS("Split Tunneling & Apps"),
     ACCESS_KEY("Access Key & Appearance")
 }
@@ -690,6 +690,15 @@ private fun dnsLabel(preset: String): String = when (preset.lowercase(Locale.US)
     else -> "AdGuard"
 }
 
+private fun adblockPresetShortLabel(preset: String): String = when (preset.lowercase(Locale.US)) {
+    "off" -> "Off"
+    "hagezi_light" -> "HaGeZi Light"
+    "hagezi_pro" -> "HaGeZi Pro"
+    "oisd_small" -> "OISD Small"
+    "oisd_big" -> "OISD Big"
+    else -> "HaGeZi Light"
+}
+
 private fun buildClientSyncUrl(endpointUrl: String, customPath: String): String? {
     val raw = endpointUrl.trim()
     if (raw.isEmpty()) return null
@@ -762,11 +771,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "18.0.0"
+    val name = pi.versionName ?: "18.0.1"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "18.0.0" to 57L
+    "18.0.1" to 58L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -881,12 +890,10 @@ private fun AetherApp(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var tab by remember { mutableIntStateOf(0) } // 0 = Home, 1 = Shield, 2 = Settings
+    var tab by remember { mutableIntStateOf(0) } // 0 = Home, 1 = Settings
     var menuSubPage by remember { mutableStateOf<MenuRoute?>(null) }
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
     var showUpdateDialog by remember { mutableStateOf(false) }
-    var showProtocolPicker by remember { mutableStateOf(false) }
-    var showAdblockPicker by remember { mutableStateOf(false) }
     var bannerMessage by remember { mutableStateOf<AetherBannerMessage?>(null) }
 
     fun showBanner(text: String, tone: BannerTone = BannerTone.INFO) {
@@ -1107,9 +1114,9 @@ private fun AetherApp(
         }
     }
 
-    // System back inside Settings sub-screens returns to Settings Hub; from Shield/Settings returns to Home
+    // System back inside Settings sub-screens returns to Settings Hub; from Settings Hub returns to Home
     BackHandler(enabled = tab != 0) {
-        if (tab == 2 && menuSubPage != null) {
+        if (tab == 1 && menuSubPage != null) {
             menuSubPage = null
         } else {
             tab = 0
@@ -1598,7 +1605,7 @@ private fun AetherApp(
 
                         // Pinned Back Bar for Settings Sub-Screens
                         AnimatedVisibility(
-                            visible = tab == 2 && menuSubPage != null,
+                            visible = tab == 1 && menuSubPage != null,
                             enter = fadeIn(tween(150)) + slideInHorizontally(tween(200)) { it / 6 },
                             exit = fadeOut(tween(120))
                         ) {
@@ -1617,11 +1624,11 @@ private fun AetherApp(
                                 val (oldTab, oldSub) = initialState
                                 val (newTab, newSub) = targetState
                                 when {
-                                    oldTab == 2 && newTab == 2 && oldSub == null && newSub != null -> {
+                                    oldTab == 1 && newTab == 1 && oldSub == null && newSub != null -> {
                                         (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 3 } + fadeIn(tween(200)))
                                             .togetherWith(slideOutHorizontally(tween(180)) { -it / 6 } + fadeOut(tween(140)))
                                     }
-                                    oldTab == 2 && newTab == 2 && oldSub != null && newSub == null -> {
+                                    oldTab == 1 && newTab == 1 && oldSub != null && newSub == null -> {
                                         (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 4 } + fadeIn(tween(200)))
                                             .togetherWith(slideOutHorizontally(tween(180)) { it / 3 } + fadeOut(tween(140)))
                                     }
@@ -1635,13 +1642,135 @@ private fun AetherApp(
                         ) { (activeTab, activeSub) ->
                             when {
                                 activeTab == 0 -> {
-                                    Column(
+                                    val toggleGaming: () -> Unit = {
+                                        val nextGaming = !latestCfg.gamingMode
+                                        val nextCfg = latestCfg.copy(gamingMode = nextGaming)
+                                        cfg = nextCfg
+                                        onSave(nextCfg)
+                                        scope.launch(Dispatchers.IO) {
+                                            try {
+                                                if (Aethermobile.isRunning()) {
+                                                    Aethermobile.setGamingMode(nextGaming)
+                                                }
+                                            } catch (_: Throwable) {}
+                                        }
+                                        syncToRailway(nextCfg, reconnectIfNeeded = false)
+                                        showBanner(
+                                            if (nextGaming) "Gaming Mode ON — Low-Ping QoS active" else "Gaming Mode OFF — Full throughput mode",
+                                            if (nextGaming) BannerTone.SUCCESS else BannerTone.INFO
+                                        )
+                                    }
+                                    val cycleNode: (Int) -> Unit = { delta ->
+                                        val cur = latestCfg
+                                        val nodes = cur.savedNodes
+                                        if (nodes.size >= 2) {
+                                            val curIdx = nodes.indexOfFirst { it.url.trim().equals(cur.primaryUrl.trim(), ignoreCase = true) }.coerceAtLeast(0)
+                                            val nextIdx = (curIdx + delta + nodes.size) % nodes.size
+                                            val nextNode = nodes[nextIdx]
+                                            val nextP = nextNode.url.trim()
+                                            val nextF = when {
+                                                cur.primaryUrl.isNotBlank() && !cur.primaryUrl.trim().equals(nextP, ignoreCase = true) -> cur.primaryUrl.trim()
+                                                cur.fallbackUrl.isNotBlank() && !cur.fallbackUrl.trim().equals(nextP, ignoreCase = true) -> cur.fallbackUrl.trim()
+                                                else -> nodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
+                                            }
+                                            val updated = cur.copy(primaryUrl = nextP, fallbackUrl = nextF)
+                                            cfg = updated
+                                            onSave(updated)
+                                            showBanner("Switched node → ${nextNode.name}", BannerTone.INFO)
+                                            if (telemetry.running || telemetry.connecting) {
+                                                reconnectTunnel(updated)
+                                            }
+                                        }
+                                    }
+                                    val quickRace: ((() -> Unit) -> Unit) = { onDone ->
+                                        val snapCfg = latestCfg
+                                        val nodes = snapCfg.savedNodes
+                                        if (nodes.size < 2) {
+                                            showBanner("Add 2+ saved nodes to race", BannerTone.WARNING)
+                                            onDone()
+                                        } else {
+                                            scope.launch {
+                                                val bestPair = withContext(Dispatchers.IO) {
+                                                    val req = JSONArray()
+                                                    nodes.forEach { n ->
+                                                        val useIp = if (!n.url.contains("railway.app", true) && !n.url.contains("onrender.com", true)) {
+                                                            n.cfCleanIp.ifBlank { snapCfg.cfCleanIp }.trim()
+                                                        } else ""
+                                                        req.put(JSONObject().apply {
+                                                            put("name", n.name)
+                                                            put("url", n.url)
+                                                            if (useIp.isNotBlank()) put("resolve_ip", useIp)
+                                                            val sni = n.sniHost.ifBlank { snapCfg.sniHost }
+                                                            if (sni.isNotBlank()) put("sni_host", sni)
+                                                            val hh = n.hostHeader.ifBlank { snapCfg.hostHeader }
+                                                            if (hh.isNotBlank()) put("host_header", hh)
+                                                        })
+                                                    }
+                                                    val raw = try { Aethermobile.probeEndpoints(req.toString()) } catch (_: Throwable) { "[]" }
+                                                    var bestNode: ServerNode? = null
+                                                    var bestMs = Long.MAX_VALUE
+                                                    var secondNode: ServerNode? = null
+                                                    var secondMs = Long.MAX_VALUE
+                                                    try {
+                                                        val arr = JSONArray(raw)
+                                                        for (i in 0 until arr.length()) {
+                                                            val o = arr.optJSONObject(i) ?: continue
+                                                            val idx = o.optInt("index", i)
+                                                            val ms = o.optLong("rtt_ms", -1L)
+                                                            if (o.optBoolean("ok", false) && ms >= 0L && idx in nodes.indices) {
+                                                                if (ms < bestMs) {
+                                                                    secondNode = bestNode
+                                                                    secondMs = bestMs
+                                                                    bestMs = ms
+                                                                    bestNode = nodes[idx]
+                                                                } else if (ms < secondMs) {
+                                                                    secondMs = ms
+                                                                    secondNode = nodes[idx]
+                                                                }
+                                                            }
+                                                        }
+                                                    } catch (_: Throwable) {}
+                                                    bestNode?.let { Triple(it, bestMs, secondNode) }
+                                                }
+                                                if (bestPair != null) {
+                                                    val (best, ms, second) = bestPair
+                                                    val cur = latestCfg
+                                                    val nextP = best.url.trim()
+                                                    val changed = !nextP.equals(cur.primaryUrl.trim(), ignoreCase = true)
+                                                    val nextF = when {
+                                                        second != null && !second.url.trim().equals(nextP, ignoreCase = true) -> second.url.trim()
+                                                        !cur.primaryUrl.trim().equals(nextP, ignoreCase = true) && cur.primaryUrl.isNotBlank() -> cur.primaryUrl.trim()
+                                                        !cur.fallbackUrl.trim().equals(nextP, ignoreCase = true) -> cur.fallbackUrl.trim()
+                                                        else -> cur.savedNodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
+                                                    }
+                                                    val updated = if (changed || nextF != cur.fallbackUrl.trim()) {
+                                                        cur.copy(primaryUrl = nextP, fallbackUrl = nextF)
+                                                    } else cur
+                                                    cfg = updated
+                                                    onSave(updated)
+                                                    showBanner("Fastest: ${best.name} (${ms}ms)", BannerTone.SUCCESS)
+                                                    if (changed && (telemetry.running || telemetry.connecting)) reconnectTunnel(updated)
+                                                } else {
+                                                    showBanner("No reachable nodes during race", BannerTone.WARNING)
+                                                }
+                                                onDone()
+                                            }
+                                        }
+                                    }
+                                    // True Zero-Scroll Home Instrument layout on phones (only falls back to scroll on ultra-short split-screen windows)
+                                    BoxWithConstraints(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .verticalScroll(rememberScrollState())
                                             .padding(horizontal = 20.dp)
                                     ) {
-                                        Spacer(Modifier.height(2.dp))
+                                        val needsCompactScroll = maxHeight < 560.dp
+                                        val rootMod = if (needsCompactScroll) {
+                                            Modifier
+                                                .fillMaxSize()
+                                                .verticalScroll(rememberScrollState())
+                                        } else {
+                                            Modifier.fillMaxSize()
+                                        }
                                         TunnelTab(
                                             cfg = cfg,
                                             telemetry = telemetry,
@@ -1651,129 +1780,17 @@ private fun AetherApp(
                                             gyroTiltState = gyroTiltState,
                                             shockwaveTrigger = shockwaveTrigger,
                                             errorText = errorText,
+                                            compactScroll = needsCompactScroll,
+                                            modifier = rootMod,
                                             onDismissError = {
                                                 AetherVpnService.lastError = null
                                                 errorText = null
                                             },
-                                            onOpenProtocolPicker = { showProtocolPicker = true },
-                                            onToggleGamingMode = {
-                                                val nextGaming = !latestCfg.gamingMode
-                                                val nextCfg = latestCfg.copy(gamingMode = nextGaming)
-                                                cfg = nextCfg
-                                                onSave(nextCfg)
-                                                scope.launch(Dispatchers.IO) {
-                                                    try {
-                                                        if (Aethermobile.isRunning()) {
-                                                            Aethermobile.setGamingMode(nextGaming)
-                                                        }
-                                                    } catch (_: Throwable) {}
-                                                }
-                                                syncToRailway(nextCfg, reconnectIfNeeded = false)
-                                                showBanner(
-                                                    if (nextGaming) "Gaming Mode ON — Low-Ping QoS active" else "Gaming Mode OFF — Full throughput mode",
-                                                    if (nextGaming) BannerTone.SUCCESS else BannerTone.INFO
-                                                )
-                                            },
-                                            onOpenAdblockPicker = { showAdblockPicker = true },
-                                            onCycleNode = { delta ->
-                                                val cur = latestCfg
-                                                val nodes = cur.savedNodes
-                                                if (nodes.size >= 2) {
-                                                    val curIdx = nodes.indexOfFirst { it.url.trim().equals(cur.primaryUrl.trim(), ignoreCase = true) }.coerceAtLeast(0)
-                                                    val nextIdx = (curIdx + delta + nodes.size) % nodes.size
-                                                    val nextNode = nodes[nextIdx]
-                                                    val nextP = nextNode.url.trim()
-                                                    val nextF = when {
-                                                        cur.primaryUrl.isNotBlank() && !cur.primaryUrl.trim().equals(nextP, ignoreCase = true) -> cur.primaryUrl.trim()
-                                                        cur.fallbackUrl.isNotBlank() && !cur.fallbackUrl.trim().equals(nextP, ignoreCase = true) -> cur.fallbackUrl.trim()
-                                                        else -> nodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
-                                                    }
-                                                    val updated = cur.copy(primaryUrl = nextP, fallbackUrl = nextF)
-                                                    cfg = updated
-                                                    onSave(updated)
-                                                    showBanner("Switched node → ${nextNode.name}", BannerTone.INFO)
-                                                    if (telemetry.running || telemetry.connecting) {
-                                                        reconnectTunnel(updated)
-                                                    }
-                                                }
-                                            },
-                                            onQuickRaceFastest = { onDone ->
-                                                val snapCfg = latestCfg
-                                                val nodes = snapCfg.savedNodes
-                                                if (nodes.size < 2) {
-                                                    showBanner("Add 2+ saved nodes to race", BannerTone.WARNING)
-                                                    onDone()
-                                                } else {
-                                                    scope.launch {
-                                                        val bestPair = withContext(Dispatchers.IO) {
-                                                            val req = JSONArray()
-                                                            nodes.forEach { n ->
-                                                                val useIp = if (!n.url.contains("railway.app", true) && !n.url.contains("onrender.com", true)) {
-                                                                    n.cfCleanIp.ifBlank { snapCfg.cfCleanIp }.trim()
-                                                                } else ""
-                                                                req.put(JSONObject().apply {
-                                                                    put("name", n.name)
-                                                                    put("url", n.url)
-                                                                    if (useIp.isNotBlank()) put("resolve_ip", useIp)
-                                                                    val sni = n.sniHost.ifBlank { snapCfg.sniHost }
-                                                                    if (sni.isNotBlank()) put("sni_host", sni)
-                                                                    val hh = n.hostHeader.ifBlank { snapCfg.hostHeader }
-                                                                    if (hh.isNotBlank()) put("host_header", hh)
-                                                                })
-                                                            }
-                                                            val raw = try { Aethermobile.probeEndpoints(req.toString()) } catch (_: Throwable) { "[]" }
-                                                            var bestNode: ServerNode? = null
-                                                            var bestMs = Long.MAX_VALUE
-                                                            var secondNode: ServerNode? = null
-                                                            var secondMs = Long.MAX_VALUE
-                                                            try {
-                                                                val arr = JSONArray(raw)
-                                                                for (i in 0 until arr.length()) {
-                                                                    val o = arr.optJSONObject(i) ?: continue
-                                                                    val idx = o.optInt("index", i)
-                                                                    val ms = o.optLong("rtt_ms", -1L)
-                                                                    if (o.optBoolean("ok", false) && ms >= 0L && idx in nodes.indices) {
-                                                                        if (ms < bestMs) {
-                                                                            secondNode = bestNode
-                                                                            secondMs = bestMs
-                                                                            bestMs = ms
-                                                                            bestNode = nodes[idx]
-                                                                        } else if (ms < secondMs) {
-                                                                            secondMs = ms
-                                                                            secondNode = nodes[idx]
-                                                                        }
-                                                                    }
-                                                                }
-                                                            } catch (_: Throwable) {}
-                                                            bestNode?.let { Triple(it, bestMs, secondNode) }
-                                                        }
-                                                        if (bestPair != null) {
-                                                            val (best, ms, second) = bestPair
-                                                            val cur = latestCfg
-                                                            val nextP = best.url.trim()
-                                                            val changed = !nextP.equals(cur.primaryUrl.trim(), ignoreCase = true)
-                                                            val nextF = when {
-                                                                second != null && !second.url.trim().equals(nextP, ignoreCase = true) -> second.url.trim()
-                                                                !cur.primaryUrl.trim().equals(nextP, ignoreCase = true) && cur.primaryUrl.isNotBlank() -> cur.primaryUrl.trim()
-                                                                !cur.fallbackUrl.trim().equals(nextP, ignoreCase = true) -> cur.fallbackUrl.trim()
-                                                                else -> cur.savedNodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
-                                                            }
-                                                            val updated = if (changed || nextF != cur.fallbackUrl.trim()) {
-                                                                cur.copy(primaryUrl = nextP, fallbackUrl = nextF)
-                                                            } else cur
-                                                            cfg = updated
-                                                            onSave(updated)
-                                                            showBanner("Fastest: ${best.name} (${ms}ms)", BannerTone.SUCCESS)
-                                                            if (changed && (telemetry.running || telemetry.connecting)) reconnectTunnel(updated)
-                                                        } else {
-                                                            showBanner("No reachable nodes during race", BannerTone.WARNING)
-                                                        }
-                                                        onDone()
-                                                    }
-                                                }
-                                            },
+                                            onToggleGamingMode = toggleGaming,
+                                            onCycleNode = cycleNode,
+                                            onQuickRaceFastest = quickRace,
                                             onOpenDiagnostics = {
-                                                tab = 2
+                                                tab = 1
                                                 menuSubPage = MenuRoute.DIAGNOSTICS
                                             },
                                             onToggle = {
@@ -1781,103 +1798,13 @@ private fun AetherApp(
                                                     onDisconnect()
                                                 } else if (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank()) {
                                                     showBanner("Add a server node or import aether:// first", BannerTone.WARNING)
-                                                    tab = 2
+                                                    tab = 1
                                                     menuSubPage = MenuRoute.ROUTES
                                                 } else {
                                                     onConnect(cfg)
                                                 }
                                             }
                                         )
-                                        Spacer(Modifier.height(104.dp))
-                                        Spacer(Modifier.navigationBarsPadding())
-                                    }
-                                }
-
-                                activeTab == 1 -> {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .verticalScroll(rememberScrollState())
-                                            .padding(horizontal = 20.dp)
-                                    ) {
-                                        Spacer(Modifier.height(4.dp))
-                                        ShieldStatsTab(
-                                            cfg = cfg,
-                                            running = telemetry.running,
-                                            cardColor = livePalette.card,
-                                            elevatedColor = livePalette.elevated,
-                                            recessedColor = livePalette.recessed,
-                                            borderColor = livePalette.border,
-                                            accent = livePalette.accent,
-                                            accentBright = livePalette.accentBright,
-                                            onSelectAdblockPreset = { presetId ->
-                                                val updated = latestCfg.copy(
-                                                    adblockPreset = presetId,
-                                                    adblockSni = !presetId.equals("off", ignoreCase = true)
-                                                )
-                                                syncToRailway(updated, reconnectIfNeeded = false)
-                                                showBanner("Server AdBlock → ${adblockPresetShortLabel(presetId)}", BannerTone.SUCCESS)
-                                            },
-                                            onSaveCustomFilterUrls = { urls ->
-                                                val updated = latestCfg.copy(adblockCustomUrls = urls)
-                                                syncToRailway(updated, reconnectIfNeeded = false)
-                                                showBanner("Custom server filter lists updated", BannerTone.SUCCESS)
-                                            },
-                                            onQuickRuleAction = { domain, action ->
-                                                val cur = latestCfg
-                                                val cleanDom = domain.trim().lowercase(Locale.US)
-                                                fun removeDom(raw: String): String =
-                                                    raw.split(Regex("[,;\\s]+")).map { it.trim() }
-                                                        .filter { it.isNotEmpty() && !it.equals(cleanDom, ignoreCase = true) }
-                                                        .joinToString(", ")
-                                                fun addDom(raw: String): String {
-                                                    val base = removeDom(raw)
-                                                    return if (base.isBlank()) cleanDom else "$base, $cleanDom"
-                                                }
-                                                val updated = when (action) {
-                                                    "DIRECT" -> cur.copy(
-                                                        directDomains = addDom(cur.directDomains),
-                                                        blockDomains = removeDom(cur.blockDomains),
-                                                        proxyDomains = removeDom(cur.proxyDomains)
-                                                    )
-                                                    "BLOCK" -> cur.copy(
-                                                        blockDomains = addDom(cur.blockDomains),
-                                                        directDomains = removeDom(cur.directDomains),
-                                                        proxyDomains = removeDom(cur.proxyDomains)
-                                                    )
-                                                    else -> cur.copy(
-                                                        proxyDomains = addDom(cur.proxyDomains),
-                                                        directDomains = removeDom(cur.directDomains),
-                                                        blockDomains = removeDom(cur.blockDomains)
-                                                    )
-                                                }
-                                                cfg = updated
-                                                onSave(updated)
-                                                if (telemetry.running) {
-                                                    scope.launch(Dispatchers.IO) {
-                                                        try {
-                                                            val patch = JSONObject().apply {
-                                                                put("direct_domains", JSONArray(updated.directDomains.split(Regex("[,;\\s]+")).filter { it.isNotBlank() }))
-                                                                put("proxy_domains", JSONArray(updated.proxyDomains.split(Regex("[,;\\s]+")).filter { it.isNotBlank() }))
-                                                                put("block_domains", JSONArray(updated.blockDomains.split(Regex("[,;\\s]+")).filter { it.isNotBlank() }))
-                                                            }
-                                                            Aethermobile.pushConfigJSON(patch.toString())
-                                                        } catch (_: Throwable) {}
-                                                    }
-                                                }
-                                                showBanner("$cleanDom → $action (applied live)", BannerTone.SUCCESS)
-                                            },
-                                            onOpenDiagnostics = {
-                                                tab = 2
-                                                menuSubPage = MenuRoute.DIAGNOSTICS
-                                            },
-                                            onOpenDnsShield = {
-                                                tab = 2
-                                                menuSubPage = MenuRoute.DNS_SHIELD
-                                            }
-                                        )
-                                        Spacer(Modifier.height(104.dp))
-                                        Spacer(Modifier.navigationBarsPadding())
                                     }
                                 }
 
@@ -2175,7 +2102,7 @@ private fun AetherApp(
 
                     // Smart Floating Apply & Sync Bar (slides up cleanly whenever unsaved changes exist)
                     AnimatedVisibility(
-                        visible = floatingSave != null && tab == 2 && menuSubPage != null,
+                        visible = floatingSave != null && tab == 1 && menuSubPage != null,
                         enter = slideInVertically(
                             animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
                         ) { it } + fadeIn(tween(160)),
@@ -2239,7 +2166,7 @@ private fun AetherApp(
                         }
                     }
 
-                    // U14: Floating Liquid-Glass 3-Tab Pill Bottom Dock (Home · Shield · Settings)
+                    // U14: Floating Liquid-Glass 2-Tab Pill Bottom Dock (Home · Settings)
                     Box(modifier = Modifier.align(Alignment.BottomCenter)) {
                         AetherFloatingDock(
                             selectedTab = tab,
@@ -2251,14 +2178,13 @@ private fun AetherApp(
                             accentBright = livePalette.accentBright,
                             textDim = TextDim,
                             onSelectTab = { target ->
-                                if (target == 2 && tab == 2 && menuSubPage != null) {
+                                if (target == 1 && tab == 1 && menuSubPage != null) {
                                     menuSubPage = null
                                 } else {
                                     tab = target
                                 }
                             },
                             homeIcon = { col -> TunnelTabIcon(color = col, modifier = Modifier.size(17.dp)) },
-                            shieldIcon = { col -> ShieldLockIcon(color = col, modifier = Modifier.size(17.dp)) },
                             menuIcon = { col -> MenuHubIcon(color = col, modifier = Modifier.size(17.dp)) }
                         )
                     }
@@ -2276,48 +2202,6 @@ private fun AetherApp(
                             .statusBarsPadding()
                             .padding(top = 54.dp)
                     )
-
-                    // 1-Tap Quick Protocol Picker Sheet
-                    if (showProtocolPicker) {
-                        ProtocolPickerDialog(
-                            currentTransport = cfg.transport,
-                            cardColor = livePalette.card,
-                            recessedColor = livePalette.recessed,
-                            borderColor = livePalette.border,
-                            accent = livePalette.accent,
-                            accentBright = livePalette.accentBright,
-                            onSelect = { selectedTr ->
-                                val nextBase = clearPrimaryNodeTransportOverride(latestCfg.copy(transport = selectedTr))
-                                val updated = nextBase.copy(protocolProfile = inferProtocolProfile(nextBase))
-                                val needsReconnect = updated.transport != latestCfg.transport || updated.savedNodes != latestCfg.savedNodes
-                                syncToRailway(updated, reconnectIfNeeded = needsReconnect)
-                                showBanner("Protocol → ${protocolShortDisplay(selectedTr)}", BannerTone.SUCCESS)
-                            },
-                            onDismiss = { showProtocolPicker = false }
-                        )
-                    }
-
-                    // 1-Tap Quick Server AdBlock Picker Sheet
-                    if (showAdblockPicker) {
-                        AdblockPresetDialog(
-                            currentPreset = cfg.adblockPreset,
-                            serverDomainCount = cfg.adblockDomainsCount,
-                            cardColor = livePalette.card,
-                            recessedColor = livePalette.recessed,
-                            borderColor = livePalette.border,
-                            accent = livePalette.accent,
-                            accentBright = livePalette.accentBright,
-                            onSelect = { presetId ->
-                                val updated = latestCfg.copy(
-                                    adblockPreset = presetId,
-                                    adblockSni = !presetId.equals("off", ignoreCase = true)
-                                )
-                                syncToRailway(updated, reconnectIfNeeded = false)
-                                showBanner("Server AdBlock → ${adblockPresetShortLabel(presetId)}", BannerTone.SUCCESS)
-                            },
-                            onDismiss = { showAdblockPicker = false }
-                        )
-                    }
 
                     // Verified SHA-256 Auto-Update Sheet Dialog
                     if (showUpdateDialog) {
@@ -2561,7 +2445,6 @@ private fun StatusBadge(running: Boolean, connecting: Boolean = false, reducedMo
 // TAB 0: TUNNEL (Zero-Scroll Hero Instrument Screen)
 // ---------------------------------------------------------------------------
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TunnelTab(
     cfg: AetherConfig,
@@ -2572,10 +2455,10 @@ private fun TunnelTab(
     gyroTiltState: State<GyroTilt>,
     shockwaveTrigger: Int,
     errorText: String?,
+    compactScroll: Boolean,
+    modifier: Modifier = Modifier,
     onDismissError: () -> Unit,
-    onOpenProtocolPicker: () -> Unit,
     onToggleGamingMode: () -> Unit,
-    onOpenAdblockPicker: () -> Unit,
     onCycleNode: (Int) -> Unit,
     onQuickRaceFastest: (onDone: () -> Unit) -> Unit,
     onOpenDiagnostics: () -> Unit,
@@ -2597,16 +2480,54 @@ private fun TunnelTab(
     )
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = if (compactScroll) Arrangement.spacedBy(12.dp) else Arrangement.SpaceBetween
     ) {
-        // 1-Tap Fastest Race Action (3D Globe removed per user preference)
+        // Top Utility Row: Gaming QoS 1-tap toggle (left) + Race Fastest (right)
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val cyan = Color(0xFF38BDF8)
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (cfg.gamingMode) cyan.copy(alpha = 0.16f) else SurfaceCard.copy(alpha = 0.85f))
+                    .border(
+                        1.dp,
+                        if (cfg.gamingMode) cyan.copy(alpha = 0.60f) else BorderHairline,
+                        RoundedCornerShape(999.dp)
+                    )
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onToggleGamingMode()
+                    }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(if (cfg.gamingMode) cyan else TextDim)
+                )
+                Text(
+                    text = if (cfg.gamingMode) "GAMING ON" else "GAMING",
+                    fontSize = 8.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                    color = if (cfg.gamingMode) cyan else TextSecondary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
@@ -2635,352 +2556,237 @@ private fun TunnelTab(
             }
         }
 
-        // Quantum Dial + Carrier Orbital Rings + Connect Shockwave
-        Box(
-            modifier = Modifier
-                .size(248.dp)
-                .tilt3D(gyroTiltState, maxDegrees = if (cfg.reducedMotion) 0f else 6f),
-            contentAlignment = Alignment.Center
+        // Centerpiece: Quantum Power Dial + Status Headline + Swipeable Node Pill
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            ConnectShockwaveOverlay(
-                triggerKey = shockwaveTrigger,
-                accent = palette.accent,
-                accentBright = palette.accentBright,
-                reducedMotion = cfg.reducedMotion
-            )
-            Box(modifier = Modifier.size(244.dp), contentAlignment = Alignment.Center) {
-                CarrierOrbitalRingsOverlay(
-                    running = telemetry.running,
-                    connecting = telemetry.connecting,
-                    carrierCount = if (telemetry.running) telemetry.carriers.coerceAtLeast(1) else cfg.carriers,
-                    carriers = telemetry.carrierList,
-                    throughputMbps = telemetry.downMbps + telemetry.upMbps,
+            Box(
+                modifier = Modifier
+                    .size(226.dp)
+                    .tilt3D(gyroTiltState, maxDegrees = if (cfg.reducedMotion) 0f else 6f),
+                contentAlignment = Alignment.Center
+            ) {
+                ConnectShockwaveOverlay(
+                    triggerKey = shockwaveTrigger,
                     accent = palette.accent,
                     accentBright = palette.accentBright,
                     reducedMotion = cfg.reducedMotion
                 )
-                MachinedPowerDial(
-                    running = telemetry.running,
-                    connecting = telemetry.connecting,
-                    reducedMotion = cfg.reducedMotion,
-                    onToggle = onToggle
-                )
+                Box(modifier = Modifier.size(222.dp), contentAlignment = Alignment.Center) {
+                    CarrierOrbitalRingsOverlay(
+                        running = telemetry.running,
+                        connecting = telemetry.connecting,
+                        carrierCount = if (telemetry.running) telemetry.carriers.coerceAtLeast(1) else cfg.carriers,
+                        carriers = telemetry.carrierList,
+                        throughputMbps = telemetry.downMbps + telemetry.upMbps,
+                        accent = palette.accent,
+                        accentBright = palette.accentBright,
+                        reducedMotion = cfg.reducedMotion
+                    )
+                    MachinedPowerDial(
+                        running = telemetry.running,
+                        connecting = telemetry.connecting,
+                        reducedMotion = cfg.reducedMotion,
+                        onToggle = onToggle
+                    )
+                }
             }
-        }
 
-        // Status Headline + U9 Swipe-to-Switch Active Node Telemetry Pill
-        val latestOnCycleNode by rememberUpdatedState(onCycleNode)
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = when {
-                    telemetry.running -> "Tunnel Protected"
-                    telemetry.connecting -> "Connecting (${transportLabel(cfg.transport)})..."
-                    else -> "Ready to Connect"
-                },
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.4).sp,
-                color = titleColor
-            )
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(SurfaceCard.copy(alpha = 0.88f))
-                    .border(1.dp, if (telemetry.running) SignalEmerald.copy(alpha = 0.35f) else BorderHairline, RoundedCornerShape(999.dp))
-                    .clickable(enabled = telemetry.connecting && !telemetry.running) {
-                        onToggle()
-                    }
-                    .pointerInput(cfg.savedNodes.size, cfg.primaryUrl) {
-                        detectHorizontalDragGestures(
-                            onDragStart = { swipeAccum = 0f },
-                            onDragEnd = {
-                                if (swipeAccum > 60f) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    latestOnCycleNode(-1)
-                                } else if (swipeAccum < -60f) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    latestOnCycleNode(1)
-                                }
-                                swipeAccum = 0f
-                            },
-                            onHorizontalDrag = { _, dragAmount ->
-                                swipeAccum += dragAmount
-                            }
-                        )
-                    }
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            val latestOnCycleNode by rememberUpdatedState(onCycleNode)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(
-                            when {
-                                telemetry.running -> SignalEmerald
-                                telemetry.connecting -> SignalAmber
-                                else -> TextDim
-                            }
-                        )
-                )
-                val swipeHint = if (cfg.savedNodes.size >= 2) " ⇄" else ""
                 Text(
                     text = when {
-                        telemetry.running -> {
-                            val liveTr = telemetry.activeTransport.ifBlank { cfg.transport }
-                            "${telemetry.endpoint} · ${transportLabel(liveTr)} · ${fmtDuration(telemetry.connectedSec)}$swipeHint"
-                        }
-                        telemetry.connecting -> {
-                            val dialLabel = if (cfg.transport.equals("quanta", ignoreCase = true) || cfg.transport.equals("spectra", ignoreCase = true)) {
-                                "1:1 zero-mux"
-                            } else {
-                                "${cfg.carriers}C pool"
-                            }
-                            "Dialing ${transportLabel(cfg.transport)} ($dialLabel) · tap to cancel"
-                        }
-                        else -> "${extractHost(cfg.primaryUrl).ifBlank { "No node" }} · ${shortCipherName(cfg.cipher)} · ${transportLabel(cfg.transport)}$swipeHint"
+                        telemetry.running -> "Tunnel Protected"
+                        telemetry.connecting -> "Connecting (${transportLabel(cfg.transport)})..."
+                        else -> "Ready to Connect"
                     },
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = if (telemetry.running) TextSecondary else TextDim,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.4).sp,
+                    color = titleColor,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
-            }
 
-            // Live Cryptographic & Speed Engine Telemetry Badges (ML-KEM-1024/768, Transcript, ECH, FakeIP)
-            if (telemetry.running) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(SurfaceCard.copy(alpha = 0.88f))
+                        .border(1.dp, if (telemetry.running) SignalEmerald.copy(alpha = 0.35f) else BorderHairline, RoundedCornerShape(999.dp))
+                        .clickable(enabled = telemetry.connecting && !telemetry.running) {
+                            onToggle()
+                        }
+                        .pointerInput(cfg.savedNodes.size, cfg.primaryUrl) {
+                            detectHorizontalDragGestures(
+                                onDragStart = { swipeAccum = 0f },
+                                onDragEnd = {
+                                    if (swipeAccum > 60f) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        latestOnCycleNode(-1)
+                                    } else if (swipeAccum < -60f) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        latestOnCycleNode(1)
+                                    }
+                                    swipeAccum = 0f
+                                },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    swipeAccum += dragAmount
+                                }
+                            )
+                        }
+                        .padding(horizontal = 13.dp, vertical = 5.5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    telemetry.running -> SignalEmerald
+                                    telemetry.connecting -> SignalAmber
+                                    else -> TextDim
+                                }
+                            )
+                    )
+                    val swipeHint = if (cfg.savedNodes.size >= 2) " ⇄" else ""
+                    Text(
+                        text = when {
+                            telemetry.running -> {
+                                val liveTr = telemetry.activeTransport.ifBlank { cfg.transport }
+                                "${telemetry.endpoint} · ${transportLabel(liveTr)} · ${fmtDuration(telemetry.connectedSec)}$swipeHint"
+                            }
+                            telemetry.connecting -> {
+                                val dialLabel = if (cfg.transport.equals("quanta", ignoreCase = true) || cfg.transport.equals("spectra", ignoreCase = true)) {
+                                    "1:1 zero-mux"
+                                } else {
+                                    "${cfg.carriers}C pool"
+                                }
+                                "Dialing ${transportLabel(cfg.transport)} ($dialLabel) · tap to cancel"
+                            }
+                            else -> "${extractHost(cfg.primaryUrl).ifBlank { "No node" }} · ${shortCipherName(cfg.cipher)} · ${transportLabel(cfg.transport)}$swipeHint"
+                        },
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (telemetry.running) TextSecondary else TextDim,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Single-line compact cryptographic/latency summary pills when connected
+                if (telemetry.running) {
                     val pqBadge = when {
-                        telemetry.pqLevel.contains("1024", ignoreCase = true) -> "ML-KEM-1024 ✓"
-                        telemetry.pqActive -> "ML-KEM-768 ✓"
+                        telemetry.pqLevel.contains("1024", ignoreCase = true) -> "KEM-1024"
+                        telemetry.pqActive -> "KEM-768"
                         else -> "X25519"
                     }
                     val badges = buildList {
                         add(pqBadge)
-                        if (telemetry.transcriptBound) add("HKDF-v${telemetry.protocolVersion.coerceAtLeast(1)}")
-                        if (telemetry.udpMode.equals("datagram", ignoreCase = true)) add("UDP Datagrams")
-                        else if (telemetry.udpMode.equals("priority-lane", ignoreCase = true)) add("UDP Fast-Lane")
-                        if (telemetry.realityActive) add("REALITY TLS")
-                        if (telemetry.zeroCopyActive) add("Vision 0-Copy")
-                        if (telemetry.echAccepted) add("ECH ✓")
-                        if (telemetry.fakeIpActive) add("FakeIP (${telemetry.fakeIpEntries})")
+                        if (telemetry.echAccepted) add("ECH")
+                        if (telemetry.udpMode.equals("datagram", ignoreCase = true)) add("UDP-DG")
+                        else if (telemetry.udpMode.equals("priority-lane", ignoreCase = true)) add("UDP-Fast")
+                        if (telemetry.fakeIpActive) add("FakeIP")
                         if (telemetry.rttMs > 0) add("${telemetry.rttMs}ms")
+                    }.take(4)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        badges.forEach { badge ->
+                            Text(
+                                text = badge,
+                                fontSize = 8.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = SignalEmeraldBright,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(SignalEmerald.copy(alpha = 0.12f))
+                                    .border(1.dp, SignalEmerald.copy(alpha = 0.32f), RoundedCornerShape(999.dp))
+                                    .padding(horizontal = 8.dp, vertical = 2.5.dp)
+                            )
+                        }
                     }
-                    badges.forEach { badge ->
-                        Text(
-                            text = badge,
-                            fontSize = 8.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            color = SignalEmeraldBright,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(SignalEmerald.copy(alpha = 0.13f))
-                                .border(1.dp, SignalEmerald.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 7.dp, vertical = 3.dp)
-                        )
-                    }
+                } else if (telemetry.connecting) {
+                    LinkingProgressStrip()
                 }
             }
 
-            // Animated Linking Shimmer Progress Bar
-            AnimatedVisibility(
-                visible = telemetry.connecting && !telemetry.running,
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(150))
-            ) {
-                LinkingProgressStrip()
-            }
-        }
-
-        // 1-Tap Quick Control Bar (Protocol · Gaming Mode · Server AdBlock — zero digging into menus!)
-        HomeQuickControlBar(
-            transport = cfg.transport,
-            activeTransport = telemetry.activeTransport,
-            running = telemetry.running,
-            gamingMode = cfg.gamingMode,
-            adblockPreset = cfg.adblockPreset,
-            cardColor = palette.card,
-            recessedColor = palette.recessed,
-            borderColor = palette.border,
-            accent = palette.accent,
-            accentBright = palette.accentBright,
-            onOpenProtocolPicker = onOpenProtocolPicker,
-            onToggleGaming = onToggleGamingMode,
-            onOpenAdblockPicker = onOpenAdblockPicker
-        )
-
-        // Compact In-App Gaming Latency Mini-HUD (shown when Gaming Mode is active & connected)
-        GamingLatencyPill(
-            visible = cfg.gamingMode && telemetry.running,
-            rttMs = telemetry.rttMs,
-            jitterMs = telemetry.jitterMs,
-            cardColor = palette.card
-        )
-
-        // Inline Rose Error Banner (only when non-blank; tap to dismiss)
-        if (!errorText.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(13.dp))
-                    .background(SignalRose.copy(alpha = 0.10f))
-                    .border(1.dp, SignalRose.copy(alpha = 0.42f), RoundedCornerShape(13.dp))
-                    .tactileClickable(pressedScale = 0.985f) { onDismissError() }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
+            // Inline Rose Error Banner (only when non-blank; tap to dismiss)
+            if (!errorText.isNullOrBlank()) {
+                Row(
                     modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(SignalRose)
-                )
-                Text(
-                    text = errorText,
-                    color = Color(0xFFFDA4AF),
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                    modifier = Modifier.weight(1f)
-                )
-                CloseCrossIcon(
-                    color = Color(0xFFFDA4AF),
-                    modifier = Modifier.size(14.dp)
-                )
-            }
-        }
-
-        // U10: Interactive Dual-Stream Scrubbing Throughput Chart with Odometer Digits & Peak Markers
-        InteractiveThroughputChart(
-            running = telemetry.running,
-            downHistory = downHistory,
-            upHistory = upHistory,
-            liveDownMbps = telemetry.downMbps,
-            liveUpMbps = telemetry.upMbps,
-            sessionPeakMbps = peakMbps,
-            cardColor = palette.card,
-            recessedColor = palette.recessed,
-            borderColor = palette.border,
-            accent = palette.accent,
-            accentBright = palette.accentBright,
-            textPrimary = TextPrimary,
-            textDim = TextDim,
-            tiltState = gyroTiltState,
-            reducedMotion = cfg.reducedMotion
-        )
-
-        // U11: Real-Time Per-Carrier Live Health Equalizer Strip (Tap to open Diagnostics)
-        CarrierHealthStrip(
-            running = telemetry.running,
-            carriers = telemetry.carrierList,
-            fallbackCount = if (telemetry.running) telemetry.carriers else cfg.carriers,
-            cardColor = palette.card,
-            recessedColor = palette.recessed,
-            borderColor = palette.border,
-            accent = palette.accent,
-            accentBright = palette.accentBright,
-            textPrimary = TextPrimary,
-            textDim = TextDim,
-            reducedMotion = cfg.reducedMotion,
-            onClickOpenDiag = onOpenDiagnostics
-        )
-
-        // Live Protocol Telemetry Strip (shown when active session negotiated v5+)
-        if (telemetry.running && telemetry.protocolVersion >= 5) {
-            val activeProtoTitle = transportLabel(telemetry.activeTransport.ifBlank { cfg.transport }).uppercase(Locale.US)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(palette.card)
-                    .border(1.dp, palette.accent.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(SignalRose.copy(alpha = 0.10f))
+                        .border(1.dp, SignalRose.copy(alpha = 0.42f), RoundedCornerShape(13.dp))
+                        .tactileClickable(pressedScale = 0.985f) { onDismissError() }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = "$activeProtoTitle v${telemetry.protocolVersion}",
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.accentBright
-                    )
-                    if (telemetry.zeroRttUsed) {
-                        Text(
-                            text = "0-RTT",
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            color = SignalEmeraldBright
-                        )
-                    }
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "R#${telemetry.ratchetEpoch}",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextSecondary
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(SignalRose)
                     )
                     Text(
-                        text = "FEC ${telemetry.fecRecovered}",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = if (telemetry.fecRecovered > 0) SignalEmeraldBright else TextDim
+                        text = errorText,
+                        color = Color(0xFFFDA4AF),
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                    Text(
-                        text = "SACK ${telemetry.sackRetransmits}",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = if (telemetry.sackRetransmits > 0) SignalAmber else TextDim
+                    CloseCrossIcon(
+                        color = Color(0xFFFDA4AF),
+                        modifier = Modifier.size(14.dp)
                     )
                 }
             }
         }
 
-        // U6: Quantum Shield & Encryption Flow Pipeline Visualizer
-        val pqShort = when {
-            telemetry.pqLevel.contains("1024", true) || (!telemetry.running && cfg.pqLevel.equals("1024", true)) -> "KEM-1024"
-            (telemetry.running && telemetry.pqActive) || (!telemetry.running && cfg.pqEnabled) -> "KEM-768"
-            else -> "X25519"
+        // Bottom Anchor: Unified Compact Telemetry + Carrier Health Card + Dock Clearance
+        Column(modifier = Modifier.fillMaxWidth()) {
+            CompactHomeTelemetryCard(
+                running = telemetry.running,
+                downHistory = downHistory,
+                upHistory = upHistory,
+                liveDownMbps = telemetry.downMbps,
+                liveUpMbps = telemetry.upMbps,
+                sessionPeakMbps = peakMbps,
+                carriers = telemetry.carrierList,
+                fallbackCarrierCount = if (telemetry.running) telemetry.carriers else cfg.carriers,
+                rttMs = telemetry.rttMs,
+                jitterMs = telemetry.jitterMs,
+                gamingMode = cfg.gamingMode,
+                cardColor = palette.card,
+                recessedColor = palette.recessed,
+                borderColor = palette.border,
+                accent = palette.accent,
+                accentBright = palette.accentBright,
+                textPrimary = TextPrimary,
+                textDim = TextDim,
+                tiltState = gyroTiltState,
+                reducedMotion = cfg.reducedMotion,
+                onClickOpenDiag = onOpenDiagnostics
+            )
+            Spacer(Modifier.height(86.dp))
+            Spacer(Modifier.navigationBarsPadding())
         }
-        QuantumPipelineCard(
-            running = telemetry.running,
-            pqLabel = pqShort,
-            echActive = if (telemetry.running) telemetry.echAccepted else cfg.echEnabled,
-            recordSplit = cfg.recordSplit || cfg.fragmentMode.equals("record", true),
-            wireMask = cfg.wireMask,
-            cipherShort = shortCipherName(cfg.cipher).take(8),
-            activeCarriers = if (telemetry.running) telemetry.carriers else cfg.carriers,
-            exitLabel = extractHost(if (telemetry.running) telemetry.endpoint else cfg.primaryUrl).ifBlank { "EXIT" },
-            cardColor = palette.card,
-            recessedColor = palette.recessed,
-            borderColor = palette.border,
-            accent = palette.accent,
-            accentBright = palette.accentBright,
-            textPrimary = TextPrimary,
-            textDim = TextDim,
-            tiltState = gyroTiltState,
-            reducedMotion = cfg.reducedMotion,
-            protocolVersion = telemetry.protocolVersion
-        )
     }
 }
 
@@ -3433,8 +3239,8 @@ private fun MenuHubTab(
             onClick = { onOpen(MenuRoute.ENCRYPTION) }
         )
         MenuHubRow(
-            title = "DNS & Shield",
-            subtitle = "${dnsLabel(cfg.dnsPreset)} · ${if (cfg.fakeIp) "FakeIP 0ms" else "Standard DNS"}${if (sysKillSwitch) " · Lockdown" else ""}",
+            title = "DNS & AdBlock",
+            subtitle = "${dnsLabel(cfg.dnsPreset)} · AdBlock ${adblockPresetShortLabel(cfg.adblockPreset)}${if (cfg.fakeIp) " · FakeIP" else ""}${if (sysKillSwitch) " · Lockdown" else ""}",
             icon = { DnsGlobeIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.DNS_SHIELD) }
         )
@@ -4947,7 +4753,7 @@ private fun EncryptionSubScreen(
 }
 
 // ---------------------------------------------------------------------------
-// SUB-SCREEN 4: DNS & SHIELD
+// SUB-SCREEN 4: DNS & ADBLOCK
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -4958,10 +4764,14 @@ private fun DnsShieldSubScreen(
     onPullFromRailway: (onDone: () -> Unit) -> Unit,
     onFloatingSave: (FloatingSaveState?) -> Unit
 ) {
+    val palette = LocalAetherPalette.current
     var selectedDns by remember(cfg.dnsPreset, pullGen) { mutableStateOf(cfg.dnsPreset.ifBlank { "adguard" }) }
     var customDns by remember(cfg.customDns, pullGen) { mutableStateOf(cfg.customDns) }
     var selectedQuic by remember(cfg.quicMode, pullGen) { mutableStateOf(cfg.quicMode.ifBlank { "full" }) }
     var blockDot by remember(cfg.blockDot, pullGen) { mutableStateOf(cfg.blockDot) }
+    var selectedAdblockPreset by remember(cfg.adblockPreset, pullGen) { mutableStateOf(cfg.adblockPreset.ifBlank { "hagezi_light" }) }
+    var adblockCustomUrls by remember(cfg.adblockCustomUrls, pullGen) { mutableStateOf(cfg.adblockCustomUrls) }
+    var showCustomAdblockUrls by remember { mutableStateOf(cfg.adblockCustomUrls.isNotBlank()) }
     var adblockSni by remember(cfg.adblockSni, pullGen) { mutableStateOf(cfg.adblockSni) }
     var adblockBlock by remember(cfg.adblockBlock, pullGen) { mutableStateOf(cfg.adblockBlock) }
     var adblockAllow by remember(cfg.adblockAllow, pullGen) { mutableStateOf(cfg.adblockAllow) }
@@ -4971,10 +4781,28 @@ private fun DnsShieldSubScreen(
     var autoSync by remember(cfg.autoSync, pullGen) { mutableStateOf(cfg.autoSync) }
     var pulling by remember { mutableStateOf(false) }
 
+    fun buildDnsConfig(): AetherConfig = cfg.copy(
+        dnsPreset = selectedDns,
+        customDns = customDns.trim(),
+        quicMode = selectedQuic,
+        blockDot = blockDot,
+        adblockPreset = selectedAdblockPreset,
+        adblockCustomUrls = adblockCustomUrls.trim(),
+        adblockSni = adblockSni,
+        adblockBlock = adblockBlock.trim(),
+        adblockAllow = adblockAllow.trim(),
+        filterAaaa = filterAaaa,
+        fakeIp = fakeIp,
+        autoConnectBoot = autoConnectBoot,
+        autoSync = autoSync
+    )
+
     val isDirty = !selectedDns.equals(cfg.dnsPreset.ifBlank { "adguard" }, ignoreCase = true) ||
         customDns.trim() != cfg.customDns.trim() ||
         !selectedQuic.equals(cfg.quicMode.ifBlank { "full" }, ignoreCase = true) ||
         blockDot != cfg.blockDot ||
+        !selectedAdblockPreset.equals(cfg.adblockPreset.ifBlank { "hagezi_light" }, ignoreCase = true) ||
+        adblockCustomUrls.trim() != cfg.adblockCustomUrls.trim() ||
         adblockSni != cfg.adblockSni ||
         adblockBlock.trim() != cfg.adblockBlock.trim() ||
         adblockAllow.trim() != cfg.adblockAllow.trim() ||
@@ -4983,25 +4811,15 @@ private fun DnsShieldSubScreen(
         autoConnectBoot != cfg.autoConnectBoot ||
         autoSync != cfg.autoSync
 
-    LaunchedEffect(isDirty, selectedDns, customDns, selectedQuic, blockDot, adblockSni, adblockBlock, adblockAllow, filterAaaa, fakeIp, autoConnectBoot, autoSync, cfg) {
+    LaunchedEffect(
+        isDirty, selectedDns, customDns, selectedQuic, blockDot,
+        selectedAdblockPreset, adblockCustomUrls, adblockSni, adblockBlock, adblockAllow,
+        filterAaaa, fakeIp, autoConnectBoot, autoSync, cfg
+    ) {
         onFloatingSave(
             if (isDirty) {
                 FloatingSaveState("Sync to Server") {
-                    onSyncToRailway(
-                        cfg.copy(
-                            dnsPreset = selectedDns,
-                            customDns = customDns.trim(),
-                            quicMode = selectedQuic,
-                            blockDot = blockDot,
-                            adblockSni = adblockSni,
-                            adblockBlock = adblockBlock.trim(),
-                            adblockAllow = adblockAllow.trim(),
-                            filterAaaa = filterAaaa,
-                            fakeIp = fakeIp,
-                            autoConnectBoot = autoConnectBoot,
-                            autoSync = autoSync
-                        )
-                    )
+                    onSyncToRailway(buildDnsConfig())
                 }
             } else null
         )
@@ -5019,6 +4837,14 @@ private fun DnsShieldSubScreen(
         Triple("custom", "Custom (UDP / DoH / DoT / DoQ)", "Use https://, tls://, quic://, or IP:port upstreams")
     )
 
+    val adblockPresets = listOf(
+        "hagezi_light" to "HaGeZi Light",
+        "hagezi_pro" to "HaGeZi Pro",
+        "oisd_small" to "OISD Small",
+        "oisd_big" to "OISD Big",
+        "off" to "Off"
+    )
+
     val quicModes = listOf(
         Triple("full", "Full QUIC", "All UDP"),
         Triple("force_tcp", "Force TCP", "Block UDP 443"),
@@ -5026,6 +4852,168 @@ private fun DnsShieldSubScreen(
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        // 1. SERVER-SIDE ADBLOCK (Zero Phone RAM/CPU — Auto-Updates Every 24h on Server)
+        SectionCard(
+            title = "SERVER-SIDE ADBLOCK",
+            trailing = {
+                val rulesBadge = when {
+                    selectedAdblockPreset.equals("off", ignoreCase = true) -> "OFF"
+                    cfg.adblockDomainsCount > 0 -> "${"%,d".format(cfg.adblockDomainsCount)} RULES"
+                    else -> adblockPresetShortLabel(selectedAdblockPreset).uppercase(Locale.US)
+                }
+                Text(
+                    text = rulesBadge,
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (selectedAdblockPreset.equals("off", true)) TextDim else SignalEmeraldBright,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        ) {
+            Text(
+                text = "Auto-updating blocklists run directly on your server — zero phone RAM or battery impact.",
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = TextSecondary
+            )
+
+            // Compact 2-column stats summary
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceRecessed)
+                        .border(1.dp, BorderHairline, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Active Rules",
+                        fontSize = 10.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = if (selectedAdblockPreset.equals("off", true)) {
+                            "Off"
+                        } else if (cfg.adblockDomainsCount > 0) {
+                            "%,d".format(cfg.adblockDomainsCount)
+                        } else {
+                            "Syncing..."
+                        },
+                        fontSize = 14.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = SignalEmeraldBright,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceRecessed)
+                        .border(1.dp, BorderHairline, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Blocked Hits",
+                        fontSize = 10.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = "%,d".format(cfg.adblockBlockedCount.coerceAtLeast(0L)),
+                        fontSize = 14.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF38BDF8),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            // 2-column preset picker (strictly single-line safe pills)
+            adblockPresets.chunked(2).forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    rowItems.forEach { (id, label) ->
+                        AetherSafePill(
+                            text = label,
+                            selected = selectedAdblockPreset.equals(id, ignoreCase = true),
+                            accent = palette.accent,
+                            accentBright = palette.accentBright,
+                            surfaceColor = palette.recessed,
+                            borderColor = palette.border,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                selectedAdblockPreset = id
+                                adblockSni = !id.equals("off", ignoreCase = true)
+                            }
+                        )
+                    }
+                    if (rowItems.size == 1) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "SNI & Local 0ms AdBlock",
+                subtitle = "Blocks ad/tracker DNS locally in <0.1ms AND drops ad TLS SNI on exit server",
+                checked = adblockSni,
+                onCheckedChange = { adblockSni = it }
+            )
+
+            if (!selectedAdblockPreset.equals("off", ignoreCase = true) || adblockSni) {
+                AetherSafePill(
+                    text = if (showCustomAdblockUrls) "Hide Custom List URLs" else "Custom Filter List URLs",
+                    selected = showCustomAdblockUrls || adblockCustomUrls.isNotBlank(),
+                    accent = palette.accent,
+                    accentBright = palette.accentBright,
+                    surfaceColor = palette.recessed,
+                    borderColor = palette.border,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { showCustomAdblockUrls = !showCustomAdblockUrls }
+                )
+                if (showCustomAdblockUrls) {
+                    AetherTextField(
+                        value = adblockCustomUrls,
+                        onValueChange = { adblockCustomUrls = it },
+                        label = "Custom HTTPS Filter List URLs (comma or newline)",
+                        placeholder = "https://example.com/blocklist.txt"
+                    )
+                }
+                AetherTextField(
+                    value = adblockBlock,
+                    onValueChange = { adblockBlock = it },
+                    label = "Custom Blocklist Domains (comma or newline)",
+                    placeholder = "e.g. ads.example.com, tracker.net"
+                )
+                AetherTextField(
+                    value = adblockAllow,
+                    onValueChange = { adblockAllow = it },
+                    label = "Custom Allowlist Domains (overrides blocklist)",
+                    placeholder = "e.g. safe.example.com"
+                )
+            }
+        }
+
+        // 2. UPSTREAM DNS PRESET
         SectionCard(title = "UPSTREAM DNS PRESET (UDP / DoH / DoT)") {
             dnsPresets.forEach { (key, title, desc) ->
                 SelectableOptionCard(
@@ -5046,6 +5034,7 @@ private fun DnsShieldSubScreen(
             }
         }
 
+        // 3. QUIC / UDP MODE
         SectionCard(
             title = "QUIC / UDP MODE",
             trailing = {
@@ -5078,7 +5067,8 @@ private fun DnsShieldSubScreen(
             }
         }
 
-        SectionCard(title = "SHIELD, FAKEIP & KILL SWITCH") {
+        // 4. DNS PROTECTION & SYSTEM
+        SectionCard(title = "DNS PROTECTION & SYSTEM") {
             SwitchSettingRow(
                 title = "FakeIP Zero-Latency DNS (<0.5ms)",
                 subtitle = "Answer DNS locally & open streams in 1 RTT (massive speedup for manhua & image-heavy sites)",
@@ -5195,27 +5185,6 @@ private fun DnsShieldSubScreen(
             )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
-                title = "SNI & Local 0ms AdBlock",
-                subtitle = "Blocks ad/tracker DNS locally in <0.1ms AND drops ad TLS SNI on exit server",
-                checked = adblockSni,
-                onCheckedChange = { adblockSni = it }
-            )
-            if (adblockSni) {
-                AetherTextField(
-                    value = adblockBlock,
-                    onValueChange = { adblockBlock = it },
-                    label = "Custom Blocklist Domains (comma or newline)",
-                    placeholder = "e.g. ads.example.com, tracker.net"
-                )
-                AetherTextField(
-                    value = adblockAllow,
-                    onValueChange = { adblockAllow = it },
-                    label = "Custom Allowlist Domains (overrides blocklist)",
-                    placeholder = "e.g. safe.example.com"
-                )
-            }
-            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
-            SwitchSettingRow(
                 title = "Filter IPv6 (AAAA)",
                 subtitle = "Prevent IPv6 DNS blackholes & leaks on IPv4-only servers (live)",
                 checked = filterAaaa,
@@ -5232,23 +5201,7 @@ private fun DnsShieldSubScreen(
 
         PrimaryActionButton(
             label = "Sync to Server",
-            onClick = {
-                onSyncToRailway(
-                    cfg.copy(
-                        dnsPreset = selectedDns,
-                        customDns = customDns.trim(),
-                        quicMode = selectedQuic,
-                        blockDot = blockDot,
-                        adblockSni = adblockSni,
-                        adblockBlock = adblockBlock.trim(),
-                        adblockAllow = adblockAllow.trim(),
-                        filterAaaa = filterAaaa,
-                        fakeIp = fakeIp,
-                        autoConnectBoot = autoConnectBoot,
-                        autoSync = autoSync
-                    )
-                )
-            }
+            onClick = { onSyncToRailway(buildDnsConfig()) }
         )
 
         OutlinedButton(
