@@ -15,7 +15,10 @@ data class ServerNode(
     val hostHeader: String = "",
     val transport: String = "",    // optional per-node transport override (blank = inherit global)
     val customPath: String = "",   // optional per-node camouflage path override
-    val fingerprint: String = ""   // optional per-node uTLS fingerprint override
+    val fingerprint: String = "",  // optional per-node uTLS fingerprint override
+    val spectraMode: String = "auto", // Aether-Spectra mode: auto | edge | direct
+    val realitySni: String = "",   // optional REALITY cover SNI for Direct VPS (e.g. www.microsoft.com)
+    val directPort: Int = 0        // optional Direct VPS UDP/TCP port (0 = inherit URL port / 443)
 )
 
 private val RULE_SPLIT_REGEX = Regex("[,;\\s]+")
@@ -97,6 +100,11 @@ fun encodeSavedNodes(nodes: List<ServerNode>): String {
                 if (normTr.isNotBlank()) put("transport", normTr)
                 if (n.customPath.isNotBlank()) put("custom_path", n.customPath.trim())
                 if (n.fingerprint.isNotBlank()) put("fingerprint", n.fingerprint.trim())
+                if (n.spectraMode.isNotBlank() && !n.spectraMode.equals("auto", ignoreCase = true)) {
+                    put("spectra_mode", n.spectraMode.trim().lowercase(Locale.US))
+                }
+                if (n.realitySni.isNotBlank()) put("reality_sni", n.realitySni.trim())
+                if (n.directPort in 1..65535) put("direct_port", n.directPort)
             })
         }
     }
@@ -124,7 +132,10 @@ fun decodeSavedNodes(raw: String?, primaryUrl: String, fallbackUrl: String, cfCl
                     hostHeader = o.optNonNullString("host_header", "").trim(),
                     transport = normalizeTransport(o.optNonNullString("transport", ""), allowBlank = true),
                     customPath = o.optNonNullString("custom_path", "").trim(),
-                    fingerprint = o.optNonNullString("fingerprint", "").trim()
+                    fingerprint = o.optNonNullString("fingerprint", "").trim(),
+                    spectraMode = o.optNonNullString("spectra_mode", "auto").trim().lowercase(Locale.US).ifBlank { "auto" },
+                    realitySni = o.optNonNullString("reality_sni", "").trim(),
+                    directPort = o.optInt("direct_port", 0).coerceIn(0, 65535)
                 )
             )
         }
@@ -139,6 +150,7 @@ fun normalizeTransport(raw: String, allowBlank: Boolean = false): String {
     if (t.isEmpty()) return if (allowBlank) "" else "auto"
     return when (t) {
         "auto" -> "auto"
+        "spectra", "sp", "spectra-quic", "spectra-reality", "spectra-h3", "spectra-h3-dgram", "spectra-h2" -> "spectra"
         "quanta", "q", "quanta-h3", "quanta-h2" -> "quanta"
         "strata", "prism", "multi_alpn", "multialpn", "media", "video", "stream" -> "strata"
         "phantom", "hybrid" -> "phantom"
@@ -177,6 +189,7 @@ data class AetherConfig(
     val totpPaths: Boolean = false, // HMAC-TOTP 5-min rotating camouflage paths
     val zeroRtt: Boolean = true, // PHANTOM v5 0-RTT encrypted resumption tickets
     val asymmetricSwarm: Boolean = true, // Split UL/DL across separate swarm carriers in phantom transport
+    val directZeroCopy: Boolean = false, // Opt-in Spectra Direct VPS Vision zero-copy (Edge always enforces E2E AEAD)
     val uaProfile: String = "auto", // auto | chrome | firefox | safari | ios | api_sdk | random
     val customReferer: String = "",
     val alpnMode: String = "auto", // auto | http/1.1 | h2 | h3
@@ -223,6 +236,26 @@ data class AetherConfig(
     val reducedMotion: Boolean = false
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
+        "spectra" -> copy(
+            protocolProfile = "spectra",
+            cipher = "xchacha20-poly1305",
+            transport = "spectra",
+            pqEnabled = true,
+            pqLevel = "1024",
+            fingerprint = "chrome",
+            paddingMode = "balanced",
+            fragmentMode = "off",
+            recordSplit = false,
+            wireMask = false,
+            morphMode = "off",
+            fecMode = "off",
+            totpPaths = false,
+            zeroRtt = true,
+            asymmetricSwarm = false,
+            windowProfile = "auto",
+            stripedMode = "pinned",
+            carriers = 1
+        )
         "quanta" -> copy(
             protocolProfile = "quanta",
             cipher = "xchacha20-poly1305",
@@ -410,6 +443,15 @@ data class AetherConfig(
                 if (ref.isNotBlank()) put("custom_referer", ref)
                 if (alpn != "auto") put("alpn_mode", alpn)
                 if (effectivePath.isNotBlank()) put("custom_path", effectivePath)
+                val nodeSpectraMode = matchedNode?.spectraMode?.trim()?.lowercase(Locale.US).orEmpty()
+                if (nodeSpectraMode.isNotBlank() && nodeSpectraMode != "auto") {
+                    put("spectra_mode", nodeSpectraMode)
+                }
+                val nodeRealitySni = matchedNode?.realitySni?.trim().orEmpty()
+                if (nodeRealitySni.isNotBlank()) put("reality_sni", nodeRealitySni)
+                val nodeDirectPort = matchedNode?.directPort ?: 0
+                if (nodeDirectPort in 1..65535) put("direct_port", nodeDirectPort)
+                if (directZeroCopy) put("direct_zero_copy", true)
                 put("priority", priority)
             }
         }
@@ -436,6 +478,7 @@ data class AetherConfig(
             put("totp_paths", totpPaths)
             put("zero_rtt", zeroRtt)
             put("asymmetric_swarm", asymmetricSwarm)
+            if (directZeroCopy) put("direct_zero_copy", true)
             put("quic_mode", quicMode.trim().ifBlank { "full" })
             put("chaff_mode", chaffMode.trim().ifBlank { "off" })
             put("rotate_paths", rotatePaths)
@@ -756,6 +799,11 @@ data class AetherConfig(
                 if (n.transport.isNotBlank()) put("transport", n.transport.trim())
                 if (n.customPath.isNotBlank()) put("custom_path", n.customPath.trim())
                 if (n.fingerprint.isNotBlank()) put("fingerprint", n.fingerprint.trim())
+                if (n.spectraMode.isNotBlank() && !n.spectraMode.equals("auto", ignoreCase = true)) {
+                    put("spectra_mode", n.spectraMode.trim().lowercase(Locale.US))
+                }
+                if (n.realitySni.isNotBlank()) put("reality_sni", n.realitySni.trim())
+                if (n.directPort in 1..65535) put("direct_port", n.directPort)
                 put("priority", idx)
             })
         }
@@ -780,6 +828,7 @@ data class AetherConfig(
             put("totp_paths", totpPaths)
             put("zero_rtt", zeroRtt)
             put("asymmetric_swarm", asymmetricSwarm)
+            if (directZeroCopy) put("direct_zero_copy", true)
             put("fake_ip", fakeIp)
             put("filter_aaaa", filterAaaa)
             put("block_dot", blockDot)
@@ -871,7 +920,10 @@ data class AetherConfig(
                                 hostHeader = o.optNonNullString("host_header", "").trim(),
                                 transport = normNodeTr,
                                 customPath = o.optNonNullString("custom_path", "").trim(),
-                                fingerprint = o.optNonNullString("fingerprint", "").trim()
+                                fingerprint = o.optNonNullString("fingerprint", "").trim(),
+                                spectraMode = o.optNonNullString("spectra_mode", "auto").trim().lowercase(Locale.US).ifBlank { "auto" },
+                                realitySni = o.optNonNullString("reality_sni", "").trim(),
+                                directPort = o.optInt("direct_port", 0).coerceIn(0, 65535)
                             )
                         )
                     }
@@ -952,6 +1004,7 @@ data class AetherConfig(
                     totpPaths = if (!j.isNull("totp_paths")) j.optBoolean("totp_paths", current.totpPaths) else current.totpPaths,
                     zeroRtt = if (!j.isNull("zero_rtt")) j.optBoolean("zero_rtt", current.zeroRtt) else current.zeroRtt,
                     asymmetricSwarm = if (!j.isNull("asymmetric_swarm")) j.optBoolean("asymmetric_swarm", current.asymmetricSwarm) else current.asymmetricSwarm,
+                    directZeroCopy = if (!j.isNull("direct_zero_copy")) j.optBoolean("direct_zero_copy", current.directZeroCopy) else current.directZeroCopy,
                     fakeIp = if (!j.isNull("fake_ip")) j.optBoolean("fake_ip", current.fakeIp) else current.fakeIp,
                     filterAaaa = if (!j.isNull("filter_aaaa")) j.optBoolean("filter_aaaa", current.filterAaaa) else current.filterAaaa,
                     blockDot = if (!j.isNull("block_dot")) j.optBoolean("block_dot", current.blockDot) else current.blockDot,
@@ -1038,6 +1091,7 @@ object ConfigStore {
             totpPaths = p.getBoolean("totp_paths", false),
             zeroRtt = p.getBoolean("zero_rtt", true),
             asymmetricSwarm = p.getBoolean("asymmetric_swarm", true),
+            directZeroCopy = p.getBoolean("direct_zero_copy", false),
             uaProfile = p.getString("ua_profile", "auto") ?: "auto",
             customReferer = p.getString("custom_referer", "") ?: "",
             alpnMode = p.getString("alpn_mode", "auto") ?: "auto",
@@ -1113,6 +1167,7 @@ object ConfigStore {
             .putBoolean("totp_paths", cfg.totpPaths)
             .putBoolean("zero_rtt", cfg.zeroRtt)
             .putBoolean("asymmetric_swarm", cfg.asymmetricSwarm)
+            .putBoolean("direct_zero_copy", cfg.directZeroCopy)
             .putString("ua_profile", cfg.uaProfile)
             .putString("custom_referer", cfg.customReferer)
             .putString("alpn_mode", cfg.alpnMode)

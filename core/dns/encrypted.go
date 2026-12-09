@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -190,52 +191,163 @@ func dialDoTConn(ctx context.Context, target, host string) (*tls.Conn, error) {
 	return conn, nil
 }
 
-// Persistent RFC 9250 DNS-over-QUIC (DoQ) connection pool (1 multiplexed QUIC conn per upstream).
+// Persistent RFC 9250 DNS-over-QUIC (DoQ) connection pool with dial singleflight and idle/retire cleanup.
+type doqPoolEntry struct {
+	conn     *quic.Conn
+	lastUsed atomic.Int64
+}
+
+type doqDialFlight struct {
+	done chan struct{}
+	conn *quic.Conn
+	err  error
+}
+
 var (
-	doqPoolMu sync.Mutex
-	doqPool   = make(map[string]*quic.Conn, 4)
+	doqPoolMu   sync.Mutex
+	doqPool     = make(map[string]*doqPoolEntry, 4)
+	doqInflight = make(map[string]*doqDialFlight, 4)
 )
 
+const doqMaxIdleAge = 3 * time.Minute
+
+// pruneRetiredEncryptedPools closes pooled DoT/DoQ connections for retired/idle upstreams so SetUpstreams never leaks FDs.
+func pruneRetiredEncryptedPools(activeUpstreams []string) {
+	keepDoT := make(map[string]struct{}, len(activeUpstreams))
+	keepDoQ := make(map[string]struct{}, len(activeUpstreams))
+	for _, u := range activeUpstreams {
+		low := strings.ToLower(strings.TrimSpace(u))
+		if strings.HasPrefix(low, "tls://") {
+			hp := strings.TrimSpace(u[len("tls://"):])
+			if _, _, err := net.SplitHostPort(hp); err != nil {
+				hp = net.JoinHostPort(strings.Trim(hp, "[]"), "853")
+			}
+			keepDoT[hp] = struct{}{}
+		} else if strings.HasPrefix(low, "quic://") {
+			hp := strings.TrimSpace(u[len("quic://"):])
+			if _, _, err := net.SplitHostPort(hp); err != nil {
+				hp = net.JoinHostPort(strings.Trim(hp, "[]"), "853")
+			}
+			keepDoQ[hp] = struct{}{}
+		}
+	}
+	now := time.Now()
+	dotPoolMu.Lock()
+	for k, list := range dotPool {
+		if _, ok := keepDoT[k]; !ok {
+			for _, item := range list {
+				_ = item.conn.Close()
+			}
+			delete(dotPool, k)
+			continue
+		}
+		kept := list[:0]
+		for _, item := range list {
+			if now.Sub(item.lastUsed) <= dotIdleTTL {
+				kept = append(kept, item)
+			} else {
+				_ = item.conn.Close()
+			}
+		}
+		if len(kept) == 0 {
+			delete(dotPool, k)
+		} else {
+			dotPool[k] = kept
+		}
+	}
+	dotPoolMu.Unlock()
+
+	var toClose []*quic.Conn
+	doqPoolMu.Lock()
+	for k, ent := range doqPool {
+		_, keep := keepDoQ[k]
+		idleExpired := now.UnixNano()-ent.lastUsed.Load() > int64(doqMaxIdleAge)
+		if !keep || idleExpired || ent.conn.Context().Err() != nil {
+			toClose = append(toClose, ent.conn)
+			delete(doqPool, k)
+		}
+	}
+	doqPoolMu.Unlock()
+	for _, qc := range toClose {
+		_ = qc.CloseWithError(0, "retired")
+	}
+}
+
 func getOrDialDoQConn(ctx context.Context, target, host string) (*quic.Conn, bool, error) {
+	nowNs := time.Now().UnixNano()
 	doqPoolMu.Lock()
-	qc := doqPool[target]
-	doqPoolMu.Unlock()
-	if qc != nil && qc.Context().Err() == nil {
-		return qc, true, nil
-	}
-	dialAddr, err := resolveGuardedTarget(ctx, target)
-	if err != nil {
-		return nil, false, err
-	}
-	dctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-	fresh, err := quic.DialAddr(dctx, dialAddr, &tls.Config{
-		ServerName:         host,
-		NextProtos:         []string{"doq"},
-		MinVersion:         tls.VersionTLS13,
-		ClientSessionCache: dnsTLSSessionCache,
-	}, &quic.Config{
-		HandshakeIdleTimeout: 2500 * time.Millisecond,
-		MaxIdleTimeout:       60 * time.Second,
-		KeepAlivePeriod:      20 * time.Second,
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	doqPoolMu.Lock()
-	if prev := doqPool[target]; prev != nil && prev != fresh && prev.Context().Err() == nil {
+	if ent := doqPool[target]; ent != nil && ent.conn.Context().Err() == nil {
+		ent.lastUsed.Store(nowNs)
 		doqPoolMu.Unlock()
-		_ = fresh.CloseWithError(0, "dup")
-		return prev, true, nil
+		return ent.conn, true, nil
 	}
-	doqPool[target] = fresh
+	// Singleflight DoQ dial: prevent thundering herd of duplicate QUIC+TLS1.3 handshakes!
+	if fl := doqInflight[target]; fl != nil {
+		doqPoolMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.conn, fl.err == nil, fl.err
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+	fl := &doqDialFlight{done: make(chan struct{})}
+	doqInflight[target] = fl
 	doqPoolMu.Unlock()
-	return fresh, false, nil
+
+	go func() {
+		dctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		defer cancel()
+		var fresh *quic.Conn
+		dialAddr, err := resolveGuardedTarget(dctx, target)
+		if err == nil {
+			fresh, err = quic.DialAddr(dctx, dialAddr, &tls.Config{
+				ServerName:         host,
+				NextProtos:         []string{"doq"},
+				MinVersion:         tls.VersionTLS13,
+				ClientSessionCache: dnsTLSSessionCache,
+			}, &quic.Config{
+				HandshakeIdleTimeout: 2500 * time.Millisecond,
+				MaxIdleTimeout:       45 * time.Second,
+				KeepAlivePeriod:      0, // Let truly idle DoQ connections close cleanly instead of leaking forever!
+			})
+		}
+		if err == nil && fresh != nil {
+			ent := &doqPoolEntry{conn: fresh}
+			ent.lastUsed.Store(time.Now().UnixNano())
+			doqPoolMu.Lock()
+			if prev := doqPool[target]; prev != nil && prev.conn != fresh && prev.conn.Context().Err() == nil {
+				fl.conn = prev.conn
+				delete(doqInflight, target)
+				doqPoolMu.Unlock()
+				_ = fresh.CloseWithError(0, "dup")
+				close(fl.done)
+				return
+			}
+			doqPool[target] = ent
+			fl.conn = fresh
+			delete(doqInflight, target)
+			doqPoolMu.Unlock()
+		} else {
+			doqPoolMu.Lock()
+			fl.err = err
+			delete(doqInflight, target)
+			doqPoolMu.Unlock()
+		}
+		close(fl.done)
+	}()
+
+	select {
+	case <-fl.done:
+		return fl.conn, false, fl.err
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
 }
 
 func evictDoQConn(target string, bad *quic.Conn) {
 	doqPoolMu.Lock()
-	if doqPool[target] == bad {
+	if ent := doqPool[target]; ent != nil && ent.conn == bad {
 		delete(doqPool, target)
 	}
 	doqPoolMu.Unlock()
@@ -268,6 +380,9 @@ func QueryUpstream(ctx context.Context, upstream string, query []byte) ([]byte, 
 }
 
 func queryDoH(ctx context.Context, endpoint string, query []byte) ([]byte, error) {
+	if len(query) < 12 || len(query) > 65535 {
+		return nil, errors.New("invalid dns query length")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(query))
 	if err != nil {
 		return nil, err
@@ -285,17 +400,23 @@ func queryDoH(ctx context.Context, endpoint string, query []byte) ([]byte, error
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("doh HTTP %d", resp.StatusCode)
 	}
-	wire, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	wire, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
 	if err != nil {
 		return nil, err
 	}
-	if len(wire) < 12 || (wire[2]&0x80) == 0 {
+	if len(wire) < 12 || len(wire) > 8192 || (wire[2]&0x80) == 0 || wire[0] != query[0] || wire[1] != query[1] {
 		return nil, errors.New("invalid doh dns response")
 	}
 	return wire, nil
 }
 
 func queryDoT(ctx context.Context, hostPort string, query []byte) ([]byte, error) {
+	if len(query) < 12 || len(query) > 65535 {
+		return nil, errors.New("invalid dns query length")
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	target := strings.TrimSpace(hostPort)
 	if target == "" {
 		return nil, errors.New("empty dot upstream")
@@ -312,37 +433,51 @@ func queryDoT(ctx context.Context, hostPort string, query []byte) ([]byte, error
 	binary.BigEndian.PutUint16(pkt[0:2], uint16(len(query)))
 	copy(pkt[2:], query)
 
-	doExchange := func(conn *tls.Conn) ([]byte, error) {
-		stopClose := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-		defer stopClose()
+	doExchange := func(conn *tls.Conn) ([]byte, bool, error) {
+		// Set deadline BEFORE registering AfterFunc, and NEVER pool conn if stopClose() returns false
+		// (prevents a late AfterFunc callback from poisoning a pooled connection!).
 		_ = conn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+		stopClose := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+		if ctx.Err() != nil {
+			stopClose()
+			return nil, false, ctx.Err()
+		}
 
 		if _, err := conn.Write(pkt); err != nil {
-			return nil, err
+			stopClose()
+			return nil, false, err
 		}
 		var lenBuf [2]byte
 		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-			return nil, err
+			stopClose()
+			return nil, false, err
 		}
 		respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
 		if respLen < 12 || respLen > 8192 {
-			return nil, errors.New("invalid dot response length")
+			stopClose()
+			return nil, false, errors.New("invalid dot response length")
 		}
 		wire := make([]byte, respLen)
 		if _, err := io.ReadFull(conn, wire); err != nil {
-			return nil, err
+			stopClose()
+			return nil, false, err
 		}
-		if (wire[2] & 0x80) == 0 {
-			return nil, errors.New("invalid dot dns flags")
+		reusable := stopClose()
+		if (wire[2]&0x80) == 0 || wire[0] != query[0] || wire[1] != query[1] {
+			return nil, false, errors.New("invalid dot dns response")
 		}
-		return wire, nil
+		return wire, reusable, nil
 	}
 
 	// Fast path: reuse persistent pooled DoT connection (0-RTT TCP/TLS overhead!)
 	if pooled := popDoTConn(target); pooled != nil {
-		wire, err := doExchange(pooled)
+		wire, reusable, err := doExchange(pooled)
 		if err == nil {
-			putDoTConn(target, pooled)
+			if reusable {
+				putDoTConn(target, pooled)
+			} else {
+				_ = pooled.Close()
+			}
 			return wire, nil
 		}
 		_ = pooled.Close()
@@ -355,18 +490,22 @@ func queryDoT(ctx context.Context, hostPort string, query []byte) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	wire, err := doExchange(fresh)
+	wire, reusable, err := doExchange(fresh)
 	if err != nil {
 		_ = fresh.Close()
 		return nil, err
 	}
-	putDoTConn(target, fresh)
+	if reusable {
+		putDoTConn(target, fresh)
+	} else {
+		_ = fresh.Close()
+	}
 	return wire, nil
 }
 
 // queryDoQ executes an RFC 9250 DNS-over-QUIC query over a persistent multiplexed QUIC connection.
 func queryDoQ(ctx context.Context, hostPort string, query []byte) ([]byte, error) {
-	if len(query) < 12 {
+	if len(query) < 12 || len(query) > 65535 {
 		return nil, errors.New("invalid dns query")
 	}
 	target := strings.TrimSpace(hostPort)
@@ -388,70 +527,83 @@ func queryDoQ(ctx context.Context, hostPort string, query []byte) ([]byte, error
 	pkt[2] = 0
 	pkt[3] = 0
 
-	runStream := func(qc *quic.Conn) ([]byte, error) {
+	runStream := func(qc *quic.Conn) ([]byte, bool, error) {
 		sctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		defer cancel()
 		st, err := qc.OpenStreamSync(sctx)
 		if err != nil {
-			return nil, err
+			return nil, qc.Context().Err() != nil || ctx.Err() == nil, err
 		}
+		stopCancel := context.AfterFunc(sctx, func() {
+			st.CancelRead(0)
+			st.CancelWrite(0)
+		})
+		defer stopCancel()
 		_ = st.SetDeadline(time.Now().Add(2500 * time.Millisecond))
 		if _, err := st.Write(pkt); err != nil {
 			st.CancelWrite(0)
 			st.CancelRead(0)
-			return nil, err
+			return nil, qc.Context().Err() != nil, err
 		}
 		_ = st.Close() // Signal FIN on request side per RFC 9250 §4.2
 		var lenBuf [2]byte
 		if _, err := io.ReadFull(st, lenBuf[:]); err != nil {
 			st.CancelRead(0)
-			return nil, err
+			return nil, qc.Context().Err() != nil, err
 		}
 		respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
 		if respLen < 12 || respLen > 8192 {
 			st.CancelRead(0)
-			return nil, errors.New("invalid doq response length")
+			return nil, false, errors.New("invalid doq response length")
 		}
 		wire := make([]byte, respLen)
 		if _, err := io.ReadFull(st, wire); err != nil {
 			st.CancelRead(0)
-			return nil, err
+			return nil, qc.Context().Err() != nil, err
 		}
 		if (wire[2] & 0x80) == 0 {
-			return nil, errors.New("invalid doq dns flags")
+			return nil, false, errors.New("invalid doq dns flags")
 		}
 		// Restore caller's original 2-byte Transaction ID
 		wire[0] = query[0]
 		wire[1] = query[1]
-		return wire, nil
+		return wire, false, nil
 	}
 
 	qc, reused, err := getOrDialDoQConn(ctx, target, host)
 	if err != nil {
 		return nil, err
 	}
-	wire, err := runStream(qc)
+	wire, connDead, err := runStream(qc)
 	if err == nil {
 		return wire, nil
 	}
-	evictDoQConn(target, qc)
-	if !reused || ctx.Err() != nil {
+	// Never destroy a healthy shared QUIC connection just because one caller cancelled ctx!
+	if connDead {
+		evictDoQConn(target, qc)
+	}
+	if !reused || !connDead || ctx.Err() != nil {
 		return nil, err
 	}
-	// Retry once on a fresh QUIC connection if pooled conn went stale
+	// Retry once on a fresh QUIC connection if pooled conn actually died
 	qc2, _, err := getOrDialDoQConn(ctx, target, host)
 	if err != nil {
 		return nil, err
 	}
-	wire, err = runStream(qc2)
+	wire, connDead2, err := runStream(qc2)
 	if err != nil {
-		evictDoQConn(target, qc2)
+		if connDead2 {
+			evictDoQConn(target, qc2)
+		}
 		return nil, err
 	}
 	return wire, nil
 }
 
 func queryUDP(ctx context.Context, addr string, query []byte) ([]byte, error) {
+	if len(query) < 12 {
+		return nil, errors.New("invalid udp dns query")
+	}
 	if _, _, err := net.SplitHostPort(addr); err != nil {
 		addr = net.JoinHostPort(strings.Trim(addr, "[]"), "53")
 	}
@@ -470,7 +622,7 @@ func queryUDP(ctx context.Context, addr string, query []byte) ([]byte, error) {
 	}
 	resp := make([]byte, 4096)
 	n, err := conn.Read(resp)
-	if err != nil || n < 12 || (resp[2]&0x80) == 0 {
+	if err != nil || n < 12 || (resp[2]&0x80) == 0 || resp[0] != query[0] || resp[1] != query[1] {
 		if err == nil {
 			err = errors.New("invalid udp dns response")
 		}
@@ -526,6 +678,9 @@ func ParseResponseMeta(wire []byte) (ips []net.IP, minTTL time.Duration, rcode b
 				}
 				return p + 2, true
 			}
+			if l > 63 {
+				return 0, false
+			}
 			p += 1 + l
 		}
 		return 0, false
@@ -539,9 +694,11 @@ func ParseResponseMeta(wire []byte) (ips []net.IP, minTTL time.Duration, rcode b
 	}
 
 	var bestTTL uint32
+	answerTruncated := false
 	for i := 0; i < anCount && pos < len(wire); i++ {
 		next, ok := skipName(pos)
 		if !ok || next+10 > len(wire) {
+			answerTruncated = true
 			break
 		}
 		rtype := binary.BigEndian.Uint16(wire[next : next+2])
@@ -550,6 +707,7 @@ func ParseResponseMeta(wire []byte) (ips []net.IP, minTTL time.Duration, rcode b
 		rdlen := int(binary.BigEndian.Uint16(wire[next+8 : next+10]))
 		rdataStart := next + 10
 		if rdataStart+rdlen > len(wire) {
+			answerTruncated = true
 			break
 		}
 		if rclass == 1 {
@@ -573,7 +731,7 @@ func ParseResponseMeta(wire []byte) (ips []net.IP, minTTL time.Duration, rcode b
 	}
 
 	// RFC 2308: for NXDOMAIN (RCODE=3) or NODATA (ANCOUNT=0), inspect Authority SOA record for negative TTL
-	if (rcode == 3 || anCount == 0) && nsCount > 0 {
+	if !answerTruncated && (rcode == 3 || anCount == 0) && nsCount > 0 {
 		for i := 0; i < nsCount && pos < len(wire); i++ {
 			next, ok := skipName(pos)
 			if !ok || next+10 > len(wire) {
@@ -616,6 +774,18 @@ func ParseAnswerIPs(wire []byte) []net.IP {
 	return ips
 }
 
+func validPortStr(p string) bool {
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func validHostToken(h string) bool {
+	if h == "" || strings.ContainsAny(h, " \t\r\n/@?\\") {
+		return false
+	}
+	return true
+}
+
 // ValidateUpstreamHost extracts the host from an https://, tls://, quic://, or host:port upstream string.
 func ValidateUpstreamHost(raw string) (normalized string, host string, ok bool) {
 	s := strings.TrimSpace(raw)
@@ -623,39 +793,48 @@ func ValidateUpstreamHost(raw string) (normalized string, host string, ok bool) 
 	switch {
 	case strings.HasPrefix(low, "https://"):
 		u, err := url.Parse(s)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+			return "", "", false
+		}
+		if u.Port() != "" && !validPortStr(u.Port()) {
 			return "", "", false
 		}
 		return u.String(), u.Hostname(), true
 	case strings.HasPrefix(low, "tls://"):
 		hp := strings.TrimSpace(s[len("tls://"):])
-		if hp == "" {
+		if hp == "" || strings.ContainsAny(hp, " \t\r\n/@?\\") {
 			return "", "", false
 		}
 		if h, p, err := net.SplitHostPort(hp); err == nil {
-			if h == "" || p == "" {
+			if !validHostToken(h) || !validPortStr(p) {
 				return "", "", false
 			}
 			return "tls://" + net.JoinHostPort(h, p), h, true
 		}
 		h := strings.Trim(hp, "[]")
+		if !validHostToken(h) {
+			return "", "", false
+		}
 		return "tls://" + net.JoinHostPort(h, "853"), h, true
 	case strings.HasPrefix(low, "quic://"):
 		hp := strings.TrimSpace(s[len("quic://"):])
-		if hp == "" {
+		if hp == "" || strings.ContainsAny(hp, " \t\r\n/@?\\") {
 			return "", "", false
 		}
 		if h, p, err := net.SplitHostPort(hp); err == nil {
-			if h == "" || p == "" {
+			if !validHostToken(h) || !validPortStr(p) {
 				return "", "", false
 			}
 			return "quic://" + net.JoinHostPort(h, p), h, true
 		}
 		h := strings.Trim(hp, "[]")
+		if !validHostToken(h) {
+			return "", "", false
+		}
 		return "quic://" + net.JoinHostPort(h, "853"), h, true
 	default:
 		if h, p, err := net.SplitHostPort(s); err == nil {
-			if h == "" || p == "" {
+			if !validHostToken(h) || !validPortStr(p) {
 				return "", "", false
 			}
 			return net.JoinHostPort(h, p), h, true

@@ -23,6 +23,8 @@ func NormalizeTransport(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "auto":
 		return "auto"
+	case "spectra", "sp", "spectra-quic", "spectra-reality", "spectra-h3", "spectra-h3-dgram", "spectra-h2":
+		return "spectra"
 	case "quanta", "q":
 		return "quanta"
 	case "phantom", "hybrid":
@@ -97,6 +99,15 @@ func DialStealthTCP(ctx context.Context, ep Endpoint, network, addr, port string
 		if resolved := ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
 			target = resolved
 		}
+	} else if ep.BindInterface != "" {
+		if h, p, err := net.SplitHostPort(addr); err == nil && net.ParseIP(h) == nil {
+			if p == "" {
+				p = port
+			}
+			if resolved := ResolveCleanDialAddr(ctx, h, p, ep.BindInterface); resolved != "" {
+				target = resolved
+			}
+		}
 	}
 	conn, err := d.DialContext(ctx, network, target)
 	if tc, ok := conn.(*net.TCPConn); ok {
@@ -116,6 +127,16 @@ func DialStealthTLS(ctx context.Context, ep Endpoint, network, addr, host, port 
 	if ep.ResolveIP != "" {
 		if resolved := ResolveCleanDialAddr(ctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
 			target = resolved
+		}
+	} else if ep.BindInterface != "" {
+		resolveHost := host
+		if h, _, err := net.SplitHostPort(addr); err == nil && h != "" {
+			resolveHost = h
+		}
+		if net.ParseIP(resolveHost) == nil {
+			if resolved := ResolveCleanDialAddr(ctx, resolveHost, port, ep.BindInterface); resolved != "" {
+				target = resolved
+			}
 		}
 	}
 	return dialTCPWithTLS(ctx, d, network, target, effectiveSNI(ep, host), ep, defaultALPN)

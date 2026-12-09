@@ -4,13 +4,12 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hkdf"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
+	"math/rand/v2"
 	"time"
-
-	"golang.org/x/crypto/chacha20"
 )
 
 // PHANTOM v5 wire packet constants.
@@ -27,10 +26,12 @@ const (
 	V5FlagReliable byte = 0x04 // Payload begins with 8-byte session reliableSeq
 	V5FlagBundled  byte = 0x08 // Payload is a FrameBundle of coalesced frames
 
-	// Default automatic symmetric KDF ratchet thresholds (0-RTT, zero extra wire bytes)
-	DefaultSymRatchetBytes uint64 = 16 * 1024 * 1024 // 16 MiB
-	DefaultSymRatchetAge          = 90 * time.Second
-	maxSymEpochStep               = 4
+	// Default automatic symmetric KDF ratchet thresholds (0-RTT, zero extra wire bytes).
+	// Tuned with generous 12-step lookahead and 64 MiB / 5m thresholds so multi-carrier bursts
+	// and mobile dropouts never desync the 4-bit symEpoch nibble!
+	DefaultSymRatchetBytes uint64 = 64 * 1024 * 1024 // 64 MiB
+	DefaultSymRatchetAge          = 5 * time.Minute
+	maxSymEpochStep               = 12
 )
 
 // DeriveSessionCipherV5 derives full PHANTOM v5 session keys including:
@@ -127,16 +128,9 @@ func DeriveSessionCipherV5(psk []byte, localPriv, remotePub [KeySize]byte, pqSha
 	}
 	copy(sc.masterSecret[:], masterSecret)
 	sc.pqRootByGen = map[uint32][KeySize]byte{0: sc.masterSecret}
-	if noiseMat, nerr := hkdf.Key(sha256.New, masterSecret, sessionID[:], "aether-v5-hdr-noise", 44); nerr == nil {
-		if nc, cerr := chacha20.NewUnauthenticatedCipher(noiseMat[:32], noiseMat[32:44]); cerr == nil {
-			sc.noiseCipher = nc
-		}
-		clear(noiseMat)
-	}
 	copy(sc.sendHPKey[:], sendHP)
 	copy(sc.recvHPKey[:], recvHP)
-	copy(sc.sendKey[:], sendKey)
-	copy(sc.recvKey[:], recvKey)
+	// Do NOT retain raw gen-0 AEAD keys in sc.sendKey / sc.recvKey for V5 (forward secrecy!).
 	copy(sc.sendSalt[:], sendSalt)
 	copy(sc.recvSalt[:], recvSalt)
 	copy(sc.sendChainKey[:], sendChain)
@@ -170,7 +164,10 @@ func (sc *SessionCipher) IsV5() bool {
 
 // MasterSecret returns a copy of the 32-byte v5 session master secret (for 0-RTT ticket issuance).
 func (sc *SessionCipher) MasterSecret() [KeySize]byte {
-	return sc.masterSecret
+	sc.pqRootMu.Lock()
+	ms := sc.masterSecret
+	sc.pqRootMu.Unlock()
+	return ms
 }
 
 // RatchetCount returns total symmetric + asymmetric PQ ratchet advancements completed.
@@ -205,25 +202,91 @@ func (sc *SessionCipher) SetSymRatchetThresholds(maxBytes uint64, maxAge time.Du
 }
 
 // applyHeaderMask XORs hdr[0:12] in-place with ChaCha20(hpKey, nonce=sample[0:12], counter=1).
+// Stack-only RFC 8439 single-block core: 0 heap allocations per packet, 100% wire-identical to x/crypto/chacha20!
 func applyHeaderMask(hpKey *[KeySize]byte, sample []byte, hdr []byte) {
-	cc, err := chacha20.NewUnauthenticatedCipher(hpKey[:], sample[:12])
-	if err != nil {
+	if len(sample) < 12 || len(hdr) < V5HeaderSize {
 		return
 	}
-	cc.SetCounter(1)
-	cc.XORKeyStream(hdr[:V5HeaderSize], hdr[:V5HeaderSize])
+	const (
+		j0 = 0x61707865
+		j1 = 0x3320646e
+		j2 = 0x79622d32
+		j3 = 0x6b206574
+	)
+	k0 := binary.LittleEndian.Uint32(hpKey[0:4])
+	k1 := binary.LittleEndian.Uint32(hpKey[4:8])
+	k2 := binary.LittleEndian.Uint32(hpKey[8:12])
+	k3 := binary.LittleEndian.Uint32(hpKey[12:16])
+	k4 := binary.LittleEndian.Uint32(hpKey[16:20])
+	k5 := binary.LittleEndian.Uint32(hpKey[20:24])
+	k6 := binary.LittleEndian.Uint32(hpKey[24:28])
+	k7 := binary.LittleEndian.Uint32(hpKey[28:32])
+	const c0 uint32 = 1
+	n0 := binary.LittleEndian.Uint32(sample[0:4])
+	n1 := binary.LittleEndian.Uint32(sample[4:8])
+	n2 := binary.LittleEndian.Uint32(sample[8:12])
+
+	x0, x1, x2, x3 := uint32(j0), uint32(j1), uint32(j2), uint32(j3)
+	x4, x5, x6, x7 := k0, k1, k2, k3
+	x8, x9, x10, x11 := k4, k5, k6, k7
+	x12, x13, x14, x15 := c0, n0, n1, n2
+
+	for i := 0; i < 10; i++ {
+		// Column rounds
+		x0 += x4; x12 = bits.RotateLeft32(x12^x0, 16)
+		x8 += x12; x4 = bits.RotateLeft32(x4^x8, 12)
+		x0 += x4; x12 = bits.RotateLeft32(x12^x0, 8)
+		x8 += x12; x4 = bits.RotateLeft32(x4^x8, 7)
+
+		x1 += x5; x13 = bits.RotateLeft32(x13^x1, 16)
+		x9 += x13; x5 = bits.RotateLeft32(x5^x9, 12)
+		x1 += x5; x13 = bits.RotateLeft32(x13^x1, 8)
+		x9 += x13; x5 = bits.RotateLeft32(x5^x9, 7)
+
+		x2 += x6; x14 = bits.RotateLeft32(x14^x2, 16)
+		x10 += x14; x6 = bits.RotateLeft32(x6^x10, 12)
+		x2 += x6; x14 = bits.RotateLeft32(x14^x2, 8)
+		x10 += x14; x6 = bits.RotateLeft32(x6^x10, 7)
+
+		x3 += x7; x15 = bits.RotateLeft32(x15^x3, 16)
+		x11 += x15; x7 = bits.RotateLeft32(x7^x11, 12)
+		x3 += x7; x15 = bits.RotateLeft32(x15^x3, 8)
+		x11 += x15; x7 = bits.RotateLeft32(x7^x11, 7)
+
+		// Diagonal rounds
+		x0 += x5; x15 = bits.RotateLeft32(x15^x0, 16)
+		x10 += x15; x5 = bits.RotateLeft32(x5^x10, 12)
+		x0 += x5; x15 = bits.RotateLeft32(x15^x0, 8)
+		x10 += x15; x5 = bits.RotateLeft32(x5^x10, 7)
+
+		x1 += x6; x12 = bits.RotateLeft32(x12^x1, 16)
+		x11 += x12; x6 = bits.RotateLeft32(x6^x11, 12)
+		x1 += x6; x12 = bits.RotateLeft32(x12^x1, 8)
+		x11 += x12; x6 = bits.RotateLeft32(x6^x11, 7)
+
+		x2 += x7; x13 = bits.RotateLeft32(x13^x2, 16)
+		x8 += x13; x7 = bits.RotateLeft32(x7^x8, 12)
+		x2 += x7; x13 = bits.RotateLeft32(x13^x2, 8)
+		x8 += x13; x7 = bits.RotateLeft32(x7^x8, 7)
+
+		x3 += x4; x14 = bits.RotateLeft32(x14^x3, 16)
+		x9 += x14; x4 = bits.RotateLeft32(x4^x9, 12)
+		x3 += x4; x14 = bits.RotateLeft32(x14^x3, 8)
+		x9 += x14; x4 = bits.RotateLeft32(x4^x9, 7)
+	}
+
+	var mask [12]byte
+	binary.LittleEndian.PutUint32(mask[0:4], x0+j0)
+	binary.LittleEndian.PutUint32(mask[4:8], x1+j1)
+	binary.LittleEndian.PutUint32(mask[8:12], x2+j2)
+	for i := 0; i < V5HeaderSize; i++ {
+		hdr[i] ^= mask[i]
+	}
 }
 
 func (sc *SessionCipher) nextHeaderNoise() [3]byte {
-	var out [3]byte
-	if sc.noiseCipher != nil {
-		sc.noiseMu.Lock()
-		sc.noiseCipher.XORKeyStream(out[:], out[:])
-		sc.noiseMu.Unlock()
-		return out
-	}
-	_, _ = rand.Read(out[:])
-	return out
+	v := rand.Uint32()
+	return [3]byte{byte(v), byte(v >> 8), byte(v >> 16)}
 }
 
 func packV5Header(dst []byte, flags byte, pqGen, symEpoch uint32, seq uint64, noise [3]byte, payloadLen int) {
@@ -291,7 +354,10 @@ func (sc *SessionCipher) SealV5InPlace(buf []byte, flags byte, plainLen int) []b
 		return buf[:V5HeaderSize+plainLen]
 	}
 
-	aead, salt, pqGen, symEpoch := sc.acquireSendKeyV5(uint64(plainLen))
+	aead, salt, hpKey, pqGen, symEpoch := sc.acquireSendKeyV5(uint64(plainLen))
+	if aead == nil {
+		return nil
+	}
 
 	var plainHdr [V5HeaderSize]byte
 	packV5Header(plainHdr[:], flags, pqGen, symEpoch, seq, sc.nextHeaderNoise(), plainLen)
@@ -306,7 +372,7 @@ func (sc *SessionCipher) SealV5InPlace(buf []byte, flags byte, plainLen int) []b
 
 	// QUIC RFC 9001 §5.4 header protection: sample first 12 bytes of the 16-byte AEAD tag
 	tagStart := len(sealed) - sc.tagSize
-	applyHeaderMask(&sc.sendHPKey, sealed[tagStart:tagStart+12], sealed[:V5HeaderSize])
+	applyHeaderMask(&hpKey, sealed[tagStart:tagStart+12], sealed[:V5HeaderSize])
 	return sealed
 }
 
@@ -343,11 +409,19 @@ func (sc *SessionCipher) OpenV5InPlace(packet []byte) (byte, []byte, error) {
 		return flags, packet[V5HeaderSize:], nil
 	}
 
-	// 1. O(1) header unmask using session-constant recvHPKey & 12-byte AEAD tag sample
+	// 1. O(1) header unmask using session-constant recvHPKey (snapshotted under recvMu to stay 100% race-free with Zeroize)
+	sc.recvMu.RLock()
+	hpKey := sc.recvHPKey
+	hasRecv := sc.recvAEAD != nil
+	sc.recvMu.RUnlock()
+	if !hasRecv {
+		return 0, nil, ErrDecryptFailed
+	}
+
 	tagStart := len(packet) - sc.tagSize
 	var plainHdr [V5HeaderSize]byte
 	copy(plainHdr[:], packet[:V5HeaderSize])
-	applyHeaderMask(&sc.recvHPKey, packet[tagStart:tagStart+12], plainHdr[:])
+	applyHeaderMask(&hpKey, packet[tagStart:tagStart+12], plainHdr[:])
 
 	flags, pqGenLow, symLow, seq, payloadLen := unpackV5Header(plainHdr[:])
 	if seq == 0 || payloadLen != len(packet)-V5HeaderSize-sc.tagSize {
@@ -381,12 +455,35 @@ func (sc *SessionCipher) openWithEpochV5(ciphertext, aad []byte, seq uint64, pqG
 		var prevBuf [maxPrevRecvKeys]prevRecvKey
 		nPrev := copy(prevBuf[:], sc.recvPrev)
 		sc.recvMu.RUnlock()
+		if curAEAD == nil {
+			return nil, ErrDecryptFailed
+		}
+
+		// Lazily check expired prev keys + whether any LIVE prev key collides on (pqGenLow, symLow)
+		// so steady-state packets ALWAYS stay zero-copy in-place even after ratcheting!
+		var now time.Time
+		anyExpired := false
+		prevCollides := false
+		if nPrev > 0 {
+			now = time.Now()
+			for i := 0; i < nPrev; i++ {
+				pk := prevBuf[i]
+				if now.After(pk.until) {
+					anyExpired = true
+					continue
+				}
+				if uint8(pk.pqGen&0x0F) == pqGenLow && uint8(pk.symEpoch&0x0F) == symLow {
+					prevCollides = true
+				}
+			}
+			if anyExpired {
+				sc.pruneExpiredPrevRecv(now)
+			}
+		}
 
 		if uint8(curPQ&0x0F) == pqGenLow && uint8(curSym&0x0F) == symLow {
 			fillNonce(nonce, curSalt, seq)
-			// Always decrypt into a fresh slice on attempt 0 if we might still need ciphertext intact for retry,
-			// or in-place when we are guaranteed not to retry (no overlap keys and epoch matches).
-			if nPrev == 0 {
+			if !prevCollides {
 				if plain, err := curAEAD.Open(ciphertext[:0], nonce, ciphertext, aad); err == nil {
 					return plain, nil
 				}
@@ -398,28 +495,24 @@ func (sc *SessionCipher) openWithEpochV5(ciphertext, aad []byte, seq uint64, pqG
 		}
 
 		// Check previous retained epochs (multi-carrier out-of-order overlap window)
-		if nPrev > 0 {
-			now := time.Now()
-			anyExpired := false
+		if prevCollides {
 			for i := 0; i < nPrev; i++ {
 				pk := prevBuf[i]
 				if now.After(pk.until) {
-					anyExpired = true
 					continue
 				}
 				if uint8(pk.pqGen&0x0F) == pqGenLow && uint8(pk.symEpoch&0x0F) == symLow {
 					fillNonce(nonce, pk.salt, seq)
 					if plain, err := pk.aead.Open(nil, nonce, ciphertext, aad); err == nil {
-						if anyExpired {
-							sc.pruneExpiredPrevRecv(now)
-						}
 						return plain, nil
 					}
 				}
 			}
-			if anyExpired {
-				sc.pruneExpiredPrevRecv(now)
-			}
+		}
+
+		// Short-lived 0-RTT early data ciphers never ratchet.
+		if sc.isEarlyCipher {
+			return nil, ErrDecryptFailed
 		}
 
 		// Check staged asymmetric PQ ratchet promotion (packet on new PQ gen arrived on sibling carrier!)

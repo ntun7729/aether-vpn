@@ -3,9 +3,9 @@ package proto
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"strconv"
 )
 
@@ -62,19 +62,16 @@ type Frame struct {
 	Payload  []byte
 }
 
-// EncodeInto serializes a Frame directly into dst (which must have len >= HeaderSize+len(Payload)+maxPad)
-// and returns the exact number of bytes written. Zero heap allocations!
-func (f *Frame) EncodeInto(dst []byte, maxPad int) (int, error) {
+// EncodeIntoExactPad serializes a Frame directly into dst with an exact padding length (0..255B).
+// Preserves traffic-shaping TLS bucket snapping and Stealth minimum padding floors!
+func (f *Frame) EncodeIntoExactPad(dst []byte, padLen int) (int, error) {
 	if len(f.Payload) > MaxPayloadSize {
 		return 0, ErrFrameTooLarge
 	}
-	padLen := 0
-	if maxPad > 0 {
-		if maxPad > MaxPaddingSize {
-			maxPad = MaxPaddingSize
-		}
-		// Fast userspace ChaCha8 PRNG (padding is inside AEAD+TLS; avoids 2 getrandom syscalls/frame)
-		padLen = rand.IntN(maxPad + 1)
+	if padLen < 0 {
+		padLen = 0
+	} else if padLen > MaxPaddingSize {
+		padLen = MaxPaddingSize
 	}
 	total := HeaderSize + len(f.Payload) + padLen
 	if len(dst) < total {
@@ -98,6 +95,20 @@ func (f *Frame) EncodeInto(dst []byte, maxPad int) (int, error) {
 		}
 	}
 	return total, nil
+}
+
+// EncodeInto serializes a Frame directly into dst (which must have len >= HeaderSize+len(Payload)+maxPad)
+// and returns the exact number of bytes written. Zero heap allocations!
+func (f *Frame) EncodeInto(dst []byte, maxPad int) (int, error) {
+	padLen := 0
+	if maxPad > 0 {
+		if maxPad > MaxPaddingSize {
+			maxPad = MaxPaddingSize
+		}
+		// Fast userspace ChaCha8 PRNG (padding is inside AEAD+TLS; avoids 2 getrandom syscalls/frame)
+		padLen = rand.IntN(maxPad + 1)
+	}
+	return f.EncodeIntoExactPad(dst, padLen)
 }
 
 // Encode serializes a Frame with optional anti-DPI random padding (0..maxPad bytes).
@@ -134,7 +145,7 @@ func DecodeFrameZeroCopy(data []byte) (Frame, error) {
 		Type:     data[0],
 		StreamID: binary.BigEndian.Uint32(data[1:5]),
 		Seq:      binary.BigEndian.Uint64(data[5:13]),
-		Payload:  data[HeaderSize : HeaderSize+payloadLen],
+		Payload:  data[HeaderSize : HeaderSize+payloadLen : HeaderSize+payloadLen],
 	}, nil
 }
 
@@ -153,12 +164,18 @@ func DecodeFrame(data []byte) (*Frame, error) {
 // EncodeBundle packs multiple pre-encoded frames into a single length-prefixed FrameBundle:
 // [uint16(len1)][frame1][uint16(len2)][frame2]...
 func EncodeBundle(frames [][]byte) ([]byte, error) {
+	if len(frames) == 0 {
+		return nil, ErrTruncatedFrame
+	}
 	total := 0
 	for _, fr := range frames {
 		if len(fr) == 0 || len(fr) > MaxPayloadSize {
 			return nil, ErrFrameTooLarge
 		}
 		total += 2 + len(fr)
+		if total > MaxPayloadSize {
+			return nil, ErrFrameTooLarge
+		}
 	}
 	out := make([]byte, total)
 	off := 0
@@ -171,7 +188,7 @@ func EncodeBundle(frames [][]byte) ([]byte, error) {
 	return out, nil
 }
 
-// DecodeBundle unpacks a FrameBundle into individual zero-copy frame slices.
+// DecodeBundle unpacks a FrameBundle into individual zero-copy capacity-capped frame slices.
 func DecodeBundle(bundle []byte) ([][]byte, error) {
 	var out [][]byte
 	off := 0
@@ -184,7 +201,7 @@ func DecodeBundle(bundle []byte) ([][]byte, error) {
 		if n == 0 || off+n > len(bundle) {
 			return nil, ErrTruncatedFrame
 		}
-		out = append(out, bundle[off:off+n])
+		out = append(out, bundle[off:off+n:off+n])
 		off += n
 	}
 	if len(out) == 0 {
@@ -203,8 +220,25 @@ func (a Address) String() string {
 	return net.JoinHostPort(a.Host, strconv.Itoa(int(a.Port)))
 }
 
-// EncodeAddress encodes host:port compactly (SOCKS5-style).
+// EncodeAddress encodes host:port compactly (SOCKS5-style), emitting native 4B IPv4 / 16B IPv6 for IP literals.
 func EncodeAddress(host string, port uint16) []byte {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap().WithZone("")
+		if addr.Is4() {
+			b := addr.As4()
+			buf := make([]byte, 7)
+			buf[0] = AddrIPv4
+			copy(buf[1:5], b[:])
+			binary.BigEndian.PutUint16(buf[5:7], port)
+			return buf
+		}
+		b := addr.As16()
+		buf := make([]byte, 19)
+		buf[0] = AddrIPv6
+		copy(buf[1:17], b[:])
+		binary.BigEndian.PutUint16(buf[17:19], port)
+		return buf
+	}
 	if len(host) > 255 {
 		host = host[:255]
 	}
@@ -235,14 +269,16 @@ func DecodeAddress(data []byte) (Address, int, error) {
 		if len(data) < 7 {
 			return Address{}, 0, ErrInvalidAddr
 		}
-		host := fmt.Sprintf("%d.%d.%d.%d", data[1], data[2], data[3], data[4])
+		host := netip.AddrFrom4([4]byte{data[1], data[2], data[3], data[4]}).String()
 		port := binary.BigEndian.Uint16(data[5:7])
 		return Address{Host: host, Port: port}, 7, nil
 	case AddrIPv6:
 		if len(data) < 19 {
 			return Address{}, 0, ErrInvalidAddr
 		}
-		host := net.IP(data[1:17]).String()
+		var b16 [16]byte
+		copy(b16[:], data[1:17])
+		host := netip.AddrFrom16(b16).String()
 		port := binary.BigEndian.Uint16(data[17:19])
 		return Address{Host: host, Port: port}, 19, nil
 	default:

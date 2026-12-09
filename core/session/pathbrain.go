@@ -85,6 +85,25 @@ func (pb *PathBrain) UpdateCarrier(carrierID uint64, transport string, reward fl
 	}
 }
 
+// RecordDialFailure penalizes a transport arm whose carrier dial failed (e.g. blocked UDP/443 H3)
+// so PathBrain UCB rotates toward working transports instead of repeatedly dialing a blocked one.
+func (pb *PathBrain) RecordDialFailure(transport string) {
+	if transport == "" {
+		return
+	}
+	pb.mu.Lock()
+	arm, ok := pb.arms[transport]
+	if !ok {
+		arm = &transportArm{score: 0.05}
+		pb.arms[transport] = arm
+	} else {
+		arm.score = arm.score*0.6 + 0.02
+	}
+	arm.samples++
+	pb.totalSamples++
+	pb.mu.Unlock()
+}
+
 // CarrierScore returns the latest PathBrain score for a carrier (or 1.0 default).
 func (pb *PathBrain) CarrierScore(carrierID uint64) float64 {
 	pb.mu.RLock()

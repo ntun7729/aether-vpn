@@ -63,6 +63,7 @@ func SealTicket(psk []byte, masterSecret [KeySize]byte, cipherID byte, pqLevel s
 	}
 
 	var plain [ticketPlainSize]byte
+	defer clear(plain[:])
 	copy(plain[0:32], masterSecret[:])
 	plain[32] = cipherID
 	plain[33] = pqCode
@@ -96,8 +97,10 @@ func OpenTicket(psk []byte, blob []byte, now time.Time) (ResumptionTicketData, e
 	}
 	plain, err := aead.Open(nil, blob[:chacha20poly1305.NonceSizeX], blob[chacha20poly1305.NonceSizeX:], []byte("aether-v5-ticket"))
 	if err != nil || len(plain) != ticketPlainSize {
+		clear(plain)
 		return out, ErrInvalidTicket
 	}
+	defer clear(plain)
 	copy(out.MasterSecret[:], plain[0:32])
 	out.CipherID = plain[32]
 	out.PQLevelCode = plain[33]
@@ -113,8 +116,9 @@ func OpenTicket(psk []byte, blob []byte, now time.Time) (ResumptionTicketData, e
 
 // TicketReplayGuard enforces single-use 0-RTT tickets across the TicketTTL window.
 type TicketReplayGuard struct {
-	mu   sync.Mutex
-	seen map[[16]byte]time.Time
+	mu        sync.Mutex
+	seen      map[[16]byte]time.Time
+	lastPrune time.Time
 }
 
 func NewTicketReplayGuard() *TicketReplayGuard {
@@ -122,51 +126,25 @@ func NewTicketReplayGuard() *TicketReplayGuard {
 }
 
 // CheckAndBurn returns true if ticketID has never been seen and marks it consumed.
+// Fails closed (falling back cleanly to 1-RTT) if the table is completely full of unexpired entries,
+// never evicting live anti-replay records!
 func (g *TicketReplayGuard) CheckAndBurn(ticketID [16]byte, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if len(g.seen) >= 4096 {
+	if exp, dup := g.seen[ticketID]; dup && now.Before(exp) {
+		return false
+	}
+	if len(g.seen) >= 4096 && (now.Sub(g.lastPrune) >= 10*time.Second || len(g.seen) >= 8192) {
 		for k, exp := range g.seen {
-			if now.After(exp) {
+			if !now.Before(exp) {
 				delete(g.seen, k)
 			}
 		}
+		g.lastPrune = now
 		if len(g.seen) >= 8192 {
-			// Evict oldest 1/4 entries by expiration time instead of clearing the entire anti-replay table!
-			var oldest time.Time
-			var newest time.Time
-			for _, exp := range g.seen {
-				if oldest.IsZero() || exp.Before(oldest) {
-					oldest = exp
-				}
-				if exp.After(newest) {
-					newest = exp
-				}
-			}
-			cutoff := oldest.Add(newest.Sub(oldest) / 4)
-			evicted := 0
-			for k, exp := range g.seen {
-				if !exp.After(cutoff) {
-					delete(g.seen, k)
-					evicted++
-					if evicted >= 2048 {
-						break
-					}
-				}
-			}
-			if evicted < 512 {
-				for k := range g.seen {
-					delete(g.seen, k)
-					evicted++
-					if evicted >= 2048 {
-						break
-					}
-				}
-			}
+			// Table is full of unexpired tickets: fail closed to protect 0-RTT anti-replay.
+			return false
 		}
-	}
-	if exp, dup := g.seen[ticketID]; dup && now.Before(exp) {
-		return false
 	}
 	g.seen[ticketID] = now.Add(TicketTTL + 2*time.Minute)
 	return true
@@ -197,10 +175,9 @@ func DeriveEarlyCipher(masterSecret [KeySize]byte, ticketNonce [16]byte, cipherI
 		ProtocolVersion: ProtocolVersionV5,
 		CipherID:        cipherID,
 		isServer:        isServer,
+		isEarlyCipher:   true, // Disables symmetric/PQ ratcheting on short-lived 0-RTT early data!
 		nonceSize:       aead.NonceSize(),
 		tagSize:         aead.Overhead(),
-		symRatchetBytes: DefaultSymRatchetBytes,
-		symRatchetAge:   DefaultSymRatchetAge,
 	}
 	if isServer {
 		sc.recvAEAD = aead

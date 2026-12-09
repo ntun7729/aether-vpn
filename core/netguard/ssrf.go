@@ -20,15 +20,22 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT (RFC 6598)
 	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
 	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("192.88.99.0/24"),  // 6to4 Relay Anycast (RFC 7526)
 	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking / FakeIP virtual space
 	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
 	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
 	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved + 255.255.255.255 broadcast
 	netip.MustParsePrefix("::/96"),           // Deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // IPv4-Translated SIIT (RFC 2765)
 	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 Well-Known Prefix (RFC 6052)
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 Local-Use Prefix (RFC 8215)
 	netip.MustParsePrefix("100::/64"),        // Discard-Only (RFC 6666)
+	netip.MustParsePrefix("2001::/23"),       // IETF Protocol Assignments / Teredo / Benchmarking / ORCHID
 	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
+	netip.MustParsePrefix("2002::/16"),       // 6to4 (RFC 3056, embeds arbitrary IPv4)
+	netip.MustParsePrefix("3fff::/20"),       // Documentation (RFC 9637)
+	netip.MustParsePrefix("5f00::/16"),       // SRv6 SIDs (RFC 9602)
+	netip.MustParsePrefix("fec0::/10"),       // Deprecated Site-Local IPv6 (RFC 3879)
 }
 
 const defaultMaxConcurrentDials = 256
@@ -171,15 +178,16 @@ func (g *Guard) DialTCP(ctx context.Context, host string, port uint16, timeout t
 		maxTries = 4
 	}
 	portStr := strconv.Itoa(int(port))
+	// Acquire a single concurrency slot per DialTCP call (prevents 64 slow dual-stack calls from consuming 256 slots!)
 	sem := g.semaphore()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-dialCtx.Done():
+		return nil, dialCtx.Err()
+	}
 
 	dialOne := func(c context.Context, ip net.IP) (net.Conn, error) {
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		case <-c.Done():
-			return nil, c.Err()
-		}
 		d := &net.Dialer{
 			Timeout: timeout,
 			KeepAliveConfig: net.KeepAliveConfig{

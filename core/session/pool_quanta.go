@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aether-vpn/aether/core/carrier"
@@ -34,17 +35,19 @@ func (m *ClientManager) applyQuantaRuntimeKnobs(qs *quanta.ClientSession) {
 	if qs == nil {
 		return
 	}
+	m.mu.RLock()
 	pm := strings.TrimSpace(m.cfg.PaddingMode)
+	mm := strings.TrimSpace(m.cfg.MorphMode)
+	wp := strings.TrimSpace(m.cfg.WindowProfile)
+	m.mu.RUnlock()
 	if pm == "" {
 		pm = "balanced"
 	}
 	qs.SetPaddingMode(pm)
-	mm := strings.TrimSpace(m.cfg.MorphMode)
 	if mm == "" {
 		mm = "off"
 	}
 	qs.SetMorphMode(mm)
-	wp := strings.TrimSpace(m.cfg.WindowProfile)
 	if wp == "" {
 		wp = "auto"
 	}
@@ -62,15 +65,17 @@ func (m *ClientManager) dialNewQuantaSession(ctx context.Context, ep carrier.End
 		PSK:      m.psk,
 		CipherID: quanta.ParseCipherID(m.cfg.Cipher),
 		PQLevel:  m.effectivePhantomPQLevel(),
-		Tuning:   m.runtimeTuning(),
+		Tuning:   m.runtimeTuningFor(ep),
 	}
 
+	var qsRef atomic.Pointer[quanta.ClientSession]
 	qs, err := quanta.DialSession(ctx, dialEp, hsCfg, m.cfg.DialTimeout, func() {
-		m.onQuantaSessionDead()
+		m.onQuantaSessionDeadFor(qsRef.Load())
 	})
 	if err != nil {
 		return nil, err
 	}
+	qsRef.Store(qs)
 
 	m.applyQuantaRuntimeKnobs(qs)
 	qs.SetHandlers(
@@ -88,14 +93,14 @@ func (m *ClientManager) dialNewQuantaSession(ctx context.Context, ep carrier.End
 	return qs, nil
 }
 
-func (m *ClientManager) onQuantaSessionDead() {
+func (m *ClientManager) onQuantaSessionDeadFor(deadQS *quanta.ClientSession) {
 	if m.closed.Load() {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
 		defer cancel()
-		_ = m.failover(ctx, true)
+		_ = m.failoverFor(ctx, true, nil, nil, deadQS, nil)
 	}()
 }
 

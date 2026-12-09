@@ -49,6 +49,7 @@ import (
 	"github.com/aether-vpn/aether/core/quanta"
 	"github.com/aether-vpn/aether/core/routing"
 	"github.com/aether-vpn/aether/core/session"
+	"github.com/aether-vpn/aether/core/spectra"
 )
 
 const (
@@ -2510,7 +2511,7 @@ func BenchmarkProtocols(configJSON string) string {
 	pqWanted := cfg.PQEnabled == nil || *cfg.PQEnabled
 	pqLevel := acrypto.NormalizePQLevel(cfg.PQLevel, pqWanted)
 
-	allTransports := []string{"quanta", "strata", "phantom", "vortex", "helix", "ws", "h3"}
+	allTransports := []string{"spectra", "quanta", "strata", "phantom", "vortex", "helix", "ws", "h3"}
 	results := make([]protoRes, len(allTransports))
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -2531,7 +2532,7 @@ func BenchmarkProtocols(configJSON string) string {
 				ep.TOTPSlot = idx % carrier.TOTPSlotCount
 			}
 			// Clear ALPN override when probing incompatible transports so benchmarks test each transport cleanly
-			if tr != "h3" && tr != "quanta" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
+			if tr != "h3" && tr != "quanta" && tr != "spectra" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
 				ep.ALPNMode = ""
 			}
 			if (tr == "ws" || tr == "helix") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
@@ -2539,6 +2540,28 @@ func BenchmarkProtocols(configJSON string) string {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
+
+			if tr == "spectra" {
+				ms, _, pqOK, echOK, err := spectra.ProbeEndpointDetail(ctx, ep, spectra.HandshakeConfig{
+					PSK:            psk,
+					CipherID:       spectra.ParseCipherID(cfg.Cipher),
+					PQLevel:        pqLevel,
+					DirectZeroCopy: ep.DirectZeroCopy,
+					DatagramCap:    true,
+				}, 5*time.Second)
+				if err != nil {
+					results[idx] = protoRes{Transport: tr, OK: false, DialMs: -1, Error: err.Error()}
+					return
+				}
+				results[idx] = protoRes{
+					Transport: tr,
+					OK:        true,
+					DialMs:    ms,
+					PQ:        pqOK,
+					ECH:       ep.ECHEnabled && echOK,
+				}
+				return
+			}
 
 			if tr == "quanta" {
 				ms, _, pqOK, echOK, err := quanta.ProbeEndpointDetail(ctx, ep, quanta.HandshakeConfig{
@@ -2799,13 +2822,14 @@ func RunSpeedTest() string {
 	inst.cfgSnapMu.RUnlock()
 
 	st := inst.mgr.Stats()
-	isQuanta := strings.HasPrefix(strings.ToLower(st.ActiveTransport), "quanta")
-	if isQuanta {
+	lowTr := strings.ToLower(st.ActiveTransport)
+	isDirectStream := strings.HasPrefix(lowTr, "quanta") || strings.HasPrefix(lowTr, "spectra")
+	if isDirectStream {
 		targetCarriers = 1
 	}
 
-	// Phase 0: Carrier Convergence Gate (skipped on 1:1 Quanta; cancellable on stop/cancel)
-	if !isQuanta {
+	// Phase 0: Carrier Convergence Gate (skipped on 1:1 Quanta/Spectra; cancellable on stop/cancel)
+	if !isDirectStream {
 		wantReady := targetCarriers
 		if wantReady > 2 {
 			wantReady = 2

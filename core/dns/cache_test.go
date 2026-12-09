@@ -19,8 +19,9 @@ func makeTestDNSQuery(txid uint16, name string) []byte {
 	return pkt
 }
 
-func makeTestDNSResp(txid uint16, rcode byte, tc bool) []byte {
-	pkt := make([]byte, 24)
+func makeTestDNSRespFor(query []byte, txid uint16, rcode byte, tc bool) []byte {
+	pkt := make([]byte, len(query))
+	copy(pkt, query)
 	binary.BigEndian.PutUint16(pkt[0:2], txid)
 	pkt[2] = 0x81 // QR=1, RD=1
 	if tc {
@@ -35,25 +36,32 @@ func TestUDPCacheRejectsPoisoningAndRewritesTXID(t *testing.T) {
 	q1 := makeTestDNSQuery(0x1122, "example")
 
 	// Mismatched TXID must be rejected
-	c.Put(q1, makeTestDNSResp(0x9999, 0, false))
+	c.Put(q1, makeTestDNSRespFor(q1, 0x9999, 0, false))
 	if _, ok := c.Get(q1); ok {
 		t.Fatal("cache accepted response with mismatched Transaction ID")
 	}
 
+	// Mismatched Question section must be rejected (cache poisoning guard)
+	otherQ := makeTestDNSQuery(0x1122, "evil")
+	c.Put(q1, makeTestDNSRespFor(otherQ, 0x1122, 0, false))
+	if _, ok := c.Get(q1); ok {
+		t.Fatal("cache accepted response with mismatched Question section")
+	}
+
 	// SERVFAIL (RCODE=2) must be rejected
-	c.Put(q1, makeTestDNSResp(0x1122, 2, false))
+	c.Put(q1, makeTestDNSRespFor(q1, 0x1122, 2, false))
 	if _, ok := c.Get(q1); ok {
 		t.Fatal("cache accepted SERVFAIL response")
 	}
 
 	// Truncated (TC=1) must be rejected
-	c.Put(q1, makeTestDNSResp(0x1122, 0, true))
+	c.Put(q1, makeTestDNSRespFor(q1, 0x1122, 0, true))
 	if _, ok := c.Get(q1); ok {
 		t.Fatal("cache accepted truncated response")
 	}
 
 	// Valid NOERROR must be cached and rewrite TXID on subsequent query
-	c.Put(q1, makeTestDNSResp(0x1122, 0, false))
+	c.Put(q1, makeTestDNSRespFor(q1, 0x1122, 0, false))
 	q2 := makeTestDNSQuery(0xABCD, "example")
 	got, ok := c.Get(q2)
 	if !ok {
@@ -72,11 +80,11 @@ func TestUDPCacheGenGuardPreventsStaleRepollution(t *testing.T) {
 	if c.Gen() == genBefore {
 		t.Fatal("Flush did not increment UDPCache generation")
 	}
-	c.PutIfGen(genBefore, q, makeTestDNSResp(0x4242, 0, false))
+	c.PutIfGen(genBefore, q, makeTestDNSRespFor(q, 0x4242, 0, false))
 	if _, ok := c.Get(q); ok {
 		t.Fatal("stale in-flight DNS response re-polluted flushed cache")
 	}
-	c.PutIfGen(c.Gen(), q, makeTestDNSResp(0x4242, 0, false))
+	c.PutIfGen(c.Gen(), q, makeTestDNSRespFor(q, 0x4242, 0, false))
 	if _, ok := c.Get(q); !ok {
 		t.Fatal("current-generation DNS response was not cached")
 	}

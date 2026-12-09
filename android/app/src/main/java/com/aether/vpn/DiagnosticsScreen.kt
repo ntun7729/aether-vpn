@@ -679,14 +679,14 @@ fun DiagnosticsSubScreen(
         }
 
         // 2. 1-TAP LIVE PROTOCOL BENCHMARKER & RANKER
-        val protoTotal = if (protoRankings.isNotEmpty()) protoRankings.size else 7
+        val protoTotal = if (protoRankings.isNotEmpty()) protoRankings.size else 8
         DiagCard(
             title = "1-TAP LIVE PROTOCOL BENCHMARKER",
             badge = "${protoRankings.count { it.ok }}/$protoTotal OK",
             palette = palette
         ) {
             Text(
-                text = "Dials and handshakes all $protoTotal Aether protocols (Quanta, Strata, PHANTOM v2.2, Vortex, Helix v2.1, WS, H3) against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
+                text = "Dials and handshakes all $protoTotal Aether protocols (Spectra, Quanta, Strata, PHANTOM v2.2, Vortex, Helix v2.1, WS, H3) against your primary server, ranks them by real handshake RTT, and lets you switch with 1 tap.",
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,
                 color = palette.textSecondary

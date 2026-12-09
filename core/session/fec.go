@@ -220,6 +220,14 @@ func (d *fecDecoder) RecordData(groupID uint32, k int, idx uint8, innerFlags byt
 		g.received[idx] = entry
 		g.flagsByIdx[idx] = innerFlags
 	}
+	// If all K data packets arrived cleanly, release buffers immediately (0 wasted RAM).
+	if len(g.received) >= g.k {
+		g.recovered = true
+		g.received = nil
+		g.flagsByIdx = nil
+		g.parityXor = nil
+		return 0, nil, false
+	}
 	return d.tryRecoverLocked(g)
 }
 
@@ -269,6 +277,9 @@ func (d *fecDecoder) tryRecoverLocked(g *fecRxGroup) (byte, []byte, bool) {
 		return 0, nil, false
 	}
 	g.recovered = true
+	g.received = nil
+	g.flagsByIdx = nil
+	g.parityXor = nil
 	d.recovered.Add(1)
 	out := make([]byte, origLen)
 	copy(out, rec[2:2+origLen])

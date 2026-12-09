@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,22 @@ func HelixBindMACForStrand(psk []byte, helixID, strand string) string {
 	return hex.EncodeToString(mac.Sum(nil)[:12])
 }
 
+// HelixBindMACForStrandGen binds a named bulk strand + monotonic reconnect generation so
+// re-attached B0/B1/B2 sockets NEVER reuse ChaCha20 WireMask keystreams.
+// When gen == 0, output is identical to HelixBindMACForStrand for rolling-upgrade compatibility.
+func HelixBindMACForStrandGen(psk []byte, helixID, strand string, gen uint64) string {
+	if gen == 0 {
+		return HelixBindMACForStrand(psk, helixID, strand)
+	}
+	mac := hmac.New(sha256.New, psk)
+	tag := "strand-b"
+	if s := strings.ToLower(strings.TrimSpace(strand)); s != "" && s != "b" {
+		tag = "strand-" + s
+	}
+	mac.Write([]byte("aether-helix-v1:" + helixID + ":" + tag + ":g" + strconv.FormatUint(gen, 10)))
+	return hex.EncodeToString(mac.Sum(nil)[:12])
+}
+
 // VerifyHelixBindMAC performs constant-time verification of a Strand B0 binding token.
 func VerifyHelixBindMAC(psk []byte, helixID, got string) bool {
 	return VerifyHelixBindMACForStrand(psk, helixID, "b", got)
@@ -61,10 +78,15 @@ func VerifyHelixBindMAC(psk []byte, helixID, got string) bool {
 
 // VerifyHelixBindMACForStrand performs constant-time verification of a named bulk strand ("b", "b1", "b2") token.
 func VerifyHelixBindMACForStrand(psk []byte, helixID, strand, got string) bool {
+	return VerifyHelixBindMACForStrandGen(psk, helixID, strand, 0, got)
+}
+
+// VerifyHelixBindMACForStrandGen verifies a bulk strand binding token for a specific generation (gen=0 for initial).
+func VerifyHelixBindMACForStrandGen(psk []byte, helixID, strand string, gen uint64, got string) bool {
 	if len(psk) == 0 || len(helixID) < 16 || len(got) != 24 {
 		return false
 	}
-	want := HelixBindMACForStrand(psk, helixID, strand)
+	want := HelixBindMACForStrandGen(psk, helixID, strand, gen)
 	return hmac.Equal([]byte(want), []byte(strings.ToLower(strings.TrimSpace(got))))
 }
 
@@ -90,7 +112,8 @@ type helixStrand struct {
 	recvMask        *acrypto.WireMask
 	writeMu         sync.Mutex
 	lastWriteDeadNs int64
-	lastReadDeadNs  int64
+	lastReadDeadNs  atomic.Int64
+	gotFirst        atomic.Bool
 	writeEwmaNs     atomic.Int64
 	closed          atomic.Bool
 	closeOnce       sync.Once
@@ -120,11 +143,38 @@ func newHelixStrand(ws *websocket.Conn, psk []byte, helixID, strandTag string, i
 		}
 	}
 	ws.SetReadLimit(helixMaxPacketBytes + 64)
-	return &helixStrand{
+	st := &helixStrand{
 		ws:       ws,
 		sendMask: sendMask,
 		recvMask: recvMask,
-	}, nil
+	}
+	ws.SetPongHandler(func(string) error {
+		now := time.Now()
+		_ = ws.SetReadDeadline(now.Add(helixReadTimeout))
+		st.lastReadDeadNs.Store(now.UnixNano())
+		st.degraded.Store(false)
+		return nil
+	})
+	return st, nil
+}
+
+func (st *helixStrand) writePing() error {
+	if st == nil || st.closed.Load() {
+		return net.ErrClosed
+	}
+	st.writeMu.Lock()
+	defer st.writeMu.Unlock()
+	if st.closed.Load() {
+		return net.ErrClosed
+	}
+	t0 := time.Now()
+	_ = st.ws.SetWriteDeadline(t0.Add(10 * time.Second))
+	st.lastWriteDeadNs = 0
+	if err := st.ws.WriteMessage(websocket.PingMessage, nil); err != nil {
+		st.close()
+		return err
+	}
+	return nil
 }
 
 func (st *helixStrand) writePacket(data []byte) error {
@@ -167,15 +217,18 @@ func (st *helixStrand) writePacket(data []byte) error {
 	return nil
 }
 
-func (st *helixStrand) readPacket() ([]byte, error) {
+func (st *helixStrand) readPacket(preHandshakeTimeout bool) ([]byte, error) {
 	if st == nil || st.closed.Load() {
 		return nil, net.ErrClosed
 	}
 	for {
 		now := time.Now()
-		if now.UnixNano()-st.lastReadDeadNs > int64(2*time.Second) {
+		if preHandshakeTimeout && !st.gotFirst.Load() {
+			_ = st.ws.SetReadDeadline(now.Add(12 * time.Second))
+			st.lastReadDeadNs.Store(0)
+		} else if now.UnixNano()-st.lastReadDeadNs.Load() > int64(2*time.Second) {
 			_ = st.ws.SetReadDeadline(now.Add(helixReadTimeout))
-			st.lastReadDeadNs = now.UnixNano()
+			st.lastReadDeadNs.Store(now.UnixNano())
 		}
 		msgType, msg, err := st.ws.ReadMessage()
 		if err != nil {
@@ -184,6 +237,11 @@ func (st *helixStrand) readPacket() ([]byte, error) {
 		}
 		if msgType != websocket.BinaryMessage || len(msg) == 0 {
 			continue
+		}
+		if !st.gotFirst.Swap(true) {
+			t := time.Now()
+			_ = st.ws.SetReadDeadline(t.Add(helixReadTimeout))
+			st.lastReadDeadNs.Store(t.UnixNano())
 		}
 		if st.recvMask != nil {
 			st.recvMask.XORKeyStream(msg, msg)
@@ -228,6 +286,7 @@ type HelixCarrier struct {
 	strandA  *helixStrand
 	bSlots   [helixMaxBulkStrands]atomic.Pointer[helixStrand]
 	bHealing [helixMaxBulkStrands]atomic.Bool
+	bGen     [helixMaxBulkStrands]atomic.Uint64
 	bWriteCh [helixMaxBulkStrands]chan []byte
 	bPickRR  atomic.Uint64
 
@@ -244,13 +303,15 @@ type HelixCarrier struct {
 	closeOnce sync.Once
 	closed    atomic.Bool
 	closeCh   chan struct{}
+	runCtx    context.Context
+	runCancel context.CancelFunc
 
 	// Telemetry counters for tests/diagnostics
 	strandAWrites atomic.Uint64
 	strandBWrites atomic.Uint64
 }
 
-func buildHelixURL(ep Endpoint, helixID, strand, sig string) (string, string, string, error) {
+func buildHelixURL(ep Endpoint, helixID, strand, sig string, gen uint64) (string, string, string, error) {
 	dialURL := resolveEndpointURL(ep.URL, ep.CustomPath)
 	if ep.TOTPEnabled && strings.TrimSpace(ep.PSK) != "" {
 		dialURL = RefreshTOTPURL(dialURL, ep, "/helix")
@@ -273,6 +334,9 @@ func buildHelixURL(ep Endpoint, helixID, strand, sig string) (string, string, st
 	q.Set("s", strand)
 	if sig != "" {
 		q.Set("sig", sig)
+	}
+	if gen > 0 {
+		q.Set("g", strconv.FormatUint(gen, 10))
 	}
 	u.RawQuery = q.Encode()
 
@@ -341,7 +405,7 @@ func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixC
 	helixID := hex.EncodeToString(rnd[:]) // 24 hex chars
 	psk := []byte(strings.TrimSpace(ep.PSK))
 
-	urlA, host, port, err := buildHelixURL(ep, helixID, "a", "")
+	urlA, host, port, err := buildHelixURL(ep, helixID, "a", "", 0)
 	if err != nil {
 		return nil, err
 	}
@@ -356,6 +420,7 @@ func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixC
 		return nil, err
 	}
 
+	runCtx, runCancel := context.WithCancel(context.Background())
 	hc := &HelixCarrier{
 		id:            nextCarrierID.Add(1),
 		helixID:       helixID,
@@ -370,6 +435,8 @@ func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixC
 		expressReadCh: make(chan []byte, 256),
 		bulkReadCh:    make(chan []byte, 512),
 		closeCh:       make(chan struct{}),
+		runCtx:        runCtx,
+		runCancel:     runCancel,
 	}
 	for i := 0; i < helixMaxBulkStrands; i++ {
 		hc.bWriteCh[i] = make(chan []byte, 12)
@@ -383,6 +450,7 @@ func DialHelix(ctx context.Context, ep Endpoint, timeout time.Duration) (*HelixC
 	activeClientHelix.Add(1)
 	go hc.attachBulkSlot(0)
 	go hc.scaleControllerLoop()
+	go hc.keepaliveLoop()
 	return hc, nil
 }
 
@@ -421,8 +489,13 @@ func (c *HelixCarrier) AttachServerStrandB(wsB *websocket.Conn) error {
 	return c.AttachServerStrand("b", wsB)
 }
 
-// AttachServerStrand binds an authenticated bulk strand ("b", "b1", or "b2") onto a server HelixCarrier.
+// AttachServerStrand binds an authenticated bulk strand ("b", "b1", or "b2") onto a server HelixCarrier (gen=0).
 func (c *HelixCarrier) AttachServerStrand(strand string, wsB *websocket.Conn) error {
+	return c.AttachServerStrandGen(strand, 0, wsB)
+}
+
+// AttachServerStrandGen binds an authenticated bulk strand + reconnect generation onto a server HelixCarrier.
+func (c *HelixCarrier) AttachServerStrandGen(strand string, gen uint64, wsB *websocket.Conn) error {
 	if c.closed.Load() {
 		_ = wsB.Close()
 		return net.ErrClosed
@@ -433,7 +506,11 @@ func (c *HelixCarrier) AttachServerStrand(strand string, wsB *websocket.Conn) er
 		return ErrHelixAuth
 	}
 	tag := helixBulkStrandNames[slot]
-	stB, err := newHelixStrand(wsB, c.psk, c.helixID, tag, false)
+	wireTag := tag
+	if gen > 0 {
+		wireTag = tag + "-g" + strconv.FormatUint(gen, 10)
+	}
+	stB, err := newHelixStrand(wsB, c.psk, c.helixID, wireTag, false)
 	if err != nil {
 		_ = wsB.Close()
 		return err
@@ -441,6 +518,13 @@ func (c *HelixCarrier) AttachServerStrand(strand string, wsB *websocket.Conn) er
 	prev := c.bSlots[slot].Swap(stB)
 	if prev != nil {
 		prev.close()
+	}
+	// Re-check closed AFTER Swap to prevent leaked socket/goroutine if Close() raced right before Swap!
+	if c.closed.Load() {
+		if c.bSlots[slot].CompareAndSwap(stB, nil) {
+			stB.close()
+		}
+		return net.ErrClosed
 	}
 	go c.readStrandLoop(stB, slot)
 	return nil
@@ -459,7 +543,6 @@ func (c *HelixCarrier) attachBulkSlot(slot int) {
 	defer c.bHealing[slot].Store(false)
 
 	strandTag := helixBulkStrandNames[slot]
-	sig := HelixBindMACForStrand(c.psk, c.helixID, strandTag)
 	maxAttempts := 4
 	if slot > 0 {
 		maxAttempts = 2
@@ -475,25 +558,20 @@ func (c *HelixCarrier) attachBulkSlot(slot int) {
 				return
 			}
 		}
-		urlB, host, port, err := buildHelixURL(c.endpoint, c.helixID, strandTag, sig)
+		// Monotonic generation per slot attach guarantees zero ChaCha20 WireMask keystream reuse on reconnect!
+		gen := c.bGen[slot].Add(1) - 1
+		sig := HelixBindMACForStrandGen(c.psk, c.helixID, strandTag, gen)
+		urlB, host, port, err := buildHelixURL(c.endpoint, c.helixID, strandTag, sig, gen)
 		if err != nil {
 			return
 		}
-		dctx, cancel := context.WithTimeout(context.Background(), c.dialTO)
-		stopWatch := context.AfterFunc(dctx, func() {})
-		go func() {
-			select {
-			case <-c.closeCh:
-				cancel()
-			case <-dctx.Done():
-			}
-		}()
+		dctx, cancel := context.WithTimeout(c.runCtx, c.dialTO)
 		wsB, err := dialHelixWS(dctx, c.endpoint, urlB, host, port, c.dialTO)
-		stopWatch()
 		cancel()
 		if err != nil {
-			// If an older v13 server rejects b1/b2 with decoy HTML (non-WS upgrade), stop probing extra slots cleanly!
-			if slot > 0 && attempt == maxAttempts-1 {
+			// Only mark b1/b2 unsupported on explicit HTTP non-101 handshake rejection (legacy v13 server / decoy),
+			// NOT on transient mobile network timeouts!
+			if slot > 0 && attempt == maxAttempts-1 && (errors.Is(err, websocket.ErrBadHandshake) || strings.Contains(err.Error(), "subprotocol")) {
 				c.b1Unsupported.Store(true)
 			}
 			continue
@@ -502,7 +580,11 @@ func (c *HelixCarrier) attachBulkSlot(slot int) {
 			_ = wsB.Close()
 			return
 		}
-		stB, err := newHelixStrand(wsB, c.psk, c.helixID, strandTag, true)
+		wireTag := strandTag
+		if gen > 0 {
+			wireTag = strandTag + "-g" + strconv.FormatUint(gen, 10)
+		}
+		stB, err := newHelixStrand(wsB, c.psk, c.helixID, wireTag, true)
 		if err != nil {
 			_ = wsB.Close()
 			continue
@@ -511,8 +593,41 @@ func (c *HelixCarrier) attachBulkSlot(slot int) {
 		if prev != nil {
 			prev.close()
 		}
+		if c.closed.Load() {
+			if c.bSlots[slot].CompareAndSwap(stB, nil) {
+				stB.close()
+			}
+			return
+		}
 		go c.readStrandLoop(stB, slot)
 		return
+	}
+}
+
+// keepaliveLoop sends WebSocket Pings every 45s across Strand A and active bulk strands so idle B0 sockets
+// never hit the 90s read timeout and churn reconnects while idle.
+func (c *HelixCarrier) keepaliveLoop() {
+	ticker := time.NewTicker(45 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case <-ticker.C:
+			if c.strandA != nil && !c.strandA.closed.Load() {
+				if err := c.strandA.writePing(); err != nil {
+					_ = c.Close()
+					return
+				}
+			}
+			for i := 0; i < helixMaxBulkStrands; i++ {
+				if st := c.slotStrand(i); st != nil {
+					if err := st.writePing(); err != nil {
+						c.bSlots[i].CompareAndSwap(st, nil)
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -617,9 +732,14 @@ func (c *HelixCarrier) readStrandLoop(st *helixStrand, slot int) {
 		destCh = c.expressReadCh
 	}
 	for {
-		pkt, err := st.readPacket()
+		pkt, err := st.readPacket(isPrimary)
 		if err != nil {
 			return
+		}
+		// Count downlink bulk traffic too so download-heavy workloads scale up B1/B2 and never wind down mid-download!
+		if !isPrimary && len(pkt) > 0 {
+			c.bulkBytesWin.Add(uint64(len(pkt)))
+			c.lastBulkAtNs.Store(time.Now().UnixNano())
 		}
 		select {
 		case destCh <- pkt:
@@ -803,6 +923,9 @@ func (c *HelixCarrier) Close() error {
 			activeClientHelix.Add(-1)
 		}
 		close(c.closeCh)
+		if c.runCancel != nil {
+			c.runCancel()
+		}
 		if c.strandA != nil {
 			c.strandA.close()
 		}

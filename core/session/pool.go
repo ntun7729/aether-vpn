@@ -19,6 +19,7 @@ import (
 	"github.com/aether-vpn/aether/core/phantom"
 	"github.com/aether-vpn/aether/core/proto"
 	"github.com/aether-vpn/aether/core/quanta"
+	"github.com/aether-vpn/aether/core/spectra"
 )
 
 var rotatePathsList = []string{
@@ -162,6 +163,7 @@ type ClientManager struct {
 	sess        *Session
 	phantomSess *phantom.Session
 	quantaSess  *quanta.ClientSession
+	spectraSess *spectra.ClientSession
 	epIndex     int
 
 	lastActivity      atomic.Int64
@@ -189,6 +191,8 @@ type ClientManager struct {
 	phantomLaneSeq   atomic.Uint32
 	phantomFailovers atomic.Uint64
 	quantaFailovers  atomic.Uint64
+	spectraFailovers atomic.Uint64
+	v5Failovers      atomic.Uint64
 	archivedTx       atomic.Uint64
 	archivedRx       atomic.Uint64
 
@@ -332,7 +336,11 @@ func (m *ClientManager) SetMorphMode(mode string) {
 	s := m.sess
 	ps := m.phantomSess
 	qs := m.quantaSess
+	ss := m.spectraSess
 	m.mu.Unlock()
+	if ss != nil {
+		ss.SetMorphMode(mode)
+	}
 	if qs != nil {
 		qs.SetMorphMode(mode)
 	}
@@ -416,7 +424,15 @@ func (m *ClientManager) SetRekeyIntervalMin(min int) {
 	m.mu.RLock()
 	s := m.sess
 	qs := m.quantaSess
+	ss := m.spectraSess
 	m.mu.RUnlock()
+	if ss != nil {
+		sMin := v
+		if sMin < 0 {
+			sMin = 0
+		}
+		ss.SetRekeyIntervalMin(sMin)
+	}
 	if qs != nil {
 		qMin := v
 		if qMin < 0 {
@@ -436,6 +452,16 @@ func (m *ClientManager) SetAutoReturnPrimary(enabled bool) {
 
 // runtimeTuning builds the authenticated per-session ClientHello/ClientInit tuning TLV from ClientConfig.
 func (m *ClientManager) runtimeTuning() carrier.RuntimeTuning {
+	m.mu.RLock()
+	var ep carrier.Endpoint
+	if len(m.cfg.Endpoints) > 0 {
+		ep = m.cfg.Endpoints[0]
+	}
+	m.mu.RUnlock()
+	return m.runtimeTuningFor(ep)
+}
+
+func (m *ClientManager) runtimeTuningFor(ep carrier.Endpoint) carrier.RuntimeTuning {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	wp := strings.TrimSpace(m.cfg.WindowProfile)
@@ -459,7 +485,7 @@ func (m *ClientManager) runtimeTuning() carrier.RuntimeTuning {
 		fm = "auto"
 	}
 	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
-	strataMode := len(m.cfg.Endpoints) > 0 && carrier.NormalizeTransport(m.cfg.Endpoints[0].Transport) == "strata"
+	strataMode := carrier.NormalizeTransport(ep.Transport) == "strata"
 	return carrier.RuntimeTuning{
 		Present:         true,
 		WindowProfile:   wp,
@@ -476,14 +502,20 @@ func (m *ClientManager) runtimeTuning() carrier.RuntimeTuning {
 func (m *ClientManager) endpointForDial(ep carrier.Endpoint) (carrier.Endpoint, string, string) {
 	normTr := carrier.NormalizeTransport(ep.Transport)
 	tcpOnly := isTCPOnlyURL(ep.URL)
+	m.mu.RLock()
 	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
+	totalCarriers := m.cfg.Carriers
+	totpPaths := m.cfg.TOTPPaths
+	rotatePaths := m.cfg.RotatePaths
+	cfgPSK := m.cfg.PSK
+	m.mu.RUnlock()
 
 	plane := ""
 	role := RoleBoth
 
 	if normTr == "strata" {
 		seq := int(m.hybridSeq.Add(1) - 1)
-		total := m.cfg.Carriers
+		total := totalCarriers
 		if total < 1 {
 			total = 1
 		}
@@ -526,8 +558,8 @@ func (m *ClientManager) endpointForDial(ep carrier.Endpoint) (carrier.Endpoint, 
 			}
 		}
 	} else {
-		if asym && m.cfg.Carriers >= 3 {
-			slot := int(m.hybridSeq.Add(1)-1) % m.cfg.Carriers
+		if asym && totalCarriers >= 3 {
+			slot := int(m.hybridSeq.Add(1)-1) % totalCarriers
 			if slot == 0 {
 				role = RoleBoth
 			} else if slot%2 == 1 {
@@ -538,12 +570,12 @@ func (m *ClientManager) endpointForDial(ep carrier.Endpoint) (carrier.Endpoint, 
 		}
 	}
 
-	if m.cfg.TOTPPaths {
+	if totpPaths {
 		slot := int(m.pathSeq.Add(1)-1) % carrier.TOTPSlotCount
 		ep.CustomPath = carrier.TOTPPathForSlot(m.psk, time.Now(), slot)
 		ep.TOTPEnabled = true
 		ep.TOTPSlot = slot
-	} else if m.cfg.RotatePaths {
+	} else if rotatePaths {
 		idx := int(m.pathSeq.Add(1)-1) % len(rotatePathsList)
 		ep.CustomPath = rotatePathsList[idx]
 		ep.TOTPEnabled = false
@@ -551,7 +583,7 @@ func (m *ClientManager) endpointForDial(ep carrier.Endpoint) (carrier.Endpoint, 
 		ep.TOTPEnabled = false
 	}
 	if ep.PSK == "" {
-		ep.PSK = m.cfg.PSK
+		ep.PSK = cfgPSK
 	}
 	return ep, plane, role
 }
@@ -625,24 +657,38 @@ func (m *ClientManager) TriggerRoaming() {
 	if !m.roaming.CompareAndSwap(false, true) {
 		return
 	}
-	m.lastRoamNs.Store(nowNs)
+	m.idleMode.Store(false)
 
 	m.mu.RLock()
 	s := m.sess
 	ps := m.phantomSess
 	qs := m.quantaSess
+	ss := m.spectraSess
 	epIdx := m.epIndex
 	targetCarriers := m.cfg.Carriers
+	var ep carrier.Endpoint
+	hasEp := epIdx < len(m.cfg.Endpoints)
+	if hasEp {
+		ep = m.cfg.Endpoints[epIdx]
+	}
 	m.mu.RUnlock()
+	if ss != nil {
+		go func() {
+			defer m.roaming.Store(false)
+			m.lastRoamNs.Store(time.Now().UnixNano())
+			ss.TriggerRoaming()
+		}()
+		return
+	}
 	if qs != nil {
 		go func() {
 			defer m.roaming.Store(false)
+			m.lastRoamNs.Store(time.Now().UnixNano())
 			qs.TriggerRoaming()
 		}()
 		return
 	}
-	if ps != nil && epIdx < len(m.cfg.Endpoints) {
-		ep := m.cfg.Endpoints[epIdx]
+	if ps != nil && hasEp {
 		go func() {
 			defer m.roaming.Store(false)
 			// Make-Before-Break PHANTOM roaming: dial a fresh lane on the new Wi-Fi/5G interface,
@@ -651,7 +697,7 @@ func (m *ClientManager) TriggerRoaming() {
 			if err != nil {
 				if ps.LaneCount() == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-					_ = m.failover(ctx, true)
+					_ = m.failoverFor(ctx, true, nil, ps, nil, nil)
 					cancel()
 				} else {
 					ps.PingAllLanes()
@@ -662,13 +708,14 @@ func (m *ClientManager) TriggerRoaming() {
 				ps.RetireLane(firstLaneID)
 				if ps.LaneCount() == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-					_ = m.failover(ctx, true)
+					_ = m.failoverFor(ctx, true, nil, ps, nil, nil)
 					cancel()
 				} else {
 					ps.PingAllLanes()
 				}
 				return
 			}
+			m.lastRoamNs.Store(time.Now().UnixNano())
 			ps.ReplaceOldLanes(firstLaneID)
 			missing := targetCarriers - ps.LaneCount()
 			for k := 0; k < missing; k++ {
@@ -677,32 +724,38 @@ func (m *ClientManager) TriggerRoaming() {
 		}()
 		return
 	}
-	if s == nil || epIdx >= len(m.cfg.Endpoints) {
+	if s == nil || !hasEp {
 		m.roaming.Store(false)
 		return
 	}
-	ep := m.cfg.Endpoints[epIdx]
 	go func() {
 		defer m.roaming.Store(false)
 		// Dial at least one fresh carrier on the new network first so live streams survive seamlessly.
 		firstNewID, err := m.attachExtraCarrierWithID(s, ep)
 		if err != nil {
-			if errors.Is(err, carrier.ErrUnknownSession) {
+			if errors.Is(err, carrier.ErrUnknownSession) || s.ActiveCarriers() == 0 {
 				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-				_ = m.failover(ctx, true)
+				_ = m.failoverFor(ctx, true, s, nil, nil, nil)
 				cancel()
 				return
 			}
-			// Fall back to probing existing carriers if the new network isn't ready yet.
+			// Fall back to probing existing carriers if the new network isn't ready yet (don't stamp lastRoamNs so immediate retry succeeds!).
 			_ = s.Ping()
 			return
 		}
 		// Make-Before-Break: verify end-to-end encrypted data plane on the new carrier before retiring old ones!
 		if _, perr := s.PingCarrier(firstNewID, 1500*time.Millisecond); perr != nil {
 			s.CloseCarrier(firstNewID)
-			_ = s.Ping()
+			if s.ActiveCarriers() == 0 {
+				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+				_ = m.failoverFor(ctx, true, s, nil, nil, nil)
+				cancel()
+			} else {
+				_ = s.Ping()
+			}
 			return
 		}
+		m.lastRoamNs.Store(time.Now().UnixNano())
 		// Immediately retire old sockets bound to the previous Wi-Fi/5G IP!
 		s.ReplaceOldCarriers(firstNewID)
 		missing := targetCarriers - s.ActiveCarriers()
@@ -723,15 +776,25 @@ func (m *ClientManager) Session() (*Session, error) {
 	return s, nil
 }
 
-// OpenStream opens a multiplexed TCP stream on the active session (Quanta, standalone PHANTOM, or V5).
+// OpenStream opens a multiplexed TCP stream on the active session (Spectra, Quanta, standalone PHANTOM, or V5).
 func (m *ClientManager) OpenStream(ctx context.Context, host string, port uint16) (*Stream, error) {
 	m.lastActivity.Store(time.Now().Unix())
 	m.mu.RLock()
+	ss := m.spectraSess
 	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	epIdx := m.epIndex
 	m.mu.RUnlock()
+
+	if ss != nil {
+		m.idleMode.Store(false)
+		sst, err := ss.OpenStream(ctx, host, port)
+		if err != nil {
+			return nil, err
+		}
+		return WrapSpectraStream(sst), nil
+	}
 
 	if qs != nil {
 		m.idleMode.Store(false)
@@ -770,15 +833,21 @@ func (m *ClientManager) OpenStream(ctx context.Context, host string, port uint16
 	return s.OpenStream(ctx, host, port)
 }
 
-// SendUDP sends a UDP datagram on the active session (Quanta, standalone PHANTOM, or V5).
+// SendUDP sends a UDP datagram on the active session (Spectra, Quanta, standalone PHANTOM, or V5).
 func (m *ClientManager) SendUDP(flowID uint32, host string, port uint16, payload []byte) error {
 	m.lastActivity.Store(time.Now().Unix())
 	m.mu.RLock()
+	ss := m.spectraSess
 	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	epIdx := m.epIndex
 	m.mu.RUnlock()
+
+	if ss != nil {
+		m.idleMode.Store(false)
+		return ss.SendUDP(flowID, host, port, payload)
+	}
 
 	if qs != nil {
 		m.idleMode.Store(false)
@@ -816,7 +885,11 @@ func (m *ClientManager) SetWindowProfile(profile string) {
 	s := m.sess
 	ps := m.phantomSess
 	qs := m.quantaSess
+	ss := m.spectraSess
 	m.mu.Unlock()
+	if ss != nil {
+		ss.SetWindowProfile(profile)
+	}
 	if qs != nil {
 		qs.SetWindowProfile(profile)
 	}
@@ -839,10 +912,14 @@ func (m *ClientManager) SetIdlePower(enabled bool) {
 // SendConfigSync pushes a live encrypted JSON config update to the server over the active session.
 func (m *ClientManager) SendConfigSync(payload []byte) error {
 	m.mu.RLock()
+	ss := m.spectraSess
 	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	m.mu.RUnlock()
+	if ss != nil {
+		return ss.SendConfigSync(payload)
+	}
 	if qs != nil {
 		return qs.SendConfigSync(payload)
 	}
@@ -863,7 +940,11 @@ func (m *ClientManager) SetPaddingMode(mode string) {
 	s := m.sess
 	ps := m.phantomSess
 	qs := m.quantaSess
+	ss := m.spectraSess
 	m.mu.Unlock()
+	if ss != nil {
+		ss.SetPaddingMode(mode)
+	}
 	if qs != nil {
 		qs.SetPaddingMode(mode)
 	}
@@ -878,10 +959,14 @@ func (m *ClientManager) SetPaddingMode(mode string) {
 // RecentConns returns the live Connection Inspector ring buffer from the active session.
 func (m *ClientManager) RecentConns() []ConnRecord {
 	m.mu.RLock()
+	ss := m.spectraSess
 	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	m.mu.RUnlock()
+	if ss != nil {
+		return m.spectraRecentConnsSnapshot(ss)
+	}
 	if qs != nil {
 		return m.quantaRecentConnsSnapshot(qs)
 	}
@@ -894,7 +979,7 @@ func (m *ClientManager) RecentConns() []ConnRecord {
 	return s.RecentConns()
 }
 
-func (m *ClientManager) archiveOldSessions(oldS *Session, oldPS *phantom.Session, oldQS *quanta.ClientSession) {
+func (m *ClientManager) archiveOldSessions(oldS *Session, oldPS *phantom.Session, oldQS *quanta.ClientSession, oldSS *spectra.ClientSession) {
 	if oldS != nil {
 		st := oldS.Stats()
 		m.archivedTx.Add(st.TxBytes)
@@ -910,22 +995,33 @@ func (m *ClientManager) archiveOldSessions(oldS *Session, oldPS *phantom.Session
 		m.archivedTx.Add(es.TxBytes)
 		m.archivedRx.Add(es.RxBytes)
 	}
+	if oldSS != nil {
+		es := oldSS.Stats(0)
+		m.archivedTx.Add(es.TxBytes)
+		m.archivedRx.Add(es.RxBytes)
+	}
 }
 
 func (m *ClientManager) Stats() Stats {
 	m.mu.RLock()
+	ss := m.spectraSess
 	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
 	m.mu.RUnlock()
 	var st Stats
 	switch {
+	case ss != nil:
+		st = m.spectraStatsSnapshot(ss)
 	case qs != nil:
 		st = m.quantaStatsSnapshot(qs)
 	case ps != nil:
 		st = m.phantomStatsSnapshot(ps)
 	case s != nil:
 		st = s.Stats()
+		if vf := m.v5Failovers.Load(); vf > st.Failovers {
+			st.Failovers = vf
+		}
 	default:
 		return Stats{}
 	}
@@ -944,13 +1040,20 @@ func (m *ClientManager) Close() error {
 	s := m.sess
 	ps := m.phantomSess
 	qs := m.quantaSess
+	ss := m.spectraSess
 	m.sess = nil
 	m.phantomSess = nil
 	m.quantaSess = nil
+	m.spectraSess = nil
 	m.mu.Unlock()
 	var err error
+	if ss != nil {
+		err = ss.Close()
+	}
 	if qs != nil {
-		err = qs.Close()
+		if e := qs.Close(); e != nil && err == nil {
+			err = e
+		}
 	}
 	if ps != nil {
 		if e := ps.Close(); e != nil && err == nil {
@@ -967,28 +1070,93 @@ func (m *ClientManager) Close() error {
 
 func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 	var lastErr error
-	for i, ep := range m.cfg.Endpoints {
+	m.mu.RLock()
+	eps := append([]carrier.Endpoint(nil), m.cfg.Endpoints...)
+	carriersCount := m.cfg.Carriers
+	m.mu.RUnlock()
+
+	for i, ep := range eps {
 		normTr := carrier.NormalizeTransport(ep.Transport)
-		// Aether-Quanta: 1:1 Zero-Mux Native QUIC/H3 & H2 Direct-Stream Protocol!
-		// If pointed at a POST-buffering edge (e.g. Cloudflare Worker), seamlessly falls back to Aether-Strata!
-		if normTr == "quanta" {
-			qs, qerr := m.dialNewQuantaSession(ctx, ep)
-			if qerr == nil {
+		// Aether-Spectra: Dual-Mode Adaptive (Direct VPS Obfuscated Raw QUIC + REALITY TLS 1.3 / Edge Zero-Magic H3+H2)!
+		if normTr == "spectra" {
+			ss, serr := m.dialNewSpectraSession(ctx, ep)
+			if serr == nil {
 				m.mu.Lock()
+				if m.closed.Load() {
+					m.mu.Unlock()
+					_ = ss.Close()
+					return ErrSessionClosed
+				}
 				oldS := m.sess
 				oldPS := m.phantomSess
 				oldQS := m.quantaSess
+				oldSS := m.spectraSess
 				m.sess = nil
 				m.phantomSess = nil
-				m.quantaSess = qs
+				m.quantaSess = nil
+				m.spectraSess = ss
 				m.epIndex = i
-				m.archiveOldSessions(oldS, oldPS, oldQS)
+				m.archiveOldSessions(oldS, oldPS, oldQS, oldSS)
 				m.mu.Unlock()
 				if oldS != nil {
 					_ = oldS.Close()
 				}
 				if oldPS != nil {
 					_ = oldPS.Close()
+				}
+				if oldQS != nil {
+					_ = oldQS.Close()
+				}
+				if oldSS != nil {
+					m.spectraFailovers.Add(1)
+					_ = oldSS.Close()
+				}
+				return nil
+			}
+			lastErr = serr
+			if errors.Is(serr, spectra.ErrUnsupportedEdge) {
+				ep.Transport = "strata"
+				normTr = "strata"
+				m.mu.Lock()
+				if i < len(m.cfg.Endpoints) {
+					m.cfg.Endpoints[i].Transport = "strata"
+				}
+				m.mu.Unlock()
+			} else {
+				log.Printf("[aether] spectra endpoint %s (%s) failed: %v", ep.Name, ep.URL, serr)
+				continue
+			}
+		}
+		// Aether-Quanta: 1:1 Zero-Mux Native QUIC/H3 & H2 Direct-Stream Protocol!
+		// If pointed at a POST-buffering edge (e.g. Cloudflare Worker), seamlessly falls back to Aether-Strata!
+		if normTr == "quanta" {
+			qs, qerr := m.dialNewQuantaSession(ctx, ep)
+			if qerr == nil {
+				m.mu.Lock()
+				if m.closed.Load() {
+					m.mu.Unlock()
+					_ = qs.Close()
+					return ErrSessionClosed
+				}
+				oldS := m.sess
+				oldPS := m.phantomSess
+				oldQS := m.quantaSess
+				oldSS := m.spectraSess
+				m.sess = nil
+				m.phantomSess = nil
+				m.quantaSess = qs
+				m.spectraSess = nil
+				m.epIndex = i
+				m.archiveOldSessions(oldS, oldPS, oldQS, oldSS)
+				m.mu.Unlock()
+				if oldS != nil {
+					_ = oldS.Close()
+				}
+				if oldPS != nil {
+					_ = oldPS.Close()
+				}
+				if oldSS != nil {
+					_ = oldSS.Close()
 				}
 				if oldQS != nil {
 					m.quantaFailovers.Add(1)
@@ -1000,6 +1168,11 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 			if errors.Is(qerr, quanta.ErrUnsupportedEdge) {
 				ep.Transport = "strata"
 				normTr = "strata"
+				m.mu.Lock()
+				if i < len(m.cfg.Endpoints) {
+					m.cfg.Endpoints[i].Transport = "strata"
+				}
+				m.mu.Unlock()
 			} else {
 				log.Printf("[aether] quanta endpoint %s (%s) failed: %v", ep.Name, ep.URL, qerr)
 				continue
@@ -1018,14 +1191,21 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 			}
 			if perr == nil {
 				m.mu.Lock()
+				if m.closed.Load() {
+					m.mu.Unlock()
+					_ = ps.Close()
+					return ErrSessionClosed
+				}
 				oldS := m.sess
 				oldPS := m.phantomSess
 				oldQS := m.quantaSess
+				oldSS := m.spectraSess
 				m.sess = nil
 				m.phantomSess = ps
 				m.quantaSess = nil
+				m.spectraSess = nil
 				m.epIndex = i
-				m.archiveOldSessions(oldS, oldPS, oldQS)
+				m.archiveOldSessions(oldS, oldPS, oldQS, oldSS)
 				m.mu.Unlock()
 				if oldS != nil {
 					_ = oldS.Close()
@@ -1033,11 +1213,14 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 				if oldQS != nil {
 					_ = oldQS.Close()
 				}
+				if oldSS != nil {
+					_ = oldSS.Close()
+				}
 				if oldPS != nil {
 					m.phantomFailovers.Add(1)
 					_ = oldPS.Close()
 				}
-				for k := 1; k < m.cfg.Carriers; k++ {
+				for k := 1; k < carriersCount; k++ {
 					go m.attachExtraPhantomLane(ps, ep, k)
 				}
 				return nil
@@ -1056,15 +1239,25 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 			continue
 		}
 		m.mu.Lock()
+		if m.closed.Load() {
+			m.mu.Unlock()
+			_ = s.Close()
+			return ErrSessionClosed
+		}
 		oldS := m.sess
 		oldPS := m.phantomSess
 		oldQS := m.quantaSess
+		oldSS := m.spectraSess
 		m.sess = s
 		m.phantomSess = nil
 		m.quantaSess = nil
+		m.spectraSess = nil
 		m.epIndex = i
-		m.archiveOldSessions(oldS, oldPS, oldQS)
+		m.archiveOldSessions(oldS, oldPS, oldQS, oldSS)
 		m.mu.Unlock()
+		if oldSS != nil {
+			_ = oldSS.Close()
+		}
 		if oldQS != nil {
 			_ = oldQS.Close()
 		}
@@ -1072,11 +1265,12 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 			_ = oldPS.Close()
 		}
 		if oldS != nil {
+			m.v5Failovers.Add(1)
 			s.RecordFailover()
 			_ = oldS.Close()
 		}
 		log.Printf("[aether] session %x established on %s (%s)", s.ID[:6], ep.Name, ep.URL)
-		for k := 1; k < m.cfg.Carriers; k++ {
+		for k := 1; k < carriersCount; k++ {
 			go m.attachExtraCarrier(s, ep)
 		}
 		return nil
@@ -1178,7 +1372,7 @@ func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.En
 		Ticket:       ticket,
 		BlindedSID:   protoVer == proto.VersionV5,
 		TranscriptV4: true,
-		Tuning:       m.runtimeTuning(),
+		Tuning:       m.runtimeTuningFor(ep),
 	}, m.psk)
 
 	if err := c.WritePacket(hello); err != nil {
@@ -1311,6 +1505,9 @@ func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint
 
 	dialEp, plane, role := m.endpointForDial(ep)
 	c, err := carrier.Dial(ctx, dialEp, m.cfg.DialTimeout)
+	if err != nil && s.PathBrain() != nil {
+		s.PathBrain().RecordDialFailure(dialEp.Transport)
+	}
 	if err != nil && carrier.NormalizeTransport(ep.Transport) == "strata" && dialEp.Transport != "ws" {
 		fbEp := dialEp
 		fbEp.Transport = "ws"
@@ -1428,7 +1625,7 @@ func (m *ClientManager) onCarrierDetach(s *Session, ep carrier.Endpoint) func(ca
 				if unknown || s.ActiveCarriers() == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
 					defer cancel()
-					_ = m.failover(ctx, unknown)
+					_ = m.failoverFor(ctx, unknown, s, nil, nil, nil)
 				}
 			}
 		}()
@@ -1436,37 +1633,118 @@ func (m *ClientManager) onCarrierDetach(s *Session, ep carrier.Endpoint) func(ca
 }
 
 func (m *ClientManager) failover(ctx context.Context, force bool) error {
+	return m.failoverFor(ctx, force, nil, nil, nil, nil)
+}
+
+func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Session, deadPS *phantom.Session, deadQS *quanta.ClientSession, deadSS *spectra.ClientSession) error {
 	m.failoverMu.Lock()
 	defer m.failoverMu.Unlock()
+	if m.closed.Load() {
+		return ErrSessionClosed
+	}
 
 	m.mu.RLock()
 	curSess := m.sess
 	curPS := m.phantomSess
 	curQS := m.quantaSess
+	curSS := m.spectraSess
 	curIdx := m.epIndex
-	n := len(m.cfg.Endpoints)
+	eps := append([]carrier.Endpoint(nil), m.cfg.Endpoints...)
+	carriersCount := m.cfg.Carriers
 	m.mu.RUnlock()
+	n := len(eps)
+	if n == 0 {
+		return ErrNoCarriers
+	}
 
-	if !force && ((curSess != nil && curSess.ActiveCarriers() > 0) || (curPS != nil && curPS.LaneCount() > 0) || curQS != nil) {
+	// Ignore stale failover triggers from an already-replaced session (stops ErrUnknownSession cascade!).
+	if deadS != nil && curSess != deadS {
+		return nil
+	}
+	if deadPS != nil && curPS != deadPS {
+		return nil
+	}
+	if deadQS != nil && curQS != deadQS {
+		return nil
+	}
+	if deadSS != nil && curSS != deadSS {
+		return nil
+	}
+
+	if !force && ((curSess != nil && curSess.ActiveCarriers() > 0) || (curPS != nil && curPS.LaneCount() > 0) || (curQS != nil && curQS.IsAlive()) || (curSS != nil && curSS.IsAlive())) {
 		return nil
 	}
 
 	for offset := 1; offset <= n; offset++ {
 		idx := (curIdx + offset) % n
-		ep := m.cfg.Endpoints[idx]
+		ep := eps[idx]
 		normTr := carrier.NormalizeTransport(ep.Transport)
+		if normTr == "spectra" {
+			ss, serr := m.dialNewSpectraSession(ctx, ep)
+			if serr == nil {
+				m.mu.Lock()
+				if m.closed.Load() {
+					m.mu.Unlock()
+					_ = ss.Close()
+					return ErrSessionClosed
+				}
+				oldS := m.sess
+				oldPS := m.phantomSess
+				oldQS := m.quantaSess
+				oldSS := m.spectraSess
+				m.sess = nil
+				m.phantomSess = nil
+				m.quantaSess = nil
+				m.spectraSess = ss
+				m.epIndex = idx
+				m.archiveOldSessions(oldS, oldPS, oldQS, oldSS)
+				m.mu.Unlock()
+				m.spectraFailovers.Add(1)
+				if oldS != nil {
+					_ = oldS.Close()
+				}
+				if oldPS != nil {
+					_ = oldPS.Close()
+				}
+				if oldQS != nil {
+					_ = oldQS.Close()
+				}
+				if oldSS != nil {
+					_ = oldSS.Close()
+				}
+				return nil
+			}
+			if errors.Is(serr, spectra.ErrUnsupportedEdge) {
+				ep.Transport = "strata"
+				normTr = "strata"
+				m.mu.Lock()
+				if idx < len(m.cfg.Endpoints) {
+					m.cfg.Endpoints[idx].Transport = "strata"
+				}
+				m.mu.Unlock()
+			} else {
+				continue
+			}
+		}
 		if normTr == "quanta" {
 			qs, qerr := m.dialNewQuantaSession(ctx, ep)
 			if qerr == nil {
 				m.mu.Lock()
+				if m.closed.Load() {
+					m.mu.Unlock()
+					_ = qs.Close()
+					return ErrSessionClosed
+				}
 				oldS := m.sess
 				oldPS := m.phantomSess
 				oldQS := m.quantaSess
+				oldSS := m.spectraSess
 				m.sess = nil
 				m.phantomSess = nil
 				m.quantaSess = qs
+				m.spectraSess = nil
 				m.epIndex = idx
-				m.archiveOldSessions(oldS, oldPS, oldQS)
+				m.archiveOldSessions(oldS, oldPS, oldQS, oldSS)
 				m.mu.Unlock()
 				m.quantaFailovers.Add(1)
 				if oldS != nil {
@@ -1478,27 +1756,50 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 				if oldQS != nil {
 					_ = oldQS.Close()
 				}
+				if oldSS != nil {
+					_ = oldSS.Close()
+				}
 				return nil
 			}
 			if errors.Is(qerr, quanta.ErrUnsupportedEdge) {
 				ep.Transport = "strata"
 				normTr = "strata"
+				m.mu.Lock()
+				if idx < len(m.cfg.Endpoints) {
+					m.cfg.Endpoints[idx].Transport = "strata"
+				}
+				m.mu.Unlock()
 			} else {
 				continue
 			}
 		}
 		if normTr == "phantom" || normTr == "auto" {
-			ps, perr := m.dialNewPhantomSession(ctx, ep)
+			psCtx := ctx
+			var psCancel context.CancelFunc
+			if normTr == "auto" {
+				psCtx, psCancel = context.WithTimeout(ctx, 4*time.Second)
+			}
+			ps, perr := m.dialNewPhantomSession(psCtx, ep)
+			if psCancel != nil {
+				psCancel()
+			}
 			if perr == nil {
 				m.mu.Lock()
+				if m.closed.Load() {
+					m.mu.Unlock()
+					_ = ps.Close()
+					return ErrSessionClosed
+				}
 				oldS := m.sess
 				oldPS := m.phantomSess
 				oldQS := m.quantaSess
+				oldSS := m.spectraSess
 				m.sess = nil
 				m.phantomSess = ps
 				m.quantaSess = nil
+				m.spectraSess = nil
 				m.epIndex = idx
-				m.archiveOldSessions(oldS, oldPS, oldQS)
+				m.archiveOldSessions(oldS, oldPS, oldQS, oldSS)
 				m.mu.Unlock()
 				m.phantomFailovers.Add(1)
 				if oldS != nil {
@@ -1507,10 +1808,13 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 				if oldQS != nil {
 					_ = oldQS.Close()
 				}
+				if oldSS != nil {
+					_ = oldSS.Close()
+				}
 				if oldPS != nil {
 					_ = oldPS.Close()
 				}
-				for k := 1; k < m.cfg.Carriers; k++ {
+				for k := 1; k < carriersCount; k++ {
 					go m.attachExtraPhantomLane(ps, ep, k)
 				}
 				return nil
@@ -1525,15 +1829,26 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 			continue
 		}
 		m.mu.Lock()
+		if m.closed.Load() {
+			m.mu.Unlock()
+			_ = s.Close()
+			return ErrSessionClosed
+		}
 		oldS := m.sess
 		oldPS := m.phantomSess
 		oldQS := m.quantaSess
+		oldSS := m.spectraSess
 		m.sess = s
 		m.phantomSess = nil
 		m.quantaSess = nil
+		m.spectraSess = nil
 		m.epIndex = idx
-		m.archiveOldSessions(oldS, oldPS, oldQS)
+		m.archiveOldSessions(oldS, oldPS, oldQS, oldSS)
 		m.mu.Unlock()
+		m.v5Failovers.Add(1)
+		if oldSS != nil {
+			_ = oldSS.Close()
+		}
 		if oldQS != nil {
 			_ = oldQS.Close()
 		}
@@ -1545,7 +1860,7 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 			_ = oldS.Close()
 		}
 		log.Printf("[aether] failed over to %s (%s)", ep.Name, ep.URL)
-		for k := 1; k < m.cfg.Carriers; k++ {
+		for k := 1; k < carriersCount; k++ {
 			go m.attachExtraCarrier(s, ep)
 		}
 		return nil
@@ -1570,27 +1885,36 @@ func (m *ClientManager) watchdogLoop() {
 			m.mu.RLock()
 			s := m.sess
 			ps := m.phantomSess
+			qs := m.quantaSess
+			ss := m.spectraSess
 			epIdx := m.epIndex
 			targetCarriers := m.cfg.Carriers
+			var activeEp carrier.Endpoint
+			hasActiveEp := epIdx < len(m.cfg.Endpoints)
+			if hasActiveEp {
+				activeEp = m.cfg.Endpoints[epIdx]
+			}
+			var primaryEp carrier.Endpoint
+			hasPrimaryEp := len(m.cfg.Endpoints) > 0
+			if hasPrimaryEp {
+				primaryEp = m.cfg.Endpoints[0]
+			}
 			m.mu.RUnlock()
 
-			// 1. Live configurable forward-secret key rotation (Hybrid PQ Double-Ratchet on V5 & PHANTOM!)
+			// 1. Live configurable forward-secret key rotation
+			// Note: V5 PQ Double-Ratchet is driven exclusively by v5MaintenanceLoop (prevents duplicate concurrent ratchets!).
 			if rekeyMin := m.rekeyIntervalMin.Load(); rekeyMin > 0 && tickNow.Sub(lastRekeyAt) >= time.Duration(rekeyMin)*time.Minute {
 				lastRekeyAt = tickNow
 				if ps != nil {
 					go func(target *phantom.Session) { _ = target.TriggerRekey() }(ps)
-				} else if s != nil {
-					if s.Cipher != nil && s.Cipher.IsV5() {
-						go func(target *Session) { _ = target.TriggerPQRatchet() }(s)
-					} else {
-						go func(target *Session) { _ = target.RotateKeys() }(s)
-					}
+				} else if s != nil && (s.Cipher == nil || !s.Cipher.IsV5()) {
+					go func(target *Session) { _ = target.RotateKeys() }(s)
 				}
 			}
 
 			// 2. Seamless Make-Before-Break connection rotation (scheduled connRotateSec OR 64 MB edge rollover!)
-			if ps != nil && epIdx < len(m.cfg.Endpoints) {
-				ep := m.cfg.Endpoints[epIdx]
+			if ps != nil && hasActiveEp {
+				ep := activeEp
 				if dueLanes := ps.LanesNeedingRotation(); len(dueLanes) > 0 {
 					for _, oldLaneID := range dueLanes {
 						go func(targetPS *phantom.Session, targetEp carrier.Endpoint, retireID uint32) {
@@ -1623,8 +1947,8 @@ func (m *ClientManager) watchdogLoop() {
 					}(ps, ep)
 				}
 			}
-			if s != nil && epIdx < len(m.cfg.Endpoints) {
-				ep := m.cfg.Endpoints[epIdx]
+			if s != nil && hasActiveEp {
+				ep := activeEp
 				if dueCarriers := s.CarriersNeedingRotation(); len(dueCarriers) > 0 {
 					for _, oldCID := range dueCarriers {
 						go func(targetSess *Session, targetEp carrier.Endpoint, retireCID uint64) {
@@ -1636,7 +1960,8 @@ func (m *ClientManager) watchdogLoop() {
 								targetSess.CloseCarrier(newID)
 								return
 							}
-							targetSess.CloseCarrier(retireCID)
+							// Graceful 1.5s drain instead of 0ms hard cut so in-flight responses finish cleanly!
+							targetSess.RetireCarrier(retireCID)
 						}(s, ep, oldCID)
 					}
 				}
@@ -1672,7 +1997,7 @@ func (m *ClientManager) watchdogLoop() {
 			if ps != nil {
 				isActiveTraffic = ps.Stats(0).ActiveStreams > 0
 			} else if s != nil {
-				isActiveTraffic = s.Stats().ActiveStreams > 0
+				isActiveTraffic = s.activeStreams.Load() > 0
 			}
 			if m.idleMode.Load() {
 				effPing *= 3
@@ -1689,23 +2014,25 @@ func (m *ClientManager) watchdogLoop() {
 			}
 
 			// 3b. Stratum Shadow-Heal: proactively replace any sluggish/degraded edge socket Make-Before-Break!
-			if !m.idleMode.Load() && epIdx < len(m.cfg.Endpoints) && tickNow.Sub(lastShadowHealAt) >= 20*time.Second {
+			if !m.idleMode.Load() && hasActiveEp && tickNow.Sub(lastShadowHealAt) >= 20*time.Second {
 				if ps != nil && ps.LaneCount() >= 2 {
 					if badLaneID, found := ps.FindOutlierLane(); found {
 						lastShadowHealAt = tickNow
-						ep := m.cfg.Endpoints[epIdx]
+						ep := activeEp
 						go func(targetPS *phantom.Session, targetEp carrier.Endpoint, badID uint32) {
-							before := targetPS.LaneCount()
-							m.attachExtraPhantomLane(targetPS, targetEp, before)
-							if targetPS.LaneCount() > before {
-								targetPS.RetireLane(badID)
+							if newID, err := m.attachExtraPhantomLaneWithID(targetPS, targetEp, 0); err == nil {
+								if _, perr := targetPS.PingLane(newID, 1500*time.Millisecond); perr == nil {
+									targetPS.RetireLane(badID)
+								} else {
+									targetPS.RetireLane(newID)
+								}
 							}
 						}(ps, ep, badLaneID)
 					}
 				} else if s != nil && s.ActiveCarriers() >= 2 {
 					if badCID, found := s.FindOutlierCarrier(); found {
 						lastShadowHealAt = tickNow
-						ep := m.cfg.Endpoints[epIdx]
+						ep := activeEp
 						go func(targetS *Session, targetEp carrier.Endpoint, badID uint64) {
 							if newID, err := m.attachExtraCarrierWithID(targetS, targetEp); err == nil {
 								if _, perr := targetS.PingCarrier(newID, 1500*time.Millisecond); perr == nil {
@@ -1719,12 +2046,26 @@ func (m *ClientManager) watchdogLoop() {
 				}
 			}
 
-			// 4. Carrier / lane pool healing & Idle Power Mode scaling
-			if ps != nil {
+			// 4. Carrier / lane / Quanta / Spectra pool healing & Idle Power Mode scaling
+			if ss != nil {
+				if !ss.IsAlive() {
+					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+					_ = m.failoverFor(ctx, true, nil, nil, nil, ss)
+					cancel()
+					continue
+				}
+			} else if qs != nil {
+				if !qs.IsAlive() {
+					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+					_ = m.failoverFor(ctx, true, nil, nil, qs, nil)
+					cancel()
+					continue
+				}
+			} else if ps != nil {
 				active := ps.LaneCount()
 				if active == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-					_ = m.failover(ctx, false)
+					_ = m.failoverFor(ctx, false, nil, ps, nil, nil)
 					cancel()
 					continue
 				}
@@ -1733,25 +2074,25 @@ func (m *ClientManager) watchdogLoop() {
 						ps.ScaleDownLanes(1)
 						log.Printf("[aether] idle power mode active — scaled PHANTOM lanes %d -> 1", active)
 					}
-				} else if !m.idleMode.Load() && active+int(m.inFlightDials.Load()) < targetCarriers && epIdx < len(m.cfg.Endpoints) {
-					ep := m.cfg.Endpoints[epIdx]
+				} else if !m.idleMode.Load() && active+int(m.inFlightDials.Load()) < targetCarriers && hasActiveEp {
+					ep := activeEp
 					go m.attachExtraPhantomLane(ps, ep, active)
 				}
 			} else if s != nil {
 				active := s.ActiveCarriers()
 				if active == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-					_ = m.failover(ctx, false)
+					_ = m.failoverFor(ctx, false, s, nil, nil, nil)
 					cancel()
 					continue
 				}
-				if m.idlePower.Load() && s.Stats().ActiveStreams == 0 && time.Now().Unix()-m.lastActivity.Load() > 60 {
+				if m.idlePower.Load() && s.activeStreams.Load() == 0 && time.Now().Unix()-m.lastActivity.Load() > 60 {
 					if !m.idleMode.Swap(true) && active > 1 {
 						s.ScaleDownCarriers(1)
 						log.Printf("[aether] idle power mode active — scaled carriers %d -> 1", active)
 					}
-				} else if !m.idleMode.Load() && active+int(m.inFlightDials.Load()) < targetCarriers && epIdx < len(m.cfg.Endpoints) {
-					ep := m.cfg.Endpoints[epIdx]
+				} else if !m.idleMode.Load() && active+int(m.inFlightDials.Load()) < targetCarriers && hasActiveEp {
+					ep := activeEp
 					go m.attachExtraCarrier(s, ep)
 				}
 			}
@@ -1759,8 +2100,8 @@ func (m *ClientManager) watchdogLoop() {
 			// 5. Auto-return to primary endpoint when recovered (async via carrier.Dial — respects uTLS/ECH/BindInterface!)
 			if m.autoReturnPrimary.Load() && tickNow.Sub(lastPrimaryProbeAt) >= 30*time.Second {
 				lastPrimaryProbeAt = tickNow
-				if epIdx > 0 && len(m.cfg.Endpoints) > 0 && m.recoveringPrimary.CompareAndSwap(false, true) {
-					primary := m.cfg.Endpoints[0]
+				if epIdx > 0 && hasPrimaryEp && m.recoveringPrimary.CompareAndSwap(false, true) {
+					primary := primaryEp
 					go func(prim carrier.Endpoint, count int) {
 						defer m.recoveringPrimary.Store(false)
 						m.failoverMu.Lock()
@@ -1774,6 +2115,49 @@ func (m *ClientManager) watchdogLoop() {
 						ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 						defer cancel()
 						normTr := carrier.NormalizeTransport(prim.Transport)
+						if normTr == "spectra" {
+							newSS, serr := m.dialNewSpectraSession(ctx, prim)
+							if serr == nil {
+								m.mu.Lock()
+								if m.closed.Load() || m.epIndex == 0 {
+									m.mu.Unlock()
+									_ = newSS.Close()
+									return
+								}
+								oldS := m.sess
+								oldP := m.phantomSess
+								oldQ := m.quantaSess
+								oldSS := m.spectraSess
+								m.sess = nil
+								m.phantomSess = nil
+								m.quantaSess = nil
+								m.spectraSess = newSS
+								m.epIndex = 0
+								m.archiveOldSessions(oldS, oldP, oldQ, oldSS)
+								m.mu.Unlock()
+								m.spectraFailovers.Add(1)
+								if oldS != nil {
+									_ = oldS.Close()
+								}
+								if oldP != nil {
+									_ = oldP.Close()
+								}
+								if oldQ != nil {
+									_ = oldQ.Close()
+								}
+								if oldSS != nil {
+									_ = oldSS.Close()
+								}
+								log.Printf("[aether] primary %s recovered (SPECTRA) — switched back automatically", prim.Name)
+								return
+							}
+							if errors.Is(serr, spectra.ErrUnsupportedEdge) {
+								prim.Transport = "strata"
+								normTr = "strata"
+							} else {
+								return
+							}
+						}
 						if normTr == "quanta" {
 							newQ, qerr := m.dialNewQuantaSession(ctx, prim)
 							if qerr == nil {
@@ -1786,11 +2170,13 @@ func (m *ClientManager) watchdogLoop() {
 								oldS := m.sess
 								oldP := m.phantomSess
 								oldQ := m.quantaSess
+								oldSS := m.spectraSess
 								m.sess = nil
 								m.phantomSess = nil
 								m.quantaSess = newQ
+								m.spectraSess = nil
 								m.epIndex = 0
-								m.archiveOldSessions(oldS, oldP, oldQ)
+								m.archiveOldSessions(oldS, oldP, oldQ, oldSS)
 								m.mu.Unlock()
 								m.quantaFailovers.Add(1)
 								if oldS != nil {
@@ -1801,6 +2187,9 @@ func (m *ClientManager) watchdogLoop() {
 								}
 								if oldQ != nil {
 									_ = oldQ.Close()
+								}
+								if oldSS != nil {
+									_ = oldSS.Close()
 								}
 								log.Printf("[aether] primary %s recovered (QUANTA) — switched back automatically", prim.Name)
 								return
@@ -1826,11 +2215,13 @@ func (m *ClientManager) watchdogLoop() {
 								oldS := m.sess
 								oldP := m.phantomSess
 								oldQ := m.quantaSess
+								oldSS := m.spectraSess
 								m.sess = nil
 								m.phantomSess = newP
 								m.quantaSess = nil
+								m.spectraSess = nil
 								m.epIndex = 0
-								m.archiveOldSessions(oldS, oldP, oldQ)
+								m.archiveOldSessions(oldS, oldP, oldQ, oldSS)
 								m.mu.Unlock()
 								m.phantomFailovers.Add(1)
 								if oldS != nil {
@@ -1838,6 +2229,9 @@ func (m *ClientManager) watchdogLoop() {
 								}
 								if oldQ != nil {
 									_ = oldQ.Close()
+								}
+								if oldSS != nil {
+									_ = oldSS.Close()
 								}
 								if oldP != nil {
 									_ = oldP.Close()
@@ -1865,12 +2259,18 @@ func (m *ClientManager) watchdogLoop() {
 						old := m.sess
 						oldP := m.phantomSess
 						oldQ := m.quantaSess
+						oldSS := m.spectraSess
 						m.sess = newS
 						m.phantomSess = nil
 						m.quantaSess = nil
+						m.spectraSess = nil
 						m.epIndex = 0
-						m.archiveOldSessions(old, oldP, oldQ)
+						m.archiveOldSessions(old, oldP, oldQ, oldSS)
 						m.mu.Unlock()
+						if oldSS != nil {
+							newS.RecordFailover()
+							_ = oldSS.Close()
+						}
 						if oldQ != nil {
 							newS.RecordFailover()
 							_ = oldQ.Close()

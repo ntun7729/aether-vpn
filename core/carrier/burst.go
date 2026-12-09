@@ -205,12 +205,14 @@ func decodeBurstPkts(r io.Reader, mode BurstMode, expectRespPrefix bool) (uint64
 		if err != nil {
 			return 0, nil, err
 		}
+		foundRoot := false
 		for labels := 0; labels < 64; labels++ {
 			lb, lerr := br.ReadByte()
 			if lerr != nil {
 				return 0, nil, lerr
 			}
 			if lb == 0 {
+				foundRoot = true
 				break
 			}
 			if lb > 63 {
@@ -219,6 +221,9 @@ func decodeBurstPkts(r io.Reader, mode BurstMode, expectRespPrefix bool) (uint64
 			if _, serr := br.Discard(int(lb)); serr != nil {
 				return 0, nil, serr
 			}
+		}
+		if !foundRoot {
+			return 0, nil, errors.New("aether/burst: unterminated DNS QNAME")
 		}
 		if _, serr := br.Discard(4); serr != nil { // QTYPE + QCLASS
 			return 0, nil, serr
@@ -468,16 +473,18 @@ func (c *BurstCarrier) downlinkWorker(alwaysOn bool) {
 		sNum := c.pollSeq.Add(1)
 		pctx, cancel := context.WithTimeout(c.runCtx, 15*time.Second)
 
+		baseURL := RefreshTOTPURL(c.baseURL, c.endpoint, c.profile.PathSuffix)
 		var req *http.Request
 		var err error
 		if c.profile.Mode == BurstRange {
-			// Authentic CDN Range-Download request with jittered 64KB..256KB window size (no static 256KB signature!)
+			// Authentic CDN Range-Download request with jittered 256KB..384KB window size
+			// (>= burstDownChunkCap so 206 Partial Content length ALWAYS complies with requested Range!).
 			var rb [1]byte
 			_, _ = rand.Read(rb[:])
-			winSize := uint64(64*1024 + (int(rb[0])%4)*64*1024)
+			winSize := uint64(256*1024 + (int(rb[0])%3)*64*1024)
 			start := (c.rangeOff.Add(winSize) - winSize) % (512 * 1024 * 1024)
 			end := start + winSize - 1
-			reqURL := fmt.Sprintf("%s&m=d&s=%d&c=%d", c.baseURL, sNum, start/65536)
+			reqURL := fmt.Sprintf("%s&m=d&s=%d&c=%d", baseURL, sNum, start/65536)
 			req, err = http.NewRequestWithContext(pctx, http.MethodGet, reqURL, nil)
 			if err == nil {
 				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
@@ -485,7 +492,7 @@ func (c *BurstCarrier) downlinkWorker(alwaysOn bool) {
 				req.Header.Set("Sec-Fetch-Mode", "cors")
 			}
 		} else {
-			reqURL := fmt.Sprintf("%s&m=d&s=%d", c.baseURL, sNum)
+			reqURL := fmt.Sprintf("%s&m=d&s=%d", baseURL, sNum)
 			var body io.Reader
 			var bodyLen int64
 			if c.profile.Mode == BurstDoH {
@@ -521,13 +528,14 @@ func (c *BurstCarrier) downlinkWorker(alwaysOn bool) {
 		}
 
 		status := resp.StatusCode
+		isDecoy := IsHTMLDecoyResponse(resp)
 		var batchSeq uint64
 		var pkts [][]byte
 		var decErr error
-		if status == http.StatusOK || status == http.StatusPartialContent {
+		if !isDecoy && (status == http.StatusOK || status == http.StatusPartialContent) {
 			batchSeq, pkts, decErr = decodeBurstPkts(resp.Body, c.profile.Mode, true)
 		} else {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		}
 		_ = resp.Body.Close()
 		cancel()
@@ -535,9 +543,11 @@ func (c *BurstCarrier) downlinkWorker(alwaysOn bool) {
 		if status == http.StatusNoContent {
 			continue
 		}
-		if (status != http.StatusOK && status != http.StatusPartialContent) || decErr != nil {
+		if isDecoy || (status != http.StatusOK && status != http.StatusPartialContent) || decErr != nil {
 			if !c.closed.Load() {
-				if decErr != nil {
+				if isDecoy {
+					c.failDownlink(fmt.Errorf("aether/%s: hit decoy HTML", c.profile.Name))
+				} else if decErr != nil {
 					c.failDownlink(decErr)
 				} else {
 					c.failDownlink(fmt.Errorf("aether/%s: HTTP %d", c.profile.Name, status))
@@ -726,9 +736,6 @@ func (c *BurstCarrier) batcherLoop() {
 		seq++
 		bodyCopy := make([]byte, buf.Len())
 		copy(bodyCopy, buf.Bytes())
-		if c.profile.Mode == BurstDoH && len(bodyCopy) >= 2 {
-			binary.BigEndian.PutUint16(bodyCopy[0:2], uint16(seq))
-		}
 		releaseBuf(buf)
 
 		select {
@@ -747,34 +754,44 @@ func (c *BurstCarrier) uplinkWorker() {
 		case job := <-c.jobsCh:
 			c.inFlightUL.Add(1)
 			t0 := time.Now()
-			pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
-			urlStr := fmt.Sprintf("%s&m=u&s=%d", RefreshTOTPURL(c.baseURL, c.endpoint, c.profile.PathSuffix), job.seq)
-			req, err := http.NewRequestWithContext(pctx, http.MethodPost, urlStr, bytes.NewReader(job.body))
-			if err != nil {
-				cancel()
-				c.inFlightUL.Add(-1)
-				_ = c.Close()
-				return
-			}
-			applyHostHeader(req, c.endpoint)
-			applyStealthHeaders(req.Header, c.endpoint)
-			req.Header.Set("Content-Type", c.profile.ContentType)
-			req.Header.Set("Accept", c.profile.Accept)
-			req.ContentLength = int64(len(job.body))
+			sentOK := false
+			for attempt := 0; attempt < 2 && !c.closed.Load(); attempt++ {
+				if attempt > 0 {
+					time.Sleep(40 * time.Millisecond)
+				}
+				pctx, cancel := context.WithTimeout(c.runCtx, 20*time.Second)
+				urlStr := fmt.Sprintf("%s&m=u&s=%d", RefreshTOTPURL(c.baseURL, c.endpoint, c.profile.PathSuffix), job.seq)
+				req, err := http.NewRequestWithContext(pctx, http.MethodPost, urlStr, bytes.NewReader(job.body))
+				if err != nil {
+					cancel()
+					break
+				}
+				applyHostHeader(req, c.endpoint)
+				applyStealthHeaders(req.Header, c.endpoint)
+				req.Header.Set("Content-Type", c.profile.ContentType)
+				req.Header.Set("Accept", c.profile.Accept)
+				req.ContentLength = int64(len(job.body))
 
-			resp, err := c.tr.RoundTrip(req)
-			c.inFlightUL.Add(-1)
-			if err != nil {
+				resp, err := c.tr.RoundTrip(req)
+				if err != nil {
+					cancel()
+					continue
+				}
+				status := resp.StatusCode
+				isDecoy := IsHTMLDecoyResponse(resp)
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
 				cancel()
-				_ = c.Close()
-				return
+				if (status == http.StatusOK || status == http.StatusNoContent) && !isDecoy {
+					sentOK = true
+					break
+				}
+				if isDecoy || status == http.StatusGone || status == http.StatusNotFound {
+					break
+				}
 			}
-			status := resp.StatusCode
-			isDecoy := IsHTMLDecoyResponse(resp)
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			cancel()
-			if (status != http.StatusOK && status != http.StatusNoContent) || isDecoy {
+			c.inFlightUL.Add(-1)
+			if !sentOK {
 				_ = c.Close()
 				return
 			}
@@ -962,9 +979,6 @@ func (c *BurstServerCarrier) downlinkBatcherLoop() {
 		wireCopy := make([]byte, buf.Len())
 		copy(wireCopy, buf.Bytes())
 		binary.BigEndian.PutUint64(wireCopy[seqPos:seqPos+8], seq)
-		if c.profile.Mode == BurstDoH && len(wireCopy) >= 2 {
-			binary.BigEndian.PutUint16(wireCopy[0:2], uint16(seq))
-		}
 		releaseBuf(buf)
 
 		select {

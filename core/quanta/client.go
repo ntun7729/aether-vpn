@@ -1219,6 +1219,20 @@ func (s *ClientSession) RecentConns() []ConnRecord {
 	return out
 }
 
+// IsAlive reports whether the Quanta session is still open and has an active (or reconnecting) control channel.
+func (s *ClientSession) IsAlive() bool {
+	if s == nil || s.closed.Load() {
+		return false
+	}
+	if s.reconnecting.Load() {
+		return true
+	}
+	s.ctrlMu.Lock()
+	ok := s.ctrl != nil && !s.ctrl.closed.Load()
+	s.ctrlMu.Unlock()
+	return ok
+}
+
 func (s *ClientSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)

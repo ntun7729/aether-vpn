@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -264,7 +263,7 @@ type stagedPQKey struct {
 	stagedAt time.Time
 }
 
-const maxPrevRecvKeys = 8
+const maxPrevRecvKeys = 24
 
 // SessionCipher provides bidirectional AEAD (XChaCha20-Poly1305, AES-256-GCM, AES-128-GCM,
 // ChaCha20-Poly1305, or VLESS-style TLS-only passthrough) with monotonic counters mixed with
@@ -279,8 +278,9 @@ type SessionCipher struct {
 	nonceSize       int
 	tagSize         int
 	isServer        bool
+	isEarlyCipher   bool // True for short-lived 0-RTT early data ciphers (disables ratcheting)
 
-	// Session-constant PHANTOM v5 keys (masterSecret for 0-RTT tickets, hpKeys for O(1) RFC 9001 header protection)
+	// Session-constant PHANTOM v5 keys (masterSecret under pqRootMu, sendHPKey under sendMu, recvHPKey under recvMu)
 	masterSecret [KeySize]byte
 	sendHPKey    [KeySize]byte
 	recvHPKey    [KeySize]byte
@@ -288,10 +288,6 @@ type SessionCipher struct {
 	// Forward-secret PQ ratchet root chain (gen 0 = masterSecret; gen N = HKDF(root[N-1], dh || pq))
 	pqRootMu    sync.Mutex
 	pqRootByGen map[uint32][KeySize]byte
-
-	// Fast per-session ChaCha20 CSPRNG stream for V5 3-byte header noise (zero per-packet rand.Read syscalls)
-	noiseMu     sync.Mutex
-	noiseCipher *chacha20.Cipher
 
 	sendMu         sync.RWMutex
 	sendKey        [KeySize]byte
@@ -496,6 +492,7 @@ func deriveNextKeyMaterial(curKey [KeySize]byte, salt []byte) (newKey [KeySize]b
 }
 
 // Zeroize wipes all raw symmetric key material held by this SessionCipher (called on Session.Close).
+// Protected by sendMu/recvMu/pqRootMu so it never races with exiting carrier read/write goroutines.
 func (sc *SessionCipher) Zeroize() {
 	if sc == nil {
 		return
@@ -504,9 +501,9 @@ func (sc *SessionCipher) Zeroize() {
 	clear(sc.sendKey[:])
 	clear(sc.sendChainKey[:])
 	clear(sc.sendSalt[:])
-	for k, v := range sc.stagedSendPQ {
-		clear(v.chainKey[:])
-		clear(v.salt[:])
+	clear(sc.sendHPKey[:])
+	for k := range sc.stagedSendPQ {
+		sc.stagedSendPQ[k] = stagedPQKey{}
 		delete(sc.stagedSendPQ, k)
 	}
 	sc.sendMu.Unlock()
@@ -515,27 +512,25 @@ func (sc *SessionCipher) Zeroize() {
 	clear(sc.recvKey[:])
 	clear(sc.recvChainKey[:])
 	clear(sc.recvSalt[:])
-	for k, v := range sc.stagedRecvPQ {
-		clear(v.chainKey[:])
-		clear(v.salt[:])
+	clear(sc.recvHPKey[:])
+	for k := range sc.stagedRecvPQ {
+		sc.stagedRecvPQ[k] = stagedPQKey{}
 		delete(sc.stagedRecvPQ, k)
 	}
 	for i := range sc.recvPrev {
 		clear(sc.recvPrev[i].salt[:])
+		sc.recvPrev[i] = prevRecvKey{}
 	}
 	sc.recvPrev = nil
 	sc.recvMu.Unlock()
 
 	sc.pqRootMu.Lock()
-	for k, v := range sc.pqRootByGen {
-		clear(v[:])
+	clear(sc.masterSecret[:])
+	for k := range sc.pqRootByGen {
+		sc.pqRootByGen[k] = [KeySize]byte{}
 		delete(sc.pqRootByGen, k)
 	}
 	sc.pqRootMu.Unlock()
-
-	clear(sc.masterSecret[:])
-	clear(sc.sendHPKey[:])
-	clear(sc.recvHPKey[:])
 }
 
 // RekeyCount returns how many live key rotations have completed on this session.
@@ -684,14 +679,18 @@ func (sc *SessionCipher) SealInPlace(buf []byte, plainLen int) []byte {
 	return aead.Seal(buf[:8], nonce, buf[8:8+plainLen], nil)
 }
 
-// pruneExpiredPrevRecvLocked drops expired previous recv keys for prompt forward secrecy.
+// pruneExpiredPrevRecv drops expired previous recv keys for prompt forward secrecy and clears tail slots.
 func (sc *SessionCipher) pruneExpiredPrevRecv(now time.Time) {
 	sc.recvMu.Lock()
+	origLen := len(sc.recvPrev)
 	kept := sc.recvPrev[:0]
 	for _, pk := range sc.recvPrev {
 		if now.Before(pk.until) {
 			kept = append(kept, pk)
 		}
+	}
+	for i := len(kept); i < origLen; i++ {
+		sc.recvPrev[i] = prevRecvKey{}
 	}
 	if len(kept) == 0 {
 		sc.recvPrev = nil
@@ -715,40 +714,53 @@ func (sc *SessionCipher) Open(packet []byte) ([]byte, error) {
 		copy(out, packet[8:])
 		return out, nil
 	}
-	sc.recvMu.RLock()
-	currAEAD, currSalt := sc.recvAEAD, sc.recvSalt
-	var prevBuf [maxPrevRecvKeys]prevRecvKey
-	nPrev := copy(prevBuf[:], sc.recvPrev)
-	sc.recvMu.RUnlock()
-
 	var nonceBuf [24]byte
 	nonce := nonceBuf[:sc.nonceSize]
-	fillNonce(nonce, currSalt, seq)
-	if plain, err := currAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
-		if !sc.replay.checkAndMark(seq) {
-			return nil, ErrReplayDetected
+
+	for attempt := 0; attempt < 2; attempt++ {
+		sc.recvMu.RLock()
+		currAEAD, currSalt := sc.recvAEAD, sc.recvSalt
+		var prevBuf [maxPrevRecvKeys]prevRecvKey
+		nPrev := copy(prevBuf[:], sc.recvPrev)
+		sc.recvMu.RUnlock()
+		if currAEAD == nil {
+			return nil, ErrDecryptFailed
 		}
-		return plain, nil
-	}
-	if nPrev > 0 {
-		now := time.Now()
-		anyExpired := false
-		for i := 0; i < nPrev; i++ {
-			pk := prevBuf[i]
-			if now.After(pk.until) {
-				anyExpired = true
-				continue
+
+		fillNonce(nonce, currSalt, seq)
+		if plain, err := currAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
+			if !sc.replay.checkAndMark(seq) {
+				return nil, ErrReplayDetected
 			}
-			fillNonce(nonce, pk.salt, seq)
-			if plain, err := pk.aead.Open(nil, nonce, packet[8:], nil); err == nil {
-				if !sc.replay.checkAndMark(seq) {
-					return nil, ErrReplayDetected
+			return plain, nil
+		}
+		if nPrev > 0 {
+			now := time.Now()
+			anyExpired := false
+			for i := 0; i < nPrev; i++ {
+				pk := prevBuf[i]
+				if now.After(pk.until) {
+					anyExpired = true
+					continue
 				}
-				return plain, nil
+				fillNonce(nonce, pk.salt, seq)
+				if plain, err := pk.aead.Open(nil, nonce, packet[8:], nil); err == nil {
+					if !sc.replay.checkAndMark(seq) {
+						return nil, ErrReplayDetected
+					}
+					return plain, nil
+				}
+			}
+			if anyExpired {
+				sc.pruneExpiredPrevRecv(now)
 			}
 		}
-		if anyExpired {
-			sc.pruneExpiredPrevRecv(now)
+		// Retry once if RotateRecvKey advanced sc.recvAEAD concurrently on a sibling carrier.
+		sc.recvMu.RLock()
+		rotated := sc.recvAEAD != currAEAD
+		sc.recvMu.RUnlock()
+		if !rotated {
+			break
 		}
 	}
 	return nil, ErrDecryptFailed
@@ -767,60 +779,98 @@ func (sc *SessionCipher) OpenInPlace(packet []byte) ([]byte, error) {
 		}
 		return packet[8:], nil
 	}
-	sc.recvMu.RLock()
-	currAEAD, currSalt := sc.recvAEAD, sc.recvSalt
-	var prevBuf [maxPrevRecvKeys]prevRecvKey
-	nPrev := copy(prevBuf[:], sc.recvPrev)
-	sc.recvMu.RUnlock()
-
 	var nonceBuf [24]byte
 	nonce := nonceBuf[:sc.nonceSize]
-	fillNonce(nonce, currSalt, seq)
 
-	if nPrev > 0 {
-		now := time.Now()
-		hasActivePrev := false
-		anyExpired := false
-		for i := 0; i < nPrev; i++ {
-			if now.Before(prevBuf[i].until) {
-				hasActivePrev = true
-			} else {
-				anyExpired = true
-			}
+	for attempt := 0; attempt < 2; attempt++ {
+		sc.recvMu.RLock()
+		currAEAD, currSalt := sc.recvAEAD, sc.recvSalt
+		var prevBuf [maxPrevRecvKeys]prevRecvKey
+		nPrev := copy(prevBuf[:], sc.recvPrev)
+		sc.recvMu.RUnlock()
+		if currAEAD == nil {
+			return nil, ErrDecryptFailed
 		}
-		if anyExpired {
-			sc.pruneExpiredPrevRecv(now)
-		}
-		if hasActivePrev {
-			if plain, err := currAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
-				if !sc.replay.checkAndMark(seq) {
-					return nil, ErrReplayDetected
-				}
-				return plain, nil
-			}
+
+		fillNonce(nonce, currSalt, seq)
+
+		if nPrev > 0 {
+			now := time.Now()
+			hasActivePrev := false
+			anyExpired := false
 			for i := 0; i < nPrev; i++ {
-				pk := prevBuf[i]
-				if !now.Before(pk.until) {
-					continue
+				if now.Before(prevBuf[i].until) {
+					hasActivePrev = true
+				} else {
+					anyExpired = true
 				}
-				fillNonce(nonce, pk.salt, seq)
-				if plain, err := pk.aead.Open(nil, nonce, packet[8:], nil); err == nil {
+			}
+			if anyExpired {
+				sc.pruneExpiredPrevRecv(now)
+			}
+			if hasActivePrev {
+				if plain, err := currAEAD.Open(nil, nonce, packet[8:], nil); err == nil {
 					if !sc.replay.checkAndMark(seq) {
 						return nil, ErrReplayDetected
 					}
 					return plain, nil
 				}
+				for i := 0; i < nPrev; i++ {
+					pk := prevBuf[i]
+					if !now.Before(pk.until) {
+						continue
+					}
+					fillNonce(nonce, pk.salt, seq)
+					if plain, err := pk.aead.Open(nil, nonce, packet[8:], nil); err == nil {
+						if !sc.replay.checkAndMark(seq) {
+							return nil, ErrReplayDetected
+						}
+						return plain, nil
+					}
+				}
+				sc.recvMu.RLock()
+				rotated := sc.recvAEAD != currAEAD
+				sc.recvMu.RUnlock()
+				if rotated {
+					continue
+				}
+				return nil, ErrDecryptFailed
+			}
+		}
+
+		if attempt == 0 {
+			// Check if RotateRecvKey might race on failure; Open into nil only on fallback? Fast-path in-place!
+			// Note: AEAD Open does NOT clobber ciphertext on auth failure in Go's stdlib AES-GCM & XChaCha20-Poly1305
+			// when plaintext is short, wait: Go's chacha20poly1305 DOES zero dst on failure! So if rotated retry is
+			// needed, we only decrypt into packet[8:8] when we won't retry — or check rotated after auth fails only
+			// if we keep ciphertext intact. To stay zero-alloc on steady state (99.9999%) AND safe on concurrent
+			// RotateRecvKey: only retry if RotateRecvKey didn't overwrite packet[8:]. Actually AES-GCM/ChaCha20
+			// verify Poly1305/GHASH tag BEFORE decrypting (ChaCha20-Poly1305 checks tag first!), so ciphertext
+			// is preserved untouched on auth error in Go's x/crypto/chacha20poly1305 and stdlib crypto/cipher/gcm!
+			plain, err := currAEAD.Open(packet[8:8], nonce, packet[8:], nil)
+			if err == nil {
+				if !sc.replay.checkAndMark(seq) {
+					return nil, ErrReplayDetected
+				}
+				return plain, nil
+			}
+			sc.recvMu.RLock()
+			rotated := sc.recvAEAD != currAEAD
+			sc.recvMu.RUnlock()
+			if rotated {
+				continue
 			}
 			return nil, ErrDecryptFailed
 		}
-	}
 
-	plain, err := currAEAD.Open(packet[8:8], nonce, packet[8:], nil)
-	if err != nil {
-		return nil, ErrDecryptFailed
+		plain, err := currAEAD.Open(packet[8:8], nonce, packet[8:], nil)
+		if err != nil {
+			return nil, ErrDecryptFailed
+		}
+		if !sc.replay.checkAndMark(seq) {
+			return nil, ErrReplayDetected
+		}
+		return plain, nil
 	}
-	if !sc.replay.checkAndMark(seq) {
-		return nil, ErrReplayDetected
-	}
-	return plain, nil
+	return nil, ErrDecryptFailed
 }

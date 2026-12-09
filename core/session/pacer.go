@@ -77,13 +77,6 @@ func (p *carrierPacer) PaceBulkCopa(bytes int, deliveryRateBps int64, queueLen i
 		effectiveBw = float64(deliveryRateBps)
 	}
 
-	// Only engage when meaningful queue depth (>= 6 frames) OR real bloat above target forms!
-	if queueLen < 6 && bloatMs <= targetBloatMs {
-		p.lastRef = now
-		p.mu.Unlock()
-		return 0
-	}
-
 	gain := 1.25
 	if bloatMs > targetBloatMs {
 		gain = 0.88
@@ -110,6 +103,7 @@ func (p *carrierPacer) PaceBulkCopa(bytes int, deliveryRateBps int64, queueLen i
 		maxBurst = b
 	}
 
+	// Refill tokens smoothly even on the uncongested fast-path so crossing queueLen>=6 never starts with a stale deficit!
 	elapsed := now.Sub(p.lastRef).Seconds()
 	if elapsed > 0 {
 		p.tokens += elapsed * rate
@@ -118,7 +112,17 @@ func (p *carrierPacer) PaceBulkCopa(bytes int, deliveryRateBps int64, queueLen i
 		}
 		p.lastRef = now
 	}
+
+	// Only engage sleep pacing when meaningful queue depth (>= 6 frames) OR real bloat above target forms!
+	if queueLen < 6 && bloatMs <= targetBloatMs {
+		p.mu.Unlock()
+		return 0
+	}
+
 	p.tokens -= float64(bytes)
+	if p.tokens < -maxBurst {
+		p.tokens = -maxBurst
+	}
 	deficit := -p.tokens
 	p.mu.Unlock()
 

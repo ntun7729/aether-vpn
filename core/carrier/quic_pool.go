@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,7 +38,7 @@ type sharedH3Conn struct {
 	mu        sync.Mutex
 	refs      int
 	broken    bool
-	closed    bool
+	closed    atomic.Bool
 	idleTimer *time.Timer
 }
 
@@ -47,7 +48,7 @@ func (s *sharedH3Conn) isUsable() bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.broken || s.closed || s.refs >= maxStreamsPerSharedQUIC {
+	if s.broken || s.closed.Load() || s.refs >= maxStreamsPerSharedQUIC {
 		return false
 	}
 	select {
@@ -60,16 +61,35 @@ func (s *sharedH3Conn) isUsable() bool {
 
 func (s *sharedH3Conn) closeNow() {
 	s.mu.Lock()
-	if s.closed {
+	if s.closed.Load() {
 		s.mu.Unlock()
 		return
 	}
-	s.closed = true
+	s.closed.Store(true)
 	if s.idleTimer != nil {
 		s.idleTimer.Stop()
 		s.idleTimer = nil
 	}
 	s.mu.Unlock()
+	s.finishClose()
+}
+
+// closeIfIdle atomically marks an idle sharedH3Conn closed under s.mu before closing sockets,
+// eliminating the TOCTOU race where a concurrent caller acquires a lease on a dying QUIC socket.
+func (s *sharedH3Conn) closeIfIdle() {
+	s.mu.Lock()
+	if s.refs != 0 || s.closed.Load() {
+		s.mu.Unlock()
+		return
+	}
+	s.closed.Store(true)
+	s.idleTimer = nil
+	s.mu.Unlock()
+	evictSharedH3Conn(s)
+	s.finishClose()
+}
+
+func (s *sharedH3Conn) finishClose() {
 	if s.qc != nil {
 		_ = s.qc.CloseWithError(0, "pool-close")
 	}
@@ -89,7 +109,7 @@ type SharedH3Lease struct {
 }
 
 func (l *SharedH3Lease) RoundTrip(req *http.Request) (*http.Response, error) {
-	if l == nil || l.conn == nil || l.released.Load() {
+	if l == nil || l.conn == nil || l.released.Load() || l.conn.closed.Load() {
 		return nil, net.ErrClosed
 	}
 	resp, err := l.conn.cc.RoundTrip(req)
@@ -109,6 +129,14 @@ func (l *SharedH3Lease) QUICConn() *quic.Conn {
 		return nil
 	}
 	return l.conn.qc
+}
+
+// SupportsDatagrams reports whether the remote QUIC/H3 peer negotiated RFC 9221/9297 datagram support.
+func (l *SharedH3Lease) SupportsDatagrams() bool {
+	if l == nil || l.conn == nil || l.conn.qc == nil {
+		return false
+	}
+	return l.conn.qc.ConnectionState().SupportsDatagrams.Remote
 }
 
 // MarkBroken evicts the pooled QUIC connection so subsequent dials open a fresh connection.
@@ -143,13 +171,7 @@ func (l *SharedH3Lease) Release() {
 				c.idleTimer.Stop()
 			}
 			c.idleTimer = time.AfterFunc(sharedQUICIdleGrace, func() {
-				c.mu.Lock()
-				idle := c.refs == 0 && !c.closed
-				c.mu.Unlock()
-				if idle {
-					evictSharedH3Conn(c)
-					c.closeNow()
-				}
+				c.closeIfIdle()
 			})
 		}
 	}
@@ -181,6 +203,9 @@ func evictSharedH3Conn(target *sharedH3Conn) {
 		if item != target {
 			out = append(out, item)
 		}
+	}
+	for i := len(out); i < len(list); i++ {
+		list[i] = nil
 	}
 	if len(out) == 0 {
 		delete(sharedH3Conns, target.key)
@@ -231,12 +256,15 @@ func AcquireSharedH3WithLimit(ctx context.Context, ep Endpoint, host, port strin
 	key := sharedH3Key(ep, host, port)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		sharedH3Mu.Lock()
 		// 1. Reuse an existing healthy pooled QUIC connection with free stream budget
 		list := sharedH3Conns[key]
 		for _, c := range list {
 			c.mu.Lock()
-			ok := !c.broken && !c.closed && c.refs < maxStreams && c.qc.Context().Err() == nil
+			ok := !c.broken && !c.closed.Load() && c.refs < maxStreams && c.qc.Context().Err() == nil
 			if ok {
 				c.refs++
 				if c.idleTimer != nil {
@@ -263,37 +291,59 @@ func AcquireSharedH3WithLimit(ctx context.Context, ep Endpoint, host, port strin
 				return nil, ctx.Err()
 			}
 		}
-		// 3. Become the singleflight dialer for this key
+		// 3. Become the singleflight dialer with a detached bounded context so a single short-timeout
+		// caller cancelling never aborts the shared QUIC handshake for other concurrent callers.
 		dialEpoch := sharedH3Epoch.Load()
 		w := &sharedH3Waiter{done: make(chan struct{})}
 		sharedH3Dialing[key] = w
 		sharedH3Mu.Unlock()
 
-		conn, err := dialFreshSharedH3(ctx, ep, host, port, timeout, key)
-
-		// If EvictSharedH3All ran while we were dialing, discard the stale socket immediately!
-		if err == nil && conn != nil && sharedH3Epoch.Load() != dialEpoch {
-			conn.closeNow()
-			conn = nil
-			err = net.ErrClosed
+		sfTimeout := timeout
+		if sfTimeout < 4*time.Second {
+			sfTimeout = 4 * time.Second
 		}
-
-		sharedH3Mu.Lock()
-		delete(sharedH3Dialing, key)
-		if err == nil && conn != nil {
-			conn.refs = 1
-			sharedH3Conns[key] = append(sharedH3Conns[key], conn)
-			w.conn = conn
-		} else {
-			w.err = err
+		if sfTimeout > 8*time.Second {
+			sfTimeout = 8 * time.Second
 		}
-		close(w.done)
-		sharedH3Mu.Unlock()
+		go func(epCopy Endpoint, dialTO time.Duration, epoch uint64, waiter *sharedH3Waiter) {
+			sfCtx, sfCancel := context.WithTimeout(context.Background(), dialTO)
+			defer sfCancel()
+			conn, err := dialFreshSharedH3(sfCtx, epCopy, host, port, dialTO, key)
 
-		if err != nil {
-			return nil, err
+			// If EvictSharedH3All ran while we were dialing, discard the stale socket immediately!
+			if err == nil && conn != nil && sharedH3Epoch.Load() != epoch {
+				conn.closeNow()
+				conn = nil
+				err = net.ErrClosed
+			}
+
+			sharedH3Mu.Lock()
+			delete(sharedH3Dialing, key)
+			if err == nil && conn != nil {
+				// Arm idle timer under c.mu so if all waiters already timed out, conn still gets reclaimed.
+				conn.mu.Lock()
+				conn.idleTimer = time.AfterFunc(sharedQUICIdleGrace, func() {
+					conn.closeIfIdle()
+				})
+				conn.mu.Unlock()
+				sharedH3Conns[key] = append(sharedH3Conns[key], conn)
+				waiter.conn = conn
+			} else {
+				waiter.err = err
+			}
+			close(waiter.done)
+			sharedH3Mu.Unlock()
+		}(ep, sfTimeout, dialEpoch, w)
+
+		select {
+		case <-w.done:
+			if w.err != nil {
+				return nil, w.err
+			}
+			continue
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		return &SharedH3Lease{conn: conn}, nil
 	}
 }
 
@@ -325,17 +375,20 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		}
 	}
 
-	rAddr, err := net.ResolveUDPAddr("udp", targetAddr)
+	hsTO := 3500 * time.Millisecond
+	if timeout > 0 && timeout < hsTO {
+		hsTO = timeout
+	}
+	dctx, dcancel := context.WithTimeout(ctx, hsTO)
+	defer dcancel()
+
+	rAddr, err := resolveUDPAddrContext(dctx, targetAddr)
 	if err != nil {
 		_ = qtr.Close()
 		_ = udpConn.Close()
 		return nil, err
 	}
 
-	hsTO := 3500 * time.Millisecond
-	if timeout > 0 && timeout < hsTO {
-		hsTO = timeout
-	}
 	quicCfg := &quic.Config{
 		HandshakeIdleTimeout:           hsTO,
 		MaxIdleTimeout:                 45 * time.Second,
@@ -355,8 +408,6 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		EncryptedClientHelloConfigList: echList,
 	}
 
-	dctx, dcancel := context.WithTimeout(ctx, hsTO)
-	defer dcancel()
 	qc, derr := qtr.DialEarly(dctx, rAddr, tlsCfg, quicCfg)
 	if derr != nil && len(tlsCfg.EncryptedClientHelloConfigList) > 0 {
 		var rej *tls.ECHRejectionError
@@ -366,7 +417,12 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 			retryTLS.EncryptedClientHelloConfigList = rej.RetryConfigList
 			qc, derr = qtr.DialEarly(dctx, rAddr, retryTLS, quicCfg)
 		}
-		if derr != nil && dctx.Err() == nil {
+		// Only negative-cache ECH and retry plain QUIC on actual TLS/ECH handshake rejection,
+		// NEVER on UDP-blocked timeouts (which would poison ECH cache and double dial latency).
+		var ne net.Error
+		isTimeout := (errors.As(derr, &ne) && ne.Timeout()) ||
+			errors.Is(derr, context.DeadlineExceeded) || errors.Is(derr, context.Canceled)
+		if derr != nil && !isTimeout && dctx.Err() == nil {
 			markECHNegCached(sni)
 			plainTLS := tlsCfg.Clone()
 			plainTLS.EncryptedClientHelloConfigList = nil
@@ -378,8 +434,12 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		_ = udpConn.Close()
 		return nil, derr
 	}
-	RecordECHResult(sni, qc.ConnectionState().TLS.ECHAccepted, echPubName, ep.ECHDomain)
-	cc := (&http3.Transport{EnableDatagrams: true}).NewClientConn(qc)
+	if qc.ConnectionState().TLS.ECHAccepted {
+		RecordECHResult(sni, true, echPubName, ep.ECHDomain)
+	} else {
+		RecordECHResult(sni, false, "", "")
+	}
+	cc := (&http3.Transport{EnableDatagrams: true, DisableCompression: true}).NewClientConn(qc)
 	return &sharedH3Conn{
 		key:     key,
 		qc:      qc,
@@ -387,6 +447,33 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		qtr:     qtr,
 		udpConn: udpConn,
 	}, nil
+}
+
+func resolveUDPAddrContext(ctx context.Context, addr string) (*net.UDPAddr, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return &net.UDPAddr{IP: ip, Port: portNum}, nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for %s", host)
+	}
+	for _, ipa := range ips {
+		if ip4 := ipa.IP.To4(); ip4 != nil {
+			return &net.UDPAddr{IP: ip4, Port: portNum, Zone: ipa.Zone}, nil
+		}
+	}
+	return &net.UDPAddr{IP: ips[0].IP, Port: portNum, Zone: ips[0].Zone}, nil
 }
 
 // ---------------------------------------------------------------------------

@@ -130,7 +130,7 @@ func (s *Session) v5MaintenanceLoop() {
 		case <-s.ctx.Done():
 			return
 		case <-sackTick.C:
-			if s.rxReliable != nil {
+			if s.rxReliable != nil && s.rxReliable.HasUnacked() {
 				if payload, ok := s.rxReliable.BuildSACK(false); ok {
 					if c := s.pickHealthyCarrier(); c != nil {
 						_ = s.sendOnCarrierV5Raw(c, 0, &proto.Frame{
@@ -141,10 +141,15 @@ func (s *Session) v5MaintenanceLoop() {
 				}
 			}
 		case now := <-rtoTick.C:
-			if s.retransRing != nil {
+			if s.retransRing != nil && s.retransRing.HasPending() {
 				rto := s.retransRing.RTO()
 				if timedOut := s.retransRing.CollectTimedOut(now, rto); len(timedOut) > 0 {
-					s.retransmitEntries(timedOut)
+					if s.retransInFlight.CompareAndSwap(false, true) {
+						go func(entries []*sentReliableEntry) {
+							defer s.retransInFlight.Store(false)
+							s.retransmitEntries(entries)
+						}(timedOut)
+					}
 				}
 			}
 		case <-brainTick.C:
@@ -160,8 +165,6 @@ func (s *Session) v5MaintenanceLoop() {
 					prevBytes := s.lastAsymRatchetBytes.Load()
 					prevAt := time.Unix(0, s.lastAsymRatchetAt.Load())
 					if txTotal-prevBytes >= AsymPQRatchetBytes || (!prevAt.IsZero() && time.Since(prevAt) >= ageLimit) {
-						s.lastAsymRatchetBytes.Store(txTotal)
-						s.lastAsymRatchetAt.Store(time.Now().UnixNano())
 						go func() { _ = s.TriggerPQRatchet() }()
 					}
 				}
@@ -184,6 +187,12 @@ func (s *Session) updatePathBrainMetrics() {
 		var bps int64
 		if rt := s.carrierRateBps[cid]; rt != nil {
 			bps = rt.Load()
+		}
+		// Include RX delivery activity when TX is quiet (e.g. client downloading heavy streams)
+		if rxRate := s.carrierRxRateBps[cid]; rxRate != nil {
+			if rxb := rxRate.Load(); rxb > bps {
+				bps = rxb
+			}
 		}
 		jitMs := s.carrierJitterNs[cid] / int64(time.Millisecond)
 		bloatMs := (s.carrierRTTNs[cid] - s.carrierBaseRTTNs[cid]) / int64(time.Millisecond)
@@ -219,9 +228,13 @@ func (s *Session) sendOnCarrierV5(c carrier.Conn, f *proto.Frame, pad int, highP
 		}
 		rttNs := s.carrierRTTNs[cid]
 		baseRTTNs := s.carrierBaseRTTNs[cid]
+		activeN := int64(len(s.carriers))
 		s.carrierMu.RUnlock()
+		if activeN < 1 {
+			activeN = 1
+		}
 		if s.retransRing != nil {
-			if peerRate := int64(s.retransRing.peerRxBps.Load()); peerRate > rateBps {
+			if peerRate := int64(s.retransRing.peerRxBps.Load()) / activeN; peerRate > rateBps {
 				rateBps = peerRate
 			}
 		}
@@ -241,6 +254,12 @@ func (s *Session) sendOnCarrierV5(c carrier.Conn, f *proto.Frame, pad int, highP
 				case <-s.ctx.Done():
 					t.Stop()
 					return ErrSessionClosed
+				}
+				// Re-verify carrier is still alive after pacing sleep
+				if c.IsClosed() {
+					if repl := s.pickHealthyCarrier(); repl != nil {
+						c = repl
+					}
 				}
 			}
 		}
@@ -262,10 +281,16 @@ func (s *Session) sendOnCarrierV5Raw(c carrier.Conn, relSeq uint64, f *proto.Fra
 		pad = proto.MaxPaddingSize
 	}
 
-	// Encode inner frame bytes
+	// Encode inner frame bytes (use exact pad when morphing/stealth explicitly computed target bucket/floor!)
 	maxFrameLen := proto.HeaderSize + len(f.Payload) + pad
 	frameBuf := make([]byte, maxFrameLen)
-	frameLen, err := f.EncodeInto(frameBuf, pad)
+	var frameLen int
+	var err error
+	if pad > 0 && (s.getMorphMode() != "off" || s.getMaxPad() >= 64) {
+		frameLen, err = f.EncodeIntoExactPad(frameBuf, pad)
+	} else {
+		frameLen, err = f.EncodeInto(frameBuf, pad)
+	}
 	if err != nil {
 		return err
 	}
@@ -273,10 +298,11 @@ func (s *Session) sendOnCarrierV5Raw(c carrier.Conn, relSeq uint64, f *proto.Fra
 
 	if trackReliable && relSeq > 0 {
 		lane := uint8(0)
-		if highPriority || len(frameBytes) <= carrier.HelixExpressMaxBytes {
+		if highPriority {
 			lane = 1
 		}
-		if !s.retransRing.TrackWithLane(relSeq, frameBytes, false, c.CarrierID(), lane) {
+		critical := highPriority && f.Type != proto.FrameStreamData
+		if !s.retransRing.TrackWithLanePriority(relSeq, frameBytes, false, c.CarrierID(), lane, critical) {
 			return ErrSessionClosed
 		}
 	}
@@ -285,7 +311,9 @@ func (s *Session) sendOnCarrierV5Raw(c carrier.Conn, relSeq uint64, f *proto.Fra
 	if relSeq > 0 {
 		flags |= acrypto.V5FlagReliable
 	}
-	return s.sealAndWriteV5Payload(c, flags, relSeq, frameBytes, f.Type == proto.FrameUDPPacket, highPriority, f.Type != proto.FrameFECParity)
+	// Only apply cross-carrier XOR-FEC to reliable stream frames (never Ping/Pong/UDP/Chaff/SACK/FECParity).
+	allowFEC := relSeq > 0 && (f.Type == proto.FrameStreamData || f.Type == proto.FrameStreamOpen || f.Type == proto.FrameStreamFin)
+	return s.sealAndWriteV5Payload(c, flags, relSeq, frameBytes, f.Type == proto.FrameUDPPacket, highPriority, allowFEC)
 }
 
 // sealAndWriteV5Payload builds the v5 plaintext envelope ([optional 8B relSeq][optional 10B FEC hdr][payload]),
@@ -305,12 +333,12 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 		inner = body
 	}
 
-	// Adaptive Cross-Carrier XOR-FEC (0% overhead on clean links!)
+	// Adaptive Cross-Carrier XOR-FEC (0% overhead on clean links or single-carrier sessions!)
 	var parityOut []byte
 	var fecGroup uint32
 	var fecK int
 	var fecIdx uint8
-	if allowFEC && s.fecEnc != nil && len(inner) <= FECMaxPayloadSize {
+	if allowFEC && s.fecEnc != nil && len(inner) <= FECMaxPayloadSize && s.ActiveCarriers() >= 2 {
 		loss := 0.0
 		if s.retransRing != nil {
 			loss = s.retransRing.LossRate()
@@ -386,19 +414,20 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 		if flags&acrypto.V5FlagReliable != 0 && s.ActiveCarriers() > 0 {
 			return nil
 		}
+		if relSeq > 0 && s.retransRing != nil {
+			s.retransRing.Remove(relSeq)
+		}
 		return writeErr
 	}
 
-	// Send cross-carrier XOR-FEC parity on a SIBLING carrier (0-RTT loss recovery!)
+	// Send cross-carrier XOR-FEC parity ONLY on a distinct sibling carrier with high priority (0-RTT loss recovery!)
 	if len(parityOut) > 0 {
-		parityCarrier := s.pickBackupCarrier(c.CarrierID())
-		if parityCarrier == nil {
-			parityCarrier = c
+		if parityCarrier := s.pickBackupCarrier(c.CarrierID()); parityCarrier != nil {
+			_ = s.sendOnCarrierV5Raw(parityCarrier, 0, &proto.Frame{
+				Type:    proto.FrameFECParity,
+				Payload: parityOut,
+			}, 0, true, false)
 		}
-		_ = s.sendOnCarrierV5Raw(parityCarrier, 0, &proto.Frame{
-			Type:    proto.FrameFECParity,
-			Payload: parityOut,
-		}, 0, false, false)
 	}
 	return nil
 }
@@ -489,11 +518,11 @@ func (s *Session) dispatchV5Inner(src carrier.Conn, flags byte, inner []byte, wi
 
 // replayDeadCarrierFrames immediately replays every unacked reliable frame that was in flight on
 // deadCarrierID onto a surviving healthy carrier in <1ms (zero-drop failover!).
-func (s *Session) replayDeadCarrierFrames(deadCarrierID uint64) {
+func (s *Session) replayDeadCarrierFrames(deadCarrierID uint64, intentional bool) {
 	if s.retransRing == nil || s.closed.Load() {
 		return
 	}
-	entries := s.retransRing.CollectForDeadCarrier(deadCarrierID)
+	entries := s.retransRing.CollectForDeadCarrier(deadCarrierID, intentional)
 	if len(entries) > 0 {
 		go s.retransmitEntries(entries)
 	}
@@ -545,12 +574,30 @@ func (s *Session) flushCoalescedBundle(bundle []byte, _ int) {
 
 // TriggerPQRatchet executes Step 1 of the client-initiated 3-step Asymmetric PQ Double-Ratchet
 // (fresh ephemeral X25519 + ML-KEM-768/1024 key exchange in-band for Post-Compromise Security).
+// Strictly serialized with an in-flight guard so concurrent timers never overwrite staged PQ keys!
 func (s *Session) TriggerPQRatchet() error {
 	if s.IsServer || s.closed.Load() || s.Cipher == nil || !s.Cipher.IsV5() || s.Cipher.CipherID == acrypto.CipherNone {
 		return nil
 	}
+	nowNs := time.Now().UnixNano()
+	if !s.pqRatchetInFlight.CompareAndSwap(false, true) {
+		// Release stuck guard after 30s if an earlier FrameRatchetAck was lost
+		if started := s.pqRatchetStartedAt.Load(); started > 0 && nowNs-started > int64(30*time.Second) {
+			s.pqRatchetInFlight.Store(false)
+			if !s.pqRatchetInFlight.CompareAndSwap(false, true) {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+	s.pqRatchetStartedAt.Store(nowNs)
+	s.lastAsymRatchetBytes.Store(s.txBytes.Load() + s.rxBytes.Load())
+	s.lastAsymRatchetAt.Store(nowNs)
+
 	kp, err := acrypto.GenerateKeyPair()
 	if err != nil {
+		s.pqRatchetInFlight.Store(false)
 		return err
 	}
 	rid := s.nextRatchetID.Add(1)
@@ -599,12 +646,17 @@ func (s *Session) TriggerPQRatchet() error {
 
 	c := s.pickHealthyCarrier()
 	if c == nil {
+		s.pqRatchetInFlight.Store(false)
 		return ErrNoCarriers
 	}
-	return s.sendOnCarrier(c, &proto.Frame{
+	if err := s.sendOnCarrier(c, &proto.Frame{
 		Type:    proto.FrameRatchetInit,
 		Payload: payload,
-	}, 0, true)
+	}, 0, true); err != nil {
+		s.pqRatchetInFlight.Store(false)
+		return err
+	}
+	return nil
 }
 
 func (s *Session) handleRatchetInit(src carrier.Conn, payload []byte) {
@@ -616,6 +668,13 @@ func (s *Session) handleRatchetInit(src carrier.Conn, payload []byte) {
 	var peerPub [acrypto.KeySize]byte
 	copy(peerPub[:], payload[8:8+acrypto.KeySize])
 	pqEncap := payload[8+acrypto.KeySize:]
+
+	s.pqRatchetMu.Lock()
+	defer s.pqRatchetMu.Unlock()
+	curGen, _ := s.Cipher.CurrentEpoch()
+	if targetGen <= curGen || targetGen <= s.serverMaxStagedPQGen {
+		return // Duplicate/overlapping FrameRatchetInit: NEVER overwrite already-staged targetGen!
+	}
 
 	skp, err := acrypto.GenerateKeyPair()
 	if err != nil {
@@ -651,6 +710,7 @@ func (s *Session) handleRatchetInit(src carrier.Conn, payload []byte) {
 	if err := s.Cipher.StagePQAsymmetricRatchet(targetGen, dhSecret, pqSecret); err != nil {
 		return
 	}
+	s.serverMaxStagedPQGen = targetGen
 
 	// Reply FrameRatchetAck: ratchetID(4) || targetGen(4) || srvX25519Pub(32) || pqCiphertext
 	ack := make([]byte, 8+acrypto.KeySize+len(pqCT))
@@ -683,6 +743,7 @@ func (s *Session) handleRatchetAck(payload []byte) {
 	if !ok || pending.targetGen != targetGen {
 		return
 	}
+	defer s.pqRatchetInFlight.Store(false)
 
 	priv, err := ecdh.X25519().NewPrivateKey(pending.x25519.Private[:])
 	if err != nil {

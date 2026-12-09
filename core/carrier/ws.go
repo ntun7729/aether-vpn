@@ -99,9 +99,13 @@ type Endpoint struct {
 	BindInterface string `json:"bind_interface,omitempty"` // Optional Linux interface (e.g. "eth0") to bypass local TUN
 	RecordSplit   bool   `json:"record_split,omitempty"`   // SNI-targeted TLS ClientHello record splitting
 	WireMask      bool   `json:"wire_mask,omitempty"`      // PSK-derived ChaCha20 outer frame masking (all protocols)
-	TOTPEnabled   bool   `json:"totp_enabled,omitempty"`   // Dynamic 5-min HMAC-TOTP path refresh on HTTP-POST / strand heal
-	TOTPSlot      int    `json:"-"`                        // Internal TOTP path slot (0..3)
-	PSK           string `json:"-"`                        // Internal runtime PSK for wire masking & TOTP (never serialized!)
+	TOTPEnabled    bool   `json:"totp_enabled,omitempty"`     // Dynamic 5-min HMAC-TOTP path refresh on HTTP-POST / strand heal
+	SpectraMode    string `json:"spectra_mode,omitempty"`     // Aether-Spectra mode: "auto" (default) | "edge" | "direct"
+	RealitySNI     string `json:"reality_sni,omitempty"`      // Optional REALITY cover SNI for Direct VPS mode (e.g. "www.microsoft.com")
+	DirectPort     int    `json:"direct_port,omitempty"`      // Optional Direct VPS UDP/TCP port (default 443)
+	DirectZeroCopy bool   `json:"direct_zero_copy,omitempty"` // Opt-in Direct VPS Vision zero-copy after opening schedule
+	TOTPSlot       int    `json:"-"`                          // Internal TOTP path slot (0..3)
+	PSK            string `json:"-"`                          // Internal runtime PSK for wire masking & TOTP (never serialized!)
 }
 
 // IsHTMLDecoyResponse reports whether an HTTP response is a Honey-Trap decoy HTML page
@@ -217,7 +221,8 @@ func applyStealthHeaders(h http.Header, ep Endpoint) {
 		if h.Get("Sec-Fetch-Site") == "" {
 			h.Set("Sec-Fetch-Site", "same-origin")
 		}
-		if h.Get("Priority") == "" {
+		// HTTP/1.1 WebSocket Upgrade requests in Chrome never carry HTTP/2/3 Priority headers
+		if ep.Transport != "ws" && ep.Transport != "helix" && h.Get("Priority") == "" {
 			h.Set("Priority", "u=1, i")
 		}
 	}
@@ -225,6 +230,9 @@ func applyStealthHeaders(h http.Header, ep Endpoint) {
 		h.Set("Referer", ref)
 		if ru, err := url.Parse(ref); err == nil && ru.Scheme != "" && ru.Host != "" {
 			h.Set("Origin", ru.Scheme+"://"+ru.Host)
+			if eu, eerr := url.Parse(ep.URL); eerr == nil && eu.Hostname() != "" && !strings.EqualFold(ru.Hostname(), eu.Hostname()) {
+				h.Set("Sec-Fetch-Site", "cross-site")
+			}
 		}
 	}
 }
@@ -902,8 +910,12 @@ func (c *Carrier) writerLoop() {
 	}
 }
 
-// Shared uTLS session ticket cache enables fast TLS 1.3 resumption on carrier rotations & roaming.
-var utlsSessionCache = utls.NewLRUClientSessionCache(128)
+// Partitioned uTLS session ticket caches (h2 vs h1) prevent cross-ALPN TLS 1.3 resumption mismatches
+// on carrier rotations & roaming (e.g. an H2 ticket never poisons an HTTP/1.1 WebSocket upgrade).
+var (
+	utlsSessionCacheH2 = utls.NewLRUClientSessionCache(128)
+	utlsSessionCacheH1 = utls.NewLRUClientSessionCache(128)
+)
 
 // dialUTLS performs a TLS handshake impersonating the selected browser fingerprint (chrome/firefox/safari/ios/randomized)
 // with optional SNI-targeted TLS record splitting and TCP fragmentation to defeat DPI on port 443.
@@ -948,16 +960,53 @@ func dialUTLSWithOptions(ctx context.Context, rawConn net.Conn, serverName, fing
 		_ = rawConn.Close()
 		return nil, err
 	}
+	hasH2 := false
 	if len(alpn) > 0 {
-		for _, ext := range spec.Extensions {
+		for _, p := range alpn {
+			if p == "h2" {
+				hasH2 = true
+				break
+			}
+		}
+	} else {
+		hasH2 = true
+	}
+
+	filtered := spec.Extensions[:0]
+	hasPSK := false
+	for _, ext := range spec.Extensions {
+		if len(alpn) > 0 {
 			if a, ok := ext.(*utls.ALPNExtension); ok {
 				a.AlpnProtocols = alpn
 			}
 		}
+		// Never advertise HTTP/2 ALPS extension on HTTP/1.1-only handshakes (eliminates http/1.1 + ALPS=h2 DPI leak!).
+		if !hasH2 {
+			switch ext.(type) {
+			case *utls.ApplicationSettingsExtension, *utls.ApplicationSettingsExtensionNew:
+				continue
+			}
+		}
+		switch ext.(type) {
+		case *utls.UtlsPreSharedKeyExtension, *utls.FakePreSharedKeyExtension:
+			hasPSK = true
+		}
+		filtered = append(filtered, ext)
+	}
+	// Enable real TLS 1.3 session ticket resumption when the preset omitted an empty PSK placeholder.
+	if !hasPSK {
+		filtered = append(filtered, &utls.UtlsPreSharedKeyExtension{OmitEmptyPsk: true})
+	}
+	spec.Extensions = filtered
+
+	sessCache := utlsSessionCacheH1
+	if hasH2 {
+		sessCache = utlsSessionCacheH2
 	}
 	uConn := utls.UClient(connForTLS, &utls.Config{
 		ServerName:                         serverName,
-		ClientSessionCache:                 utlsSessionCache,
+		ClientSessionCache:                 sessCache,
+		OmitEmptyPsk:                       true,
 		PreferSkipResumptionOnNilExtension: true,
 	}, utls.HelloCustom)
 	if err := uConn.ApplyPreset(&spec); err != nil {
@@ -1013,7 +1062,7 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 		return wrap(DialWS(ctx, ep, timeout))
 	default: // "auto": Happy-Eyeballs staggered parallel racer (wins in <300ms even if primary transport is blocked!)
 		perTry := timeout
-		if perTry > 4*time.Second {
+		if perTry <= 0 || perTry > 4*time.Second {
 			perTry = 4 * time.Second
 		}
 		raceWave := func(names []string, stagger time.Duration) (Conn, error) {
@@ -1038,8 +1087,8 @@ func Dial(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error)
 					}
 					epCopy := ep
 					epCopy.Transport = tr
-					// When Auto falls back past QUIC/H3, allow TCP transports to dial normally instead of re-forcing H3.
-					if tr != "quic" && tr != "h3" && (alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3" || alpnMode == "quic") {
+					// When Auto falls back past QUIC/H3-capable transports, allow TCP transports to dial normally instead of re-forcing H3.
+					if tr != "quic" && tr != "h3" && tr != "vortex" && (alpnMode == "h3" || alpnMode == "http/3" || alpnMode == "http3" || alpnMode == "quic") {
 						epCopy.ALPNMode = "auto"
 					}
 					c, err := Dial(wctx, epCopy, perTry)
@@ -1150,6 +1199,10 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 				if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
 					target = resolved
 				}
+			} else if ep.BindInterface != "" {
+				if resolved := ResolveCleanDialAddr(dctx, host, port, ep.BindInterface); resolved != "" {
+					target = resolved
+				}
 			}
 			conn, err := netDialer.DialContext(dctx, network, target)
 			if tc, ok := conn.(*net.TCPConn); ok {
@@ -1161,6 +1214,10 @@ func DialWS(ctx context.Context, ep Endpoint, timeout time.Duration) (*Carrier, 
 			target := addr
 			if ep.ResolveIP != "" {
 				if resolved := ResolveCleanDialAddr(dctx, ep.ResolveIP, port, ep.BindInterface); resolved != "" {
+					target = resolved
+				}
+			} else if ep.BindInterface != "" {
+				if resolved := ResolveCleanDialAddr(dctx, host, port, ep.BindInterface); resolved != "" {
 					target = resolved
 				}
 			}

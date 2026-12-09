@@ -8,17 +8,16 @@ const FrameBufCap = 64 * 1024
 
 var frameBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, FrameBufCap)
-		return &b
+		return new([FrameBufCap]byte)
 	},
 }
 
 // AcquireFrameBuf returns a byte slice with length 0 and capacity >= need.
-// When need <= FrameBufCap it draws from the shared 64 KB sync.Pool.
+// When need <= FrameBufCap it draws from the shared 64 KB sync.Pool with zero heap allocs.
 func AcquireFrameBuf(need int) []byte {
 	if need <= FrameBufCap {
-		bp := frameBufPool.Get().(*[]byte)
-		return (*bp)[:0]
+		bp := frameBufPool.Get().(*[FrameBufCap]byte)
+		return bp[:0:FrameBufCap]
 	}
 	return make([]byte, 0, need)
 }
@@ -29,8 +28,8 @@ func ReleaseFrameBuf(b []byte) {
 	if cap(b) != FrameBufCap {
 		return
 	}
-	full := b[:FrameBufCap]
-	frameBufPool.Put(&full)
+	bp := (*[FrameBufCap]byte)(b[:FrameBufCap])
+	frameBufPool.Put(bp)
 }
 
 // DatagramConn is an optional interface implemented by QUIC/HTTP3 carriers that support

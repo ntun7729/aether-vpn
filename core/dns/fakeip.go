@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"container/list"
 	"encoding/binary"
 	"net"
 	"strings"
@@ -13,19 +14,27 @@ const (
 	fakeIPSize uint32 = 32768                                   // 198.18.1.1 .. 198.18.129.0
 )
 
-// FakeIPPool maps domain names <-> 198.18.x.y virtual IPv4 addresses in O(1) (<0.5ms local DNS resolution).
+type fakeIPEntry struct {
+	ipNum uint32
+	dom   string
+}
+
+// FakeIPPool maps domain names <-> 198.18.x.y virtual IPv4 addresses in O(1) (<0.5ms local DNS resolution)
+// with LRU eviction so actively used domains are never evicted before stale entries after ring wraparound.
 type FakeIPPool struct {
-	mu       sync.RWMutex
-	domToIP  map[string]uint32
-	ipToDom  map[uint32]string
+	mu       sync.Mutex
+	domToEl  map[string]*list.Element
+	ipToEl   map[uint32]*list.Element
+	lru      *list.List
 	allocSeq uint32
 }
 
-// NewFakeIPPool creates a bounded 32,768-slot FakeIP ring pool.
+// NewFakeIPPool creates a bounded 32,768-slot FakeIP LRU pool.
 func NewFakeIPPool() *FakeIPPool {
 	return &FakeIPPool{
-		domToIP: make(map[string]uint32, 1024),
-		ipToDom: make(map[uint32]string, 1024),
+		domToEl: make(map[string]*list.Element, 1024),
+		ipToEl:  make(map[uint32]*list.Element, 1024),
+		lru:     list.New(),
 	}
 }
 
@@ -42,45 +51,50 @@ func IsFakeIP(ipStr string) bool {
 	return !(ip4[1] == 18 && ip4[2] == 0 && ip4[3] <= 2)
 }
 
-// Allocate returns a stable 198.18.x.y IPv4 for domain (allocating a fresh slot if unseen).
+// Allocate returns a stable 198.18.x.y IPv4 for domain (allocating a fresh slot or reusing the LRU slot if full).
 func (p *FakeIPPool) Allocate(domain string) net.IP {
 	dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
 	if dom == "" {
 		return nil
 	}
 
-	p.mu.RLock()
-	if ipNum, ok := p.domToIP[dom]; ok {
-		p.mu.RUnlock()
-		return uint32ToIPv4(ipNum)
-	}
-	p.mu.RUnlock()
-
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if ipNum, ok := p.domToIP[dom]; ok {
-		return uint32ToIPv4(ipNum)
+	if el, ok := p.domToEl[dom]; ok {
+		p.lru.MoveToFront(el)
+		return uint32ToIPv4(el.Value.(*fakeIPEntry).ipNum)
 	}
 
-	// Pick next slot in ring, skipping .0 and .255 host octets
-	for {
-		slot := p.allocSeq % fakeIPSize
+	// First fill unused slots up to fakeIPSize (skipping .0 and .255 host octets)
+	for p.allocSeq < fakeIPSize {
+		slot := p.allocSeq
 		p.allocSeq++
 		ipNum := fakeIPBase + slot
 		lastOctet := ipNum & 0xFF
 		if lastOctet == 0 || lastOctet == 255 {
 			continue
 		}
-		if oldDom := p.ipToDom[ipNum]; oldDom != "" && oldDom != dom {
-			delete(p.domToIP, oldDom)
-		}
-		p.domToIP[dom] = ipNum
-		p.ipToDom[ipNum] = dom
+		ent := &fakeIPEntry{ipNum: ipNum, dom: dom}
+		el := p.lru.PushFront(ent)
+		p.domToEl[dom] = el
+		p.ipToEl[ipNum] = el
 		return uint32ToIPv4(ipNum)
 	}
+
+	// Pool full: evict least-recently-used domain and reuse its IP slot!
+	oldest := p.lru.Back()
+	if oldest == nil {
+		return nil
+	}
+	ent := oldest.Value.(*fakeIPEntry)
+	delete(p.domToEl, ent.dom)
+	ent.dom = dom
+	p.lru.MoveToFront(oldest)
+	p.domToEl[dom] = oldest
+	return uint32ToIPv4(ent.ipNum)
 }
 
-// LookupDomain resolves a 198.18.x.y FakeIP string back to its original domain name.
+// LookupDomain resolves a 198.18.x.y FakeIP string back to its original domain name and refreshes LRU recency.
 func (p *FakeIPPool) LookupDomain(ipStr string) (string, bool) {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
@@ -91,17 +105,23 @@ func (p *FakeIPPool) LookupDomain(ipStr string) (string, bool) {
 		return "", false
 	}
 	ipNum := binary.BigEndian.Uint32(ip4)
-	p.mu.RLock()
-	dom, ok := p.ipToDom[ipNum]
-	p.mu.RUnlock()
-	return dom, ok
+	p.mu.Lock()
+	el, ok := p.ipToEl[ipNum]
+	if !ok {
+		p.mu.Unlock()
+		return "", false
+	}
+	p.lru.MoveToFront(el)
+	dom := el.Value.(*fakeIPEntry).dom
+	p.mu.Unlock()
+	return dom, true
 }
 
 // Size returns the number of active FakeIP entries.
 func (p *FakeIPPool) Size() int {
-	p.mu.RLock()
-	n := len(p.domToIP)
-	p.mu.RUnlock()
+	p.mu.Lock()
+	n := len(p.domToEl)
+	p.mu.Unlock()
 	return n
 }
 
@@ -142,8 +162,9 @@ func ParseAQuery(pkt []byte) (string, bool) {
 		return "", false
 	}
 	dom := strings.ToLower(strings.Join(parts, "."))
-	// Never FakeIP local/mDNS/arpa names
-	if strings.HasSuffix(dom, ".local") || strings.HasSuffix(dom, ".arpa") || strings.HasSuffix(dom, ".lan") || strings.HasSuffix(dom, ".internal") {
+	// Never FakeIP local/mDNS/arpa/RFC 6761 loopback names
+	if dom == "localhost" || strings.HasSuffix(dom, ".localhost") || strings.HasSuffix(dom, ".localdomain") ||
+		strings.HasSuffix(dom, ".local") || strings.HasSuffix(dom, ".arpa") || strings.HasSuffix(dom, ".lan") || strings.HasSuffix(dom, ".internal") {
 		return "", false
 	}
 	return dom, true

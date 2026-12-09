@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aether-vpn/aether/core/carrier"
@@ -50,30 +51,33 @@ func (m *ClientManager) applyPhantomRuntimeKnobs(ps *phantom.Session) {
 	if ps == nil {
 		return
 	}
+	m.mu.RLock()
 	pm := strings.TrimSpace(m.cfg.PaddingMode)
+	mm := strings.TrimSpace(m.cfg.MorphMode)
+	wp := strings.TrimSpace(m.cfg.WindowProfile)
+	sm := strings.TrimSpace(m.cfg.StripedMode)
+	redCtrl := m.cfg.RedundantCtrl
+	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
+	fm := strings.TrimSpace(m.cfg.FECMode)
+	m.mu.RUnlock()
 	if pm == "" {
 		pm = "balanced"
 	}
 	ps.SetPaddingMode(pm)
-	mm := strings.TrimSpace(m.cfg.MorphMode)
 	if mm == "" {
 		mm = "phantom"
 	}
 	ps.SetMorphMode(mm)
-	wp := strings.TrimSpace(m.cfg.WindowProfile)
 	if wp == "" {
 		wp = "auto"
 	}
 	ps.SetWindowProfile(wp)
-	sm := strings.TrimSpace(m.cfg.StripedMode)
 	if sm == "" {
 		sm = "smart"
 	}
 	ps.SetStripedMode(sm)
-	ps.SetRedundantCtrl(m.cfg.RedundantCtrl)
-	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
+	ps.SetRedundantCtrl(redCtrl)
 	ps.SetAsymmetricSwarm(asym)
-	fm := strings.TrimSpace(m.cfg.FECMode)
 	if fm == "" {
 		fm = "auto"
 	}
@@ -85,9 +89,12 @@ func (m *ClientManager) dialNewPhantomSession(ctx context.Context, ep carrier.En
 	m.ticketMu.Lock()
 	var ticket []byte
 	var root [32]byte
-	if m.cfg.ZeroRTT == nil || *m.cfg.ZeroRTT {
-		ticket = append([]byte(nil), m.phantomTicket...)
+	if (m.cfg.ZeroRTT == nil || *m.cfg.ZeroRTT) && len(m.phantomTicket) > 0 {
+		ticket = m.phantomTicket
 		root = m.phantomRoot
+		// Consume single-use 0-RTT ticket immediately so a retry never replays it!
+		m.phantomTicket = nil
+		clear(m.phantomRoot[:])
 	}
 	m.ticketMu.Unlock()
 
@@ -95,7 +102,7 @@ func (m *ClientManager) dialNewPhantomSession(ctx context.Context, ep carrier.En
 		PSK:      m.psk,
 		CipherID: phantom.ParseCipherID(m.cfg.Cipher),
 		PQLevel:  m.effectivePhantomPQLevel(),
-		Tuning:   m.runtimeTuning(),
+		Tuning:   m.runtimeTuningFor(ep),
 	}
 
 	// Honor explicit ALPN=h3 on Lane 0 when endpoint supports UDP/443 (with instant TCP /p fallback inside DialSession);
@@ -105,12 +112,14 @@ func (m *ClientManager) dialNewPhantomSession(ctx context.Context, ep carrier.En
 		strings.HasPrefix(lowURL, "ws://") || strings.HasPrefix(lowURL, "http://")
 	alpn := strings.ToLower(strings.TrimSpace(dialEp.ALPNMode))
 	useH3Lane0 := !isTCPOnly && (alpn == "h3" || alpn == "http/3" || alpn == "http3" || alpn == "quic")
+	var psRef atomic.Pointer[phantom.Session]
 	ps, err := phantom.DialSession(ctx, dialEp, hsCfg, useH3Lane0, m.cfg.DialTimeout, ticket, root, func() {
-		m.onPhantomLaneClosed()
+		m.onPhantomLaneClosedFor(psRef.Load())
 	})
 	if err != nil {
 		return nil, err
 	}
+	psRef.Store(ps)
 
 	m.applyPhantomRuntimeKnobs(ps)
 	ps.SetOnTicket(func(t []byte, r [32]byte) {
@@ -163,14 +172,14 @@ func (m *ClientManager) attachExtraPhantomLaneWithID(ps *phantom.Session, ep car
 	dctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 	defer cancel()
 	if err := phantom.AttachLane(dctx, ps, dialEp, m.psk, laneID, useH3, m.cfg.DialTimeout, func() {
-		m.onPhantomLaneClosed()
+		m.onPhantomLaneClosedFor(ps)
 	}); err != nil {
 		return 0, err
 	}
 	return laneID, nil
 }
 
-func (m *ClientManager) onPhantomLaneClosed() {
+func (m *ClientManager) onPhantomLaneClosedFor(closedPS *phantom.Session) {
 	if m.closed.Load() {
 		return
 	}
@@ -178,20 +187,24 @@ func (m *ClientManager) onPhantomLaneClosed() {
 	ps := m.phantomSess
 	epIdx := m.epIndex
 	target := m.cfg.Carriers
+	var ep carrier.Endpoint
+	hasEp := epIdx < len(m.cfg.Endpoints)
+	if hasEp {
+		ep = m.cfg.Endpoints[epIdx]
+	}
 	m.mu.RUnlock()
-	if ps == nil {
+	if ps == nil || (closedPS != nil && ps != closedPS) {
 		return
 	}
 	if ps.LaneCount() == 0 {
-		go func() {
+		go func(dead *phantom.Session) {
 			ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
 			defer cancel()
-			_ = m.failover(ctx, false)
-		}()
+			_ = m.failoverFor(ctx, false, nil, dead, nil, nil)
+		}(ps)
 		return
 	}
-	if !m.idleMode.Load() && ps.LaneCount() < target && epIdx < len(m.cfg.Endpoints) {
-		ep := m.cfg.Endpoints[epIdx]
+	if !m.idleMode.Load() && ps.LaneCount() < target && hasEp {
 		go m.attachExtraPhantomLane(ps, ep, ps.LaneCount())
 	}
 }

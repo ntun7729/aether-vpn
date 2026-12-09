@@ -185,7 +185,16 @@ func (f *fragConn) writeChunked(p []byte) error {
 		_, err := f.Conn.Write(p)
 		return err
 	}
+	// Fragment the leading 256 bytes (TLS header + SNI area) in small jittered chunks, then emit the
+	// tail (e.g. Chrome PQ X25519MLKEM768 1.2 KB keyshare) in one normal segment so strict mode never
+	// burns 2–8 seconds of sleep per handshake!
+	const smallChunkBudget = 256
+	written := 0
 	for len(p) > 0 {
+		if written >= smallChunkBudget {
+			_, err := f.Conn.Write(p)
+			return err
+		}
 		sz := randBetween(f.minSize, f.maxSize)
 		if sz > len(p) {
 			sz = len(p)
@@ -194,6 +203,7 @@ func (f *fragConn) writeChunked(p []byte) error {
 			return err
 		}
 		p = p[sz:]
+		written += sz
 		if len(p) > 0 {
 			ms := randBetween(f.minMs, f.maxMs)
 			if ms > 0 {

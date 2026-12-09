@@ -4,6 +4,7 @@ package carrier
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"syscall"
 )
@@ -60,9 +61,11 @@ func listenUDPInterface(iface string) (*net.UDPConn, error) {
 			return sockErr
 		},
 	}
+	var lastErr error
 	for _, pair := range [][2]string{{"udp", ":0"}, {"udp4", "0.0.0.0:0"}} {
 		pc, err := lc.ListenPacket(context.Background(), pair[0], pair[1])
 		if err != nil {
+			lastErr = err
 			continue
 		}
 		if uc, ok := pc.(*net.UDPConn); ok {
@@ -70,6 +73,5 @@ func listenUDPInterface(iface string) (*net.UDPConn, error) {
 		}
 		_ = pc.Close()
 	}
-	uc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	return tuneUDPSocketBuffers(uc), err
+	return nil, fmt.Errorf("aether/carrier: failed to bind UDP socket to interface %q: %w", iface, lastErr)
 }

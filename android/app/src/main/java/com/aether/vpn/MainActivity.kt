@@ -467,6 +467,9 @@ private data class LiveTelemetry(
     val upMbps: Double = 0.0,
     val connectedSec: Long = 0,
     val activeTransport: String = "",
+    val udpMode: String = "",
+    val zeroCopyActive: Boolean = false,
+    val realityActive: Boolean = false,
     val pqActive: Boolean = false,
     val pqLevel: String = "",
     val transcriptBound: Boolean = false,
@@ -516,6 +519,12 @@ private fun extractHost(url: String): String {
 }
 
 private fun transportLabel(transport: String): String = when (transport.lowercase(Locale.US)) {
+    "spectra-quic" -> "Spectra QUIC"
+    "spectra-reality" -> "Spectra REALITY"
+    "spectra-h3-dgram" -> "Spectra H3+DG"
+    "spectra-h3" -> "Spectra H3"
+    "spectra-h2" -> "Spectra H2"
+    "spectra", "sp" -> "Spectra"
     "quanta-h3" -> "Quanta H3"
     "quanta-h2" -> "Quanta H2"
     "quanta", "q" -> "Quanta"
@@ -585,6 +594,7 @@ private fun fingerprintLabel(fp: String): String = when (fp.lowercase(Locale.US)
 }
 
 private fun protocolProfileLabel(profile: String): String = when (profile.lowercase(Locale.US)) {
+    "spectra" -> "Aether-Spectra"
     "quanta" -> "Aether-Quanta"
     "strata", "prism" -> "Aether-Strata"
     "phantom" -> "PHANTOM"
@@ -628,6 +638,9 @@ private fun normalizedPath(path: String): String {
 }
 
 private fun inferProtocolProfile(c: AetherConfig): String = when {
+    c.cipher.equals("xchacha20-poly1305", ignoreCase = true) &&
+        c.transport.equals("spectra", ignoreCase = true) &&
+        c.pqLevel.equals("1024", ignoreCase = true) -> "spectra"
     c.cipher.equals("xchacha20-poly1305", ignoreCase = true) &&
         c.transport.equals("quanta", ignoreCase = true) &&
         c.pqLevel.equals("1024", ignoreCase = true) -> "quanta"
@@ -1256,6 +1269,9 @@ private fun AetherApp(
                                 upMbps = smoothUp,
                                 connectedSec = ((nowMs - startElapsedMs) / 1000L).coerceAtLeast(0L),
                                 activeTransport = j.optNonNullString("active_transport", ""),
+                                udpMode = j.optNonNullString("udp_mode", ""),
+                                zeroCopyActive = j.optBoolean("zero_copy_active", false),
+                                realityActive = j.optBoolean("reality_active", false),
                                 pqActive = j.optBoolean("pq_active", false),
                                 pqLevel = j.optNonNullString("pq_level", ""),
                                 transcriptBound = j.optBoolean("transcript_bound", false),
@@ -2541,7 +2557,7 @@ private fun TunnelTab(
                             "${telemetry.endpoint} · ${transportLabel(liveTr)} · ${fmtDuration(telemetry.connectedSec)}$swipeHint"
                         }
                         telemetry.connecting -> {
-                            val dialLabel = if (cfg.transport.equals("quanta", ignoreCase = true)) {
+                            val dialLabel = if (cfg.transport.equals("quanta", ignoreCase = true) || cfg.transport.equals("spectra", ignoreCase = true)) {
                                 "1:1 zero-mux"
                             } else {
                                 "${cfg.carriers}C pool"
@@ -2573,6 +2589,10 @@ private fun TunnelTab(
                     val badges = buildList {
                         add(pqBadge)
                         if (telemetry.transcriptBound) add("HKDF-v${telemetry.protocolVersion.coerceAtLeast(1)}")
+                        if (telemetry.udpMode.equals("datagram", ignoreCase = true)) add("UDP Datagrams")
+                        else if (telemetry.udpMode.equals("priority-lane", ignoreCase = true)) add("UDP Fast-Lane")
+                        if (telemetry.realityActive) add("REALITY TLS")
+                        if (telemetry.zeroCopyActive) add("Vision 0-Copy")
                         if (telemetry.echAccepted) add("ECH ✓")
                         if (telemetry.fakeIpActive) add("FakeIP (${telemetry.fakeIpEntries})")
                         if (telemetry.rttMs > 0) add("${telemetry.rttMs}ms")
@@ -3318,6 +3338,7 @@ private fun ProtocolSubScreen(
     var selectedFecMode by remember(cfg.fecMode, pullGen) { mutableStateOf(cfg.fecMode.ifBlank { "auto" }) }
     var zeroRtt by remember(cfg.zeroRtt, pullGen) { mutableStateOf(cfg.zeroRtt) }
     var asymmetricSwarm by remember(cfg.asymmetricSwarm, pullGen) { mutableStateOf(cfg.asymmetricSwarm) }
+    var directZeroCopy by remember(cfg.directZeroCopy, pullGen) { mutableStateOf(cfg.directZeroCopy) }
 
     fun buildProtocolConfig(): AetherConfig {
         val next = cfg.copy(
@@ -3331,7 +3352,8 @@ private fun ProtocolSubScreen(
             redundantCtrl = redundantCtrl,
             fecMode = selectedFecMode,
             zeroRtt = zeroRtt,
-            asymmetricSwarm = asymmetricSwarm
+            asymmetricSwarm = asymmetricSwarm,
+            directZeroCopy = directZeroCopy
         )
         return next.copy(protocolProfile = inferProtocolProfile(next))
     }
@@ -3352,12 +3374,13 @@ private fun ProtocolSubScreen(
         redundantCtrl != cfg.redundantCtrl ||
         !selectedFecMode.equals(cfg.fecMode.ifBlank { "auto" }, ignoreCase = true) ||
         zeroRtt != cfg.zeroRtt ||
-        asymmetricSwarm != cfg.asymmetricSwarm
+        asymmetricSwarm != cfg.asymmetricSwarm ||
+        directZeroCopy != cfg.directZeroCopy
 
     LaunchedEffect(
         isDirty, selectedTransport, selectedCarriers, selectedWindow,
         selectedStriped, selectedConnRotate, selectedPingSec, idlePower, redundantCtrl,
-        selectedFecMode, zeroRtt, asymmetricSwarm, cfg
+        selectedFecMode, zeroRtt, asymmetricSwarm, directZeroCopy, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
@@ -3370,6 +3393,7 @@ private fun ProtocolSubScreen(
     DisposableEffect(Unit) { onDispose { onFloatingSave(null) } }
 
     val protocolModes = listOf(
+        Triple("spectra", "Aether-Spectra (Dual-Mode Stealth + UDP)", "Zero-Magic PQ · REALITY TLS + Masked QUIC Datagrams on VPS · Rotating H3/H2 + UDP Fast-Lane on Edge"),
         Triple("quanta", "Aether-Quanta (1:1 Zero-Mux QUIC)", "1:1 Native QUIC/H3 & H2 Direct Streams · 0 HoL · 0-RTT Open · ML-KEM-1024 · CF Tunnel / Railway"),
         Triple("strata", "Aether-Strata (Multi-ALPN Swarm)", "Shared-QUIC Full-Duplex H3 Express/Media + WS/H2 Bulk · Exact N Sockets · ML-KEM-1024 · Copa"),
         Triple("phantom", "PHANTOM v2.2 (Standalone)", "Zero-Magic Cells · Full-Duplex H3/H2-gRPC + WS · Shared-QUIC · CellFEC · Noise PQ · /p"),
@@ -3380,6 +3404,7 @@ private fun ProtocolSubScreen(
 
     data class TransportBento(val key: String, val title: String, val badge: String, val subtitle: String)
     val transports = listOf(
+        TransportBento("spectra", "Aether-Spectra", "STEALTH + DG", "REALITY / Masked QUIC + RFC 9221 UDP Datagrams · Zero-Magic Edge H3/H2"),
         TransportBento("quanta", "Aether-Quanta", "ZERO-MUX H3", "1:1 Native QUIC/H2 Streams · 0 HoL · 0-RTT · CF Tunnel / Railway"),
         TransportBento("strata", "Aether-Strata", "MULTI-ALPN", "Shared-QUIC H3 Express/Media + WS/H2 Bulk · Exact N"),
         TransportBento("auto", "AUTO", "SMART", "Helix v2.1 → Vortex H3/H2 → WS → H3"),
@@ -3466,8 +3491,8 @@ private fun ProtocolSubScreen(
                 )
             }
         ) {
-            // Dual flagship full-width tiles (Aether-Quanta Zero-Mux + Aether-Strata Multi-ALPN), followed by balanced 2x3 Bento grid
-            transports.take(2).forEach { heroItem ->
+            // Top flagship full-width tiles (Aether-Spectra, Aether-Quanta, Aether-Strata), followed by balanced 2x3 Bento grid
+            transports.take(3).forEach { heroItem ->
                 BentoOptionTile(
                     title = heroItem.title,
                     badge = heroItem.badge,
@@ -3477,7 +3502,7 @@ private fun ProtocolSubScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
             }
-            transports.drop(2).chunked(2).forEach { pair ->
+            transports.drop(3).chunked(2).forEach { pair ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -3728,6 +3753,13 @@ private fun ProtocolSubScreen(
                     }
                 }
             }
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "Spectra Direct Zero-Copy (Vision)",
+                subtitle = "Direct VPS only: bypass double encryption after PQ handshake + 5-packet TLS de-fingerprinting (Edge always keeps full inner AEAD)",
+                checked = directZeroCopy,
+                onCheckedChange = { directZeroCopy = it }
+            )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
                 title = "0-RTT Encrypted Resumption Tickets",

@@ -58,55 +58,62 @@ func MatchTOTPPath(psk []byte, reqPath string, now time.Time) string {
 	if len(psk) == 0 {
 		return ""
 	}
-	// Fast prefix reject so normal static/decoy traffic skips HMAC work
-	if !strings.HasPrefix(reqPath, "/v3/cdn/") &&
-		!strings.HasPrefix(reqPath, "/api/v2/metrics/") &&
-		!strings.HasPrefix(reqPath, "/assets/js/") &&
-		!strings.HasPrefix(reqPath, "/static/media/") {
+	// Fast prefix dispatch to the single matching slot (0..3), cutting server HMAC work by 4x!
+	var slot int
+	switch {
+	case strings.HasPrefix(reqPath, "/v3/cdn/"):
+		slot = 0
+	case strings.HasPrefix(reqPath, "/api/v2/metrics/"):
+		slot = 1
+	case strings.HasPrefix(reqPath, "/assets/js/"):
+		slot = 2
+	case strings.HasPrefix(reqPath, "/static/media/"):
+		slot = 3
+	default:
 		return ""
 	}
 	curEp := now.Unix() / TOTPEpochSeconds
 	for delta := int64(-1); delta <= 1; delta++ {
 		ep := curEp + delta
-		for slot := 0; slot < TOTPSlotCount; slot++ {
-			base := formatTOTPPath(slot, computeTOTPTag(psk, ep, slot))
-			if len(reqPath) == len(base) {
-				if hmac.Equal([]byte(reqPath), []byte(base)) {
-					return "ws"
-				}
-				continue
+		base := formatTOTPPath(slot, computeTOTPTag(psk, ep, slot))
+		if len(reqPath) == len(base) {
+			if hmac.Equal([]byte(reqPath), []byte(base)) {
+				return "ws"
 			}
-			if len(reqPath) > len(base)+1 && reqPath[len(base)] == '/' && hmac.Equal([]byte(reqPath[:len(base)]), []byte(base)) {
-				switch reqPath[len(base):] {
-				case "/q":
-					return "quanta"
-				case "/p":
-					return "phantom"
-				case "/vortex":
-					return "vortex"
-				case "/helix":
-					return "helix"
-				case "/h2", "/h3", "/quic":
-					return "h2"
-				case "/xhttp":
-					return "xhttp"
-				case "/grpc":
-					return "grpc"
-				case "/rpc":
-					return "rpc"
-				case "/wsh2":
-					return "wsh2"
-				case "/asset":
-					return "asset"
-				case "/range":
-					return "range"
-				case "/doh":
-					return "doh"
-				case "/pulse":
-					return "pulse"
-				case "/cfg":
-					return "cfg"
-				}
+			continue
+		}
+		if len(reqPath) > len(base)+1 && reqPath[len(base)] == '/' && hmac.Equal([]byte(reqPath[:len(base)]), []byte(base)) {
+			switch reqPath[len(base):] {
+			case "/sp":
+				return "spectra"
+			case "/q":
+				return "quanta"
+			case "/p":
+				return "phantom"
+			case "/vortex":
+				return "vortex"
+			case "/helix":
+				return "helix"
+			case "/h2", "/h3", "/quic":
+				return "h2"
+			case "/xhttp":
+				return "xhttp"
+			case "/grpc":
+				return "grpc"
+			case "/rpc":
+				return "rpc"
+			case "/wsh2":
+				return "wsh2"
+			case "/asset":
+				return "asset"
+			case "/range":
+				return "range"
+			case "/doh":
+				return "doh"
+			case "/pulse":
+				return "pulse"
+			case "/cfg":
+				return "cfg"
 			}
 		}
 	}

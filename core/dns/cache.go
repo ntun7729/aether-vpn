@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,8 +52,9 @@ type Cache struct {
 	resolver   *net.Resolver
 	rrIdx      atomic.Uint32
 	filterAAAA atomic.Bool
-	flightMu   sync.Mutex
-	flights    map[string]*lookupFlight
+	flightMu     sync.Mutex
+	flights      map[string]*lookupFlight
+	swrFailUntil map[string]time.Time
 }
 
 // SetFilterAAAA toggles whether encrypted DNS LookupIP skips AAAA fallback when A records are absent.
@@ -65,10 +68,11 @@ func NewCache(ttl time.Duration) *Cache {
 		ttl = 60 * time.Second
 	}
 	return &Cache{
-		entries: make(map[string]cacheEntry, 256),
-		ttl:     ttl,
-		lastGC:  time.Now(),
-		flights: make(map[string]*lookupFlight),
+		entries:      make(map[string]cacheEntry, 256),
+		ttl:          ttl,
+		lastGC:       time.Now(),
+		flights:      make(map[string]*lookupFlight),
+		swrFailUntil: make(map[string]time.Time),
 	}
 }
 
@@ -101,12 +105,12 @@ func (c *Cache) SetUpstreams(addrs []string) {
 		res = &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				d := &net.Dialer{Timeout: 2500 * time.Millisecond}
-				start := int(c.rrIdx.Add(1)-1) % len(targets)
+				start := int((c.rrIdx.Add(1) - 1) % uint32(len(targets)))
 				var lastErr error
 				for i := 0; i < len(targets); i++ {
 					target := targets[(start+i)%len(targets)]
-					conn, err := d.DialContext(ctx, network, target)
+					// Guard UDP upstream dials against DNS-rebinding SSRF!
+					conn, err := dialUpstreamGuarded(ctx, network, target, 2500*time.Millisecond)
 					if err == nil {
 						return conn, nil
 					}
@@ -123,6 +127,8 @@ func (c *Cache) SetUpstreams(addrs []string) {
 	c.gen++
 	c.entries = make(map[string]cacheEntry, 256)
 	c.mu.Unlock()
+	// Evict retired pooled DoT/DoQ connections so switching upstreams never leaks FDs/goroutines.
+	pruneRetiredEncryptedPools(cleaned)
 }
 
 // Upstreams returns a copy of the configured upstream DNS servers.
@@ -145,6 +151,39 @@ func clampTTL(got, fallback, lo, hi time.Duration, hasTTL bool) time.Duration {
 	return got
 }
 
+func cloneIPSlice(in []net.IP) []net.IP {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]net.IP, len(in))
+	copy(out, in)
+	return out
+}
+
+func (c *Cache) maybeTriggerSWR(clean string, res *net.Resolver, upstreams []string, lookupGen uint64, now time.Time) {
+	c.flightMu.Lock()
+	if _, active := c.flights[clean]; active {
+		c.flightMu.Unlock()
+		return
+	}
+	if until, ok := c.swrFailUntil[clean]; ok && now.Before(until) {
+		c.flightMu.Unlock()
+		return
+	}
+	if len(c.swrFailUntil) > 2048 {
+		for k, u := range c.swrFailUntil {
+			if !now.Before(u) {
+				delete(c.swrFailUntil, k)
+			}
+		}
+	}
+	// Reserve singleflight slot before spawning goroutine so hot domains spawn at most 1 refresh!
+	fl := &lookupFlight{done: make(chan struct{})}
+	c.flights[clean] = fl
+	c.flightMu.Unlock()
+	go c.runFlight(fl, clean, res, upstreams, lookupGen, true)
+}
+
 // LookupIP resolves host using real-TTL caching, NXDOMAIN negative caching, SWR background refresh,
 // and singleflight deduplication.
 func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
@@ -160,25 +199,25 @@ func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 	c.mu.RLock()
 	ent, found := c.entries[clean]
 	res := c.resolver
-	upstreams := append([]string(nil), c.upstreams...)
+	upstreams := c.upstreams // immutable slice replaced atomically by SetUpstreams (0 allocs on cache hit!)
 	lookupGen := c.gen
 	c.mu.RUnlock()
 
 	if found {
 		if now.Before(ent.expiresAt) {
-			// Proactive SWR prefetch when >=75% of TTL has elapsed
+			// Proactive SWR prefetch when >=75% of TTL has elapsed (deduplicated under flightMu!)
 			if !ent.nxdomain && !ent.refreshAt.IsZero() && now.After(ent.refreshAt) {
-				go func() { _, _ = c.resolveAndStore(context.Background(), clean, res, upstreams, lookupGen) }()
+				c.maybeTriggerSWR(clean, res, upstreams, lookupGen, now)
 			}
 			if ent.nxdomain {
 				return nil, ErrNXDomain
 			}
-			return ent.ips, nil
+			return cloneIPSlice(ent.ips), nil
 		}
 		// Stale-While-Revalidate: serve stale IPs instantly within grace window while refreshing in background!
 		if !ent.nxdomain && len(ent.ips) > 0 && now.Before(ent.staleUntil) {
-			go func() { _, _ = c.resolveAndStore(context.Background(), clean, res, upstreams, lookupGen) }()
-			return ent.ips, nil
+			c.maybeTriggerSWR(clean, res, upstreams, lookupGen, now)
+			return cloneIPSlice(ent.ips), nil
 		}
 	}
 
@@ -186,24 +225,30 @@ func (c *Cache) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 }
 
 func (c *Cache) resolveAndStore(ctx context.Context, clean string, res *net.Resolver, upstreams []string, lookupGen uint64) ([]net.IP, error) {
+	// Singleflight: coalesce concurrent lookups for the same domain (both leader & followers honor ctx.Done!)
+	c.flightMu.Lock()
+	fl, ok := c.flights[clean]
+	if !ok {
+		fl = &lookupFlight{done: make(chan struct{})}
+		c.flights[clean] = fl
+		c.flightMu.Unlock()
+		go c.runFlight(fl, clean, res, upstreams, lookupGen, false)
+	} else {
+		c.flightMu.Unlock()
+	}
+
+	select {
+	case <-fl.done:
+		return cloneIPSlice(fl.ips), fl.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, upstreams []string, lookupGen uint64, isSWR bool) {
 	if res == nil {
 		res = net.DefaultResolver
 	}
-
-	// Singleflight: coalesce concurrent lookups for the same domain
-	c.flightMu.Lock()
-	if fl, ok := c.flights[clean]; ok {
-		c.flightMu.Unlock()
-		select {
-		case <-fl.done:
-			return fl.ips, fl.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	fl := &lookupFlight{done: make(chan struct{})}
-	c.flights[clean] = fl
-	c.flightMu.Unlock()
 
 	lookupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	var ips []net.IP
@@ -220,9 +265,10 @@ func (c *Cache) resolveAndStore(ctx context.Context, clean string, res *net.Reso
 		}
 	}
 	if hasEncrypted {
-		start := int(c.rrIdx.Add(1)-1) % len(upstreams)
+		start := int((c.rrIdx.Add(1) - 1) % uint32(len(upstreams)))
 		queryQType := func(qtype uint16) ([]net.IP, time.Duration, bool, bool, error) {
-			q, qerr := BuildSimpleQuery(uint16(c.rrIdx.Add(1)), clean, qtype)
+			txID := uint16(rand.Uint32())
+			q, qerr := BuildSimpleQuery(txID, clean, qtype)
 			if qerr != nil {
 				return nil, 0, false, false, qerr
 			}
@@ -238,25 +284,62 @@ func (c *Cache) resolveAndStore(ctx context.Context, clean string, res *net.Reso
 					if len(parsed) > 0 {
 						return parsed, ttl, gotTTL, false, nil
 					}
-					lastErr = fmt.Errorf("no records (qtype=%d) for %s", qtype, clean)
+					if rcode == 0 {
+						// Authoritative NOERROR NODATA: stop cascading across every remaining upstream!
+						return nil, ttl, gotTTL, false, fmt.Errorf("no records (qtype=%d) for %s", qtype, clean)
+					}
+					lastErr = fmt.Errorf("dns rcode=%d (qtype=%d) for %s", rcode, qtype, clean)
 				} else {
 					lastErr = uerr
 				}
 			}
 			return nil, 0, false, false, lastErr
 		}
-		ips, entryTTL, hasTTL, isNX, err = queryQType(1) // A record first (IPv4-first container hosts)
-		if !isNX && (err != nil || len(ips) == 0) && !c.filterAAAA.Load() {
-			if v6ips, v6ttl, v6HasTTL, v6NX, v6err := queryQType(28); v6err == nil && len(v6ips) > 0 {
-				ips = v6ips
-				entryTTL = v6ttl
-				hasTTL = v6HasTTL
+		if c.filterAAAA.Load() {
+			ips, entryTTL, hasTTL, isNX, err = queryQType(1)
+		} else {
+			// Query A and AAAA concurrently so IPv6-only domains don't wait for A failover and dual-stack gets Happy-Eyeballs!
+			type qRes struct {
+				ips    []net.IP
+				ttl    time.Duration
+				hasTTL bool
+				isNX   bool
+				err    error
+			}
+			v6Ch := make(chan qRes, 1)
+			go func() {
+				v6ips, v6ttl, v6HasTTL, v6NX, v6err := queryQType(28)
+				v6Ch <- qRes{v6ips, v6ttl, v6HasTTL, v6NX, v6err}
+			}()
+			v4ips, v4ttl, v4HasTTL, v4NX, v4err := queryQType(1)
+			v6 := <-v6Ch
+			if len(v4ips) > 0 || len(v6.ips) > 0 {
+				ips = make([]net.IP, 0, len(v4ips)+len(v6.ips))
+				ips = append(ips, v4ips...)
+				ips = append(ips, v6.ips...)
+				if v4HasTTL && v6.hasTTL {
+					entryTTL = min(v4ttl, v6.ttl)
+					hasTTL = true
+				} else if v4HasTTL {
+					entryTTL = v4ttl
+					hasTTL = true
+				} else if v6.hasTTL {
+					entryTTL = v6.ttl
+					hasTTL = true
+				}
 				err = nil
-			} else if v6NX {
+			} else if v4NX || v6.isNX {
 				isNX = true
-				entryTTL = v6ttl
-				hasTTL = v6HasTTL
+				if v4NX {
+					entryTTL, hasTTL = v4ttl, v4HasTTL
+				} else {
+					entryTTL, hasTTL = v6.ttl, v6.hasTTL
+				}
 				err = ErrNXDomain
+			} else if v4err != nil {
+				err = v4err
+			} else {
+				err = v6.err
 			}
 		}
 	} else {
@@ -286,7 +369,7 @@ func (c *Cache) resolveAndStore(ctx context.Context, clean string, res *net.Reso
 		}
 		c.mu.Lock()
 		if c.gen == lookupGen {
-			if len(c.entries) >= 4096 && now.Sub(c.lastGC) >= 5*time.Second {
+			if len(c.entries) >= maxCacheEntries || (len(c.entries) >= 4096 && now.Sub(c.lastGC) >= 5*time.Second) {
 				for k, v := range c.entries {
 					if now.After(v.staleUntil) {
 						delete(c.entries, k)
@@ -321,17 +404,20 @@ func (c *Cache) resolveAndStore(ctx context.Context, clean string, res *net.Reso
 	close(fl.done)
 
 	c.flightMu.Lock()
-	delete(c.flights, clean)
-	c.flightMu.Unlock()
-
-	if err != nil {
-		return nil, err
+	if c.flights[clean] == fl {
+		delete(c.flights, clean)
 	}
-	return ips, nil
+	if isSWR && err != nil && !isNX {
+		c.swrFailUntil[clean] = time.Now().Add(5 * time.Second)
+	} else {
+		delete(c.swrFailUntil, clean)
+	}
+	c.flightMu.Unlock()
 }
 
 type udpDNSEntry struct {
 	raw        []byte
+	cachedAt   time.Time
 	refreshAt  time.Time
 	expiresAt  time.Time
 	staleUntil time.Time
@@ -383,18 +469,21 @@ func questionEnd(pkt []byte) (int, bool) {
 	return pos + 4, true
 }
 
-// QueryKey extracts "qname|qtype" from a standard UDP DNS query packet.
-func QueryKey(pkt []byte) (string, bool) {
+func parseQuestionKey(pkt []byte, requireQuery bool) (key string, qtype uint16, qclass uint16, qEnd int, ok bool) {
 	if len(pkt) < 17 {
-		return "", false
+		return "", 0, 0, 0, false
 	}
-	// QR must be 0 (query) and QDCOUNT == 1
-	if pkt[2]&0x80 != 0 || binary.BigEndian.Uint16(pkt[4:6]) != 1 {
-		return "", false
+	if requireQuery && pkt[2]&0x80 != 0 {
+		return "", 0, 0, 0, false
 	}
+	if binary.BigEndian.Uint16(pkt[4:6]) != 1 {
+		return "", 0, 0, 0, false
+	}
+	var buf [300]byte
+	n := 0
 	pos := 12
-	var parts []string
 	foundRoot := false
+	labels := 0
 	for pos < len(pkt) {
 		l := int(pkt[pos])
 		if l == 0 {
@@ -402,44 +491,68 @@ func QueryKey(pkt []byte) (string, bool) {
 			foundRoot = true
 			break
 		}
-		if l&0xc0 != 0 || l > 63 || pos+1+l > len(pkt) {
-			return "", false
+		if l&0xc0 != 0 || l > 63 || pos+1+l > len(pkt) || n+1+l > 260 {
+			return "", 0, 0, 0, false
 		}
-		parts = append(parts, strings.ToLower(string(pkt[pos+1:pos+1+l])))
+		if labels > 0 {
+			buf[n] = '.'
+			n++
+		}
+		for i := 0; i < l; i++ {
+			ch := pkt[pos+1+i]
+			if ch >= 'A' && ch <= 'Z' {
+				ch += 'a' - 'A'
+			}
+			buf[n] = ch
+			n++
+		}
+		labels++
 		pos += 1 + l
 	}
-	if !foundRoot || len(parts) == 0 || pos+4 > len(pkt) {
-		return "", false
+	if !foundRoot || labels == 0 || pos+4 > len(pkt) {
+		return "", 0, 0, 0, false
 	}
-	qtype := binary.BigEndian.Uint16(pkt[pos : pos+2])
-	return fmt.Sprintf("%s|%d", strings.Join(parts, "."), qtype), true
+	qtype = binary.BigEndian.Uint16(pkt[pos : pos+2])
+	qclass = binary.BigEndian.Uint16(pkt[pos+2 : pos+4])
+	b := buf[:n]
+	b = append(b, '|')
+	b = strconv.AppendUint(b, uint64(qtype), 10)
+	b = append(b, '|')
+	b = strconv.AppendUint(b, uint64(qclass), 10)
+	return string(b), qtype, qclass, pos + 4, true
+}
+
+// QueryKey extracts "qname|qtype|qclass" from a standard UDP DNS query packet (stack-buffered, 1 alloc).
+func QueryKey(pkt []byte) (string, bool) {
+	key, _, _, _, ok := parseQuestionKey(pkt, true)
+	return key, ok
 }
 
 // IsAAAAQuery returns true if pkt is a standard DNS query for QTYPE=28 (AAAA / IPv6).
 func IsAAAAQuery(pkt []byte) bool {
-	key, ok := QueryKey(pkt)
-	return ok && strings.HasSuffix(key, "|28")
+	_, qtype, _, _, ok := parseQuestionKey(pkt, true)
+	return ok && qtype == 28
 }
 
 // IsHTTPSOrSVCBQuery returns true if pkt is a DNS query for QTYPE=65 (HTTPS) or QTYPE=64 (SVCB).
 // Intercepting these locally when FakeIP or FilterAAAA is active prevents RTT stalls and ipv4hint/ipv6hint leaks!
 func IsHTTPSOrSVCBQuery(pkt []byte) bool {
-	key, ok := QueryKey(pkt)
-	return ok && (strings.HasSuffix(key, "|65") || strings.HasSuffix(key, "|64"))
+	_, qtype, _, _, ok := parseQuestionKey(pkt, true)
+	return ok && (qtype == 65 || qtype == 64)
 }
 
 // BuildEmptyNoError builds a minimal valid DNS NOERROR response with 0 answers (cleanly stripping EDNS0 OPT).
-// Used on IPv4-only container hosts (Railway/Render) and for FakeIP HTTPS/SVCB suppression.
+// Returns nil on malformed/truncated queries instead of emitting an invalid packet.
 func BuildEmptyNoError(query []byte) []byte {
-	if len(query) < 12 {
+	if len(query) < 17 {
 		return nil
 	}
-	end := len(query)
-	if qEnd, ok := questionEnd(query); ok {
-		end = qEnd
+	qEnd, ok := questionEnd(query)
+	if !ok {
+		return nil
 	}
-	resp := make([]byte, end)
-	copy(resp, query[:end])
+	resp := make([]byte, qEnd)
+	copy(resp, query[:qEnd])
 	resp[2] = (query[2] & 0x01) | 0x80 // QR=1, preserve RD bit accurately
 	resp[3] = 0x80                     // RA=1, RCODE=0 (NOERROR)
 	binary.BigEndian.PutUint16(resp[4:6], 1)
@@ -449,7 +562,89 @@ func BuildEmptyNoError(query []byte) []byte {
 	return resp
 }
 
-// Get returns a fresh cached DNS response with its Transaction ID rewritten to match query.
+// rewriteCachedDNSResponse prepares a response copy with matching TxID, 0x20 QNAME case, and decremented RR TTLs.
+func rewriteCachedDNSResponse(ent udpDNSEntry, query []byte, now time.Time, stale bool) []byte {
+	out := make([]byte, len(ent.raw))
+	copy(out, ent.raw)
+	out[0] = query[0]
+	out[1] = query[1]
+	// Preserve caller's 0x20 QNAME casing in the echoed Question section if lengths match.
+	if qEnd, ok := questionEnd(query); ok {
+		if rEnd, rok := questionEnd(out); rok && qEnd == rEnd {
+			copy(out[12:qEnd], query[12:qEnd])
+		}
+	}
+	elapsedSec := uint32(0)
+	if !ent.cachedAt.IsZero() && now.After(ent.cachedAt) {
+		elapsedSec = uint32(now.Sub(ent.cachedAt) / time.Second)
+	}
+	if elapsedSec > 0 || stale {
+		decrementWireTTLs(out, elapsedSec, stale)
+	}
+	return out
+}
+
+func decrementWireTTLs(wire []byte, elapsedSec uint32, stale bool) {
+	if len(wire) < 12 {
+		return
+	}
+	qdCount := int(binary.BigEndian.Uint16(wire[4:6]))
+	anCount := int(binary.BigEndian.Uint16(wire[6:8]))
+	nsCount := int(binary.BigEndian.Uint16(wire[8:10]))
+	pos := 12
+	skip := func(p int) (int, bool) {
+		for jumps := 0; jumps < 128 && p < len(wire); jumps++ {
+			l := int(wire[p])
+			if l == 0 {
+				return p + 1, true
+			}
+			if l&0xC0 == 0xC0 {
+				if p+2 > len(wire) {
+					return 0, false
+				}
+				return p + 2, true
+			}
+			if l > 63 {
+				return 0, false
+			}
+			p += 1 + l
+		}
+		return 0, false
+	}
+	for i := 0; i < qdCount; i++ {
+		next, ok := skip(pos)
+		if !ok || next+4 > len(wire) {
+			return
+		}
+		pos = next + 4
+	}
+	for i := 0; i < anCount+nsCount && pos < len(wire); i++ {
+		next, ok := skip(pos)
+		if !ok || next+10 > len(wire) {
+			return
+		}
+		ttl := binary.BigEndian.Uint32(wire[next+4 : next+8])
+		rdlen := int(binary.BigEndian.Uint16(wire[next+8 : next+10]))
+		if next+10+rdlen > len(wire) {
+			return
+		}
+		var newTTL uint32
+		if stale {
+			newTTL = 5
+		} else if ttl > elapsedSec {
+			newTTL = ttl - elapsedSec
+			if newTTL < 1 {
+				newTTL = 1
+			}
+		} else {
+			newTTL = 1
+		}
+		binary.BigEndian.PutUint32(wire[next+4:next+8], newTTL)
+		pos = next + 10 + rdlen
+	}
+}
+
+// Get returns a fresh cached DNS response with its Transaction ID, 0x20 case, and decremented TTLs updated.
 func (u *UDPCache) Get(query []byte) ([]byte, bool) {
 	key, ok := QueryKey(query)
 	if !ok {
@@ -462,11 +657,7 @@ func (u *UDPCache) Get(query []byte) ([]byte, bool) {
 	if !found || now.After(ent.expiresAt) {
 		return nil, false
 	}
-	out := make([]byte, len(ent.raw))
-	copy(out, ent.raw)
-	out[0] = query[0]
-	out[1] = query[1]
-	return out, true
+	return rewriteCachedDNSResponse(ent, query, now, false), true
 }
 
 // GetSWR returns a cached DNS response (serving fresh or within stale-while-revalidate grace window)
@@ -483,12 +674,9 @@ func (u *UDPCache) GetSWR(query []byte) (resp []byte, ok bool, needsRefresh bool
 	if !found || now.After(ent.staleUntil) {
 		return nil, false, false
 	}
-	out := make([]byte, len(ent.raw))
-	copy(out, ent.raw)
-	out[0] = query[0]
-	out[1] = query[1]
+	stale := now.After(ent.expiresAt)
 	refresh := now.After(ent.refreshAt)
-	return out, true, refresh
+	return rewriteCachedDNSResponse(ent, query, now, stale), true, refresh
 }
 
 // Gen returns the current cache generation (incremented on every Flush).
@@ -528,6 +716,10 @@ func (u *UDPCache) putLocked(expectedGen uint64, checkGen bool, query, resp []by
 	if !ok {
 		return
 	}
+	// Verify response Question matches query's QNAME/QTYPE/QCLASS (prevents mismatched cache poisoning).
+	if respKey, _, _, _, rok := parseQuestionKey(resp, false); !rok || respKey != key {
+		return
+	}
 	_, parsedTTL, _, hasTTL := ParseResponseMeta(resp)
 	var effTTL time.Duration
 	if rcode == 3 {
@@ -543,7 +735,7 @@ func (u *UDPCache) putLocked(expectedGen uint64, checkGen bool, query, resp []by
 		u.mu.Unlock()
 		return
 	}
-	if len(u.entries) >= 4096 && now.Sub(u.lastGC) >= 5*time.Second {
+	if len(u.entries) >= maxCacheEntries || (len(u.entries) >= 4096 && now.Sub(u.lastGC) >= 5*time.Second) {
 		for k, v := range u.entries {
 			if now.After(v.staleUntil) {
 				delete(u.entries, k)
@@ -564,6 +756,7 @@ func (u *UDPCache) putLocked(expectedGen uint64, checkGen bool, query, resp []by
 	exp := now.Add(effTTL)
 	u.entries[key] = udpDNSEntry{
 		raw:        buf,
+		cachedAt:   now,
 		refreshAt:  now.Add((effTTL * 3) / 4),
 		expiresAt:  exp,
 		staleUntil: exp.Add(swrGraceWindow),

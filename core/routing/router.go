@@ -77,7 +77,7 @@ func compileDomains(list []string) domainRules {
 				continue
 			}
 			d = strings.TrimPrefix(d, "*.")
-			d = strings.TrimPrefix(d, ".")
+			d = strings.TrimLeft(d, ".")
 			if d == "" {
 				continue
 			}
@@ -90,13 +90,8 @@ func compileDomains(list []string) domainRules {
 	return dr
 }
 
-func (dr domainRules) match(host string) bool {
-	if len(dr.exact) == 0 && len(dr.suffixes) == 0 {
-		return false
-	}
-	h := strings.ToLower(strings.TrimSpace(host))
-	h = strings.TrimSuffix(h, ".")
-	if h == "" {
+func (dr domainRules) matchNormalized(h string) bool {
+	if len(dr.exact) == 0 && len(dr.suffixes) == 0 || h == "" {
 		return false
 	}
 	if _, ok := dr.exact[h]; ok {
@@ -135,9 +130,12 @@ func compileCIDRs(list []string) []netip.Prefix {
 				if err != nil {
 					continue
 				}
+				if p.Addr().Is4In6() && p.Bits() >= 96 {
+					p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+				}
 				pfx = p.Masked()
 			} else if addr, err := netip.ParseAddr(s); err == nil {
-				addr = addr.Unmap()
+				addr = addr.Unmap().WithZone("")
 				pfx = netip.PrefixFrom(addr, addr.BitLen())
 			} else {
 				continue
@@ -221,13 +219,17 @@ func (r *Router) MatchDomain(host string) Action {
 	if r == nil || !r.hasRules || host == "" {
 		return ActionDefault
 	}
-	if r.blockDom.match(host) {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return ActionDefault
+	}
+	if r.blockDom.matchNormalized(h) {
 		return ActionBlock
 	}
-	if r.proxyDom.match(host) {
+	if r.proxyDom.matchNormalized(h) {
 		return ActionProxy
 	}
-	if r.directDom.match(host) {
+	if r.directDom.matchNormalized(h) {
 		return ActionDirect
 	}
 	return ActionDefault
@@ -239,7 +241,8 @@ func (r *Router) MatchIP(addr netip.Addr) Action {
 	if r == nil || !r.hasRules || !addr.IsValid() {
 		return ActionDefault
 	}
-	addr = addr.Unmap()
+	// Strip IPv6 zone IDs (e.g. %eth0) so netip.Prefix.Contains never silently returns false!
+	addr = addr.Unmap().WithZone("")
 	for _, p := range r.blockCIDR {
 		if p.Contains(addr) {
 			return ActionBlock
@@ -265,15 +268,17 @@ func (r *Router) Match(host string, ipStr string) Action {
 		return ActionDefault
 	}
 	var addr netip.Addr
-	if ipStr != "" {
-		if parsed, err := netip.ParseAddr(strings.Trim(ipStr, "[]")); err == nil {
-			addr = parsed.Unmap()
+	if ipClean := strings.Trim(strings.TrimSpace(ipStr), "[]"); ipClean != "" {
+		if parsed, err := netip.ParseAddr(ipClean); err == nil {
+			addr = parsed.Unmap().WithZone("")
 		}
 	}
 	if !addr.IsValid() && host != "" {
-		if parsed, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
-			addr = parsed.Unmap()
-			host = "" // literal IP, evaluate against CIDR rules only
+		if hostClean := strings.Trim(strings.TrimSpace(host), "[]"); hostClean != "" {
+			if parsed, err := netip.ParseAddr(hostClean); err == nil {
+				addr = parsed.Unmap().WithZone("")
+				host = "" // literal IP, evaluate against CIDR rules only
+			}
 		}
 	}
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,7 +30,16 @@ func (s *Server) serveHelixRoute(w http.ResponseWriter, r *http.Request) {
 
 	if carrier.HelixBulkSlotIndex(strand) >= 0 {
 		sig := strings.TrimSpace(r.URL.Query().Get("sig"))
-		if !carrier.VerifyHelixBindMACForStrand(s.psk, hid, strand, sig) {
+		var gen uint64
+		if gStr := strings.TrimSpace(r.URL.Query().Get("g")); gStr != "" {
+			parsedGen, err := strconv.ParseUint(gStr, 10, 64)
+			if err != nil {
+				s.serveDecoy(w, r)
+				return
+			}
+			gen = parsedGen
+		}
+		if !carrier.VerifyHelixBindMACForStrandGen(s.psk, hid, strand, gen, sig) {
 			s.serveDecoy(w, r)
 			return
 		}
@@ -45,7 +55,7 @@ func (s *Server) serveHelixRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// gorilla/websocket hijacks the underlying TCP conn; readStrandLoop now owns conn's lifecycle cleanly!
-		if err := hc.AttachServerStrand(strand, conn); err != nil {
+		if err := hc.AttachServerStrandGen(strand, gen, conn); err != nil {
 			_ = conn.Close()
 		}
 		return

@@ -1120,11 +1120,15 @@ private fun NodeEditorDialog(
     var transport by remember(editKey) { mutableStateOf(normalizeTransport(initial?.transport ?: "", allowBlank = true)) }
     var customPath by remember(editKey) { mutableStateOf(initial?.customPath ?: "") }
     var fingerprint by remember(editKey) { mutableStateOf(initial?.fingerprint?.trim()?.lowercase() ?: "") }
+    var spectraMode by remember(editKey) { mutableStateOf(initial?.spectraMode?.trim()?.lowercase()?.ifBlank { "auto" } ?: "auto") }
+    var realitySni by remember(editKey) { mutableStateOf(initial?.realitySni ?: "") }
+    var directPortText by remember(editKey) { mutableStateOf(if ((initial?.directPort ?: 0) > 0) initial!!.directPort.toString() else "") }
     val urlTrimmed = url.trim()
     val urlValid = isValidEndpointUrl(urlTrimmed)
 
     val transportChoices = listOf(
         "" to "Inherit",
+        "spectra" to "Spectra",
         "quanta" to "Quanta",
         "strata" to "Strata",
         "phantom" to "PHANTOM",
@@ -1236,6 +1240,35 @@ private fun NodeEditorDialog(
                 }
             }
 
+            Text("SPECTRA MODE (DIRECT VPS vs EDGE)", fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = Color(0xFF9CA3AF))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("auto" to "Auto", "edge" to "Edge (CDN/PaaS)", "direct" to "Direct VPS").forEach { (key, label) ->
+                    val sel = spectraMode.equals(key, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (sel) accentBright.copy(alpha = 0.16f) else Color(0xFF14151B))
+                            .border(1.dp, if (sel) accentBright.copy(alpha = 0.55f) else borderColor, RoundedCornerShape(9.dp))
+                            .clickable { spectraMode = key }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                            color = if (sel) accentBright else Color(0xFFA1A1AA)
+                        )
+                    }
+                }
+            }
+            FleetTextField(realitySni, { realitySni = it }, "REALITY Cover SNI (Direct VPS Optional)", "e.g. www.microsoft.com", recessedColor, borderColor, accentBright)
+            FleetTextField(directPortText, { directPortText = it.filter { ch -> ch.isDigit() }.take(5) }, "Direct VPS Port Override (Optional)", "443", recessedColor, borderColor, accentBright)
+
             Spacer(Modifier.height(4.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(
@@ -1270,7 +1303,10 @@ private fun NodeEditorDialog(
                                     hostHeader = hostHeader.trim(),
                                     transport = normalizeTransport(transport, allowBlank = true),
                                     customPath = customPath.trim(),
-                                    fingerprint = fingerprint.trim().lowercase()
+                                    fingerprint = fingerprint.trim().lowercase(),
+                                    spectraMode = spectraMode.trim().lowercase().ifBlank { "auto" },
+                                    realitySni = realitySni.trim(),
+                                    directPort = directPortText.toIntOrNull()?.coerceIn(0, 65535) ?: 0
                                 )
                             )
                         }

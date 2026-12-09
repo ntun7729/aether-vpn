@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -31,13 +32,18 @@ var DefaultECHDomains = []string{
 	"sub.to",
 }
 
-// Public DoH endpoints raced in parallel for third-party ECH HTTPS (type 65) record lookup.
-var echDoHEndpoints = []string{
-	"https://1.1.1.1/dns-query",
-	"https://1.0.0.1/dns-query",
-	"https://9.9.9.9:5053/dns-query",
-	"https://dns.google/resolve",
-	"https://223.5.5.5/resolve",
+type echDoHBootstrap struct {
+	url        string
+	serverName string
+}
+
+// Public IP-literal DoH endpoints raced in parallel for third-party ECH HTTPS (type 65) record lookup
+// (no hostname DNS dependency and no AliDNS leak).
+var echDoHEndpoints = []echDoHBootstrap{
+	{url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
+	{url: "https://1.0.0.1/dns-query", serverName: "cloudflare-dns.com"},
+	{url: "https://9.9.9.9:5053/dns-query", serverName: "dns.quad9.net"},
+	{url: "https://8.8.8.8/resolve", serverName: "dns.google"},
 }
 
 // Shared TLS 1.3 LRU session cache enables fast 1-RTT/0-RTT resumption for ECH connections.
@@ -136,6 +142,9 @@ func ParseECHPublicName(list []byte) string {
 	}
 	off := 2 // skip list length
 	if off+4 > len(list) {
+		return ""
+	}
+	if binary.BigEndian.Uint16(list[off:off+2]) != 0xfe0d {
 		return ""
 	}
 	cfgLen := int(binary.BigEndian.Uint16(list[off+2 : off+4]))
@@ -244,18 +253,18 @@ func fetchECHFromDomain(ctx context.Context, domain, bindIface string) ([]byte, 
 	resCh := make(chan dohRes, len(echDoHEndpoints))
 
 	for _, doh := range echDoHEndpoints {
-		go func(endpoint string) {
+		go func(epDoH echDoHBootstrap) {
 			nd := &net.Dialer{Timeout: 2500 * time.Millisecond}
 			setDialerInterface(nd, bindIface)
 			tr := &http.Transport{
 				DialContext:       nd.DialContext,
 				DisableKeepAlives: true,
-				TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+				TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: epDoH.serverName},
 			}
 			defer tr.CloseIdleConnections()
 			hc := &http.Client{Timeout: 2500 * time.Millisecond, Transport: tr}
 
-			qURL := endpoint + "?name=" + url.QueryEscape(dom) + "&type=HTTPS"
+			qURL := epDoH.url + "?name=" + url.QueryEscape(dom) + "&type=HTTPS"
 			req, err := http.NewRequestWithContext(raceCtx, http.MethodGet, qURL, nil)
 			if err != nil {
 				resCh <- dohRes{err: err}
@@ -267,13 +276,19 @@ func fetchECHFromDomain(ctx context.Context, domain, bindIface string) ([]byte, 
 				resCh <- dohRes{err: err}
 				return
 			}
+			if resp.StatusCode != http.StatusOK {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				resCh <- dohRes{err: fmt.Errorf("ech doh HTTP %d", resp.StatusCode)}
+				return
+			}
 			var parsed struct {
 				Answer []struct {
 					Type int    `json:"type"`
 					Data string `json:"data"`
 				} `json:"Answer"`
 			}
-			decErr := json.NewDecoder(resp.Body).Decode(&parsed)
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&parsed)
 			_ = resp.Body.Close()
 			if decErr != nil {
 				resCh <- dohRes{err: decErr}
@@ -324,86 +339,90 @@ func GetECHConfigList(ctx context.Context, domain, bindIface string) ([]byte, st
 	}
 	echCacheMu.RUnlock()
 
-	// Singleflight deduplication: prevents 4 parallel carriers from hammering DoH simultaneously.
+	// Detached singleflight deduplication: prevents 4 parallel carriers from hammering DoH simultaneously
+	// AND ensures a single caller cancelling its ctx never aborts the lookup for other concurrent callers.
 	echInflightMu.Lock()
-	if call, ok := echInflight[key]; ok {
-		echInflightMu.Unlock()
-		select {
-		case <-call.done:
-			if call.err != nil {
-				return nil, "", call.err
+	call, ok := echInflight[key]
+	if !ok {
+		call = &echInflightCall{done: make(chan struct{})}
+		echInflight[key] = call
+		go func(k, iface string, c *echInflightCall) {
+			defer func() {
+				echInflightMu.Lock()
+				delete(echInflight, k)
+				echInflightMu.Unlock()
+				close(c.done)
+			}()
+
+			var candidates []string
+			if k == "auto" {
+				candidates = DefaultECHDomains
+				if len(candidates) > 3 {
+					candidates = candidates[:3]
+				}
+			} else {
+				candidates = []string{k}
+				if k != "cloudflare-ech.com" {
+					candidates = append(candidates, "cloudflare-ech.com")
+				}
 			}
-			return append([]byte(nil), call.configList...), call.publicName, nil
-		case <-ctx.Done():
-			return nil, "", ctx.Err()
-		}
+
+			raceCtx, raceCancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+			defer raceCancel()
+			type echRes struct {
+				cand string
+				raw  []byte
+				err  error
+			}
+			resCh := make(chan echRes, len(candidates))
+			for _, cand := range candidates {
+				go func(candDom string) {
+					raw, err := fetchECHFromDomain(raceCtx, candDom, iface)
+					resCh <- echRes{cand: candDom, raw: raw, err: err}
+				}(cand)
+			}
+			var lastErr error
+			for i := 0; i < len(candidates); i++ {
+				r := <-resCh
+				if r.err == nil && len(r.raw) >= 16 {
+					raceCancel()
+					pub := ParseECHPublicName(r.raw)
+					echCacheMu.Lock()
+					if len(echCache) >= maxECHCacheEntries {
+						clear(echCache)
+					}
+					echCache[k] = echCacheEntry{
+						configList: append([]byte(nil), r.raw...),
+						publicName: pub,
+						sourceDom:  r.cand,
+						expiresAt:  time.Now().Add(15 * time.Minute),
+					}
+					echCacheMu.Unlock()
+					c.configList = append([]byte(nil), r.raw...)
+					c.publicName = pub
+					return
+				}
+				if r.err != nil {
+					lastErr = r.err
+				}
+			}
+			if lastErr == nil {
+				lastErr = errors.New("ech config lookup failed")
+			}
+			c.err = lastErr
+		}(key, bindIface, call)
 	}
-	call := &echInflightCall{done: make(chan struct{})}
-	echInflight[key] = call
 	echInflightMu.Unlock()
 
-	defer func() {
-		close(call.done)
-		echInflightMu.Lock()
-		delete(echInflight, key)
-		echInflightMu.Unlock()
-	}()
-
-	var candidates []string
-	if key == "auto" {
-		// Race top 3 high-availability ECH domains in parallel under a strict 2.0s budget (never stall 8x2.5s = 20s!)
-		candidates = DefaultECHDomains
-		if len(candidates) > 3 {
-			candidates = candidates[:3]
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, "", call.err
 		}
-	} else {
-		candidates = []string{key}
-		if key != "cloudflare-ech.com" {
-			candidates = append(candidates, "cloudflare-ech.com")
-		}
+		return append([]byte(nil), call.configList...), call.publicName, nil
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
 	}
-
-	raceCtx, raceCancel := context.WithTimeout(ctx, 2000*time.Millisecond)
-	defer raceCancel()
-	type echRes struct {
-		cand string
-		raw  []byte
-		err  error
-	}
-	resCh := make(chan echRes, len(candidates))
-	for _, cand := range candidates {
-		go func(c string) {
-			raw, err := fetchECHFromDomain(raceCtx, c, bindIface)
-			resCh <- echRes{cand: c, raw: raw, err: err}
-		}(cand)
-	}
-	var lastErr error
-	for i := 0; i < len(candidates); i++ {
-		r := <-resCh
-		if r.err == nil && len(r.raw) >= 16 {
-			raceCancel()
-			pub := ParseECHPublicName(r.raw)
-			echCacheMu.Lock()
-			if len(echCache) >= maxECHCacheEntries {
-				clear(echCache)
-			}
-			echCache[key] = echCacheEntry{
-				configList: append([]byte(nil), r.raw...),
-				publicName: pub,
-				sourceDom:  r.cand,
-				expiresAt:  time.Now().Add(15 * time.Minute),
-			}
-			echCacheMu.Unlock()
-			call.configList = append([]byte(nil), r.raw...)
-			call.publicName = pub
-			return r.raw, pub, nil
-		}
-		if r.err != nil {
-			lastErr = r.err
-		}
-	}
-	call.err = lastErr
-	return nil, "", lastErr
 }
 
 // UpdateECHCache refreshes the cached ECHConfigList after an RFC 9849 ECH retry_configs rotation.
@@ -515,13 +534,9 @@ func ActiveECHInfo(host string) (accepted bool, publicName string, sourceDomain 
 	return ent.accepted, ent.publicName, ent.sourceDom
 }
 
-// dialTLSWithECH performs a genuine TLS 1.3 Encrypted Client Hello handshake using a third-party ECHConfigList.
+// dialTLSWithECHConfig performs a genuine TLS 1.3 Encrypted Client Hello handshake using a pre-fetched ECHConfigList.
 // Automatically applies RFC 9849 retry_configs if the edge rotated its HPKE key.
-func dialTLSWithECH(ctx context.Context, rawConn net.Conn, realSNI string, ep Endpoint, alpn []string) (net.Conn, error) {
-	echList, pubName, err := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface)
-	if err != nil {
-		return nil, fmt.Errorf("ech config lookup failed: %w", err)
-	}
+func dialTLSWithECHConfig(ctx context.Context, rawConn net.Conn, realSNI string, ep Endpoint, alpn []string, echList []byte, pubName string) (net.Conn, error) {
 	wrapped := wrapTLSFragmentWithOptions(rawConn, ep.FragmentMode, ep.FragDelayMs, ep.RecordSplit)
 	tlsCfg := &tls.Config{
 		ServerName:                     realSNI,
@@ -543,12 +558,16 @@ func dialTLSWithECH(ctx context.Context, rawConn net.Conn, realSNI string, ep En
 	if srcDom == "" {
 		srcDom = "auto"
 	}
-	RecordECHResult(realSNI, tc.ConnectionState().ECHAccepted, pubName, srcDom)
+	if tc.ConnectionState().ECHAccepted {
+		RecordECHResult(realSNI, true, pubName, srcDom)
+	} else {
+		RecordECHResult(realSNI, false, "", "")
+	}
 	return tc, nil
 }
 
 // dialTCPWithTLS dials TCP + TLS with optional genuine TLS 1.3 ECH (using a third-party public ECH domain).
-// On non-ECH origins (e.g. Railway Direct), it cleanly falls back to uTLS so multi-endpoint failover never stalls.
+// Fetches ECHConfigList BEFORE dialing TCP so a DoH lookup failure never wastes an open TCP socket!
 func dialTCPWithTLS(ctx context.Context, nd *net.Dialer, network, target, realSNI string, ep Endpoint, alpn []string) (net.Conn, error) {
 	dialRaw := func() (net.Conn, error) {
 		rawConn, err := nd.DialContext(ctx, network, target)
@@ -562,26 +581,34 @@ func dialTCPWithTLS(ctx context.Context, nd *net.Dialer, network, target, realSN
 	}
 
 	if ep.ECHEnabled && !isECHNegCached(realSNI) {
-		for attempt := 0; attempt < 2; attempt++ {
-			rawConn, err := dialRaw()
-			if err != nil {
-				return nil, err
+		if echList, pubName, lerr := GetECHConfigList(ctx, ep.ECHDomain, ep.BindInterface); lerr == nil && len(echList) >= 16 {
+			curList, curPub := echList, pubName
+			for attempt := 0; attempt < 2; attempt++ {
+				rawConn, err := dialRaw()
+				if err != nil {
+					return nil, err
+				}
+				tc, err := dialTLSWithECHConfig(ctx, rawConn, realSNI, ep, alpn, curList, curPub)
+				if err == nil {
+					return tc, nil
+				}
+				_ = rawConn.Close()
+				var rej *tls.ECHRejectionError
+				if attempt == 0 && errors.As(err, &rej) && len(rej.RetryConfigList) >= 16 {
+					curList = rej.RetryConfigList
+					curPub = ParseECHPublicName(curList)
+					continue // Retry once with the fresh edge retry_configs
+				}
+				// Only negative-cache genuine ECH/TLS handshake rejection (never transient network timeouts or ctx cancel!)
+				var ne net.Error
+				isTimeout := (errors.As(err, &ne) && ne.Timeout()) ||
+					errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+				if ctx.Err() == nil && !isTimeout {
+					markECHNegCached(realSNI)
+				}
+				log.Printf("[aether/ech] %s ECH unavailable (%v) — falling back to uTLS", realSNI, err)
+				break
 			}
-			tc, err := dialTLSWithECH(ctx, rawConn, realSNI, ep, alpn)
-			if err == nil {
-				return tc, nil
-			}
-			_ = rawConn.Close()
-			var rej *tls.ECHRejectionError
-			if attempt == 0 && errors.As(err, &rej) && len(rej.RetryConfigList) >= 16 {
-				continue // Retry once with the fresh edge retry_configs
-			}
-			// Only negative-cache genuine ECH rejection / TLS handshake rejection (not transient context cancellation)
-			if ctx.Err() == nil {
-				markECHNegCached(realSNI)
-			}
-			log.Printf("[aether/ech] %s ECH unavailable (%v) — falling back to uTLS", realSNI, err)
-			break
 		}
 	}
 

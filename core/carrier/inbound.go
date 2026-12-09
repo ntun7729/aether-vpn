@@ -33,6 +33,7 @@ type orderedInbound struct {
 	ready        [][]byte
 	readyHead    int
 	readyBytes   int
+	waiters      int
 	gotFirst     atomic.Bool
 	closed       bool
 }
@@ -69,19 +70,19 @@ func (q *orderedInbound) Feed(ctx context.Context, batchSeq uint64, pkts [][]byt
 		return net.ErrClosed
 	}
 
-	// Before the first batch (batchSeq=1) arrives, allow a small window (batchSeq <= 8, <= 256 KB)
-	// so legitimate pipelined uplink workers racing seq=1..6 succeed, while rejecting speculative DoS spam.
+	// Before the first batch (batchSeq=1) arrives, allow a reasonable pipelined window (batchSeq <= 12, <= 1 MB)
+	// so legitimate pipelined uplink workers racing seq=1..8 succeed, while rejecting speculative DoS spam.
 	if !q.gotFirst.Load() && q.nextSeq == 1 && batchSeq > 1 {
-		if batchSeq > 8 || q.pendingBytes+sz > 256*1024 {
+		if batchSeq > 12 || q.pendingBytes+sz > 1024*1024 {
 			return ErrInboundOverflow
 		}
 	}
 
 	if batchSeq == 0 {
 		// Express uplink (Ping/DNS/StreamOpen/WindowUpdate): jump straight to priority Express queue
-		// so control frames never sit behind 4 MB of buffered bulk upload frames!
+		// so control frames never sit behind 4 MB of buffered bulk upload frames, while bounding express memory!
 		if q.expressBytes+sz > 1024*1024 {
-			if err := q.waitSpaceLocked(ctx, sz); err != nil {
+			if err := q.waitExpressSpaceLocked(ctx, sz); err != nil {
 				return err
 			}
 		}
@@ -108,9 +109,24 @@ func (q *orderedInbound) Feed(ctx context.Context, batchSeq uint64, pkts [][]byt
 		return nil
 	}
 
-	// batchSeq == q.nextSeq: wait for space if ready queue is temporarily full, then drain contiguous pending batches.
+	// batchSeq == q.nextSeq: wait for space if ready queue is temporarily full, then re-verify sequence
+	// (because q.cond.Wait temporarily released q.mu and a duplicate retry may have already delivered batchSeq).
 	if err := q.waitSpaceLocked(ctx, sz); err != nil {
 		return err
+	}
+	if batchSeq < q.nextSeq {
+		return nil
+	}
+	if batchSeq > q.nextSeq {
+		if _, dup := q.pending[batchSeq]; dup {
+			return nil
+		}
+		if len(q.pending) >= MaxInboundPendingSeq || q.pendingBytes+q.readyBytes+sz > MaxInboundReorderBytes {
+			return ErrInboundOverflow
+		}
+		q.pending[batchSeq] = pkts
+		q.pendingBytes += sz
+		return nil
 	}
 	q.ready = append(q.ready, pkts...)
 	q.readyBytes += sz
@@ -145,7 +161,40 @@ func (q *orderedInbound) waitSpaceLocked(ctx context.Context, need int) error {
 		})
 		defer stop()
 	}
+	q.waiters++
+	defer func() { q.waiters-- }()
 	for q.readyBytes > 0 && q.readyBytes+need > MaxInboundReorderBytes && !q.closed {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		q.cond.Wait()
+	}
+	if q.closed {
+		return net.ErrClosed
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (q *orderedInbound) waitExpressSpaceLocked(ctx context.Context, need int) error {
+	const maxExpressBytes = 1024 * 1024
+	if q.expressBytes+need <= maxExpressBytes {
+		return nil
+	}
+	var stop func() bool
+	if ctx != nil {
+		stop = context.AfterFunc(ctx, func() {
+			q.mu.Lock()
+			q.cond.Broadcast()
+			q.mu.Unlock()
+		})
+		defer stop()
+	}
+	q.waiters++
+	defer func() { q.waiters-- }()
+	for q.expressBytes > 0 && q.expressBytes+need > maxExpressBytes && !q.closed {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -234,7 +283,9 @@ func (q *orderedInbound) popLocked() []byte {
 			q.express = q.express[:n]
 			q.expressHead = 0
 		}
-		q.cond.Broadcast()
+		if q.waiters > 0 {
+			q.cond.Broadcast()
+		}
 		return pkt
 	}
 	pkt := q.ready[q.readyHead]
@@ -255,7 +306,9 @@ func (q *orderedInbound) popLocked() []byte {
 		q.ready = q.ready[:n]
 		q.readyHead = 0
 	}
-	q.cond.Broadcast()
+	if q.waiters > 0 {
+		q.cond.Broadcast()
+	}
 	return pkt
 }
 

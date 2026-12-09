@@ -359,21 +359,33 @@ func TestV5CrossCarrierSkewZeroSpuriousRetransmits(t *testing.T) {
 	}
 
 	// Progress-aware RTO: a busy carrier draining a deep TCP/CDN buffer (actively ACKing packets)
-	// must NOT spuriously time out queued frames, whereas a truly blackholed carrier MUST time out!
+	// must NOT spuriously time out queued frames within the defer bound (2*rto), whereas a truly
+	// blackholed carrier MUST time out immediately at rto, and even a progressing lane must recover
+	// once age exceeds maxDefer (2*rto).
 	ring2 := newRetransmitRing()
 	defer ring2.Close()
 	ring2.Track(1, []byte("busy-frame"), false, 10)
 	ring2.Track(2, []byte("stalled-frame"), false, 20)
 	now := time.Now()
 	ring2.mu.Lock()
-	ring2.entries[1].sentAt = now.Add(-5 * time.Second)
-	ring2.entries[2].sentAt = now.Add(-5 * time.Second)
+	ring2.entries[1].sentAt = now.Add(-3 * time.Second)
+	ring2.entries[2].sentAt = now.Add(-3 * time.Second)
+	ring2.lastProgressByLane[carrierLaneKey{carrierID: 10, lane: 0}] = now.Add(-50 * time.Millisecond)
 	ring2.lastProgressByCarrier[10] = now.Add(-50 * time.Millisecond) // Carrier 10 actively making progress!
-	ring2.lastProgressByCarrier[20] = now.Add(-5 * time.Second)       // Carrier 20 silently blackholed!
+	ring2.lastProgressByLane[carrierLaneKey{carrierID: 20, lane: 0}] = now.Add(-5 * time.Second)
+	ring2.lastProgressByCarrier[20] = now.Add(-5 * time.Second) // Carrier 20 silently blackholed!
 	ring2.mu.Unlock()
 	expired := ring2.CollectTimedOut(now, 2*time.Second)
 	if len(expired) != 1 || expired[0].relSeq != 2 {
 		t.Fatalf("expected only blackholed carrier frame #2 to time out, got %+v", expired)
+	}
+	// Once frame #1 exceeds maxDefer (2*rto = 4s), bounded defer must recover it instead of stalling forever.
+	ring2.mu.Lock()
+	ring2.entries[1].sentAt = now.Add(-5 * time.Second)
+	ring2.mu.Unlock()
+	expired2 := ring2.CollectTimedOut(now, 2*time.Second)
+	if len(expired2) != 1 || expired2[0].relSeq != 1 {
+		t.Fatalf("expected frame #1 to recover past maxDefer, got %+v", expired2)
 	}
 }
 

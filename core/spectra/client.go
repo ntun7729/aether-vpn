@@ -1,0 +1,1698 @@
+package spectra
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"golang.org/x/net/http2"
+
+	"github.com/aether-vpn/aether/core/carrier"
+)
+
+// RotatingEdgePaths are realistic, neutral HTTPS endpoints accepted by Spectra Edge Mode
+// (zero hardcoded /spectra or /q wire signature!).
+var RotatingEdgePaths = []string{
+	"/api/v3/telemetry/ingest",
+	"/cdn/v2/chunks",
+	"/v2/realtime/sync",
+	"/v1/edge/metrics",
+}
+
+// ConnRecord records an active or recently closed 1:1 Spectra stream for Diagnostics Inspector.
+type ConnRecord struct {
+	ID        uint32 `json:"id"`
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+	Transport string `json:"transport"`
+	Status    string `json:"status"`
+	StartedAt int64  `json:"started_at"`
+	TxBytes   uint64 `json:"tx_bytes"`
+	RxBytes   uint64 `json:"rx_bytes"`
+}
+
+// EngineStats is the live telemetry snapshot for a Spectra client or server session.
+type EngineStats struct {
+	Endpoint       string `json:"endpoint"`
+	Transport      string `json:"active_transport"` // spectra-quic | spectra-reality | spectra-h3-dgram | spectra-h3 | spectra-h2
+	UDPMode        string `json:"udp_mode"`         // datagram | priority-lane | control
+	ZeroCopyActive bool   `json:"zero_copy_active"`
+	RealityActive  bool   `json:"reality_active"`
+	Cipher         string `json:"cipher"`
+	PQActive       bool   `json:"pq_active"`
+	PQLevel        string `json:"pq_level"`
+	RatchetEpoch   uint32 `json:"ratchet_epoch"`
+	HandshakeMs    int64  `json:"handshake_ms"`
+	ActiveStreams  int    `json:"streams"`
+	RTTMs          int64  `json:"rtt_ms"`
+	JitterMs       int64  `json:"jitter_ms"`
+	TxBytes        uint64 `json:"tx_bytes"`
+	RxBytes        uint64 `json:"rx_bytes"`
+	Failovers      uint64 `json:"failovers"`
+	WindowProfile  string `json:"window_profile,omitempty"`
+}
+
+type ctrlMsg struct {
+	msgType byte
+	payload []byte
+}
+
+type connRecEntry struct {
+	id        uint32
+	host      string
+	port      uint16
+	transport string
+	startedAt int64
+	status    atomic.Int32 // 0=open, 1=closed, 2=blocked
+	txBytes   atomic.Uint64
+	rxBytes   atomic.Uint64
+}
+
+type ctrlPipe struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	qStream   *quic.Stream
+	pr        *io.PipeReader
+	pw        *io.PipeWriter
+	dlBody    io.ReadCloser
+	sc        *StreamCipher
+	h3Lease   *carrier.SharedH3Lease
+	h2Lease   *carrier.SharedH2Lease
+	openedAt  time.Time
+	txBytes   atomic.Int64
+	writeMu   sync.Mutex
+	closed    atomic.Bool
+}
+
+func (c *ctrlPipe) close() {
+	if c == nil || !c.closed.CompareAndSwap(false, true) {
+		return
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.qStream != nil {
+		c.qStream.CancelRead(0)
+		c.qStream.CancelWrite(0)
+		_ = c.qStream.Close()
+	}
+	if c.pr != nil {
+		_ = c.pr.Close()
+	}
+	if c.pw != nil {
+		_ = c.pw.Close()
+	}
+	if c.dlBody != nil {
+		_ = c.dlBody.Close()
+	}
+	if c.h3Lease != nil {
+		c.h3Lease.Release()
+	}
+	if c.h2Lease != nil {
+		c.h2Lease.Release()
+	}
+}
+
+func (c *ctrlPipe) writeFrame(msgType byte, payload []byte) error {
+	if c == nil || c.closed.Load() {
+		return ErrSessionClosed
+	}
+	frame := make([]byte, 1+len(payload))
+	frame[0] = msgType
+	copy(frame[1:], payload)
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed.Load() {
+		return ErrSessionClosed
+	}
+	wire, err := c.sc.EncodeChunk(nil, frame, 0, 0)
+	if err != nil {
+		return err
+	}
+	var n int
+	if c.qStream != nil {
+		n, err = c.qStream.Write(wire)
+	} else {
+		n, err = c.pw.Write(wire)
+	}
+	if n > 0 {
+		c.txBytes.Add(int64(n))
+	}
+	return err
+}
+
+// ClientSession manages one Aether-Spectra session in either Direct VPS Mode
+// (Obfuscated Raw QUIC + RFC 9221 Datagrams, or REALITY Borrowed TLS 1.3 H2)
+// or Edge Mode (Rotating Camouflage H3/H2 with zero-magic envelopes + priority UDP lane).
+type ClientSession struct {
+	ep          carrier.Endpoint
+	baseURL     string
+	host        string
+	port        string
+	isCleartext bool
+	directMode  bool
+	psk         []byte
+	hsCfg       HandshakeConfig
+	dialTimeout time.Duration
+
+	sid             [16]byte
+	cipherID        byte
+	pqActive        bool
+	pqLevel         string
+	zeroCopyActive  bool
+	realityActive   bool
+	datagramActive  atomic.Bool
+	handshakeMs     int64
+	useH3           atomic.Bool
+	activeTransport atomic.Value // spectra-quic | spectra-reality | spectra-h3-dgram | spectra-h3 | spectra-h2
+	udpMode         atomic.Value // datagram | priority-lane | control
+	pathSeq         atomic.Uint64
+
+	// Direct VPS QUIC state
+	directMu      sync.RWMutex
+	directQC      *quic.Conn
+	directQTr     *quic.Transport
+	directUDPConn *net.UDPConn
+	directMaskPC  *MaskedPacketConn
+
+	// Direct VPS REALITY H2 state
+	realityH2 *http2.Transport
+
+	// Per-session compact UDP datagram flow tables
+	txFlows *FlowTable
+	rxFlows *FlowTable
+
+	epochMu      sync.RWMutex
+	masterSecret [32]byte
+	curEpoch     uint32
+	epochs       map[uint32][32]byte
+	pendingEpoch uint32
+	pendingKey   [32]byte
+	lastRekeyAt  time.Time
+
+	knobMu           sync.RWMutex
+	paddingMode      string
+	morphMode        string
+	windowProfile    string
+	rekeyIntervalMin int
+
+	ctrlMu       sync.Mutex
+	ctrl         *ctrlPipe
+	udpLaneMu    sync.Mutex
+	udpLane      *ctrlPipe
+	reconnecting atomic.Bool
+	ctrlHiCh     chan ctrlMsg
+	udpSendCh    chan ctrlMsg
+	lastCtrlRxNs atomic.Int64
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closed    atomic.Bool
+	closeOnce sync.Once
+
+	onUDP  func(flowID uint32, addr Address, payload []byte)
+	onSync func(payload []byte)
+	onDead func()
+
+	txBytes       atomic.Uint64
+	rxBytes       atomic.Uint64
+	activeStreams atomic.Int32
+	rttMs         atomic.Int64
+	jitterMs      atomic.Int64
+	streamSeq     atomic.Uint32
+
+	recMu   sync.Mutex
+	records []*connRecEntry
+}
+
+func isPaaSOrCDNHost(host string) bool {
+	low := strings.ToLower(strings.TrimSpace(host))
+	return strings.HasSuffix(low, ".railway.app") ||
+		strings.HasSuffix(low, ".up.railway.app") ||
+		strings.HasSuffix(low, ".onrender.com") ||
+		strings.HasSuffix(low, ".trycloudflare.com") ||
+		strings.HasSuffix(low, ".workers.dev") ||
+		strings.HasSuffix(low, ".pages.dev")
+}
+
+func isDirectTCPOnlyPaaS(host string) bool {
+	low := strings.ToLower(strings.TrimSpace(host))
+	return strings.HasSuffix(low, ".railway.app") ||
+		strings.HasSuffix(low, ".up.railway.app") ||
+		strings.HasSuffix(low, ".onrender.com")
+}
+
+func parseSpectraEndpoint(ep carrier.Endpoint) (baseURL, host, port string, isClear bool, err error) {
+	raw := carrier.ResolveEndpointURL(ep.URL, ep.CustomPath)
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "wss", "":
+		u.Scheme = "https"
+	case "ws":
+		u.Scheme = "http"
+	}
+	host = u.Hostname()
+	port = u.Port()
+	isClear = strings.EqualFold(u.Scheme, "http")
+	if port == "" {
+		if isClear {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+	u.RawQuery = ""
+	return u.String(), host, port, isClear, nil
+}
+
+func resolveSpectraMode(ep carrier.Endpoint, host string, isClear bool) string {
+	switch strings.ToLower(strings.TrimSpace(ep.SpectraMode)) {
+	case "direct", "vps", "reality", "quic":
+		return "direct"
+	case "edge", "cdn", "paas":
+		return "edge"
+	}
+	if isClear || isPaaSOrCDNHost(host) || strings.TrimSpace(ep.ResolveIP) != "" {
+		return "edge"
+	}
+	// Bare IP or direct VPS domain with no CDN clean IP: try Direct VPS first, fall back to Edge!
+	return "auto"
+}
+
+func (s *ClientSession) nextEdgeURL() string {
+	if s.ep.TOTPEnabled && strings.TrimSpace(s.ep.PSK) != "" {
+		return carrier.RefreshTOTPURL(s.baseURL, s.ep, "/sp")
+	}
+	u, err := url.Parse(s.baseURL)
+	if err != nil {
+		return s.baseURL
+	}
+	// Pick a clean rotating camouflage path (zero /spectra or /q wire signature!)
+	idx := int(s.pathSeq.Add(1)-1) % len(RotatingEdgePaths)
+	u.Path = RotatingEdgePaths[idx]
+	u.RawQuery = ""
+	return u.String()
+}
+
+func (s *ClientSession) directTargetPort() string {
+	if s.ep.DirectPort > 0 && s.ep.DirectPort <= 65535 {
+		return strconv.Itoa(s.ep.DirectPort)
+	}
+	return s.port
+}
+
+func (s *ClientSession) realityCoverSNI() string {
+	if v := strings.TrimSpace(s.ep.RealitySNI); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(s.ep.SNIHost); v != "" {
+		return v
+	}
+	return "www.microsoft.com"
+}
+
+// DialSession establishes a new Aether-Spectra session using Dual-Mode Adaptive selection:
+//   - Direct VPS Mode: Obfuscated Raw QUIC (UDP + RFC 9221 Datagrams) -> REALITY Borrowed TLS 1.3 H2
+//   - Edge Mode: Rotating Camouflage H3 (+ Datagrams if supported) -> H2 Full-Duplex + Priority UDP Lane
+func DialSession(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig, dialTimeout time.Duration, onDead func()) (*ClientSession, error) {
+	if len(hsCfg.PSK) == 0 {
+		return nil, ErrAuthFailed
+	}
+	if dialTimeout <= 0 {
+		dialTimeout = 8 * time.Second
+	}
+	ep = carrier.ResolveEndpointPersona(ep)
+	baseURL, host, port, isClear, err := parseSpectraEndpoint(ep)
+	if err != nil {
+		return nil, err
+	}
+
+	sctx, scancel := context.WithCancel(context.Background())
+	s := &ClientSession{
+		ep:               ep,
+		baseURL:          baseURL,
+		host:             host,
+		port:             port,
+		isCleartext:      isClear,
+		psk:              append([]byte(nil), hsCfg.PSK...),
+		hsCfg:            hsCfg,
+		dialTimeout:      dialTimeout,
+		cipherID:         hsCfg.CipherID,
+		pqLevel:          hsCfg.PQLevel,
+		txFlows:          NewFlowTable(),
+		rxFlows:          NewFlowTable(),
+		epochs:           make(map[uint32][32]byte, 8),
+		paddingMode:      "balanced",
+		morphMode:        "off",
+		windowProfile:    "auto",
+		rekeyIntervalMin: 10,
+		ctrlHiCh:         make(chan ctrlMsg, 128),
+		udpSendCh:        make(chan ctrlMsg, 256),
+		ctx:              sctx,
+		cancel:           scancel,
+		onDead:           onDead,
+	}
+	s.activeTransport.Store("spectra-h2")
+	s.udpMode.Store("priority-lane")
+
+	mode := resolveSpectraMode(ep, host, isClear)
+	var lastErr error
+
+	// Phase 1: Try Direct VPS Mode (Obfuscated Raw QUIC -> REALITY TLS 1.3) when mode is "direct" or "auto"
+	if mode == "direct" || mode == "auto" {
+		directTO := dialTimeout
+		if mode == "auto" && directTO > 3500*time.Millisecond {
+			directTO = 3500 * time.Millisecond
+		}
+		dctx, dcancel := context.WithTimeout(ctx, directTO)
+		errQ := s.dialDirectQUIC(dctx)
+		dcancel()
+		if errQ == nil {
+			s.startBackgroundLoops()
+			return s, nil
+		}
+		lastErr = errQ
+
+		rctx, rcancel := context.WithTimeout(ctx, directTO)
+		errR := s.dialDirectReality(rctx)
+		rcancel()
+		if errR == nil {
+			s.startBackgroundLoops()
+			return s, nil
+		}
+		lastErr = errR
+		if mode == "direct" {
+			scancel()
+			return nil, fmt.Errorf("spectra direct mode failed (quic: %v; reality: %v)", errQ, errR)
+		}
+	}
+
+	// Phase 2: Edge Mode (Rotating Camouflage H3 -> H2)
+	if err := s.dialEdgeSession(ctx); err != nil {
+		scancel()
+		if lastErr != nil {
+			return nil, fmt.Errorf("spectra edge failed (%v) after direct (%v)", err, lastErr)
+		}
+		return nil, err
+	}
+	s.startBackgroundLoops()
+	return s, nil
+}
+
+func (s *ClientSession) dialDirectQUIC(ctx context.Context) error {
+	t0 := time.Now()
+	dPort := s.directTargetPort()
+	targetAddr := net.JoinHostPort(s.host, dPort)
+	if strings.TrimSpace(s.ep.ResolveIP) != "" {
+		if r := carrier.ResolveCleanDialAddr(ctx, s.ep.ResolveIP, dPort, s.ep.BindInterface); r != "" {
+			targetAddr = r
+		}
+	}
+	rAddr, err := net.ResolveUDPAddr("udp", targetAddr)
+	if err != nil {
+		return err
+	}
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	if err != nil {
+		return err
+	}
+	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
+	_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
+
+	maskedPC := NewMaskedPacketConn(udpConn, s.psk)
+	qtr := &quic.Transport{Conn: maskedPC}
+
+	// Ephemeral server cert is verified indirectly via Spectra's inner PSK+X25519+ML-KEM transcript binding!
+	tlsCfg := &tls.Config{
+		ServerName:         s.realityCoverSNI(),
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+		NextProtos:         []string{"h3"},
+	}
+	quicCfg := &quic.Config{
+		HandshakeIdleTimeout:           3 * time.Second,
+		MaxIdleTimeout:                 45 * time.Second,
+		KeepAlivePeriod:                18 * time.Second,
+		MaxIncomingStreams:             128,
+		EnableDatagrams:                true,
+		InitialPacketSize:              randomizedInitialMTU(),
+		InitialStreamReceiveWindow:     2 * 1024 * 1024,
+		MaxStreamReceiveWindow:         16 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 6 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
+	}
+
+	qc, err := qtr.Dial(ctx, rAddr, tlsCfg, quicCfg)
+	if err != nil {
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		return err
+	}
+
+	ctrlStream, err := qc.OpenStreamSync(ctx)
+	if err != nil {
+		_ = qc.CloseWithError(0, "ctrl-open-err")
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		return err
+	}
+
+	cfg := s.hsCfg
+	cfg.DirectMode = true
+	cfg.DirectZeroCopy = s.ep.DirectZeroCopy
+	cfg.DatagramCap = qc.ConnectionState().SupportsDatagrams.Remote
+
+	envWire, hsState, err := BuildClientControlEnvelope(cfg, ModeNewSession, [16]byte{}, [32]byte{})
+	if err != nil {
+		_ = ctrlStream.Close()
+		_ = qc.CloseWithError(0, "hs-build-err")
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		return err
+	}
+	if _, err := ctrlStream.Write(envWire); err != nil {
+		_ = ctrlStream.Close()
+		_ = qc.CloseWithError(0, "hs-write-err")
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		return err
+	}
+
+	_ = ctrlStream.SetReadDeadline(time.Now().Add(4 * time.Second))
+	status, master, pqAct, dgramOK, zcOK, err := ReadServerControlReply(ctrlStream, s.psk, hsState)
+	_ = ctrlStream.SetReadDeadline(time.Time{})
+	if err != nil || status != HSStatusOK {
+		_ = ctrlStream.Close()
+		_ = qc.CloseWithError(0, "hs-auth-err")
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		if err != nil {
+			return err
+		}
+		return ErrAuthFailed
+	}
+
+	ctrlSC, err := NewStreamCipher(master, hsState.ClientNonce[:], s.cipherID, false, "ctrl")
+	if err != nil {
+		_ = ctrlStream.Close()
+		_ = qc.CloseWithError(0, "cipher-err")
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		return err
+	}
+
+	s.directMu.Lock()
+	s.directQC = qc
+	s.directQTr = qtr
+	s.directUDPConn = udpConn
+	s.directMaskPC = maskedPC
+	s.directMu.Unlock()
+
+	s.directMode = true
+	s.sid = hsState.SessionID
+	s.pqActive = pqAct
+	s.pqLevel = hsState.PQLevel
+	s.zeroCopyActive = zcOK
+	s.handshakeMs = time.Since(t0).Milliseconds()
+	s.rttMs.Store(s.handshakeMs)
+
+	s.epochMu.Lock()
+	s.masterSecret = master
+	s.curEpoch = 1
+	s.epochs[1] = master
+	s.lastRekeyAt = time.Now()
+	s.epochMu.Unlock()
+
+	s.activeTransport.Store("spectra-quic")
+	if dgramOK && qc.ConnectionState().SupportsDatagrams.Remote {
+		s.datagramActive.Store(true)
+		s.udpMode.Store("datagram")
+	} else {
+		s.udpMode.Store("control")
+	}
+
+	pctx, pcancel := context.WithCancel(s.ctx)
+	cp := &ctrlPipe{
+		ctx:      pctx,
+		cancel:   pcancel,
+		qStream:  ctrlStream,
+		sc:       ctrlSC,
+		openedAt: time.Now(),
+	}
+	s.ctrlMu.Lock()
+	s.ctrl = cp
+	s.ctrlMu.Unlock()
+	s.lastCtrlRxNs.Store(time.Now().UnixNano())
+
+	go s.ctrlReadLoop(cp, ctrlStream)
+	if s.datagramActive.Load() {
+		go s.directDatagramReadLoop(qc)
+	}
+	return nil
+}
+
+func (s *ClientSession) dialDirectReality(ctx context.Context) error {
+	t0 := time.Now()
+	dPort := s.directTargetPort()
+	coverSNI := s.realityCoverSNI()
+
+	h2Tr := &http2.Transport{
+		DisableCompression: true,
+		ReadIdleTimeout:    20 * time.Second,
+		PingTimeout:        6 * time.Second,
+		DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return DialReality(dctx, s.ep, s.host, dPort, coverSNI, s.psk, []string{"h2"}, s.dialTimeout)
+		},
+	}
+
+	cfg := s.hsCfg
+	cfg.DirectMode = true
+	cfg.DirectZeroCopy = s.ep.DirectZeroCopy
+	cfg.DatagramCap = false
+
+	envWire, hsState, err := BuildClientControlEnvelope(cfg, ModeNewSession, [16]byte{}, [32]byte{})
+	if err != nil {
+		h2Tr.CloseIdleConnections()
+		return err
+	}
+
+	pr, pw := io.Pipe()
+	pctx, pcancel := context.WithCancel(s.ctx)
+	reqURL := fmt.Sprintf("https://%s%s", net.JoinHostPort(coverSNI, dPort), RotatingEdgePaths[0])
+	req, err := http.NewRequestWithContext(pctx, http.MethodPost, reqURL, pr)
+	if err != nil {
+		pcancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		h2Tr.CloseIdleConnections()
+		return err
+	}
+	carrier.ApplyStealthHeaders(req.Header, s.ep)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.ContentLength = -1
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, werr := pw.Write(envWire)
+		writeErrCh <- werr
+	}()
+
+	type rtRes struct {
+		resp *http.Response
+		err  error
+	}
+	rtCh := make(chan rtRes, 1)
+	go func() {
+		resp, rerr := h2Tr.RoundTrip(req)
+		rtCh <- rtRes{resp, rerr}
+	}()
+
+	var resp *http.Response
+	select {
+	case res := <-rtCh:
+		if res.err != nil {
+			pcancel()
+			_ = pw.Close()
+			h2Tr.CloseIdleConnections()
+			return res.err
+		}
+		resp = res.resp
+	case <-ctx.Done():
+		pcancel()
+		_ = pw.Close()
+		h2Tr.CloseIdleConnections()
+		return ctx.Err()
+	}
+
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		h2Tr.CloseIdleConnections()
+		return ErrAuthFailed
+	}
+	if werr := <-writeErrCh; werr != nil {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		h2Tr.CloseIdleConnections()
+		return werr
+	}
+
+	status, master, pqAct, _, zcOK, err := ReadServerControlReply(resp.Body, s.psk, hsState)
+	if err != nil || status != HSStatusOK {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		h2Tr.CloseIdleConnections()
+		if err != nil {
+			return err
+		}
+		return ErrAuthFailed
+	}
+
+	ctrlSC, err := NewStreamCipher(master, hsState.ClientNonce[:], s.cipherID, false, "ctrl")
+	if err != nil {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		h2Tr.CloseIdleConnections()
+		return err
+	}
+
+	s.directMode = true
+	s.realityActive = true
+	s.realityH2 = h2Tr
+	s.sid = hsState.SessionID
+	s.pqActive = pqAct
+	s.pqLevel = hsState.PQLevel
+	s.zeroCopyActive = zcOK
+	s.handshakeMs = time.Since(t0).Milliseconds()
+	s.rttMs.Store(s.handshakeMs)
+
+	s.epochMu.Lock()
+	s.masterSecret = master
+	s.curEpoch = 1
+	s.epochs[1] = master
+	s.lastRekeyAt = time.Now()
+	s.epochMu.Unlock()
+
+	s.activeTransport.Store("spectra-reality")
+	s.udpMode.Store("priority-lane")
+
+	cp := &ctrlPipe{
+		ctx:      pctx,
+		cancel:   pcancel,
+		pr:       pr,
+		pw:       pw,
+		dlBody:   resp.Body,
+		sc:       ctrlSC,
+		openedAt: time.Now(),
+	}
+	s.ctrlMu.Lock()
+	s.ctrl = cp
+	s.ctrlMu.Unlock()
+	s.lastCtrlRxNs.Store(time.Now().UnixNano())
+
+	go s.ctrlReadLoop(cp, resp.Body)
+	go s.openPriorityUDPLane()
+	return nil
+}
+
+func (s *ClientSession) candidateEdgeTransports() []bool {
+	if s.isCleartext || isDirectTCPOnlyPaaS(s.host) {
+		return []bool{false}
+	}
+	alpn := strings.ToLower(strings.TrimSpace(s.ep.ALPNMode))
+	switch alpn {
+	case "h2", "http/1.1", "http1", "h1":
+		return []bool{false}
+	default:
+		return []bool{true, false} // Prefer HTTP/3 QUIC first, seamless HTTP/2 fallback
+	}
+}
+
+func (s *ClientSession) dialEdgeSession(ctx context.Context) error {
+	cands := s.candidateEdgeTransports()
+	var lastErr error
+	for _, tryH3 := range cands {
+		err := s.dialEdgeControl(ctx, tryH3, ModeNewSession)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if errors.Is(err, ErrUnsupportedEdge) && !tryH3 {
+			return err
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("spectra: all edge transports failed")
+	}
+	return lastErr
+}
+
+func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode byte) error {
+	t0 := time.Now()
+	var h3Lease *carrier.SharedH3Lease
+	var h2Lease *carrier.SharedH2Lease
+	var err error
+	if tryH3 {
+		h3Lease, err = carrier.AcquireSharedH3WithLimit(ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn)
+		if err != nil {
+			return err
+		}
+	} else {
+		h2Lease = carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
+	}
+	release := func() {
+		if h3Lease != nil {
+			h3Lease.Release()
+		}
+		if h2Lease != nil {
+			h2Lease.Release()
+		}
+	}
+
+	cfg := s.hsCfg
+	cfg.DirectMode = false
+	cfg.DirectZeroCopy = false // Strictly forbidden in Edge Mode!
+	cfg.DatagramCap = h3Lease != nil && h3Lease.SupportsDatagrams()
+
+	s.epochMu.RLock()
+	curMaster := s.masterSecret
+	s.epochMu.RUnlock()
+
+	envWire, hsState, err := BuildClientControlEnvelope(cfg, mode, s.sid, curMaster)
+	if err != nil {
+		release()
+		return err
+	}
+
+	pr, pw := io.Pipe()
+	pctx, pcancel := context.WithCancel(s.ctx)
+	req, err := http.NewRequestWithContext(pctx, http.MethodPost, s.nextEdgeURL(), pr)
+	if err != nil {
+		pcancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		release()
+		return err
+	}
+	carrier.ApplyHostHeader(req, s.ep)
+	carrier.ApplyStealthHeaders(req.Header, s.ep)
+	// Bypass CF edge request buffering while keeping response as application/octet-stream!
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Accept", "application/octet-stream")
+	req.ContentLength = -1
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, werr := pw.Write(envWire)
+		writeErrCh <- werr
+	}()
+
+	type rtRes struct {
+		resp *http.Response
+		err  error
+	}
+	rtCh := make(chan rtRes, 1)
+	go func() {
+		var r *http.Response
+		var e error
+		if h3Lease != nil {
+			r, e = h3Lease.RoundTrip(req)
+		} else {
+			r, e = h2Lease.RoundTrip(req)
+		}
+		rtCh <- rtRes{r, e}
+	}()
+
+	var resp *http.Response
+	select {
+	case res := <-rtCh:
+		if res.err != nil {
+			pcancel()
+			_ = pw.Close()
+			release()
+			return res.err
+		}
+		resp = res.resp
+	case <-ctx.Done():
+		pcancel()
+		_ = pw.Close()
+		release()
+		return ctx.Err()
+	}
+
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		release()
+		if resp.StatusCode == http.StatusNotImplemented || resp.StatusCode == http.StatusMethodNotAllowed {
+			return ErrUnsupportedEdge
+		}
+		return ErrAuthFailed
+	}
+	if werr := <-writeErrCh; werr != nil {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		release()
+		return werr
+	}
+
+	status, master, pqAct, dgramOK, _, err := ReadServerControlReply(resp.Body, s.psk, hsState)
+	if err != nil {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		release()
+		return err
+	}
+	if status == HSStatusUnknownSess {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		release()
+		return ErrUnknownSession
+	}
+	if status != HSStatusOK {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		release()
+		return ErrAuthFailed
+	}
+
+	if mode == ModeNewSession {
+		s.directMode = false
+		s.zeroCopyActive = false
+		s.sid = hsState.SessionID
+		s.pqActive = pqAct
+		s.pqLevel = hsState.PQLevel
+		s.handshakeMs = time.Since(t0).Milliseconds()
+		s.rttMs.Store(s.handshakeMs)
+
+		s.epochMu.Lock()
+		s.masterSecret = master
+		s.curEpoch = 1
+		s.epochs[1] = master
+		s.lastRekeyAt = time.Now()
+		s.epochMu.Unlock()
+	} else {
+		master = curMaster
+	}
+
+	ctrlSC, err := NewStreamCipher(master, hsState.ClientNonce[:], s.cipherID, false, "ctrl")
+	if err != nil {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		release()
+		return err
+	}
+
+	s.useH3.Store(tryH3)
+	if tryH3 {
+		if dgramOK && h3Lease != nil && h3Lease.SupportsDatagrams() {
+			s.activeTransport.Store("spectra-h3-dgram")
+			s.udpMode.Store("priority-lane")
+		} else {
+			s.activeTransport.Store("spectra-h3")
+			s.udpMode.Store("priority-lane")
+		}
+	} else {
+		s.activeTransport.Store("spectra-h2")
+		s.udpMode.Store("priority-lane")
+	}
+
+	cp := &ctrlPipe{
+		ctx:      pctx,
+		cancel:   pcancel,
+		pr:       pr,
+		pw:       pw,
+		dlBody:   resp.Body,
+		sc:       ctrlSC,
+		h3Lease:  h3Lease,
+		h2Lease:  h2Lease,
+		openedAt: time.Now(),
+	}
+	s.ctrlMu.Lock()
+	old := s.ctrl
+	s.ctrl = cp
+	s.ctrlMu.Unlock()
+	if old != nil {
+		old.close()
+	}
+	s.lastCtrlRxNs.Store(time.Now().UnixNano())
+
+	go s.ctrlReadLoop(cp, resp.Body)
+	if mode == ModeNewSession {
+		go s.openPriorityUDPLane()
+	}
+	return nil
+}
+
+// openPriorityUDPLane opens a dedicated H3/H2/REALITY stream exclusively for UDP traffic
+// so gaming/VoIP/DNS/YouTube UDP never shares head-of-line queue with bulk TCP or control sync!
+func (s *ClientSession) openPriorityUDPLane() {
+	if s.closed.Load() || s.datagramActive.Load() {
+		return
+	}
+	s.epochMu.RLock()
+	epNum := s.curEpoch
+	epKey := s.epochs[epNum]
+	s.epochMu.RUnlock()
+
+	var salt [12]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return
+	}
+	envWire, err := BuildStreamOpenEnvelope(s.psk, EnvKindUDPLane, s.sid, epNum, salt, false, Address{}, nil)
+	if err != nil {
+		return
+	}
+	sc, err := NewStreamCipher(epKey, salt[:], s.cipherID, false, "udp")
+	if err != nil {
+		return
+	}
+
+	var h3Lease *carrier.SharedH3Lease
+	var h2Lease *carrier.SharedH2Lease
+	var rt http.RoundTripper
+	var reqURL string
+
+	if s.realityH2 != nil {
+		rt = s.realityH2
+		reqURL = fmt.Sprintf("https://%s%s", net.JoinHostPort(s.realityCoverSNI(), s.directTargetPort()), RotatingEdgePaths[1])
+	} else if s.useH3.Load() {
+		l, lerr := carrier.AcquireSharedH3WithLimit(s.ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn)
+		if lerr != nil {
+			return
+		}
+		h3Lease = l
+		rt = l
+		reqURL = s.nextEdgeURL()
+	} else {
+		l := carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
+		h2Lease = l
+		rt = l
+		reqURL = s.nextEdgeURL()
+	}
+
+	pr, pw := io.Pipe()
+	uctx, ucancel := context.WithCancel(s.ctx)
+	req, err := http.NewRequestWithContext(uctx, http.MethodPost, reqURL, pr)
+	if err != nil {
+		ucancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		if h3Lease != nil {
+			h3Lease.Release()
+		}
+		if h2Lease != nil {
+			h2Lease.Release()
+		}
+		return
+	}
+	carrier.ApplyHostHeader(req, s.ep)
+	carrier.ApplyStealthHeaders(req.Header, s.ep)
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Accept", "application/octet-stream")
+	req.ContentLength = -1
+
+	go func() {
+		_, _ = pw.Write(envWire)
+	}()
+
+	resp, err := rt.RoundTrip(req)
+	if err != nil || resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		ucancel()
+		_ = pw.Close()
+		if h3Lease != nil {
+			h3Lease.Release()
+		}
+		if h2Lease != nil {
+			h2Lease.Release()
+		}
+		return
+	}
+
+	lane := &ctrlPipe{
+		ctx:      uctx,
+		cancel:   ucancel,
+		pr:       pr,
+		pw:       pw,
+		dlBody:   resp.Body,
+		sc:       sc,
+		h3Lease:  h3Lease,
+		h2Lease:  h2Lease,
+		openedAt: time.Now(),
+	}
+	s.udpLaneMu.Lock()
+	old := s.udpLane
+	s.udpLane = lane
+	s.udpLaneMu.Unlock()
+	if old != nil {
+		old.close()
+	}
+	s.udpMode.Store("priority-lane")
+	go s.udpLaneReadLoop(lane, resp.Body)
+}
+
+func (s *ClientSession) udpLaneReadLoop(lane *ctrlPipe, r io.Reader) {
+	defer func() {
+		lane.close()
+		s.udpLaneMu.Lock()
+		if s.udpLane == lane {
+			s.udpLane = nil
+		}
+		s.udpLaneMu.Unlock()
+		if !s.closed.Load() && !s.datagramActive.Load() {
+			time.AfterFunc(300*time.Millisecond, s.openPriorityUDPLane)
+		}
+	}()
+	scratch := make([]byte, 8192)
+	for {
+		_, payload, err := lane.sc.ReadChunk(r, scratch)
+		if err != nil {
+			return
+		}
+		if len(payload) < 6 || payload[0] != CtrlUDP {
+			continue
+		}
+		s.rxBytes.Add(uint64(len(payload)))
+		flowID := binary.BigEndian.Uint32(payload[1:5])
+		addr, n, derr := decodeAddress(payload[5:])
+		if derr == nil && s.onUDP != nil {
+			s.onUDP(flowID, addr, append([]byte(nil), payload[5+n:]...))
+		}
+	}
+}
+
+func (s *ClientSession) directDatagramReadLoop(qc *quic.Conn) {
+	for {
+		pkt, err := qc.ReceiveDatagram(s.ctx)
+		if err != nil {
+			return
+		}
+		flowID, addr, payload, derr := DecodeDatagram(pkt, s.rxFlows)
+		if derr != nil {
+			continue
+		}
+		s.rxBytes.Add(uint64(len(payload)))
+		if s.onUDP != nil {
+			s.onUDP(flowID, addr, append([]byte(nil), payload...))
+		}
+	}
+}
+
+func (s *ClientSession) openDirectQUICStream(ctx context.Context) (*quic.Stream, error) {
+	s.directMu.RLock()
+	qc := s.directQC
+	s.directMu.RUnlock()
+	if qc == nil {
+		return nil, errors.New("no direct quic conn")
+	}
+	return qc.OpenStreamSync(ctx)
+}
+
+func (s *ClientSession) launchHTTPDataStream(st *Stream, pr *io.PipeReader) {
+	var rt http.RoundTripper
+	var reqURL string
+
+	if s.realityH2 != nil {
+		rt = s.realityH2
+		reqURL = fmt.Sprintf("https://%s%s", net.JoinHostPort(s.realityCoverSNI(), s.directTargetPort()), RotatingEdgePaths[int(s.pathSeq.Add(1))%len(RotatingEdgePaths)])
+	} else if s.useH3.Load() {
+		l, err := carrier.AcquireSharedH3WithLimit(st.ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn)
+		if err != nil {
+			st.setHTTPResponse(nil, err)
+			return
+		}
+		st.h3Lease = l
+		rt = l
+		reqURL = s.nextEdgeURL()
+	} else {
+		l := carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
+		st.h2Lease = l
+		rt = l
+		reqURL = s.nextEdgeURL()
+	}
+
+	req, err := http.NewRequestWithContext(st.ctx, http.MethodPost, reqURL, pr)
+	if err != nil {
+		st.setHTTPResponse(nil, err)
+		return
+	}
+	carrier.ApplyHostHeader(req, s.ep)
+	carrier.ApplyStealthHeaders(req.Header, s.ep)
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Accept", "application/octet-stream")
+	req.ContentLength = -1
+
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		st.setHTTPResponse(nil, err)
+		return
+	}
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		_ = resp.Body.Close()
+		st.setHTTPResponse(nil, ErrAuthFailed)
+		return
+	}
+	st.setHTTPResponse(resp, nil)
+}
+
+func (s *ClientSession) startBackgroundLoops() {
+	go s.ctrlWriteLoop()
+	go s.udpWriteLoop()
+	go s.maintenanceLoop()
+}
+
+func (s *ClientSession) ctrlWriteLoop() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case msg := <-s.ctrlHiCh:
+			s.ctrlMu.Lock()
+			cp := s.ctrl
+			s.ctrlMu.Unlock()
+			if cp != nil {
+				_ = cp.writeFrame(msg.msgType, msg.payload)
+				if !s.directMode && (cp.txBytes.Load() >= EdgeRolloverBytes || time.Since(cp.openedAt) >= EdgeRolloverAge) {
+					go s.rolloverEdgeControl()
+				}
+			}
+		}
+	}
+}
+
+func (s *ClientSession) udpWriteLoop() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case msg := <-s.udpSendCh:
+			s.udpLaneMu.Lock()
+			lane := s.udpLane
+			s.udpLaneMu.Unlock()
+			if lane != nil && !lane.closed.Load() {
+				if err := lane.writeFrame(msg.msgType, msg.payload); err == nil {
+					if !s.directMode && (lane.txBytes.Load() >= EdgeRolloverBytes || time.Since(lane.openedAt) >= EdgeRolloverAge) {
+						go s.openPriorityUDPLane()
+					}
+					continue
+				}
+			}
+			// Fallback to control stream if priority UDP lane is reconnecting
+			s.ctrlMu.Lock()
+			cp := s.ctrl
+			s.ctrlMu.Unlock()
+			if cp != nil {
+				_ = cp.writeFrame(msg.msgType, msg.payload)
+			}
+		}
+	}
+}
+
+func (s *ClientSession) ctrlReadLoop(cp *ctrlPipe, r io.Reader) {
+	defer func() {
+		cp.close()
+		if !s.closed.Load() {
+			s.handleCtrlDrop(cp)
+		}
+	}()
+	scratch := make([]byte, 8192)
+	for {
+		_, payload, err := cp.sc.ReadChunk(r, scratch)
+		if err != nil {
+			return
+		}
+		if len(payload) == 0 {
+			continue
+		}
+		s.lastCtrlRxNs.Store(time.Now().UnixNano())
+		msgType := payload[0]
+		body := payload[1:]
+
+		switch msgType {
+		case CtrlPong:
+			if len(body) >= 8 {
+				sentNs := int64(binary.BigEndian.Uint64(body[:8]))
+				rtt := (time.Now().UnixNano() - sentNs) / int64(time.Millisecond)
+				if rtt >= 0 && rtt < 30000 {
+					prev := s.rttMs.Load()
+					if prev > 0 {
+						diff := rtt - prev
+						if diff < 0 {
+							diff = -diff
+						}
+						oldJit := s.jitterMs.Load()
+						s.jitterMs.Store((oldJit*3 + diff) / 4)
+						s.rttMs.Store((prev*3 + rtt) / 4)
+					} else {
+						s.rttMs.Store(rtt)
+					}
+				}
+			}
+		case CtrlUDP:
+			if len(body) >= 5 {
+				flowID := binary.BigEndian.Uint32(body[0:4])
+				addr, n, derr := decodeAddress(body[4:])
+				if derr == nil && s.onUDP != nil {
+					s.rxBytes.Add(uint64(len(body[4+n:])))
+					s.onUDP(flowID, addr, append([]byte(nil), body[4+n:]...))
+				}
+			}
+		case CtrlSync:
+			if s.onSync != nil && len(body) > 0 {
+				s.onSync(append([]byte(nil), body...))
+			}
+		case CtrlRekeyAck:
+			if len(body) >= 4 {
+				ackedEp := binary.BigEndian.Uint32(body[:4])
+				s.epochMu.Lock()
+				if ackedEp == s.pendingEpoch && s.pendingEpoch > s.curEpoch {
+					s.curEpoch = s.pendingEpoch
+					s.epochs[s.curEpoch] = s.pendingKey
+					if len(s.epochs) > 4 {
+						for k := range s.epochs {
+							if k+3 < s.curEpoch {
+								delete(s.epochs, k)
+							}
+						}
+					}
+					s.lastRekeyAt = time.Now()
+				}
+				s.epochMu.Unlock()
+			}
+		}
+	}
+}
+
+func (s *ClientSession) rolloverEdgeControl() {
+	if s.closed.Load() || s.directMode || !s.reconnecting.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.reconnecting.Store(false)
+	ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+	defer cancel()
+	_ = s.dialEdgeControl(ctx, s.useH3.Load(), ModeResume)
+}
+
+func (s *ClientSession) handleCtrlDrop(dropped *ctrlPipe) {
+	s.ctrlMu.Lock()
+	isCurrent := s.ctrl == dropped
+	s.ctrlMu.Unlock()
+	if !isCurrent || s.closed.Load() {
+		return
+	}
+	if !s.directMode && s.reconnecting.CompareAndSwap(false, true) {
+		go func() {
+			defer s.reconnecting.Store(false)
+			ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+			defer cancel()
+			if err := s.dialEdgeControl(ctx, s.useH3.Load(), ModeResume); err == nil {
+				return
+			}
+			if s.onDead != nil && !s.closed.Load() {
+				s.onDead()
+			}
+		}()
+		return
+	}
+	if s.onDead != nil && !s.closed.Load() {
+		s.onDead()
+	}
+}
+
+func (s *ClientSession) maintenanceLoop() {
+	pingTick := time.NewTicker(15 * time.Second)
+	defer pingTick.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-pingTick.C:
+			if s.closed.Load() {
+				return
+			}
+			var ts [8]byte
+			binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
+			select {
+			case s.ctrlHiCh <- ctrlMsg{msgType: CtrlPing, payload: ts[:]}:
+			default:
+			}
+			// Periodic forward-secret epoch rekeying
+			s.knobMu.RLock()
+			rekeyMin := s.rekeyIntervalMin
+			s.knobMu.RUnlock()
+			if rekeyMin > 0 {
+				s.epochMu.RLock()
+				due := time.Since(s.lastRekeyAt) >= time.Duration(rekeyMin)*time.Minute
+				s.epochMu.RUnlock()
+				if due {
+					s.initiateRekey()
+				}
+			}
+		}
+	}
+}
+
+func (s *ClientSession) initiateRekey() {
+	var salt [32]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return
+	}
+	s.epochMu.Lock()
+	nextEp := s.curEpoch + 1
+	curKey := s.epochs[s.curEpoch]
+	nextKey := DeriveNextEpoch(curKey, nextEp, salt)
+	s.pendingEpoch = nextEp
+	s.pendingKey = nextKey
+	s.epochMu.Unlock()
+
+	payload := make([]byte, 4+32)
+	binary.BigEndian.PutUint32(payload[0:4], nextEp)
+	copy(payload[4:], salt[:])
+	select {
+	case s.ctrlHiCh <- ctrlMsg{msgType: CtrlRekey, payload: payload}:
+	default:
+	}
+}
+
+// OpenStream opens a 0-RTT 1:1 Spectra TCP stream (native QUIC stream in Direct Mode,
+// or 1:1 full-duplex H3/H2/REALITY stream in Edge/REALITY Mode).
+func (s *ClientSession) OpenStream(ctx context.Context, host string, port uint16) (*Stream, error) {
+	if s.closed.Load() {
+		return nil, ErrSessionClosed
+	}
+	s.epochMu.RLock()
+	epNum := s.curEpoch
+	epKey := s.epochs[epNum]
+	s.epochMu.RUnlock()
+
+	addr := Address{Host: host, Port: port}
+	trName, _ := s.activeTransport.Load().(string)
+	rec := &connRecEntry{
+		id:        s.streamSeq.Add(1),
+		host:      host,
+		port:      port,
+		transport: trName,
+		startedAt: time.Now().Unix(),
+	}
+	s.recordConn(rec)
+	s.activeStreams.Add(1)
+
+	st, err := newClientStream(
+		s.ctx,
+		s,
+		addr,
+		epNum,
+		epKey,
+		s.cipherID,
+		s.directMode,
+		s.zeroCopyActive,
+		s.currentShaper,
+		func(n int64) {
+			s.txBytes.Add(uint64(n))
+			rec.txBytes.Add(uint64(n))
+		},
+		func(n int64) {
+			s.rxBytes.Add(uint64(n))
+			rec.rxBytes.Add(uint64(n))
+		},
+		func() {
+			s.activeStreams.Add(-1)
+			rec.status.Store(1)
+		},
+	)
+	if err != nil {
+		s.activeStreams.Add(-1)
+		rec.status.Store(1)
+		return nil, err
+	}
+	return st, nil
+}
+
+// SendUDP transmits a UDP datagram with zero Head-of-Line blocking:
+//   - Direct VPS QUIC: native RFC 9221 unreliable QUIC datagram (5-byte steady-state overhead!)
+//   - Edge / REALITY / oversized UDP: dedicated priority UDP stream isolated from bulk TCP
+func (s *ClientSession) SendUDP(flowID uint32, host string, port uint16, payload []byte) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	addr := Address{Host: host, Port: port}
+
+	// Fast path: Direct VPS RFC 9221 unreliable QUIC datagram!
+	if s.datagramActive.Load() && len(payload) <= MaxUnreliableDatagramPayload {
+		s.directMu.RLock()
+		qc := s.directQC
+		s.directMu.RUnlock()
+		if qc != nil {
+			full := s.txFlows.ShouldUseFullAddr(flowID, addr)
+			wire, err := EncodeDatagram(flowID, addr, payload, full)
+			if err == nil {
+				if serr := qc.SendDatagram(wire); serr == nil {
+					s.txBytes.Add(uint64(len(payload)))
+					return nil
+				}
+			}
+		}
+	}
+
+	// Priority UDP lane / control stream fallback
+	buf := make([]byte, 4, 4+32+len(payload))
+	binary.BigEndian.PutUint32(buf[0:4], flowID)
+	var err error
+	buf, err = encodeAddress(buf, addr)
+	if err != nil {
+		return err
+	}
+	buf = append(buf, payload...)
+	if len(buf) > MaxCtrlPayload {
+		return errors.New("spectra: udp payload too large")
+	}
+	s.txBytes.Add(uint64(len(payload)))
+	select {
+	case s.udpSendCh <- ctrlMsg{msgType: CtrlUDP, payload: buf}:
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (s *ClientSession) SendConfigSync(payload []byte) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	cp := append([]byte(nil), payload...)
+	select {
+	case s.ctrlHiCh <- ctrlMsg{msgType: CtrlSync, payload: cp}:
+		return nil
+	case <-s.ctx.Done():
+		return ErrSessionClosed
+	default:
+		return nil
+	}
+}
+
+func (s *ClientSession) SetHandlers(onUDP func(uint32, Address, []byte), onSync func([]byte)) {
+	s.onUDP = onUDP
+	s.onSync = onSync
+}
+
+func (s *ClientSession) SetPaddingMode(m string) {
+	s.knobMu.Lock()
+	if strings.TrimSpace(m) != "" {
+		s.paddingMode = strings.ToLower(strings.TrimSpace(m))
+	}
+	s.knobMu.Unlock()
+}
+
+func (s *ClientSession) SetMorphMode(m string) {
+	s.knobMu.Lock()
+	if strings.TrimSpace(m) != "" {
+		s.morphMode = strings.ToLower(strings.TrimSpace(m))
+	}
+	s.knobMu.Unlock()
+}
+
+func (s *ClientSession) SetWindowProfile(w string) {
+	s.knobMu.Lock()
+	if strings.TrimSpace(w) != "" {
+		s.windowProfile = strings.ToLower(strings.TrimSpace(w))
+	}
+	s.knobMu.Unlock()
+}
+
+func (s *ClientSession) SetRekeyIntervalMin(min int) {
+	s.knobMu.Lock()
+	s.rekeyIntervalMin = min
+	s.knobMu.Unlock()
+}
+
+func (s *ClientSession) currentShaper() PaddingShaper {
+	s.knobMu.RLock()
+	ps := PaddingShaper{PaddingMode: s.paddingMode, MorphMode: s.morphMode}
+	s.knobMu.RUnlock()
+	return ps
+}
+
+func (s *ClientSession) TriggerRoaming() {
+	if s.closed.Load() {
+		return
+	}
+	if !s.directMode {
+		carrier.EvictSharedH3All()
+		carrier.EvictSharedH2All()
+		go s.rolloverEdgeControl()
+		go s.openPriorityUDPLane()
+	} else if s.onDead != nil {
+		// Direct mode: trigger fast session re-dial on new physical network interface
+		go s.onDead()
+	}
+}
+
+func (s *ClientSession) ID() [16]byte { return s.sid }
+
+func (s *ClientSession) ECHInfo() (bool, string) {
+	acc, pub, _ := carrier.ActiveECHInfo(carrier.EffectiveSNI(s.ep, s.host))
+	return acc, pub
+}
+
+func (s *ClientSession) IsAlive() bool {
+	if s == nil || s.closed.Load() {
+		return false
+	}
+	if s.reconnecting.Load() {
+		return true
+	}
+	s.ctrlMu.Lock()
+	ok := s.ctrl != nil && !s.ctrl.closed.Load()
+	s.ctrlMu.Unlock()
+	return ok
+}
+
+func (s *ClientSession) recordConn(rec *connRecEntry) {
+	s.recMu.Lock()
+	s.records = append(s.records, rec)
+	if len(s.records) > 40 {
+		s.records = s.records[len(s.records)-40:]
+	}
+	s.recMu.Unlock()
+}
+
+func (s *ClientSession) RecentConns() []ConnRecord {
+	s.recMu.Lock()
+	out := make([]ConnRecord, 0, len(s.records))
+	for i := len(s.records) - 1; i >= 0; i-- {
+		r := s.records[i]
+		st := "open"
+		if r.status.Load() == 1 {
+			st = "closed"
+		}
+		out = append(out, ConnRecord{
+			ID:        r.id,
+			Host:      r.host,
+			Port:      r.port,
+			Transport: r.transport,
+			Status:    st,
+			StartedAt: r.startedAt,
+			TxBytes:   r.txBytes.Load(),
+			RxBytes:   r.rxBytes.Load(),
+		})
+	}
+	s.recMu.Unlock()
+	return out
+}
+
+func (s *ClientSession) Stats(failovers uint64) EngineStats {
+	s.epochMu.RLock()
+	epNum := s.curEpoch
+	s.epochMu.RUnlock()
+	s.knobMu.RLock()
+	wp := s.windowProfile
+	s.knobMu.RUnlock()
+	tr, _ := s.activeTransport.Load().(string)
+	um, _ := s.udpMode.Load().(string)
+	epName := s.ep.Name
+	if epName == "" {
+		epName = s.host
+	}
+	return EngineStats{
+		Endpoint:       epName,
+		Transport:      tr,
+		UDPMode:        um,
+		ZeroCopyActive: s.zeroCopyActive,
+		RealityActive:  s.realityActive,
+		Cipher:         CipherName(s.cipherID),
+		PQActive:       s.pqActive,
+		PQLevel:        s.pqLevel,
+		RatchetEpoch:   epNum,
+		HandshakeMs:    s.handshakeMs,
+		ActiveStreams:  int(s.activeStreams.Load()),
+		RTTMs:          s.rttMs.Load(),
+		JitterMs:       s.jitterMs.Load(),
+		TxBytes:        s.txBytes.Load(),
+		RxBytes:        s.rxBytes.Load(),
+		Failovers:      failovers,
+		WindowProfile:  wp,
+	}
+}
+
+func (s *ClientSession) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.cancel()
+		s.ctrlMu.Lock()
+		cp := s.ctrl
+		s.ctrl = nil
+		s.ctrlMu.Unlock()
+		if cp != nil {
+			cp.close()
+		}
+		s.udpLaneMu.Lock()
+		ul := s.udpLane
+		s.udpLane = nil
+		s.udpLaneMu.Unlock()
+		if ul != nil {
+			ul.close()
+		}
+		s.directMu.Lock()
+		qc, qtr, uc := s.directQC, s.directQTr, s.directUDPConn
+		s.directQC, s.directQTr, s.directUDPConn = nil, nil, nil
+		s.directMu.Unlock()
+		if qc != nil {
+			_ = qc.CloseWithError(0, "session-close")
+		}
+		if qtr != nil {
+			_ = qtr.Close()
+		}
+		if uc != nil {
+			_ = uc.Close()
+		}
+		if s.realityH2 != nil {
+			s.realityH2.CloseIdleConnections()
+		}
+	})
+	return nil
+}
+
+// ProbeEndpointDetail performs a live Spectra handshake probe for Android Protocol Benchmark.
+func ProbeEndpointDetail(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig, timeout time.Duration) (ms int64, activeTr string, pqOK bool, echOK bool, err error) {
+	t0 := time.Now()
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	qs, err := DialSession(pctx, ep, hsCfg, timeout, nil)
+	if err != nil {
+		return 0, "", false, false, err
+	}
+	st := qs.Stats(0)
+	echAcc, _ := qs.ECHInfo()
+	_ = qs.Close()
+	return time.Since(t0).Milliseconds(), st.Transport, st.PQActive, echAcc, nil
+}

@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/binary"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +68,8 @@ type retransmitRing struct {
 	cond                  *sync.Cond
 	entries               map[uint64]*sentReliableEntry
 	maxAckedByLane        map[carrierLaneKey]uint64
+	maxAckedSentAtByLane  map[carrierLaneKey]time.Time
+	lastProgressByLane    map[carrierLaneKey]time.Time
 	lastProgressByCarrier map[uint64]time.Time
 	totalBytes            int
 	closed                bool
@@ -75,8 +78,10 @@ type retransmitRing struct {
 	rttVarNs              int64
 	retransmits           atomic.Uint64
 	totalSent             atomic.Uint64
+	pendingCount          atomic.Int32
 	recentLoss            [100]uint8 // 1 = retransmitted, 0 = clean ack
 	recentPos             int
+	recentLossSum         atomic.Int32
 	peerRxBps             atomic.Uint32
 }
 
@@ -84,6 +89,8 @@ func newRetransmitRing() *retransmitRing {
 	r := &retransmitRing{
 		entries:               make(map[uint64]*sentReliableEntry, 128),
 		maxAckedByLane:        make(map[carrierLaneKey]uint64, 32),
+		maxAckedSentAtByLane:  make(map[carrierLaneKey]time.Time, 32),
+		lastProgressByLane:    make(map[carrierLaneKey]time.Time, 32),
 		lastProgressByCarrier: make(map[uint64]time.Time, 16),
 		srttNs:                int64(120 * time.Millisecond),
 		rttVarNs:              int64(40 * time.Millisecond),
@@ -97,25 +104,44 @@ func (r *retransmitRing) Close() {
 	r.closed = true
 	r.entries = nil
 	r.totalBytes = 0
+	r.pendingCount.Store(0)
 	r.cond.Broadcast()
 	r.mu.Unlock()
 }
 
+func (r *retransmitRing) HasPending() bool {
+	return r.pendingCount.Load() > 0
+}
+
+func (r *retransmitRing) SRTTMs() int64 {
+	r.mu.Lock()
+	ms := r.srttNs / int64(time.Millisecond)
+	r.mu.Unlock()
+	return ms
+}
+
 // Track inserts an outbound reliable packet into the ring (default bulk lane 0).
 func (r *retransmitRing) Track(relSeq uint64, rawFrame []byte, bundled bool, carrierID uint64) bool {
-	return r.TrackWithLane(relSeq, rawFrame, bundled, carrierID, 0)
+	return r.TrackWithLanePriority(relSeq, rawFrame, bundled, carrierID, 0, false)
 }
 
 // TrackWithLane inserts an outbound reliable packet tagged by (carrierID, lane) so Express frames
-// overtaking queued Bulk frames on multi-strand/multi-ALPN carriers (Helix v2, Prism, H3, XHTTP)
-// NEVER trigger false fast-retransmits!
+// overtaking queued Bulk frames on multi-strand/multi-ALPN carriers NEVER trigger false fast-retransmits.
 func (r *retransmitRing) TrackWithLane(relSeq uint64, rawFrame []byte, bundled bool, carrierID uint64, lane uint8) bool {
+	return r.TrackWithLanePriority(relSeq, rawFrame, bundled, carrierID, lane, false)
+}
+
+// TrackWithLanePriority inserts a reliable frame into the ring. Critical control frames (RST, WindowUpdate,
+// RatchetCommit/Init/Ack, StreamOpen) set critical=true so they bypass backpressure wait and NEVER deadlock readLoop!
+func (r *retransmitRing) TrackWithLanePriority(relSeq uint64, rawFrame []byte, bundled bool, carrierID uint64, lane uint8, critical bool) bool {
 	cp := make([]byte, len(rawFrame))
 	copy(cp, rawFrame)
 
 	r.mu.Lock()
-	for !r.closed && (r.totalBytes+len(cp) > MaxRetransmitBytes || len(r.entries) >= MaxRetransmitFrames) {
-		r.cond.Wait()
+	if !critical {
+		for !r.closed && (r.totalBytes+len(cp) > MaxRetransmitBytes || len(r.entries) >= MaxRetransmitFrames) {
+			r.cond.Wait()
+		}
 	}
 	if r.closed {
 		r.mu.Unlock()
@@ -131,14 +157,37 @@ func (r *retransmitRing) TrackWithLane(relSeq uint64, rawFrame []byte, bundled b
 		sentAt:    now,
 	}
 	if carrierID != 0 {
+		lk := carrierLaneKey{carrierID: carrierID, lane: lane}
+		if _, ok := r.lastProgressByLane[lk]; !ok {
+			r.lastProgressByLane[lk] = now
+		}
 		if _, ok := r.lastProgressByCarrier[carrierID]; !ok {
 			r.lastProgressByCarrier[carrierID] = now
 		}
 	}
 	r.totalBytes += len(cp)
+	r.pendingCount.Store(int32(len(r.entries)))
 	r.totalSent.Add(1)
 	r.mu.Unlock()
 	return true
+}
+
+// Remove deletes an unacked entry (used to roll back when WritePacket fails with 0 surviving carriers).
+func (r *retransmitRing) Remove(relSeq uint64) {
+	if relSeq == 0 {
+		return
+	}
+	r.mu.Lock()
+	if e, ok := r.entries[relSeq]; ok {
+		r.totalBytes -= len(e.rawFrame)
+		if r.totalBytes < 0 {
+			r.totalBytes = 0
+		}
+		delete(r.entries, relSeq)
+		r.pendingCount.Store(int32(len(r.entries)))
+		r.cond.Broadcast()
+	}
+	r.mu.Unlock()
 }
 
 // SetLane updates the physical sub-lane tag for an in-flight reliable packet right after a
@@ -155,18 +204,20 @@ func (r *retransmitRing) SetLane(relSeq uint64, lane uint8) {
 }
 
 func (r *retransmitRing) recordLossSampleLocked(lost uint8) {
+	old := r.recentLoss[r.recentPos]
 	r.recentLoss[r.recentPos] = lost
 	r.recentPos = (r.recentPos + 1) % len(r.recentLoss)
+	if old != lost {
+		r.recentLossSum.Add(int32(lost) - int32(old))
+	}
 }
 
-// LossRate returns the rolling loss/retransmit ratio in [0.0, 1.0].
+// LossRate returns the rolling loss/retransmit ratio in [0.0, 1.0] in O(1) without lock contention.
 func (r *retransmitRing) LossRate() float64 {
-	r.mu.Lock()
-	var sum int
-	for _, v := range r.recentLoss {
-		sum += int(v)
+	sum := r.recentLossSum.Load()
+	if sum < 0 {
+		sum = 0
 	}
-	r.mu.Unlock()
 	return float64(sum) / float64(len(r.recentLoss))
 }
 
@@ -237,6 +288,10 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 				if seq > r.maxAckedByLane[lk] {
 					r.maxAckedByLane[lk] = seq
 				}
+				if e.sentAt.After(r.maxAckedSentAtByLane[lk]) {
+					r.maxAckedSentAtByLane[lk] = e.sentAt
+				}
+				r.lastProgressByLane[lk] = now
 				r.lastProgressByCarrier[e.carrierID] = now
 			}
 			if e.retries == 0 {
@@ -244,19 +299,35 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 				r.recordLossSampleLocked(0)
 			}
 			r.totalBytes -= len(e.rawFrame)
+			if r.totalBytes < 0 {
+				r.totalBytes = 0
+			}
 			delete(r.entries, seq)
 			freedAny = true
 		}
 	}
+	if freedAny {
+		r.pendingCount.Store(int32(len(r.entries)))
+	}
 
-	// Pass 2: fast-retransmit ONLY when >= 3 later packets on the EXACT SAME (CARRIER, LANE)
-	// were already acknowledged ahead of e (true same-lane packet loss, zero Express-vs-Bulk false storms!).
+	// Dynamic RACK-style reorder window: max(srtt/2, 120ms) capped at 400ms.
+	reorderWin := time.Duration(r.srttNs / 2)
+	if reorderWin < 120*time.Millisecond {
+		reorderWin = 120 * time.Millisecond
+	} else if reorderWin > 400*time.Millisecond {
+		reorderWin = 400 * time.Millisecond
+	}
+
+	// Pass 2: RACK-style fast-retransmit ONLY when a packet SENT LATER on the EXACT SAME (CARRIER, LANE)
+	// was already acknowledged AND e exceeded reorderWin AND was skipped >= 3 SACKs (zero Express-vs-Bulk or
+	// cross-goroutine relSeq ordering false storms!).
 	for seq, e := range r.entries {
 		if e.carrierID == 0 || e.retries >= MaxRetransmitTries {
 			continue
 		}
 		lk := carrierLaneKey{carrierID: e.carrierID, lane: e.lane}
-		if r.maxAckedByLane[lk] > seq && now.Sub(e.sentAt) >= 120*time.Millisecond {
+		maxSentAt := r.maxAckedSentAtByLane[lk]
+		if r.maxAckedByLane[lk] > seq && !maxSentAt.IsZero() && e.sentAt.Before(maxSentAt) && now.Sub(e.sentAt) >= reorderWin {
 			e.sackSkips++
 			if e.sackSkips >= 3 {
 				e.sackSkips = 0
@@ -281,7 +352,9 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 
 // CollectForDeadCarrier immediately returns all unacked frames that were last sent on deadCarrierID
 // so they can be replayed onto a surviving carrier in <1ms without waiting for RTO!
-func (r *retransmitRing) CollectForDeadCarrier(deadCarrierID uint64) []*sentReliableEntry {
+// When intentional is true (planned rotation/scale-down), loss telemetry is NOT poisoned.
+func (r *retransmitRing) CollectForDeadCarrier(deadCarrierID uint64, intentional ...bool) []*sentReliableEntry {
+	isPlanned := len(intentional) > 0 && intentional[0]
 	now := time.Now()
 	var replay []*sentReliableEntry
 	r.mu.Lock()
@@ -294,58 +367,91 @@ func (r *retransmitRing) CollectForDeadCarrier(deadCarrierID uint64) []*sentReli
 			e.retries++
 			e.sentAt = now
 			e.carrierID = 0
-			r.recordLossSampleLocked(1)
+			if !isPlanned {
+				r.recordLossSampleLocked(1)
+			}
 			r.retransmits.Add(1)
 			cp := *e
 			replay = append(replay, &cp)
 		}
 	}
-	delete(r.maxAckedByLane, carrierLaneKey{carrierID: deadCarrierID, lane: 0})
-	delete(r.maxAckedByLane, carrierLaneKey{carrierID: deadCarrierID, lane: 1})
+	for lk := range r.maxAckedByLane {
+		if lk.carrierID == deadCarrierID {
+			delete(r.maxAckedByLane, lk)
+		}
+	}
+	for lk := range r.maxAckedSentAtByLane {
+		if lk.carrierID == deadCarrierID {
+			delete(r.maxAckedSentAtByLane, lk)
+		}
+	}
+	for lk := range r.lastProgressByLane {
+		if lk.carrierID == deadCarrierID {
+			delete(r.lastProgressByLane, lk)
+		}
+	}
 	delete(r.lastProgressByCarrier, deadCarrierID)
 	r.mu.Unlock()
+	if len(replay) > 1 {
+		sort.Slice(replay, func(i, j int) bool { return replay[i].relSeq < replay[j].relSeq })
+	}
 	return replay
 }
 
-// CollectTimedOut returns unacked entries that exceeded rto (and drops entries exceeding MaxRetransmitTries).
+// CollectTimedOut returns unacked entries that exceeded rto (oldest relSeq first, and drops entries exceeding MaxRetransmitTries).
 func (r *retransmitRing) CollectTimedOut(now time.Time, rto time.Duration) []*sentReliableEntry {
-	var out []*sentReliableEntry
+	var candidates []*sentReliableEntry
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return nil
 	}
 	freed := false
+	maxDefer := rto * 2
 	for seq, e := range r.entries {
-		if now.Sub(e.sentAt) < rto {
+		age := now.Sub(e.sentAt)
+		if age < rto {
 			continue
 		}
-		// Progress-aware RTO: if this carrier is actively delivering and ACKing packets
-		// (e.g., draining a deep Envoy/CDN TCP buffer over a slower link), its FIFO queue
-		// is healthy — do NOT falsely retransmit frames still smoothly draining in order!
-		// Only trigger RTO when the carrier itself has stalled with ZERO ACK progress for >= rto.
-		if e.carrierID != 0 {
-			if lastProg, ok := r.lastProgressByCarrier[e.carrierID]; ok && now.Sub(lastProg) < rto {
+		// Progress-aware RTO per (carrier, lane), bounded by maxDefer (2*rto) so a single lost frame
+		// behind progressing newer frames on the same carrier can NEVER stall indefinitely!
+		if e.carrierID != 0 && age < maxDefer {
+			lk := carrierLaneKey{carrierID: e.carrierID, lane: e.lane}
+			if lastProg, ok := r.lastProgressByLane[lk]; ok && now.Sub(lastProg) < rto {
 				continue
 			}
 		}
 		if e.retries >= MaxRetransmitTries {
 			r.totalBytes -= len(e.rawFrame)
+			if r.totalBytes < 0 {
+				r.totalBytes = 0
+			}
 			delete(r.entries, seq)
 			freed = true
 			continue
 		}
-		e.retries++
-		e.sentAt = now
-		r.recordLossSampleLocked(1)
-		r.retransmits.Add(1)
-		cp := *e
-		out = append(out, &cp)
-		if len(out) >= MaxRetransmitsPerTick {
-			break
+		candidates = append(candidates, e)
+	}
+	if len(candidates) > 1 {
+		sort.Slice(candidates, func(i, j int) bool { return candidates[i].relSeq < candidates[j].relSeq })
+	}
+	if len(candidates) > MaxRetransmitsPerTick {
+		candidates = candidates[:MaxRetransmitsPerTick]
+	}
+	var out []*sentReliableEntry
+	if len(candidates) > 0 {
+		out = make([]*sentReliableEntry, 0, len(candidates))
+		for _, e := range candidates {
+			e.retries++
+			e.sentAt = now
+			r.recordLossSampleLocked(1)
+			r.retransmits.Add(1)
+			cp := *e
+			out = append(out, &cp)
 		}
 	}
 	if freed {
+		r.pendingCount.Store(int32(len(r.entries)))
 		r.cond.Broadcast()
 	}
 	r.mu.Unlock()
@@ -369,10 +475,15 @@ type reliableRxState struct {
 	cumAck       uint64
 	outOfOrder   map[uint64]struct{}
 	unackedCount int
+	hasUnacked   atomic.Bool
 	lastAckAt    time.Time
 	winBytes     uint64
 	winStart     time.Time
 	rxRateBps    uint32
+}
+
+func (rx *reliableRxState) HasUnacked() bool {
+	return rx.hasUnacked.Load()
 }
 
 func newReliableRxState() *reliableRxState {
@@ -437,6 +548,7 @@ func (rx *reliableRxState) MarkReceived(relSeq uint64, wireBytes int) (isDup boo
 	}
 
 	rx.unackedCount++
+	rx.hasUnacked.Store(true)
 	// Batch ACKs every SACKAckBatchCount packets or SACKAckMaxDelay (never unthrottled per-packet!)
 	if rx.unackedCount >= SACKAckBatchCount || now.Sub(rx.lastAckAt) >= SACKAckMaxDelay {
 		sendAckNow = true
@@ -449,6 +561,7 @@ func (rx *reliableRxState) BuildSACK(force bool) ([]byte, bool) {
 	rx.mu.Lock()
 	defer rx.mu.Unlock()
 	if !force && rx.unackedCount == 0 {
+		rx.hasUnacked.Store(false)
 		return nil, false
 	}
 	var sackLo, sackHi uint64
@@ -470,6 +583,7 @@ func (rx *reliableRxState) BuildSACK(force bool) ([]byte, bool) {
 	binary.BigEndian.PutUint64(buf[16:24], sackHi)
 	binary.BigEndian.PutUint32(buf[24:28], rx.rxRateBps)
 	rx.unackedCount = 0
+	rx.hasUnacked.Store(false)
 	rx.lastAckAt = time.Now()
 	return buf[:], true
 }

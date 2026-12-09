@@ -390,6 +390,75 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var sArchTx, sArchRx uint64
+	if s.spectraSrv != nil {
+		sArchTx, sArchRx = s.spectraSrv.ArchivedBytes()
+		for _, sp := range s.spectraSrv.Snapshots() {
+			st := sp.Stats
+			spUDP := s.activeSpectraUDPFlowsFor(sp.ID)
+			totalCarriers += 1
+			totalStreams += st.ActiveStreams
+			totalUDP += spUDP
+			liveTx += st.TxBytes
+			liveRx += st.RxBytes
+			if len(recentConns) < 60 {
+				for _, rc := range sp.Recent {
+					if len(recentConns) >= 60 {
+						break
+					}
+					recentConns = append(recentConns, session.ConnRecord{
+						ID:        rc.ID,
+						Host:      rc.Host,
+						Port:      rc.Port,
+						Transport: rc.Transport,
+						Status:    rc.Status,
+						TxBytes:   rc.TxBytes,
+						RxBytes:   rc.RxBytes,
+						StartedAt: rc.StartedAt,
+					})
+				}
+			}
+			pqLvl := st.PQLevel
+			if st.PQActive {
+				if pqLvl == "1024" {
+					pqLvl = "mlkem1024"
+				} else if pqLvl == "768" {
+					pqLvl = "mlkem768"
+				}
+			}
+			sessions = append(sessions, sessInfo{
+				ID:              fmt.Sprintf("%x", sp.ID[:6]),
+				Cipher:          st.Cipher,
+				PQActive:        st.PQActive,
+				PQLevel:         pqLvl,
+				TranscriptBound: true,
+				Transport:       st.Transport,
+				Carriers:        1,
+				CarrierDetails: []session.CarrierStat{
+					{
+						ID:        1,
+						Transport: st.Transport,
+						RTTMs:     st.RTTMs,
+						JitterMs:  st.JitterMs,
+						TxBytes:   st.TxBytes,
+						RxBytes:   st.RxBytes,
+					},
+				},
+				Streams:         st.ActiveStreams,
+				UDPFlows:        spUDP,
+				TxBytes:         st.TxBytes,
+				RxBytes:         st.RxBytes,
+				RTTMs:           st.RTTMs,
+				JitterMs:        st.JitterMs,
+				ProtocolVersion: 1,
+				RatchetEpoch:    uint64(st.RatchetEpoch),
+				ZeroRTTUsed:     true,
+				AgeSec:          int64(now.Sub(sp.CreatedAt).Seconds()),
+				createdAt:       sp.CreatedAt,
+			})
+		}
+	}
+
 	sort.Slice(sessions, func(i, j int) bool {
 		if !sessions[i].createdAt.Equal(sessions[j].createdAt) {
 			return sessions[i].createdAt.After(sessions[j].createdAt)
@@ -397,8 +466,8 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		return sessions[i].ID < sessions[j].ID
 	})
 
-	totalTx := s.archivedTx.Load() + pArchTx + qArchTx + liveTx
-	totalRx := s.archivedRx.Load() + pArchRx + qArchRx + liveRx
+	totalTx := s.archivedTx.Load() + pArchTx + qArchTx + sArchTx + liveTx
+	totalRx := s.archivedRx.Load() + pArchRx + qArchRx + sArchRx + liveRx
 
 	s.rateMu.RLock()
 	downBps := s.liveDownBps
@@ -558,6 +627,10 @@ func (s *Server) handleAPIKick(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.quantaSrv != nil && s.quantaSrv.KickSession(body.SessionID) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kicked": body.SessionID})
+			return
+		}
+		if s.spectraSrv != nil && s.spectraSrv.KickSession(body.SessionID) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kicked": body.SessionID})
 			return
 		}

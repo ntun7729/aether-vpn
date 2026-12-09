@@ -709,8 +709,8 @@ func DialTurbo(ctx context.Context, ep Endpoint, timeout time.Duration, prof Tur
 		if out.err != nil {
 			reqCancel()
 			closeRT()
-			// Only fall back to HTTP/1.1 when we actually attempted HTTP/2 (avoids double-dial when PreferH1==true!).
-			if !useH1 && prof.AllowH1Fallback && u.Scheme == "https" && !strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "http/1.1") {
+			// Only fall back to HTTP/1.1 when we actually attempted HTTP/2 and user didn't strictly request h2 (and ctx is still live).
+			if !useH1 && prof.AllowH1Fallback && u.Scheme == "https" && alpnNorm != "h2" && alpnNorm != "http/1.1" && ctx.Err() == nil {
 				epH1 := ep
 				epH1.ALPNMode = "http/1.1"
 				return DialTurbo(ctx, epH1, timeout, prof)
@@ -848,20 +848,21 @@ func (c *TurboCarrier) maintainExtraLane(reqCtx context.Context, lane int) {
 
 func (c *TurboCarrier) readLaneLoop(body io.ReadCloser, isPrimary bool) {
 	defer func() { _ = body.Close() }()
-	br := bufio.NewReaderSize(body, 256*1024)
 
 	if len(c.profile.Preamble) > 0 {
 		pre := make([]byte, len(c.profile.Preamble))
-		if _, err := io.ReadFull(br, pre); err != nil {
+		if _, err := io.ReadFull(body, pre); err != nil {
 			if isPrimary {
 				c.failDownlink(err)
 			}
 			return
 		}
 	}
+	var src io.Reader = body
 	if isPrimary && c.downMask != nil {
-		br = bufio.NewReaderSize(&maskedReader{r: br, mask: c.downMask}, 256*1024)
+		src = &maskedReader{r: body, mask: c.downMask}
 	}
+	br := bufio.NewReaderSize(src, 256*1024)
 
 	for {
 		seq, pkt, err := readTurboFrame(br, c.profile.FrameMode, c.turboSeq)

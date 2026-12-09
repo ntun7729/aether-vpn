@@ -106,44 +106,48 @@ func ResolveCleanHost(ctx context.Context, rawClean, bindIface string) (resolved
 	}
 
 	cleanInflightMu.Lock()
-	if call, ok := cleanInflight[cacheKey]; ok {
-		cleanInflightMu.Unlock()
-		select {
-		case <-call.done:
-			if len(call.ips) > 0 {
-				return call.ips[0], port
+	call, ok := cleanInflight[cacheKey]
+	if !ok {
+		call = &cleanInflightCall{done: make(chan struct{})}
+		cleanInflight[cacheKey] = call
+		go func(dom, iface, ck string, c *cleanInflightCall) {
+			sfCtx, sfCancel := context.WithTimeout(context.Background(), 3200*time.Millisecond)
+			ips := lookupCleanDomainIPs(sfCtx, dom, iface)
+			sfCancel()
+			if len(ips) > 0 {
+				newEntry := &cleanDomainEntry{
+					ips:       ips,
+					expiresAt: time.Now().Add(cleanDomainCacheTTL),
+				}
+				cleanDomainMu.Lock()
+				cleanDomainCache[ck] = newEntry
+				cleanDomainMu.Unlock()
 			}
-			return host, port
-		case <-ctx.Done():
-			return host, port
-		}
+			c.ips = ips
+			cleanInflightMu.Lock()
+			delete(cleanInflight, ck)
+			cleanInflightMu.Unlock()
+			close(c.done)
+		}(host, bindIface, cacheKey, call)
 	}
-	call := &cleanInflightCall{done: make(chan struct{})}
-	cleanInflight[cacheKey] = call
 	cleanInflightMu.Unlock()
 
-	ips := lookupCleanDomainIPs(ctx, host, bindIface)
-	call.ips = ips
-	close(call.done)
-	cleanInflightMu.Lock()
-	delete(cleanInflight, cacheKey)
-	cleanInflightMu.Unlock()
-
-	if len(ips) == 0 {
-		// Graceful fallback: return the domain itself so standard OS dialer can still attempt resolution.
+	select {
+	case <-call.done:
+		cleanDomainMu.RLock()
+		ent := cleanDomainCache[cacheKey]
+		cleanDomainMu.RUnlock()
+		if ent != nil && len(ent.ips) > 0 {
+			idx := ent.rr.Add(1) - 1
+			return ent.ips[idx%uint64(len(ent.ips))], port
+		}
+		if len(call.ips) > 0 {
+			return call.ips[0], port
+		}
+		return host, port
+	case <-ctx.Done():
 		return host, port
 	}
-
-	newEntry := &cleanDomainEntry{
-		ips:       ips,
-		expiresAt: time.Now().Add(cleanDomainCacheTTL),
-	}
-	cleanDomainMu.Lock()
-	cleanDomainCache[cacheKey] = newEntry
-	cleanDomainMu.Unlock()
-
-	idx := newEntry.rr.Add(1) - 1
-	return ips[idx%uint64(len(ips))], port
 }
 
 // BindDialerInterface pins a net.Dialer to the specified physical interface name (Linux) or
@@ -180,30 +184,48 @@ func lookupCleanDomainIPs(ctx context.Context, domain, bindIface string) []strin
 		return nil
 	}
 
-	// 2. Fresh 1.2s budget for system/direct DNS fallback (never reuse expired DoH context!)
+	// 2. Fresh 1.2s budget for direct/system DNS fallback (never reuse expired DoH context!)
 	qctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 	defer cancel()
 
 	var addrs []net.IPAddr
 	var err error
 	if bindIface != "" {
-		// Bypass local TUN when BindInterface is set by querying public DNS directly on that interface.
-		for _, dnsSrv := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
-			r := &net.Resolver{
-				PreferGo: true,
-				Dial: func(dctx context.Context, network, _ string) (net.Conn, error) {
-					d := &net.Dialer{Timeout: 1200 * time.Millisecond}
-					setDialerInterface(d, bindIface)
-					return d.DialContext(dctx, "udp", dnsSrv)
-				},
-			}
-			addrs, err = r.LookupIPAddr(qctx, domain)
-			if err == nil && len(addrs) > 0 {
+		// Bypass local TUN when BindInterface is set by racing 1.1.1.1 & 8.8.8.8 directly on that interface.
+		// NEVER fall back to net.DefaultResolver here (would loop back into TUN!).
+		servers := []string{"1.1.1.1:53", "8.8.8.8:53"}
+		rctx, rcancel := context.WithCancel(qctx)
+		defer rcancel()
+		type res struct {
+			addrs []net.IPAddr
+			err   error
+		}
+		ch := make(chan res, len(servers))
+		for _, srv := range servers {
+			go func(dnsSrv string) {
+				r := &net.Resolver{
+					PreferGo: true,
+					Dial: func(dctx context.Context, network, _ string) (net.Conn, error) {
+						d := &net.Dialer{Timeout: 1200 * time.Millisecond}
+						setDialerInterface(d, bindIface)
+						return d.DialContext(dctx, "udp", dnsSrv)
+					},
+				}
+				a, e := r.LookupIPAddr(rctx, domain)
+				ch <- res{a, e}
+			}(srv)
+		}
+		for i := 0; i < len(servers); i++ {
+			r := <-ch
+			if r.err == nil && len(r.addrs) > 0 {
+				addrs = r.addrs
+				err = nil
+				rcancel()
 				break
 			}
+			err = r.err
 		}
-	}
-	if len(addrs) == 0 {
+	} else {
 		addrs, err = net.DefaultResolver.LookupIPAddr(qctx, domain)
 	}
 	if err != nil || len(addrs) == 0 {
@@ -234,10 +256,20 @@ func lookupCleanDomainIPs(ctx context.Context, domain, bindIface string) []strin
 }
 
 // lookupCleanDomainDoH resolves A (and fallback AAAA) records for a Clean Domain over encrypted DoH
-// using direct bootstrap IP endpoints (zero plaintext DNS leak and zero import cycle with core/dns).
+// racing direct bootstrap IP endpoints in parallel (zero plaintext DNS leak and zero import cycle with core/dns).
 func lookupCleanDomainDoH(ctx context.Context, domain, bindIface string) []string {
-	qA := buildMinimalDNSQuery(domain, 1)
-	if len(qA) == 0 {
+	if ips := raceCleanDoHQuery(ctx, domain, 1, bindIface); len(ips) > 0 {
+		return ips
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return raceCleanDoHQuery(ctx, domain, 28, bindIface)
+}
+
+func raceCleanDoHQuery(ctx context.Context, domain string, qtype uint16, bindIface string) []string {
+	qWire := buildMinimalDNSQuery(domain, qtype)
+	if len(qWire) == 0 {
 		return nil
 	}
 	type dohBoot struct {
@@ -248,42 +280,49 @@ func lookupCleanDomainDoH(ctx context.Context, domain, bindIface string) []strin
 		{url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
 		{url: "https://8.8.8.8/dns-query", serverName: "dns.google"},
 	}
+	rctx, rcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer rcancel()
+	ch := make(chan []string, len(boots))
 	for _, b := range boots {
-		dctx, cancel := context.WithTimeout(ctx, 1600*time.Millisecond)
-		tr := &http.Transport{
-			DisableKeepAlives: true,
-			ForceAttemptHTTP2: true,
-			TLSClientConfig: &tls.Config{
-				ServerName: b.serverName,
-				MinVersion: tls.VersionTLS12,
-			},
-			DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
-				d := &net.Dialer{Timeout: 1200 * time.Millisecond}
-				setDialerInterface(d, bindIface)
-				return d.DialContext(c, network, addr)
-			},
-		}
-		req, err := http.NewRequestWithContext(dctx, http.MethodPost, b.url, bytes.NewReader(qA))
-		if err != nil {
-			cancel()
-			continue
-		}
-		req.Header.Set("Content-Type", "application/dns-message")
-		req.Header.Set("Accept", "application/dns-message")
-		resp, err := tr.RoundTrip(req)
-		if err != nil {
-			tr.CloseIdleConnections()
-			cancel()
-			continue
-		}
-		wire, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		tr.CloseIdleConnections()
-		cancel()
-		if rerr != nil || resp.StatusCode != http.StatusOK {
-			continue
-		}
-		if ips := parseMinimalDNSAnswerIPs(wire); len(ips) > 0 {
+		go func(boot dohBoot) {
+			tr := &http.Transport{
+				DisableKeepAlives: true,
+				ForceAttemptHTTP2: true,
+				TLSClientConfig: &tls.Config{
+					ServerName: boot.serverName,
+					MinVersion: tls.VersionTLS12,
+				},
+				DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
+					d := &net.Dialer{Timeout: 1200 * time.Millisecond}
+					setDialerInterface(d, bindIface)
+					return d.DialContext(c, network, addr)
+				},
+			}
+			defer tr.CloseIdleConnections()
+			req, err := http.NewRequestWithContext(rctx, http.MethodPost, boot.url, bytes.NewReader(qWire))
+			if err != nil {
+				ch <- nil
+				return
+			}
+			req.Header.Set("Content-Type", "application/dns-message")
+			req.Header.Set("Accept", "application/dns-message")
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				ch <- nil
+				return
+			}
+			wire, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if rerr != nil || resp.StatusCode != http.StatusOK {
+				ch <- nil
+				return
+			}
+			ch <- parseMinimalDNSAnswerIPs(wire)
+		}(b)
+	}
+	for i := 0; i < len(boots); i++ {
+		if ips := <-ch; len(ips) > 0 {
+			rcancel()
 			return ips
 		}
 	}

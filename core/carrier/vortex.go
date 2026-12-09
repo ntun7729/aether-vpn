@@ -34,7 +34,7 @@ const (
 	vortexFlushCap       = 64 * 1024        // Coalesce queued packets up to 64 KB per flush
 	vortexRolloverBytes  = 48 * 1024 * 1024 // Proactive Make-Before-Break rollover well below CF 100 MB cap
 	vortexRolloverAge    = 65 * time.Second // Proactive Make-Before-Break rollover well below CF 100 s cap
-	vortexStreamUpProbe  = 450 * time.Millisecond
+	vortexStreamUpProbe  = 800 * time.Millisecond
 	vortexRolloverMagic  = uint32(0xFFFFFFFF) // Clean EOF handoff sentinel inside stream-up body
 	vortexKeepaliveMagic = uint32(0x00000000)
 	vortexPreambleOne    = "VX1\x01" // Mode 1: Full-duplex H2 stream-one
@@ -54,13 +54,15 @@ type VortexCarrier struct {
 	id             uint64
 	vortexID       string
 	endpoint       Endpoint
-	mode           string // "stream-one" | "stream-up" | "burst-0hol"
+	mode           atomic.Value // string: "stream-one" | "stream-one-h3" | "stream-up" | "burst-0hol"
 	baseURL        string
 	wireMask       bool
 	psk            []byte
 	useH3          bool
 	isDirectOrigin bool
+	dialRTT        time.Duration
 	txStreamBytes  atomic.Int64
+	burstFailCount atomic.Int32
 	h2Tr           *http2.Transport
 	h2Lease        *SharedH2Lease
 	h1Tr           *http.Transport
@@ -102,7 +104,12 @@ func (c *VortexCarrier) GetEndpoint() Endpoint { return c.endpoint }
 func (c *VortexCarrier) IsClosed() bool        { return c.closed.Load() }
 func (c *VortexCarrier) Degraded() bool        { return c.degraded.Load() }
 func (c *VortexCarrier) QueueLen() int         { return len(c.bulkCh) }
-func (c *VortexCarrier) ActiveMode() string    { return c.mode }
+func (c *VortexCarrier) ActiveMode() string {
+	if s, ok := c.mode.Load().(string); ok {
+		return s
+	}
+	return ""
+}
 
 // NeedsRotation triggers seamless Make-Before-Break replacement at 64 MB uploaded on Cloudflare edges
 // (well below Cloudflare Free's 100 MB single-POST body limit while keeping downloads unlimited!).
@@ -110,7 +117,8 @@ func (c *VortexCarrier) NeedsRotation() bool {
 	if c.isDirectOrigin || c.closed.Load() {
 		return false
 	}
-	if c.mode != "stream-one-h3" && c.mode != "stream-one" {
+	m := c.ActiveMode()
+	if m != "stream-one-h3" && m != "stream-one" {
 		return false
 	}
 	return c.txStreamBytes.Load() >= 64*1024*1024
@@ -131,8 +139,9 @@ func (c *VortexCarrier) notifyWritten(n int) {
 }
 
 // SupportsDatagrams reports whether BOTH peer QUIC and the Aether server explicitly opted into raw RFC 9221 datagrams.
+// Disabled on shared-QUIC pool leases because one *quic.Conn is multiplexed across multiple carriers with no per-carrier datagram demuxer.
 func (c *VortexCarrier) SupportsDatagrams() bool {
-	if !c.rawDgOK.Load() || c.closed.Load() {
+	if c.h3Lease != nil || !c.rawDgOK.Load() || c.closed.Load() {
 		return false
 	}
 	qc := c.quicConn.Load()
@@ -546,7 +555,9 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		if r.err != nil {
 			runCancel()
 			_ = pw.Close()
-			h2Lease.MarkBroken()
+			if ctx.Err() == nil && !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, context.DeadlineExceeded) {
+				h2Lease.MarkBroken()
+			}
 			h2Lease.Release()
 			return nil, r.err
 		}
@@ -554,8 +565,12 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	case <-dctx.Done():
 		runCancel()
 		_ = pw.Close()
-		h2Lease.MarkBroken()
-		h2Lease.Release()
+		go func() {
+			if late := <-ch; late.resp != nil && late.resp.Body != nil {
+				_ = late.resp.Body.Close()
+			}
+			h2Lease.Release()
+		}()
 		return nil, dctx.Err()
 	}
 
@@ -592,7 +607,7 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	}
 
 	var ulMask, dlMask *acrypto.WireMask
-	if useMask && resp.Header.Get("X-Wire-Mask") == "1" {
+	if useMask {
 		ulMask, _ = acrypto.NewWireMask([]byte(ep.PSK), vid, "vx-one-c2s")
 		dlMask, _ = acrypto.NewWireMask([]byte(ep.PSK), vid, "vx-one-s2c")
 	}
@@ -601,7 +616,6 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		id:             nextCarrierID.Add(1),
 		vortexID:       vid,
 		endpoint:       ep,
-		mode:           "stream-one",
 		isDirectOrigin: isLikelyDirectOrigin(host, u.Scheme),
 		baseURL:        reqURL,
 		wireMask:       ulMask != nil,
@@ -619,6 +633,7 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		runCtx:         runCtx,
 		runCancel:      runCancel,
 	}
+	vc.mode.Store("stream-one")
 	go vc.streamOneWriterLoop()
 	return vc, nil
 }
@@ -676,7 +691,7 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		if r.err != nil {
 			runCancel()
 			_ = pw.Close()
-			lease.MarkBroken()
+			// SharedH3Lease.RoundTrip already marks broken if qc.Context() died; don't poison healthy shared QUIC on single-stream error!
 			lease.Release()
 			return nil, true, r.err
 		}
@@ -684,8 +699,12 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	case <-dctx.Done():
 		runCancel()
 		_ = pw.Close()
-		lease.MarkBroken()
-		lease.Release()
+		go func() {
+			if late := <-ch; late.resp != nil && late.resp.Body != nil {
+				_ = late.resp.Body.Close()
+			}
+			lease.Release()
+		}()
 		return nil, true, dctx.Err()
 	}
 
@@ -722,7 +741,7 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	}
 
 	var ulMask, dlMask *acrypto.WireMask
-	if useMask && resp.Header.Get("X-Wire-Mask") == "1" {
+	if useMask {
 		ulMask, _ = acrypto.NewWireMask([]byte(ep.PSK), vid, "vx-one-c2s")
 		dlMask, _ = acrypto.NewWireMask([]byte(ep.PSK), vid, "vx-one-s2c")
 	}
@@ -731,7 +750,6 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		id:             nextCarrierID.Add(1),
 		vortexID:       vid,
 		endpoint:       ep,
-		mode:           "stream-one-h3",
 		isDirectOrigin: isLikelyDirectOrigin(host, u.Scheme),
 		baseURL:        reqURL,
 		wireMask:       ulMask != nil,
@@ -750,11 +768,9 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		runCtx:         runCtx,
 		runCancel:      runCancel,
 	}
+	vc.mode.Store("stream-one-h3")
 	if qc := lease.QUICConn(); qc != nil {
 		vc.quicConn.Store(qc)
-	}
-	if resp.Header.Get("X-Aether-Datagrams") == "1" {
-		vc.rawDgOK.Store(true)
 	}
 	go vc.streamOneWriterLoop()
 	return vc, true, nil
@@ -941,6 +957,7 @@ func openVortexSplit(
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("Cache-Control", "no-store")
 
+	dialStart := time.Now()
 	dctx, dcancel := context.WithTimeout(ctx, timeout)
 	defer dcancel()
 	type rtRes struct {
@@ -963,6 +980,11 @@ func openVortexSplit(
 		resp = r.resp
 	case <-dctx.Done():
 		runCancel()
+		go func() {
+			if late := <-ch; late.resp != nil && late.resp.Body != nil {
+				_ = late.resp.Body.Close()
+			}
+		}()
 		return nil, dctx.Err()
 	}
 
@@ -991,9 +1013,10 @@ func openVortexSplit(
 		runCancel()
 		return nil, dctx.Err()
 	}
+	dialRTT := time.Since(dialStart)
 
 	var dlMask *acrypto.WireMask
-	maskActive := useMask && resp.Header.Get("X-Wire-Mask") == "1"
+	maskActive := useMask
 	if maskActive {
 		dlMask, _ = acrypto.NewWireMask([]byte(ep.PSK), vid, "vx-dl-s2c")
 	}
@@ -1002,11 +1025,11 @@ func openVortexSplit(
 		id:            nextCarrierID.Add(1),
 		vortexID:      vid,
 		endpoint:      ep,
-		mode:          "stream-up",
 		baseURL:       baseURL,
 		wireMask:      maskActive,
 		psk:           []byte(strings.TrimSpace(ep.PSK)),
 		useH3:         useH3,
+		dialRTT:       dialRTT,
 		h2Tr:          h2Tr,
 		h2Lease:       h2Lease,
 		h1Tr:          h1Tr,
@@ -1025,13 +1048,11 @@ func openVortexSplit(
 		runCtx:        runCtx,
 		runCancel:     runCancel,
 	}
+	vc.mode.Store("stream-up")
 	if dialedQC != nil {
 		if qc := dialedQC.Load(); qc != nil {
 			vc.quicConn.Store(qc)
 		}
-	}
-	if resp.Header.Get("X-Aether-Datagrams") == "1" {
-		vc.rawDgOK.Store(true)
 	}
 	go vc.splitUplinkLoop(h1Tr != nil)
 	return vc, nil
@@ -1055,21 +1076,30 @@ func (c *VortexCarrier) splitUplinkLoop(forceBurst bool) {
 	if !forceBurst {
 		if pw, mask, err := c.openStreamUpPipe(); err == nil {
 			buf := bytes.NewBuffer(make([]byte, 0, len(firstPkt)+16))
-			nBytes := appendVortexFrameRelease(buf, firstPkt)
+			// Do NOT release firstPkt until pw.Write succeeds (prevents double-release / UAF on burst fallback!).
+			nBytes := appendVortexFrame(buf, firstPkt)
 			raw := buf.Bytes()
 			if mask != nil {
 				mask.XORKeyStream(raw, raw)
 			}
 			_, werr := pw.Write(raw)
 			if werr == nil {
+				ReleaseFrameBuf(firstPkt)
 				c.notifyWritten(nBytes)
-				// Wait up to 450ms for server Mode-ACK / ServerHello on GET while POST stays open!
-				timer := time.NewTimer(vortexStreamUpProbe)
+				// Adaptive stream-up probe window: max(800ms, 3*dialRTT) capped at 1.5s so high-RTT mobile links don't falsely fall back.
+				probeTO := vortexStreamUpProbe
+				if adaptive := c.dialRTT * 3; adaptive > probeTO {
+					probeTO = adaptive
+				}
+				if probeTO > 1500*time.Millisecond {
+					probeTO = 1500 * time.Millisecond
+				}
+				timer := time.NewTimer(probeTO)
 				select {
 				case <-c.gotDLActivity:
 					timer.Stop()
 					c.streamUpOK.Store(true)
-					c.mode = "stream-up"
+					c.mode.Store("stream-up")
 					c.runStreamUpLoop(pw, mask, int64(len(raw)), time.Now())
 					return
 				case <-c.closeCh:
@@ -1079,7 +1109,7 @@ func (c *VortexCarrier) splitUplinkLoop(forceBurst bool) {
 				case <-timer.C:
 					// Edge POP buffers POST until EOF -> close pipe so ClientHello delivers immediately!
 					_ = pw.Close()
-					c.mode = "burst-0hol"
+					c.mode.Store("burst-0hol")
 					c.runZeroHoLBurstLoop(nil)
 					return
 				}
@@ -1087,7 +1117,11 @@ func (c *VortexCarrier) splitUplinkLoop(forceBurst bool) {
 			_ = pw.Close()
 		}
 	}
-	c.mode = "burst-0hol"
+	if c.closed.Load() {
+		ReleaseFrameBuf(firstPkt)
+		return
+	}
+	c.mode.Store("burst-0hol")
 	c.runZeroHoLBurstLoop(firstPkt)
 }
 
@@ -1354,9 +1388,8 @@ func (c *VortexCarrier) sendZeroHoLPost(plainBody []byte, payloadBytes int) {
 		nonce := strconv.FormatUint(seq, 36)
 		q.Set("n", nonce)
 		if mask, merr := acrypto.NewWireMask(c.psk, c.vortexID+"-p-"+nonce, "vx-pkt-c2s"); merr == nil {
-			masked := make([]byte, len(plainBody))
-			mask.XORKeyStream(masked, plainBody)
-			body = masked
+			// plainBody is exclusively owned by this sendZeroHoLPost goroutine: XOR in-place (0 extra alloc!).
+			mask.XORKeyStream(body, body)
 		}
 	}
 	u.RawQuery = q.Encode()
@@ -1389,6 +1422,7 @@ func (c *VortexCarrier) sendZeroHoLPost(plainBody []byte, payloadBytes int) {
 		_ = resp.Body.Close()
 		cancel()
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 && !isDecoy {
+			c.burstFailCount.Store(0)
 			c.notifyWritten(payloadBytes)
 			c.degraded.Store(time.Since(t0) > 250*time.Millisecond)
 			return
@@ -1396,6 +1430,18 @@ func (c *VortexCarrier) sendZeroHoLPost(plainBody []byte, payloadBytes int) {
 		if isDecoy || resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
 			_ = c.Close()
 			return
+		}
+	}
+	if !c.closed.Load() {
+		c.degraded.Store(true)
+		if c.burstFailCount.Add(1) >= 2 {
+			if c.h3Lease != nil {
+				c.h3Lease.MarkBroken()
+			}
+			if c.h2Lease != nil {
+				c.h2Lease.MarkBroken()
+			}
+			_ = c.Close()
 		}
 	}
 }
@@ -1420,11 +1466,19 @@ type VortexServerCarrier struct {
 	bulkCh     chan []byte
 	readCh     chan []byte
 	onWritten  atomic.Value // func(int)
+	gotFirst   atomic.Bool
+	started    atomic.Bool
 	degraded   atomic.Bool
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeCh    chan struct{}
 	writerDone chan struct{}
+}
+
+var vortexBufioPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 64*1024)
+	},
 }
 
 func NewVortexServerCarrier(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ep Endpoint, vid string, psk []byte, enableMask, streamOne bool) *VortexServerCarrier {
@@ -1468,10 +1522,15 @@ func (c *VortexServerCarrier) SetOnWritten(fn func(int)) {
 }
 
 func (c *VortexServerCarrier) StartDownlink() {
-	go c.downlinkLoop()
+	if c.started.CompareAndSwap(false, true) {
+		go c.downlinkLoop()
+	}
 }
 
 func (c *VortexServerCarrier) WaitWriter() {
+	if !c.started.Load() {
+		return
+	}
 	<-c.writerDone
 }
 
@@ -1574,7 +1633,12 @@ func (c *VortexServerCarrier) FeedStream(ctx context.Context, body io.Reader, se
 			ulMask, _ = acrypto.NewWireMask(c.psk, c.vortexID+"-"+seqLabel, "vx-ul-c2s")
 		}
 	}
-	br := bufio.NewReaderSize(body, 64*1024)
+	br := vortexBufioPool.Get().(*bufio.Reader)
+	br.Reset(body)
+	defer func() {
+		br.Reset(nil)
+		vortexBufioPool.Put(br)
+	}()
 	for {
 		pkt, rollover, err := readVortexFrameWithRollover(br, ulMask)
 		if rollover || err == io.EOF {
@@ -1599,10 +1663,18 @@ func (c *VortexServerCarrier) FeedStream(ctx context.Context, body io.Reader, se
 // FeedZeroHoLBurst ingests an independent Mode 3 POST burst directly into readCh with ZERO orderedInbound HoL!
 func (c *VortexServerCarrier) FeedZeroHoLBurst(ctx context.Context, body io.Reader, nonce string) error {
 	var ulMask *acrypto.WireMask
-	if c.wireMask && len(c.psk) > 0 && nonce != "" {
+	if c.wireMask {
+		if len(c.psk) == 0 || nonce == "" {
+			return errors.New("aether/vortex: missing wiremask nonce on burst")
+		}
 		ulMask, _ = acrypto.NewWireMask(c.psk, c.vortexID+"-p-"+nonce, "vx-pkt-c2s")
 	}
-	br := bufio.NewReaderSize(body, 64*1024)
+	br := vortexBufioPool.Get().(*bufio.Reader)
+	br.Reset(io.LimitReader(body, 4*1024*1024))
+	defer func() {
+		br.Reset(nil)
+		vortexBufioPool.Put(br)
+	}()
 	for {
 		pkt, rollover, err := readVortexFrameWithRollover(br, ulMask)
 		if rollover || err == io.EOF {
@@ -1649,10 +1721,22 @@ func (c *VortexServerCarrier) WritePacketPriority(data []byte, high bool) error 
 }
 
 func (c *VortexServerCarrier) ReadPacket() ([]byte, error) {
-	t := time.NewTimer(90 * time.Second)
+	// Zero-alloc hot path when a packet is already queued in readCh
+	select {
+	case pkt := <-c.readCh:
+		c.gotFirst.Store(true)
+		return pkt, nil
+	default:
+	}
+	timeout := 90 * time.Second
+	if !c.gotFirst.Load() {
+		timeout = 15 * time.Second
+	}
+	t := time.NewTimer(timeout)
 	defer t.Stop()
 	select {
 	case pkt := <-c.readCh:
+		c.gotFirst.Store(true)
 		return pkt, nil
 	case <-c.closeCh:
 		return nil, net.ErrClosed
@@ -1669,6 +1753,10 @@ func (c *VortexServerCarrier) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		close(c.closeCh)
+		if c.w != nil {
+			rc := http.NewResponseController(c.w)
+			_ = rc.SetWriteDeadline(time.Now().Add(-time.Second))
+		}
 	})
 	return nil
 }
@@ -1683,12 +1771,17 @@ func appendVortexKeepalive(buf *bytes.Buffer) {
 	buf.Write(hdr[:])
 }
 
-func appendVortexFrameRelease(buf *bytes.Buffer, pkt []byte) int {
+func appendVortexFrame(buf *bytes.Buffer, pkt []byte) int {
 	n := len(pkt)
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(n))
 	buf.Write(hdr[:])
 	buf.Write(pkt)
+	return n
+}
+
+func appendVortexFrameRelease(buf *bytes.Buffer, pkt []byte) int {
+	n := appendVortexFrame(buf, pkt)
 	ReleaseFrameBuf(pkt)
 	return n
 }

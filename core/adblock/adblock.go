@@ -231,7 +231,10 @@ func (b *Blocker) IsBlocked(host string) bool {
 	if b == nil || !b.enabled || host == "" {
 		return false
 	}
-	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
 	// Allowlist takes strict precedence over blocklist (including subdomains of allowlisted domains).
 	if len(b.allowSuffixes) > 0 {
 		cur := h
@@ -332,38 +335,46 @@ func ExtractTLSSNI(data []byte) (string, bool) {
 	if len(data) < 43 || data[0] != 0x16 {
 		return "", false
 	}
+	recLen := int(binary.BigEndian.Uint16(data[3:5]))
+	recEnd := 5 + recLen
+	if recEnd > len(data) {
+		recEnd = len(data)
+	}
+	if recEnd < 43 {
+		return "", false
+	}
 	// Handshake Header: HandshakeType(1)=0x01 (ClientHello), Length(3), ClientVersion(2), Random(32)
 	if data[5] != 0x01 {
 		return "", false
 	}
 	pos := 5 + 1 + 3 + 2 + 32 // 43
-	if pos >= len(data) {
+	if pos >= recEnd {
 		return "", false
 	}
 	// Session ID
 	sessLen := int(data[pos])
 	pos += 1 + sessLen
-	if pos+2 > len(data) {
+	if pos+2 > recEnd {
 		return "", false
 	}
 	// Cipher Suites
 	csLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
 	pos += 2 + csLen
-	if pos+1 > len(data) {
+	if pos+1 > recEnd {
 		return "", false
 	}
 	// Compression Methods
 	compLen := int(data[pos])
 	pos += 1 + compLen
-	if pos+2 > len(data) {
+	if pos+2 > recEnd {
 		return "", false
 	}
 	// Extensions
 	extTotalLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
 	pos += 2
 	extEnd := pos + extTotalLen
-	if extEnd > len(data) {
-		extEnd = len(data)
+	if extEnd > recEnd {
+		extEnd = recEnd
 	}
 
 	for pos+4 <= extEnd {
@@ -374,11 +385,23 @@ func ExtractTLSSNI(data []byte) (string, bool) {
 			break
 		}
 		if extType == 0x0000 && extLen >= 5 { // server_name extension
-			// ServerNameList length (2), NameType (1)=0x00 (host_name), HostName length (2)
-			nameType := data[pos+2]
-			nameLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
-			if nameType == 0x00 && 5+nameLen <= extLen {
-				return string(data[pos+5 : pos+5+nameLen]), true
+			listLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+			listEnd := pos + 2 + listLen
+			if listEnd > pos+extLen {
+				listEnd = pos + extLen
+			}
+			cur := pos + 2
+			for cur+3 <= listEnd {
+				nameType := data[cur]
+				nameLen := int(binary.BigEndian.Uint16(data[cur+1 : cur+3]))
+				cur += 3
+				if cur+nameLen > listEnd {
+					break
+				}
+				if nameType == 0x00 && nameLen > 0 {
+					return string(data[cur : cur+nameLen]), true
+				}
+				cur += nameLen
 			}
 		}
 		pos += extLen
