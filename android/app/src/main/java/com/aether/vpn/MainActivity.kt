@@ -3358,7 +3358,7 @@ private fun DomainRoutingCard(
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
-                color = if (isSplit) SignalCyan else SignalEmeraldBright,
+                color = if (isSplit) SignalEmeraldBright else TextSecondary,
                 maxLines = 1,
                 softWrap = false
             )
@@ -3380,7 +3380,7 @@ private fun DomainRoutingCard(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (sel) SignalEmeraldDim else SurfaceRecessed)
+                        .background(if (sel) SignalEmerald.copy(alpha = 0.16f) else SurfaceRecessed)
                         .border(1.dp, if (sel) SignalEmerald else BorderHairline, RoundedCornerShape(10.dp))
                         .tactileClickable(pressedScale = 0.96f) {
                             modeDraft = key
