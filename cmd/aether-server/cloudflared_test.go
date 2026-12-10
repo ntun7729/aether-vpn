@@ -11,10 +11,13 @@ func TestCloudflaredManagerEncryptedTokenAndEnvFallback(t *testing.T) {
 	t.Setenv("CF_TUNNEL_TOKEN", "env-token-1234567890abcdef")
 	t.Setenv("CF_TUNNEL_PROTOCOL", "quic")
 
+	t.Setenv("CF_KV_ACCOUNT_ID", "")
+	t.Setenv("CF_KV_NAMESPACE_ID", "")
+	t.Setenv("CF_KV_API_TOKEN", "")
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "aether-config.json")
 
-	mgr := NewCloudflaredManager(psk, cfgPath, false, nil)
+	mgr := NewCloudflaredManager(psk, NewStateStore(psk, cfgPath), false, nil)
 	mgr.binPath = "" // avoid spawning real cloudflared during unit test
 
 	st := mgr.Status()
@@ -32,7 +35,7 @@ func TestCloudflaredManagerEncryptedTokenAndEnvFallback(t *testing.T) {
 	}
 
 	// Reload fresh manager from disk -> must decrypt and restore dashboard override
-	mgr2 := NewCloudflaredManager(psk, cfgPath, false, nil)
+	mgr2 := NewCloudflaredManager(psk, NewStateStore(psk, cfgPath), false, nil)
 	mgr2.binPath = ""
 	stReload := mgr2.Status()
 	if stReload.Source != "dashboard" || stReload.Protocol != "http2" {

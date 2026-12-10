@@ -612,7 +612,8 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"fallback_url":        sc.FallbackURL,
 			"updated_at":          sc.UpdatedAt,
 		},
-		"sessions": sessions,
+		"sessions":        sessions,
+		"storage_backend": s.store.Backend(),
 	})
 }
 
@@ -5050,9 +5051,12 @@ const dashboardHTML = `<!doctype html>
           }
           var tokHint = document.getElementById('cfTokenHint');
           if (tokHint) {
+            var storeLabel = d.cf_tunnel.storage_backend === 'cf_kv'
+              ? 'CF KV (E2E Encrypted)'
+              : (d.cf_tunnel.storage_backend === 'disk' ? 'Local Disk' : 'Env Only');
             tokHint.textContent = d.cf_tunnel.masked_preview
-              ? 'Active (' + d.cf_tunnel.source + '): ' + d.cf_tunnel.masked_preview
-              : 'Env or Encrypted Dashboard Override';
+              ? 'Active (' + d.cf_tunnel.source + ') · ' + storeLabel
+              : storeLabel;
           }
           var tokInp = document.getElementById('cfTokenInput');
           if (tokInp && d.cf_tunnel.masked_preview) {

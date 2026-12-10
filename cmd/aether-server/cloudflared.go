@@ -20,7 +20,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -116,6 +115,7 @@ type CloudflaredStatus struct {
 	StartedAt     int64  `json:"started_at,omitempty"`
 	Restarts        int      `json:"restarts"`
 	Persisted       bool     `json:"persisted"`
+	StorageBackend  string   `json:"storage_backend"` // "cf_kv" | "disk" | "none"
 	DiscoveredHosts []string `json:"discovered_hosts,omitempty"`
 	LastError       string   `json:"last_error,omitempty"`
 }
@@ -132,7 +132,7 @@ type encryptedTunnelFile struct {
 type CloudflaredManager struct {
 	mu            sync.Mutex
 	psk           []byte
-	statePath     string
+	store         *StateStore
 	debugLogs     bool
 	binPath           string
 	ensureLocalH2     func()
@@ -233,14 +233,10 @@ func decryptTunnelToken(psk []byte, ctB64 string) (string, error) {
 	return string(plain), nil
 }
 
-func NewCloudflaredManager(psk []byte, configStatePath string, debugLogs bool, ensureLocalH2 func()) *CloudflaredManager {
-	tunnelPath := ""
-	if configStatePath != "" {
-		tunnelPath = filepath.Join(filepath.Dir(configStatePath), "aether-tunnel.enc")
-	}
+func NewCloudflaredManager(psk []byte, store *StateStore, debugLogs bool, ensureLocalH2 func()) *CloudflaredManager {
 	m := &CloudflaredManager{
 		psk:           append([]byte(nil), psk...),
-		statePath:     tunnelPath,
+		store:         store,
 		debugLogs:     debugLogs,
 		binPath:       findCloudflaredBinary(),
 		ensureLocalH2: ensureLocalH2,
@@ -252,10 +248,10 @@ func NewCloudflaredManager(psk []byte, configStatePath string, debugLogs bool, e
 }
 
 func (m *CloudflaredManager) loadEncryptedOverride() {
-	if m.statePath == "" {
+	if m.store == nil || !m.store.Persisted() {
 		return
 	}
-	raw, err := os.ReadFile(m.statePath)
+	raw, err := m.store.Load("tunnel")
 	if err != nil || len(raw) == 0 {
 		return
 	}
@@ -274,11 +270,11 @@ func (m *CloudflaredManager) loadEncryptedOverride() {
 }
 
 func (m *CloudflaredManager) saveEncryptedOverrideLocked() {
-	if m.statePath == "" {
+	if m.store == nil || !m.store.Persisted() {
 		return
 	}
 	if m.dashboardToken == "" && m.dashboardProto == "" {
-		_ = os.Remove(m.statePath)
+		_ = m.store.Delete("tunnel")
 		return
 	}
 	ct, err := encryptTunnelToken(m.psk, m.dashboardToken)
@@ -295,14 +291,7 @@ func (m *CloudflaredManager) saveEncryptedOverrideLocked() {
 	if err != nil {
 		return
 	}
-	dir := filepath.Dir(m.statePath)
-	if dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o700)
-	}
-	tmp := m.statePath + ".tmp"
-	if os.WriteFile(tmp, raw, 0o600) == nil {
-		_ = os.Rename(tmp, m.statePath)
-	}
+	_ = m.store.Save("tunnel", raw)
 }
 
 func (m *CloudflaredManager) activeTokenAndProtoLocked() (token, proto, source string) {
@@ -406,7 +395,8 @@ func (m *CloudflaredManager) statusLocked() CloudflaredStatus {
 		MaskedPreview:   maskTunnelToken(tok),
 		StartedAt:       m.startedAt,
 		Restarts:        m.restarts,
-		Persisted:       m.statePath != "",
+		Persisted:       m.store != nil && m.store.Persisted(),
+		StorageBackend:  m.store.Backend(),
 		DiscoveredHosts: hosts,
 		LastError:       m.lastError,
 	}

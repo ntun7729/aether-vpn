@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -312,6 +311,8 @@ type Server struct {
 	cfgModified       bool
 	statePath         string
 	stateMu           sync.Mutex
+	loadingState      atomic.Bool
+	store             *StateStore
 	cfMgr             *CloudflaredManager
 
 	// Smooth 3-second rolling throughput meter (eliminates Envoy burst & browser poll jitter!)
@@ -560,6 +561,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		fallbackURL:       fallback,
 		cfgUpdated:        time.Now().UnixMilli(),
 		statePath:         statePath,
+		store:             NewStateStore([]byte(psk), statePath),
 		decoyProxy:        proxy,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:    128 * 1024,
@@ -601,10 +603,10 @@ func resolveStatePath() string {
 }
 
 func (s *Server) loadPersistedConfig() {
-	if s.statePath == "" {
+	if s.store == nil || !s.store.Persisted() {
 		return
 	}
-	raw, err := os.ReadFile(s.statePath)
+	raw, err := s.store.Load("config")
 	if err != nil || len(raw) == 0 {
 		return
 	}
@@ -612,15 +614,14 @@ func (s *Server) loadPersistedConfig() {
 	if err := json.Unmarshal(raw, &patch); err != nil {
 		return
 	}
-	// Apply loaded state silently without broadcasting or re-writing to disk.
-	savedPath := s.statePath
-	s.statePath = ""
+	// Apply loaded state silently without broadcasting or re-writing to storage.
+	s.loadingState.Store(true)
 	_, _ = s.applySyncPatch(patch, [16]byte{}, false, true)
-	s.statePath = savedPath
+	s.loadingState.Store(false)
 }
 
 func (s *Server) savePersistedConfig(cfg SyncConfig) {
-	if s.statePath == "" {
+	if s.store == nil || !s.store.Persisted() {
 		return
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
@@ -629,23 +630,7 @@ func (s *Server) savePersistedConfig(cfg SyncConfig) {
 	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	dir := filepath.Dir(s.statePath)
-	if dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o700)
-	}
-	tmpPath := s.statePath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return
-	}
-	_, werr := f.Write(raw)
-	serr := f.Sync()
-	cerr := f.Close()
-	if werr != nil || serr != nil || cerr != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	_ = os.Rename(tmpPath, s.statePath)
+	_ = s.store.Save("config", raw)
 }
 
 func (s *Server) closeServerSession(ss *serverSession) {
@@ -1526,7 +1511,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	s.cfgMu.Unlock()
 
 	updated := s.getSyncConfig()
-	if s.statePath != "" {
+	if !s.loadingState.Load() && s.store != nil && s.store.Persisted() {
 		go s.savePersistedConfig(updated)
 	}
 	s.broadcastSyncConfig(excludeID, hasExclude)
@@ -2732,7 +2717,7 @@ func main() {
 			localH2Mu.Unlock()
 		})
 	}
-	srv.cfMgr = NewCloudflaredManager(srv.psk, srv.statePath, debugLogs, ensureLocalH2)
+	srv.cfMgr = NewCloudflaredManager(srv.psk, srv.store, debugLogs, ensureLocalH2)
 	srv.cfMgr.SetHostsCallback(srv.mergeDiscoveredCFHosts)
 	srv.cfMgr.StartIfConfigured()
 
