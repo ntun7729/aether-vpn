@@ -2453,40 +2453,59 @@ const dashboardHTML = `<!doctype html>
     background: var(--emerald);
   }
 
-  .cf-select {
-    width: 100%;
-    min-width: 0;
-    height: 36px;
-    padding: 0 34px 0 12px;
+  .cf-pick-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .cf-pick-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border);
-    background-color: var(--well);
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 10px center;
-    color: var(--text);
-    color-scheme: dark;
+    background: var(--well);
+    color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 12.5px;
-    appearance: none;
-    -webkit-appearance: none;
+    font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
-    transition: border-color 140ms ease, background-color 140ms ease;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
   }
 
-  .cf-select:hover {
+  .cf-pick-btn:hover {
     border-color: var(--border-strong);
+    color: var(--text);
   }
 
-  .cf-select:focus {
-    outline: none;
-    border-color: var(--emerald);
-    background-color: #0e0e12;
+  .cf-pick-btn.is-active {
+    background: var(--emerald-tint);
+    border-color: var(--emerald-border);
+    color: var(--emerald-hi);
   }
 
-  .cf-select option {
-    background: #141418;
-    color: #fafafa;
+  .cf-pick-btn.is-active::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--emerald);
+    box-shadow: 0 0 6px var(--emerald);
+  }
+
+  .cf-pick-btn.is-custom {
+    font-family: var(--font-sans);
+    color: var(--text-3);
+    border-style: dashed;
+  }
+
+  .cf-pick-btn.is-custom:hover,
+  .cf-pick-btn.is-custom.is-active {
+    color: var(--emerald-hi);
+    border-style: solid;
   }
 
   .cf-field {
@@ -3471,8 +3490,8 @@ const dashboardHTML = `<!doctype html>
           <datalist id="domainPoolList"></datalist>
           <form id="domainRoutingForm" class="cf-col" novalidate>
             <div class="cf-field">
-              <label class="field-label" for="mainDomainSelect">Main Domain</label>
-              <select id="mainDomainSelect" class="cf-select" aria-label="Main Domain"></select>
+              <label class="field-label" for="mainDomainInput">Main Domain</label>
+              <div id="mainDomainPicks" class="cf-pick-group" role="group" aria-label="Choose Main Domain"></div>
               <input
                 type="text"
                 id="mainDomainInput"
@@ -3484,10 +3503,10 @@ const dashboardHTML = `<!doctype html>
               >
             </div>
 
-            <div id="splitDomainsRow" class="cf-split-grid" style="display:none">
+            <div id="splitDomainsRow" class="cf-col" style="display:none;gap:12px">
               <div class="cf-field" id="splitUpWrap">
-                <label class="field-label" for="uploadDomainSelect">Upload Domain (TX)</label>
-                <select id="uploadDomainSelect" class="cf-select" aria-label="Upload Domain"></select>
+                <label class="field-label" for="uploadDomainInput">Upload Domain (TX)</label>
+                <div id="uploadDomainPicks" class="cf-pick-group" role="group" aria-label="Choose Upload Domain"></div>
                 <input
                   type="text"
                   id="uploadDomainInput"
@@ -3499,8 +3518,8 @@ const dashboardHTML = `<!doctype html>
                 >
               </div>
               <div class="cf-field" id="splitDownWrap">
-                <label class="field-label" for="downloadDomainSelect">Download Domain (RX)</label>
-                <select id="downloadDomainSelect" class="cf-select" aria-label="Download Domain"></select>
+                <label class="field-label" for="downloadDomainInput">Download Domain (RX)</label>
+                <div id="downloadDomainPicks" class="cf-pick-group" role="group" aria-label="Choose Download Domain"></div>
                 <input
                   type="text"
                   id="downloadDomainInput"
@@ -4216,7 +4235,7 @@ const dashboardHTML = `<!doctype html>
     var domMode = sc.domain_mode === 'split' ? 'split' : 'main';
     setRadioGroup('domain_mode', domMode);
     var splitRow = document.getElementById('splitDomainsRow');
-    if (splitRow) splitRow.style.display = domMode === 'split' ? 'grid' : 'none';
+    if (splitRow) splitRow.style.display = domMode === 'split' ? 'flex' : 'none';
     var domMeta = document.getElementById('domainRoutingMeta');
     if (domMeta) {
       domMeta.textContent = domMode === 'split'
@@ -4254,32 +4273,25 @@ const dashboardHTML = `<!doctype html>
         return '<option value="' + escHtml(d) + '"></option>';
       }).join('');
     }
-    function syncDomainSelect(selId, inpId, curVal) {
-      var sel = document.getElementById(selId);
+    function syncDomainPicks(wrapId, inpId, curVal) {
+      var wrap = document.getElementById(wrapId);
       var inp = document.getElementById(inpId);
-      if (!sel || document.activeElement === sel) return;
-      var opts = ['<option value="">Auto / Select domain...</option>'];
-      var matched = false;
-      poolArr.forEach(function (d) {
-        var isSel = curVal && d.toLowerCase() === curVal.toLowerCase();
-        if (isSel) matched = true;
-        opts.push('<option value="' + escHtml(d) + '"' + (isSel ? ' selected' : '') + '>' + escHtml(d) + '</option>');
-      });
-      if (curVal && !matched) {
-        opts.push('<option value="' + escHtml(curVal) + '" selected>' + escHtml(curVal) + '</option>');
+      if (!wrap) return;
+      var activeVal = (inp && inp.classList.contains('is-open')) ? inp.value.trim() : (curVal || '');
+      var items = poolArr.slice();
+      if (activeVal && !items.some(function (x) { return x.toLowerCase() === activeVal.toLowerCase(); })) {
+        items.push(activeVal);
       }
-      opts.push('<option value="__custom__">+ Enter custom domain...</option>');
-      var html = opts.join('');
-      if (sel.innerHTML !== html) sel.innerHTML = html;
-      if (inp && document.activeElement !== inp) {
-        if (!inp.classList.contains('is-open')) {
-          sel.value = curVal || '';
-        }
-      }
+      var isCustomOpen = Boolean(inp && inp.classList.contains('is-open'));
+      var html = items.map(function (d) {
+        var isAct = !isCustomOpen && activeVal && d.toLowerCase() === activeVal.toLowerCase();
+        return '<button type="button" class="cf-pick-btn' + (isAct ? ' is-active' : '') + '" data-domain="' + escHtml(d) + '">' + escHtml(d) + '</button>';
+      }).join('') + '<button type="button" class="cf-pick-btn is-custom' + (isCustomOpen ? ' is-active' : '') + '" data-domain="__custom__">+ Custom</button>';
+      if (wrap.innerHTML !== html) wrap.innerHTML = html;
     }
-    syncDomainSelect('mainDomainSelect', 'mainDomainInput', sc.main_domain || '');
-    syncDomainSelect('uploadDomainSelect', 'uploadDomainInput', sc.upload_domain || '');
-    syncDomainSelect('downloadDomainSelect', 'downloadDomainInput', sc.download_domain || '');
+    syncDomainPicks('mainDomainPicks', 'mainDomainInput', sc.main_domain || '');
+    syncDomainPicks('uploadDomainPicks', 'uploadDomainInput', sc.upload_domain || '');
+    syncDomainPicks('downloadDomainPicks', 'downloadDomainInput', sc.download_domain || '');
     var aaaaChk = document.getElementById('chkFilterAaaa');
     if (aaaaChk && typeof sc.filter_aaaa === 'boolean') {
       aaaaChk.checked = sc.filter_aaaa;
@@ -4858,7 +4870,8 @@ const dashboardHTML = `<!doctype html>
     }
     var nowMs = Date.now();
     tb.innerHTML = list.slice(0, 40).map(function (c) {
-      var ageSec = c.started_at ? Math.max(0, Math.floor((nowMs - c.started_at) / 1000)) : 0;
+      var startedMs = c.started_at ? (c.started_at < 1e12 ? c.started_at * 1000 : c.started_at) : 0;
+      var ageSec = startedMs ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : 0;
       var st = String(c.status || 'OPEN').toUpperCase();
       var statusBadge = st === 'BLOCKED'
         ? '<span class="rtt-pill bad">Blocked</span>'
@@ -5353,29 +5366,35 @@ const dashboardHTML = `<!doctype html>
       if (ev.target.checked) {
         var v = ev.target.value;
         var splitRow = document.getElementById('splitDomainsRow');
-        if (splitRow) splitRow.style.display = v === 'split' ? 'grid' : 'none';
+        if (splitRow) splitRow.style.display = v === 'split' ? 'flex' : 'none';
         setSyncField('domain_mode', v, 'Domain Mode (' + (v === 'split' ? 'Split Up+Down' : 'Main 1-Domain') + ')');
       }
     });
   }
 
-  function bindDomainSelect(selId, inpId) {
-    var sel = document.getElementById(selId);
+  function bindDomainPicks(wrapId, inpId) {
+    var wrap = document.getElementById(wrapId);
     var inp = document.getElementById(inpId);
-    if (!sel || !inp) return;
-    sel.addEventListener('change', function () {
-      if (sel.value === '__custom__') {
+    if (!wrap || !inp) return;
+    wrap.addEventListener('click', function (ev) {
+      var btn = ev.target.closest('.cf-pick-btn');
+      if (!btn) return;
+      var val = btn.getAttribute('data-domain') || '';
+      var btns = wrap.querySelectorAll('.cf-pick-btn');
+      for (var i = 0; i < btns.length; i++) btns[i].classList.remove('is-active');
+      btn.classList.add('is-active');
+      if (val === '__custom__') {
         inp.classList.add('is-open');
         inp.focus();
       } else {
         inp.classList.remove('is-open');
-        inp.value = sel.value;
+        inp.value = val;
       }
     });
   }
-  bindDomainSelect('mainDomainSelect', 'mainDomainInput');
-  bindDomainSelect('uploadDomainSelect', 'uploadDomainInput');
-  bindDomainSelect('downloadDomainSelect', 'downloadDomainInput');
+  bindDomainPicks('mainDomainPicks', 'mainDomainInput');
+  bindDomainPicks('uploadDomainPicks', 'uploadDomainInput');
+  bindDomainPicks('downloadDomainPicks', 'downloadDomainInput');
 
   var domForm = document.getElementById('domainRoutingForm');
   if (domForm) {
