@@ -3933,10 +3933,10 @@ const dashboardHTML = `<!doctype html>
       ahChk.checked = sc.auto_heal_ip;
     }
     if (sc.adblock_preset) {
-      setCheckedVal('adblock_preset', sc.adblock_preset);
+      setRadioGroup('adblock_preset', sc.adblock_preset);
     }
     var domMode = sc.domain_mode === 'split' ? 'split' : 'main';
-    setCheckedVal('domain_mode', domMode);
+    setRadioGroup('domain_mode', domMode);
     var upWrap = document.getElementById('splitUpWrap');
     var dnWrap = document.getElementById('splitDownWrap');
     if (upWrap) upWrap.style.opacity = domMode === 'split' ? '1' : '0.55';
@@ -3969,7 +3969,7 @@ const dashboardHTML = `<!doctype html>
     var dlEl = document.getElementById('domainPoolList');
     if (dlEl) {
       dlEl.innerHTML = poolArr.map(function (d) {
-        return '<option value="' + escapeHtml(d) + '"></option>';
+        return '<option value="' + escHtml(d) + '"></option>';
       }).join('');
     }
     function syncDomainSelect(selId, curVal) {
@@ -3980,10 +3980,10 @@ const dashboardHTML = `<!doctype html>
       poolArr.forEach(function (d) {
         var isSel = curVal && d.toLowerCase() === curVal.toLowerCase();
         if (isSel) matched = true;
-        opts.push('<option value="' + escapeHtml(d) + '"' + (isSel ? ' selected' : '') + '>' + escapeHtml(d) + '</option>');
+        opts.push('<option value="' + escHtml(d) + '"' + (isSel ? ' selected' : '') + '>' + escHtml(d) + '</option>');
       });
       if (curVal && !matched) {
-        opts.push('<option value="' + escapeHtml(curVal) + '" selected>' + escapeHtml(curVal) + ' (custom)</option>');
+        opts.push('<option value="' + escHtml(curVal) + '" selected>' + escHtml(curVal) + ' (custom)</option>');
       }
       var html = opts.join('');
       if (sel.innerHTML !== html) sel.innerHTML = html;
