@@ -42,10 +42,22 @@ Custom multi-path encrypted VPN (`Aether v1`: X25519 + XChaCha20-Poly1305 + PSK)
    - Any new protocol, profile, or setting toggle (e.g., `spectra`, `direct_zero_copy`) must be wired end-to-end across `android/.../ConfigStore.kt` (`toCoreJson`, `toSyncPatchJson`, `sameEffectiveSettings`, `mergeFromServerSync`, `toShareUri`/`fromShareUri`), `mobile/mobile.go`, `cmd/aether-server/main.go` (`SyncConfig`, `SyncPatch`, `getSyncConfig`, `applySyncPatch`), and `cmd/aether-server/dashboard.go` (web controls).
 9. **Keep `mobile/go.mod` Minimal:**
    - Do not commit `go get` / `go mod tidy` mutations to `mobile/go.mod`; GitHub Actions `.github/workflows/build-apk.yml` pins `gvisor` and builds `aether.aar` + signed APK cleanly.
+10. **Cloudflare Tunnel Full-Duplex Streaming & 0-RTT Parity (`core/`):**
+    - Every full-duplex streaming POST transport over Cloudflare Tunnel (`Spectra`, `Quanta`, `Vortex`, `PHANTOM`) must send `Content-Type: application/grpc`, `TE: trailers`, and `Cache-Control: no-store, no-transform`.
+    - The server handler must flush a non-empty response frame immediately on `200 OK` (protocol preamble or zero-magic encrypted 0-byte chunk) before dialing remote targets or reading client frames, so `cloudflared` / CF Edge never buffers headers or deadlocks.
+    - Pooled H3/H2 data streams must call `MarkBroken()` and close the upload pipe on `RoundTrip` failure, close late `resp.Body` if `Close()` raced ahead of `RoundTrip`, and wait briefly (~12ms) on client `Read()` before empty-init opening so Android TUN `io.Copy` preserves 0-RTT TLS ClientHello piggybacking.
+11. **Android TUN FakeIP UDP & Full-Cone NAT Direction (`mobile/`):**
+    - FakeIP UDP flows (`adns.IsFakeIP(dstIP)`, e.g. Chrome/YouTube HTTP/3 QUIC on UDP 443) must always use dedicated 1:1 `flowID`s so replies route through `gonet.UDPConn` and gVisor restores the FakeIP source IP.
+    - Unsolicited real-IP Full-Cone NAT replies must be written directly to `tunFile` (under `tunWriteMu`) outward to Android's kernel — never via `linkEP.InjectInbound(...)`.
+12. **Android UI Layout Preferences (`android/`):**
+    - Keep a 2-tab floating dock (**Home** · **Settings**, no Shield tab) and a zero-scroll Home screen (no Protocol or AdBlock boxes on Home).
+    - Keep Server-Side AdBlock controls inside **Settings → DNS & AdBlock**.
 
-## Secrets & Sensitive Files
+## Secrets, Sensitive Files & User Preferences
 
-- **NEVER** commit, print, log, or paste secrets from `aether.local.json`, `.env`, `AETHER_PSK`, or `*.keystore`/`*.jks`.
+- **NEVER** commit, print, log, or paste secrets from `aether.local.json`, `.env`, `AETHER_PSK`, `CF_TUNNEL_TOKEN`, or `*.keystore`/`*.jks`.
+- **Clickable URL delivery:** Do not rely on local `.txt` scratch file links to share URLs (the chat UI cannot preview `.txt` files). When the user explicitly asks for a live admin dashboard URL you provisioned, send the clickable `https://...` URL directly in chat.
+- **Act autonomously:** When the user asks to deploy, configure, or fix something, complete the full setup (including provisioning `ADMIN_KEY` on Railway and verifying live) instead of stopping to ask for permission.
 - Do not modify `cf-worker/wrangler.toml` production routes or `ORIGIN_POOL` unless explicitly requested.
 
 ## Verification & Build Commands
