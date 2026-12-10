@@ -2303,6 +2303,261 @@ const dashboardHTML = `<!doctype html>
     box-shadow: inset 0 1px 0 rgba(52, 211, 153, 0.16), 0 14px 36px rgba(0, 0, 0, 0.42);
   }
 
+  /* ── Cloudflare Tunnel & Edge Domains Panel ────────────────────────────── */
+  .cf-panel-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+    gap: 20px;
+    align-items: start;
+  }
+
+  .cf-col {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .cf-col + .cf-col {
+    padding-left: 20px;
+    border-left: 1px solid var(--border);
+  }
+
+  .cf-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .cf-section-title {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-2);
+  }
+
+  .cf-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    background: var(--well);
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+
+  .cf-status-pill::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-3);
+    flex-shrink: 0;
+  }
+
+  .cf-status-pill[data-state="live"] {
+    color: var(--emerald-hi);
+    border-color: var(--emerald-border);
+    background: var(--emerald-tint);
+  }
+
+  .cf-status-pill[data-state="live"]::before {
+    background: var(--emerald);
+    box-shadow: 0 0 8px var(--emerald);
+  }
+
+  .cf-status-pill[data-state="stopped"] {
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.08);
+  }
+
+  .cf-status-pill[data-state="stopped"]::before {
+    background: var(--amber);
+  }
+
+  .cf-token-row {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .cf-action-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .cf-btn-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .cf-hosts-box {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgba(16, 185, 129, 0.22);
+    background: rgba(16, 185, 129, 0.05);
+  }
+
+  .cf-hosts-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .cf-chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .cf-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--emerald-hi);
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.30);
+    line-height: 1.2;
+  }
+
+  .cf-chip::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--emerald);
+  }
+
+  .cf-select {
+    width: 100%;
+    min-width: 0;
+    height: 36px;
+    padding: 0 34px 0 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background-color: var(--well);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    color: var(--text);
+    color-scheme: dark;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    appearance: none;
+    -webkit-appearance: none;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .cf-select:hover {
+    border-color: var(--border-strong);
+  }
+
+  .cf-select:focus {
+    outline: none;
+    border-color: var(--emerald);
+    background-color: #0e0e12;
+  }
+
+  .cf-select option {
+    background: #141418;
+    color: #fafafa;
+  }
+
+  .cf-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .cf-split-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .cf-custom-input {
+    display: none;
+    margin-top: 2px;
+  }
+
+  .cf-custom-input.is-open {
+    display: block;
+  }
+
+  .cf-details {
+    border-top: 1px solid var(--border);
+    padding-top: 8px;
+  }
+
+  .cf-details summary {
+    font-size: 11.5px;
+    color: var(--text-3);
+    cursor: pointer;
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    user-select: none;
+  }
+
+  .cf-details summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .cf-details summary:hover {
+    color: var(--text-2);
+  }
+
+  .cf-details[open] summary {
+    margin-bottom: 8px;
+    color: var(--text-2);
+  }
+
+  @media (max-width: 900px) {
+    .cf-panel-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .cf-col + .cf-col {
+      padding-left: 0;
+      padding-top: 16px;
+      border-left: 0;
+      border-top: 1px solid var(--border);
+    }
+  }
+
+  @media (max-width: 600px) {
+    .cf-split-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
   .quantum-ribbon {
     display: flex;
     align-items: center;
@@ -3089,111 +3344,6 @@ const dashboardHTML = `<!doctype html>
       </div>
 
       <div class="panel-body">
-        <!-- Cloudflare Tunnel Token & Domain Routing Manager -->
-        <div style="padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2, rgba(255,255,255,0.02));margin-bottom:12px">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
-            <span class="field-label" style="margin:0">Cloudflare Tunnel &amp; Domains</span>
-            <span class="pill pill-mono" id="cfTunnelStatusPill">Not Configured</span>
-          </div>
-
-          <form id="cfTunnelForm" class="inline-form" style="flex-wrap:wrap;gap:8px;margin-bottom:10px" novalidate>
-            <input
-              type="password"
-              id="cfTokenInput"
-              class="text-input"
-              style="flex:2 1 200px"
-              placeholder="Cloudflare Tunnel Token (eyJ... · Env or Dashboard override)"
-              autocomplete="new-password"
-              spellcheck="false"
-            >
-            <select id="cfProtoSelect" class="text-input" style="flex:0 0 110px" aria-label="Cloudflare Tunnel protocol">
-              <option value="quic">QUIC</option>
-              <option value="http2">HTTP/2</option>
-              <option value="auto">Auto</option>
-            </select>
-            <button type="submit" class="btn btn-primary" id="btnSaveCfTunnel">Apply</button>
-            <button type="button" class="btn btn-ghost" id="btnRestartCfTunnel">Restart</button>
-            <button type="button" class="btn btn-ghost" id="btnClearCfTunnel" title="Clear dashboard override and revert to CF_TUNNEL_TOKEN env">Clear</button>
-          </form>
-
-          <div id="cfDiscoveredWrap" style="display:none;margin-bottom:8px;padding:7px 9px;border-radius:8px;background:rgba(16,185,129,0.07);border:1px solid rgba(16,185,129,0.22);font-size:11.5px">
-            <span style="color:var(--text-dim);margin-right:6px">Tunnel Hostnames (auto-detected):</span>
-            <span id="cfDiscoveredList" style="font-family:var(--font-mono);color:var(--accent)"></span>
-          </div>
-
-          <fieldset style="margin-bottom:8px">
-            <legend class="field-label">Domain Routing Mode (All Protocols)</legend>
-            <div class="seg-group" role="radiogroup" aria-label="Domain routing mode">
-              <label class="seg-pill"><input type="radio" name="domain_mode" value="main" checked>Main (1 Domain)</label>
-              <label class="seg-pill"><input type="radio" name="domain_mode" value="split">Split (Upload + Download)</label>
-            </div>
-          </fieldset>
-
-          <datalist id="domainPoolList"></datalist>
-          <form id="domainRoutingForm" style="display:grid;grid-template-columns:1fr 1fr;gap:8px" novalidate>
-            <div style="grid-column:1 / -1">
-              <label class="field-label" for="mainDomainInput">Main Domain</label>
-              <div style="display:flex;gap:6px">
-                <select id="mainDomainSelect" class="text-input" style="flex:0 0 42%;min-width:120px" aria-label="Choose Main Domain"></select>
-                <input
-                  type="text"
-                  id="mainDomainInput"
-                  list="domainPoolList"
-                  class="text-input"
-                  style="flex:1"
-                  placeholder="cdn.example.com"
-                  autocomplete="off"
-                  spellcheck="false"
-                >
-              </div>
-            </div>
-            <div id="splitUpWrap">
-              <label class="field-label" for="uploadDomainInput">Upload Domain (TX)</label>
-              <div style="display:flex;gap:6px">
-                <select id="uploadDomainSelect" class="text-input" style="flex:0 0 44%;min-width:100px" aria-label="Choose Upload Domain"></select>
-                <input
-                  type="text"
-                  id="uploadDomainInput"
-                  list="domainPoolList"
-                  class="text-input"
-                  style="flex:1"
-                  placeholder="up.example.com"
-                  autocomplete="off"
-                  spellcheck="false"
-                >
-              </div>
-            </div>
-            <div id="splitDownWrap">
-              <label class="field-label" for="downloadDomainInput">Download Domain (RX)</label>
-              <div style="display:flex;gap:6px">
-                <select id="downloadDomainSelect" class="text-input" style="flex:0 0 44%;min-width:100px" aria-label="Choose Download Domain"></select>
-                <input
-                  type="text"
-                  id="downloadDomainInput"
-                  list="domainPoolList"
-                  class="text-input"
-                  style="flex:1"
-                  placeholder="down.example.com"
-                  autocomplete="off"
-                  spellcheck="false"
-                >
-              </div>
-            </div>
-            <div style="grid-column:1 / -1;display:flex;gap:8px;align-items:center">
-              <input
-                type="text"
-                id="domainPoolInput"
-                class="text-input"
-                style="flex:1"
-                placeholder="Saved Domains Pool (e.g. cdn.example.com, up.example.com, down.example.com)"
-                autocomplete="off"
-                spellcheck="false"
-              >
-              <button type="submit" class="btn" id="btnSaveDomains">Save Domains</button>
-            </div>
-          </form>
-        </div>
-
         <div>
           <label class="field-label" for="fallbackInput">Fallback Tunnel URL</label>
           <form id="fallbackForm" class="inline-form" novalidate>
@@ -3253,6 +3403,133 @@ const dashboardHTML = `<!doctype html>
         </div>
 
         <pre class="code-well" id="provCodeWell" data-mode="android"><code id="provOutput">Waiting for server telemetry...</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- Cloudflare Tunnel & Edge Domain Routing -->
+  <section class="panel" aria-label="Cloudflare Tunnel and Edge Domains">
+    <div class="panel-head">
+      <div class="panel-title-group">
+        <h2 class="panel-title">Cloudflare Tunnel &amp; Edge Domains</h2>
+      </div>
+      <span class="cf-status-pill" id="cfTunnelStatusPill" data-state="idle">Not Configured</span>
+    </div>
+
+    <div class="panel-body">
+      <div class="cf-panel-grid">
+        <!-- Left Column: Connector Token & Auto-Discovered Hostnames -->
+        <div class="cf-col">
+          <div class="cf-section-head">
+            <span class="cf-section-title">Tunnel Connector</span>
+            <span class="policy-meta" id="cfTokenHint">Env or Encrypted Dashboard Override</span>
+          </div>
+
+          <form id="cfTunnelForm" class="cf-token-row" novalidate>
+            <input
+              type="password"
+              id="cfTokenInput"
+              class="text-input"
+              placeholder="Paste Cloudflare Tunnel Token (eyJ...)"
+              autocomplete="new-password"
+              spellcheck="false"
+            >
+            <div class="cf-action-bar">
+              <div class="seg-group" role="radiogroup" aria-label="Cloudflare Tunnel protocol">
+                <label class="seg-pill"><input type="radio" name="cf_proto" value="quic" checked>QUIC</label>
+                <label class="seg-pill"><input type="radio" name="cf_proto" value="http2">HTTP/2</label>
+                <label class="seg-pill"><input type="radio" name="cf_proto" value="auto">Auto</label>
+              </div>
+              <div class="cf-btn-group">
+                <button type="submit" class="btn btn-primary" id="btnSaveCfTunnel">Apply</button>
+                <button type="button" class="btn btn-ghost" id="btnRestartCfTunnel">Restart</button>
+                <button type="button" class="btn btn-ghost" id="btnClearCfTunnel" title="Clear dashboard override and revert to CF_TUNNEL_TOKEN env">Reset</button>
+              </div>
+            </div>
+          </form>
+
+          <div id="cfDiscoveredWrap" class="cf-hosts-box">
+            <div class="cf-hosts-label">
+              <span>Auto-Detected Tunnel Hostnames</span>
+              <span class="policy-meta" id="cfDiscoveredCount">0 hosts</span>
+            </div>
+            <div id="cfDiscoveredList" class="cf-chip-row"></div>
+          </div>
+        </div>
+
+        <!-- Right Column: Domain Routing Mode & Selectors -->
+        <div class="cf-col">
+          <div class="cf-section-head">
+            <span class="cf-section-title">Domain Routing (All Protocols)</span>
+            <div class="seg-group" role="radiogroup" aria-label="Domain routing mode">
+              <label class="seg-pill"><input type="radio" name="domain_mode" value="main" checked>Main (1 Domain)</label>
+              <label class="seg-pill"><input type="radio" name="domain_mode" value="split">Split (Up + Down)</label>
+            </div>
+          </div>
+
+          <datalist id="domainPoolList"></datalist>
+          <form id="domainRoutingForm" class="cf-col" novalidate>
+            <div class="cf-field">
+              <label class="field-label" for="mainDomainSelect">Main Domain</label>
+              <select id="mainDomainSelect" class="cf-select" aria-label="Main Domain"></select>
+              <input
+                type="text"
+                id="mainDomainInput"
+                list="domainPoolList"
+                class="text-input cf-custom-input"
+                placeholder="cdn.example.com"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+
+            <div id="splitDomainsRow" class="cf-split-grid" style="display:none">
+              <div class="cf-field" id="splitUpWrap">
+                <label class="field-label" for="uploadDomainSelect">Upload Domain (TX)</label>
+                <select id="uploadDomainSelect" class="cf-select" aria-label="Upload Domain"></select>
+                <input
+                  type="text"
+                  id="uploadDomainInput"
+                  list="domainPoolList"
+                  class="text-input cf-custom-input"
+                  placeholder="up.example.com"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
+              <div class="cf-field" id="splitDownWrap">
+                <label class="field-label" for="downloadDomainSelect">Download Domain (RX)</label>
+                <select id="downloadDomainSelect" class="cf-select" aria-label="Download Domain"></select>
+                <input
+                  type="text"
+                  id="downloadDomainInput"
+                  list="domainPoolList"
+                  class="text-input cf-custom-input"
+                  placeholder="down.example.com"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
+            </div>
+
+            <details class="cf-details">
+              <summary>Manage extra custom domains</summary>
+              <input
+                type="text"
+                id="domainPoolInput"
+                class="text-input"
+                placeholder="Comma-separated domains (e.g. cdn.example.com, up.example.com, down.example.com)"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </details>
+
+            <div class="policy-footer">
+              <span class="policy-meta" id="domainRoutingMeta">Single-domain mode active</span>
+              <button type="submit" class="btn btn-primary" id="btnSaveDomains">Save Domains &amp; Sync</button>
+            </div>
+          </form>
+        </div>
       </div>
     </div>
   </section>
@@ -3937,10 +4214,14 @@ const dashboardHTML = `<!doctype html>
     }
     var domMode = sc.domain_mode === 'split' ? 'split' : 'main';
     setRadioGroup('domain_mode', domMode);
-    var upWrap = document.getElementById('splitUpWrap');
-    var dnWrap = document.getElementById('splitDownWrap');
-    if (upWrap) upWrap.style.opacity = domMode === 'split' ? '1' : '0.55';
-    if (dnWrap) dnWrap.style.opacity = domMode === 'split' ? '1' : '0.55';
+    var splitRow = document.getElementById('splitDomainsRow');
+    if (splitRow) splitRow.style.display = domMode === 'split' ? 'grid' : 'none';
+    var domMeta = document.getElementById('domainRoutingMeta');
+    if (domMeta) {
+      domMeta.textContent = domMode === 'split'
+        ? 'Split mode · TX ' + (sc.upload_domain || '—') + ' / RX ' + (sc.download_domain || '—')
+        : 'Single-domain · ' + (sc.main_domain || (window.location ? window.location.hostname : 'auto'));
+    }
     var mainDomInp = document.getElementById('mainDomainInput');
     if (mainDomInp && document.activeElement !== mainDomInp) {
       mainDomInp.value = sc.main_domain || '';
@@ -3972,10 +4253,11 @@ const dashboardHTML = `<!doctype html>
         return '<option value="' + escHtml(d) + '"></option>';
       }).join('');
     }
-    function syncDomainSelect(selId, curVal) {
+    function syncDomainSelect(selId, inpId, curVal) {
       var sel = document.getElementById(selId);
+      var inp = document.getElementById(inpId);
       if (!sel || document.activeElement === sel) return;
-      var opts = ['<option value="">Choose domain...</option>'];
+      var opts = ['<option value="">Auto / Select domain...</option>'];
       var matched = false;
       poolArr.forEach(function (d) {
         var isSel = curVal && d.toLowerCase() === curVal.toLowerCase();
@@ -3983,15 +4265,20 @@ const dashboardHTML = `<!doctype html>
         opts.push('<option value="' + escHtml(d) + '"' + (isSel ? ' selected' : '') + '>' + escHtml(d) + '</option>');
       });
       if (curVal && !matched) {
-        opts.push('<option value="' + escHtml(curVal) + '" selected>' + escHtml(curVal) + ' (custom)</option>');
+        opts.push('<option value="' + escHtml(curVal) + '" selected>' + escHtml(curVal) + '</option>');
       }
+      opts.push('<option value="__custom__">+ Enter custom domain...</option>');
       var html = opts.join('');
       if (sel.innerHTML !== html) sel.innerHTML = html;
-      sel.value = curVal || '';
+      if (inp && document.activeElement !== inp) {
+        if (!inp.classList.contains('is-open')) {
+          sel.value = curVal || '';
+        }
+      }
     }
-    syncDomainSelect('mainDomainSelect', sc.main_domain || '');
-    syncDomainSelect('uploadDomainSelect', sc.upload_domain || '');
-    syncDomainSelect('downloadDomainSelect', sc.download_domain || '');
+    syncDomainSelect('mainDomainSelect', 'mainDomainInput', sc.main_domain || '');
+    syncDomainSelect('uploadDomainSelect', 'uploadDomainInput', sc.upload_domain || '');
+    syncDomainSelect('downloadDomainSelect', 'downloadDomainInput', sc.download_domain || '');
     var aaaaChk = document.getElementById('chkFilterAaaa');
     if (aaaaChk && typeof sc.filter_aaaa === 'boolean') {
       aaaaChk.checked = sc.filter_aaaa;
@@ -4748,28 +5035,40 @@ const dashboardHTML = `<!doctype html>
           var cfPill = document.getElementById('cfTunnelStatusPill');
           if (cfPill) {
             if (d.cf_tunnel.running) {
-              cfPill.textContent = 'Running · ' + (d.cf_tunnel.protocol || 'auto').toUpperCase() + ' · ' + (d.cf_tunnel.source || 'env');
+              cfPill.dataset.state = 'live';
+              cfPill.textContent = 'Connected · ' + (d.cf_tunnel.protocol || 'auto').toUpperCase() + ' · ' + (d.cf_tunnel.source || 'env');
             } else if (d.cf_tunnel.configured) {
-              cfPill.textContent = 'Configured (' + (d.cf_tunnel.source || 'env') + ') · Stopped';
+              cfPill.dataset.state = 'stopped';
+              cfPill.textContent = 'Stopped (' + (d.cf_tunnel.source || 'env') + ')';
             } else {
+              cfPill.dataset.state = 'idle';
               cfPill.textContent = d.cf_tunnel.available ? 'Not Configured' : 'cloudflared N/A';
             }
           }
-          var protoSel = document.getElementById('cfProtoSelect');
-          if (protoSel && document.activeElement !== protoSel && d.cf_tunnel.protocol) {
-            protoSel.value = d.cf_tunnel.protocol;
+          if (d.cf_tunnel.protocol) {
+            setRadioGroup('cf_proto', d.cf_tunnel.protocol);
+          }
+          var tokHint = document.getElementById('cfTokenHint');
+          if (tokHint) {
+            tokHint.textContent = d.cf_tunnel.masked_preview
+              ? 'Active (' + d.cf_tunnel.source + '): ' + d.cf_tunnel.masked_preview
+              : 'Env or Encrypted Dashboard Override';
           }
           var tokInp = document.getElementById('cfTokenInput');
           if (tokInp && d.cf_tunnel.masked_preview) {
-            tokInp.placeholder = 'Active (' + d.cf_tunnel.source + '): ' + d.cf_tunnel.masked_preview + ' — paste new token to replace';
+            tokInp.placeholder = 'Paste new CF Tunnel Token to replace current';
           }
           var discWrap = document.getElementById('cfDiscoveredWrap');
           var discList = document.getElementById('cfDiscoveredList');
+          var discCnt = document.getElementById('cfDiscoveredCount');
           if (discWrap && discList) {
             var dh = Array.isArray(d.cf_tunnel.discovered_hosts) ? d.cf_tunnel.discovered_hosts : [];
             if (dh.length > 0) {
-              discWrap.style.display = 'block';
-              discList.textContent = dh.join('  ·  ');
+              discWrap.style.display = 'flex';
+              if (discCnt) discCnt.textContent = dh.length + (dh.length === 1 ? ' host' : ' hosts');
+              discList.innerHTML = dh.map(function (h) {
+                return '<span class="cf-chip">' + escHtml(h) + '</span>';
+              }).join('');
             } else {
               discWrap.style.display = 'none';
             }
@@ -5049,23 +5348,45 @@ const dashboardHTML = `<!doctype html>
     domModeRadios[dm].addEventListener('change', function (ev) {
       if (ev.target.checked) {
         var v = ev.target.value;
-        var upWrap = document.getElementById('splitUpWrap');
-        var dnWrap = document.getElementById('splitDownWrap');
-        if (upWrap) upWrap.style.opacity = v === 'split' ? '1' : '0.55';
-        if (dnWrap) dnWrap.style.opacity = v === 'split' ? '1' : '0.55';
+        var splitRow = document.getElementById('splitDomainsRow');
+        if (splitRow) splitRow.style.display = v === 'split' ? 'grid' : 'none';
         setSyncField('domain_mode', v, 'Domain Mode (' + (v === 'split' ? 'Split Up+Down' : 'Main 1-Domain') + ')');
       }
     });
   }
+
+  function bindDomainSelect(selId, inpId) {
+    var sel = document.getElementById(selId);
+    var inp = document.getElementById(inpId);
+    if (!sel || !inp) return;
+    sel.addEventListener('change', function () {
+      if (sel.value === '__custom__') {
+        inp.classList.add('is-open');
+        inp.focus();
+      } else {
+        inp.classList.remove('is-open');
+        inp.value = sel.value;
+      }
+    });
+  }
+  bindDomainSelect('mainDomainSelect', 'mainDomainInput');
+  bindDomainSelect('uploadDomainSelect', 'uploadDomainInput');
+  bindDomainSelect('downloadDomainSelect', 'downloadDomainInput');
 
   var domForm = document.getElementById('domainRoutingForm');
   if (domForm) {
     domForm.addEventListener('submit', function (ev) {
       ev.preventDefault();
       lastLocalMutationAt = Date.now();
-      var mainD = (document.getElementById('mainDomainInput').value || '').trim();
-      var upD = (document.getElementById('uploadDomainInput').value || '').trim();
-      var dnD = (document.getElementById('downloadDomainInput').value || '').trim();
+      var mainInp = document.getElementById('mainDomainInput');
+      var upInp = document.getElementById('uploadDomainInput');
+      var dnInp = document.getElementById('downloadDomainInput');
+      var mainD = (mainInp.value || '').trim();
+      var upD = (upInp.value || '').trim();
+      var dnD = (dnInp.value || '').trim();
+      mainInp.classList.remove('is-open');
+      upInp.classList.remove('is-open');
+      dnInp.classList.remove('is-open');
       var poolRaw = (document.getElementById('domainPoolInput').value || '').trim();
       var poolArr = poolRaw ? poolRaw.split(/[\s,;]+/).map(function (x) { return x.trim().toLowerCase(); }).filter(Boolean) : [];
       var modeVal = getCheckedVal('domain_mode', 'main');
@@ -5092,18 +5413,6 @@ const dashboardHTML = `<!doctype html>
     });
   }
 
-  function bindDomainSelect(selId, inpId) {
-    var sel = document.getElementById(selId);
-    var inp = document.getElementById(inpId);
-    if (!sel || !inp) return;
-    sel.addEventListener('change', function () {
-      if (sel.value) inp.value = sel.value;
-    });
-  }
-  bindDomainSelect('mainDomainSelect', 'mainDomainInput');
-  bindDomainSelect('uploadDomainSelect', 'uploadDomainInput');
-  bindDomainSelect('downloadDomainSelect', 'downloadDomainInput');
-
   function postTunnelAction(payload, okMsg) {
     fetch(base + '/api/tunnel', {
       method: 'POST',
@@ -5125,7 +5434,7 @@ const dashboardHTML = `<!doctype html>
     cfForm.addEventListener('submit', function (ev) {
       ev.preventDefault();
       var tok = (document.getElementById('cfTokenInput').value || '').trim();
-      var proto = (document.getElementById('cfProtoSelect').value || 'quic').trim();
+      var proto = getCheckedVal('cf_proto', 'quic');
       postTunnelAction({ action: 'save', token: tok, protocol: proto }, tok ? 'Cloudflare Tunnel token saved & started' : 'Cloudflare Tunnel protocol applied');
     });
   }
