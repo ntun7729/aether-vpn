@@ -119,6 +119,7 @@ type mobileConfig struct {
 type udpFlowEntry struct {
 	conn           *gonet.UDPConn
 	isDNS          bool
+	isFakeIP       bool
 	pendingQueries map[uint16][]byte // keyed by 16-bit DNS TxID (prevents pipelined DNS cache poisoning!)
 	// Full-Cone NAT fields (RFC 4787 Endpoint-Independent Mapping):
 	// Multiple destinations sent from the same client (srcIP, srcPort) share ONE flowID!
@@ -131,6 +132,7 @@ type udpFlowEntry struct {
 type vpnInstance struct {
 	mgr           *session.ClientManager
 	tunFile       *os.File
+	tunWriteMu    sync.Mutex
 	ipStack       *stack.Stack
 	linkEP        *channel.Endpoint
 	dnsCache      *adns.UDPCache
@@ -384,9 +386,14 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 						delete(entry.pendingQueries, txID)
 					}
 				}
+			} else if entry.isFakeIP {
+				// FakeIP UDP (e.g. Chrome/YouTube QUIC UDP/443): server replies with the real resolved IP,
+				// so route directly to this dedicated FakeIP gonet.UDPConn so gVisor translates source IP
+				// back to the exact 198.18.x.x FakeIP the app's connected socket expects!
+				conn = entry.conn
 			} else {
-				// Full-Cone NAT demux: match exact 4-tuple sub-socket first, else inject raw UDP packet
-				// directly to (clientIP, clientPort) so unsolicited peer replies work (NAT Type 2 / Open)!
+				// Real-IP Full-Cone NAT demux: match exact 4-tuple sub-socket first, else write raw IPv4/UDP
+				// packet directly to Android TUN so unsolicited peer replies reach the app (NAT Type 2 / Open)!
 				peerKey := net.JoinHostPort(addr.Host, strconv.Itoa(int(addr.Port)))
 				if entry.subConns != nil {
 					conn = entry.subConns[peerKey]
@@ -411,7 +418,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			return
 		}
 		if isFullCone && fallbackClientIP != "" && fallbackClientPort > 0 {
-			if inst.linkEP != nil && injectFullConeUDPv4(inst.linkEP, addr.Host, addr.Port, fallbackClientIP, fallbackClientPort, payload) {
+			if writeFullConeUDPv4ToTUN(inst, addr.Host, addr.Port, fallbackClientIP, fallbackClientPort, payload) {
 				return
 			}
 		}
@@ -826,16 +833,23 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		clientSrcPort := id.RemotePort
 		natKey := ""
 
-		if isDNS {
+		isFakeUDP := !isDNS && adns.IsFakeIP(dstIP)
+		if isDNS || isFakeUDP {
 			flowID = inst.nextFlow.Add(1)
 			entry = &udpFlowEntry{
-				conn:           localUDP,
-				isDNS:          true,
-				pendingQueries: make(map[uint16][]byte, 4),
+				conn:     localUDP,
+				isDNS:    isDNS,
+				isFakeIP: isFakeUDP,
+			}
+			if isDNS {
+				entry.pendingQueries = make(map[uint16][]byte, 4)
 			}
 			inst.udpMu.Lock()
 			inst.udpFlows[flowID] = entry
 			inst.udpMu.Unlock()
+			if isFakeUDP {
+				inst.trafficSnap.Record(resolveAppLabel(17, clientSrcIP, int(clientSrcPort), dstIP, int(id.LocalPort)), dstHost, "PROXY", "UDP", 0, 0)
+			}
 		} else {
 			// True Full-Cone NAT (RFC 4787 Endpoint-Independent Mapping):
 			// Reuse the SAME flowID for all destinations sent from this client (srcIP, srcPort)
@@ -881,7 +895,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			defer func() {
 				udpBufPool.Put(bufPtr)
 				inst.udpMu.Lock()
-				if isDNS {
+				if isDNS || isFakeUDP {
 					delete(inst.udpFlows, flowID)
 				} else if cur := inst.udpFlows[flowID]; cur != nil {
 					if cur.subConns != nil && cur.subConns[peerKey] == localUDP {
@@ -1077,7 +1091,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			slices := pkt.AsSlices()
 			var werr error
 			if len(slices) == 1 {
+				inst.tunWriteMu.Lock()
 				_, werr = tunFile.Write(slices[0])
+				inst.tunWriteMu.Unlock()
 			} else {
 				off := 0
 				for _, sl := range slices {
@@ -1089,7 +1105,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					off += copy(writeBuf[off:], sl)
 				}
 				if off > 0 {
+					inst.tunWriteMu.Lock()
 					_, werr = tunFile.Write(writeBuf[:off])
+					inst.tunWriteMu.Unlock()
 				}
 			}
 			pkt.DecRef()

@@ -530,6 +530,14 @@ func (sv *Server) handleHTTPStream(w http.ResponseWriter, r *http.Request, flush
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
+	// CRITICAL CF TUNNEL RULE: flush a non-empty encrypted 0-byte ready chunk immediately on 200 OK
+	// before dialing the remote destination, so cloudflared / Cloudflare Edge delivers 200 headers
+	// without buffering or deadlocking client Read(). 100% zero-magic and backward-compatible!
+	if readyWire, rerr := sc.EncodeChunk(nil, nil, 0, 0); rerr == nil {
+		if _, werr := w.Write(readyWire); werr != nil {
+			return
+		}
+	}
 	flusher.Flush()
 
 	tr, _ := sess.activeProto.Load().(string)
@@ -591,6 +599,13 @@ func (sv *Server) handleHTTPUDPLane(w http.ResponseWriter, r *http.Request, flus
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
+	// Flush an encrypted 0-byte ready frame immediately so Cloudflare Tunnel delivers 200 OK
+	// to openPriorityUDPLane() instead of deadlocking waiting for the first UDP reply!
+	if readyWire, rerr := sc.EncodeChunk(nil, nil, 0, 0); rerr == nil {
+		if _, werr := w.Write(readyWire); werr != nil {
+			return
+		}
+	}
 	flusher.Flush()
 
 	slot := int(openReq.StreamSalt[0] & 1)

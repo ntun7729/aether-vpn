@@ -387,6 +387,7 @@ func openPhantomStreamOne(
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("Accept", "application/grpc")
 	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store, no-transform")
 
 	dlCtx, dlCancel := context.WithTimeout(ctx, timeout)
 	defer dlCancel()
@@ -397,6 +398,9 @@ func openPhantomStreamOne(
 	ch := make(chan resT, 1)
 	go func() {
 		r, e := rt.RoundTrip(req)
+		if e != nil {
+			_ = pr.CloseWithError(e)
+		}
 		ch <- resT{r, e}
 	}()
 	var resp *http.Response
@@ -410,7 +414,13 @@ func openPhantomStreamOne(
 		resp = r.resp
 	case <-dlCtx.Done():
 		runCancel()
+		_ = pr.Close()
 		_ = pw.Close()
+		go func() {
+			if late := <-ch; late.resp != nil && late.resp.Body != nil {
+				_ = late.resp.Body.Close()
+			}
+		}()
 		return nil, dlCtx.Err()
 	}
 	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {

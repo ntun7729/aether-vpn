@@ -75,6 +75,7 @@ type Stream struct {
 	openedFlag    atomic.Bool
 	openErr       error
 	openTimer     *time.Timer
+	openedCh      chan struct{}
 	initWriteDone chan struct{}
 	h3Lease       *carrier.SharedH3Lease
 	h2Lease       *carrier.SharedH2Lease
@@ -125,15 +126,20 @@ func newClientStream(
 		epochKey:       epochKey,
 		salt:           salt,
 		readDeadCh:     make(chan struct{}, 1),
+		openedCh:       make(chan struct{}),
 		initWriteDone:  make(chan struct{}),
 		respReady:      make(chan struct{}),
 	}
-	// If the local app (e.g. SSH/SMTP server-speaks-first) doesn't write within 2ms, open eagerly.
-	st.openTimer = time.AfterFunc(2*time.Millisecond, func() {
+	// Protect openTimer under openMu to avoid data race with Close().
+	// Allow 12ms for the app's TLS ClientHello to arrive via Write() for true 0-RTT piggybacking,
+	// while still opening server-speaks-first protocols (SSH/SMTP) promptly.
+	st.openMu.Lock()
+	st.openTimer = time.AfterFunc(12*time.Millisecond, func() {
 		if !st.closed.Load() && !st.openedFlag.Load() {
 			_ = st.ensureOpened(nil)
 		}
 	})
+	st.openMu.Unlock()
 	return st, nil
 }
 
@@ -226,6 +232,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 		st.openErr = net.ErrClosed
 		st.opened = true
 		st.openedFlag.Store(true)
+		close(st.openedCh)
 		close(st.initWriteDone)
 		st.openMu.Unlock()
 		return net.ErrClosed
@@ -251,6 +258,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 		st.openErr = err
 		st.opened = true
 		st.openedFlag.Store(true)
+		close(st.openedCh)
 		close(st.initWriteDone)
 		st.openMu.Unlock()
 		return err
@@ -265,6 +273,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 			st.openErr = werr
 			st.opened = true
 			st.openedFlag.Store(true)
+			close(st.openedCh)
 			close(st.initWriteDone)
 			st.openMu.Unlock()
 			return werr
@@ -274,6 +283,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 		}
 		st.opened = true
 		st.openedFlag.Store(true)
+		close(st.openedCh)
 		close(st.initWriteDone)
 		st.openMu.Unlock()
 		return nil
@@ -284,6 +294,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 	st.pipe = ap
 	st.opened = true
 	st.openedFlag.Store(true)
+	close(st.openedCh)
 	st.openMu.Unlock()
 
 	go st.clientSess.launchHTTPDataStream(st, ap)
@@ -305,8 +316,13 @@ func (st *Stream) setHTTPResponse(resp *http.Response, err error) {
 		st.respMu.Lock()
 		st.resp = resp
 		st.respErr = err
+		closed := st.closed.Load()
 		st.respMu.Unlock()
 		close(st.respReady)
+		// Prevent HTTP/3 / HTTP/2 stream leaks if Close() raced ahead of RoundTrip() returning!
+		if closed && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 	})
 }
 
@@ -504,34 +520,72 @@ func (st *Stream) Read(p []byte) (int, error) {
 	} else if st.isServer {
 		reader = st.reqBody
 	} else {
+		// Give local Write() (e.g. Chrome's TLS ClientHello arriving 0.2-3ms after SYN-ACK on Android TUN)
+		// a brief window to open with 0-RTT piggybacking; openTimer triggers automatically at 12ms for
+		// server-speaks-first protocols (SSH/SMTP) if Write() hasn't arrived!
 		if !st.openedFlag.Load() {
-			if err := st.ensureOpened(nil); err != nil {
-				return 0, err
+			select {
+			case <-st.openedCh:
+			case <-st.ctx.Done():
+				return 0, net.ErrClosed
+			}
+			st.openMu.Lock()
+			oerr := st.openErr
+			st.openMu.Unlock()
+			if oerr != nil {
+				return 0, oerr
 			}
 		}
-		// Wait for HTTP response headers while honoring read deadline and cancel.
-		var timer *time.Timer
-		var timerCh <-chan time.Time
-		if dl := st.readDeadline.Load(); dl > 0 {
-			d := time.Until(time.Unix(0, dl))
-			if d <= 0 {
-				return 0, context.DeadlineExceeded
+		// Wait for HTTP response headers with a 12s stall watchdog (server ALWAYS flushes 200 OK + ready frame
+		// immediately upon receiving the opening envelope). Evicts dead QUIC/H2 connections instead of hanging!
+		hdrWatch := time.NewTimer(12 * time.Second)
+		defer hdrWatch.Stop()
+		for {
+			var timer *time.Timer
+			var timerCh <-chan time.Time
+			if dl := st.readDeadline.Load(); dl > 0 {
+				d := time.Until(time.Unix(0, dl))
+				if d <= 0 {
+					return 0, osTimeoutErr{}
+				}
+				timer = time.NewTimer(d)
+				timerCh = timer.C
 			}
-			timer = time.NewTimer(d)
-			timerCh = timer.C
-		}
-		select {
-		case <-st.respReady:
-			if timer != nil {
-				timer.Stop()
+			select {
+			case <-st.respReady:
+				if timer != nil {
+					timer.Stop()
+				}
+			case <-st.readDeadCh:
+				if timer != nil {
+					timer.Stop()
+				}
+				continue
+			case <-timerCh:
+				return 0, osTimeoutErr{}
+			case <-hdrWatch.C:
+				if timer != nil {
+					timer.Stop()
+				}
+				st.respMu.Lock()
+				h3L := st.h3Lease
+				h2L := st.h2Lease
+				st.respMu.Unlock()
+				if h3L != nil {
+					h3L.MarkBroken()
+				}
+				if h2L != nil {
+					h2L.MarkBroken()
+				}
+				_ = st.Close()
+				return 0, osTimeoutErr{}
+			case <-st.ctx.Done():
+				if timer != nil {
+					timer.Stop()
+				}
+				return 0, net.ErrClosed
 			}
-		case <-timerCh:
-			return 0, context.DeadlineExceeded
-		case <-st.ctx.Done():
-			if timer != nil {
-				timer.Stop()
-			}
-			return 0, net.ErrClosed
+			break
 		}
 		st.respMu.Lock()
 		resp, rerr := st.resp, st.respErr
@@ -557,9 +611,38 @@ func (st *Stream) Read(p []byte) (int, error) {
 		return n, err
 	}
 
+	// Lazily allocate a reusable read scratch buffer once per stream (0 allocs per chunk!).
+	if st.rxScratch == nil {
+		st.rxScratch = make([]byte, MaxChunkPayload+MaxChunkPad+32)
+	}
+
 	for {
+		dlNs := st.readDeadline.Load()
+		if dlNs > 0 && time.Now().UnixNano() >= dlNs {
+			return 0, osTimeoutErr{}
+		}
+		var deadTimer *time.Timer
+		var timedOut atomic.Bool
+		if !st.isServer && st.qStream == nil && dlNs > 0 {
+			rem := time.Until(time.Unix(0, dlNs))
+			if rem <= 0 {
+				return 0, osTimeoutErr{}
+			}
+			deadTimer = time.AfterFunc(rem, func() {
+				if st.readDeadline.Load() == dlNs && !st.closed.Load() {
+					timedOut.Store(true)
+					_ = st.Close()
+				}
+			})
+		}
 		flags, payload, err := st.sc.ReadChunk(reader, st.rxScratch)
+		if deadTimer != nil {
+			deadTimer.Stop()
+		}
 		if err != nil {
+			if timedOut.Load() {
+				return 0, osTimeoutErr{}
+			}
 			if err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF) {
 				st.eof = true
 				return 0, io.EOF
@@ -602,17 +685,21 @@ func (st *Stream) Read(p []byte) (int, error) {
 func (st *Stream) Close() error {
 	st.closeOnce.Do(func() {
 		st.closed.Store(true)
+		st.openMu.Lock()
 		if st.openTimer != nil {
 			st.openTimer.Stop()
+			st.openTimer = nil
 		}
+		ap := st.pipe
+		st.openMu.Unlock()
 		st.cancel()
 		if st.qStream != nil {
 			st.qStream.CancelRead(0)
 			st.qStream.CancelWrite(0)
 			_ = st.qStream.Close()
 		}
-		if st.pipe != nil {
-			st.pipe.CloseBoth()
+		if ap != nil {
+			ap.CloseBoth()
 		}
 		st.respMu.Lock()
 		if st.resp != nil && st.resp.Body != nil {
@@ -663,3 +750,9 @@ func (st *Stream) SetWriteDeadline(t time.Time) error {
 	}
 	return nil
 }
+
+type osTimeoutErr struct{}
+
+func (osTimeoutErr) Error() string   { return "i/o timeout" }
+func (osTimeoutErr) Timeout() bool   { return true }
+func (osTimeoutErr) Temporary() bool { return true }

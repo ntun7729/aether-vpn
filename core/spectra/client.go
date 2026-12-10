@@ -222,6 +222,7 @@ type ClientSession struct {
 	udpSendCh    [2]chan ctrlMsg
 	lastCtrlRxNs atomic.Int64
 	lastH3TryNs  atomic.Int64
+	h3DataErrs   atomic.Int32
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -812,9 +813,12 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 	}
 	carrier.ApplyHostHeader(req, s.ep)
 	carrier.ApplyStealthHeaders(req.Header, s.ep)
-	// Bypass CF edge request buffering while keeping response as application/octet-stream!
+	// Critical Cloudflare Tunnel full-duplex trigger: application/grpc + TE: trailers + no-transform
+	// disables edge POST request buffering while keeping response as application/octet-stream!
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store, no-transform")
 	req.ContentLength = -1
 
 	writeErrCh := make(chan error, 1)
@@ -836,6 +840,9 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 		} else {
 			r, e = h2Lease.RoundTrip(req)
 		}
+		if e != nil {
+			_ = pr.CloseWithError(e)
+		}
 		rtCh <- rtRes{r, e}
 	}()
 
@@ -844,15 +851,36 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 	case res := <-rtCh:
 		if res.err != nil {
 			pcancel()
+			_ = pr.Close()
 			_ = pw.Close()
+			if ctx.Err() == nil {
+				if h3Lease != nil {
+					h3Lease.MarkBroken()
+				}
+				if h2Lease != nil {
+					h2Lease.MarkBroken()
+				}
+			}
 			release()
 			return res.err
 		}
 		resp = res.resp
 	case <-ctx.Done():
 		pcancel()
+		_ = pr.Close()
 		_ = pw.Close()
-		release()
+		if h3Lease != nil {
+			h3Lease.MarkBroken()
+		}
+		if h2Lease != nil {
+			h2Lease.MarkBroken()
+		}
+		go func() {
+			if late := <-rtCh; late.resp != nil && late.resp.Body != nil {
+				_ = late.resp.Body.Close()
+			}
+			release()
+		}()
 		return ctx.Err()
 	}
 
@@ -1036,18 +1064,99 @@ func (s *ClientSession) openPriorityUDPLane(slot int) {
 	carrier.ApplyStealthHeaders(req.Header, s.ep)
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store, no-transform")
 	req.ContentLength = -1
 
 	go func() {
 		_, _ = pw.Write(envWire)
 	}()
 
-	resp, err := rt.RoundTrip(req)
-	if err != nil || resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+	type udpRTRes struct {
+		resp *http.Response
+		err  error
+	}
+	rtCh := make(chan udpRTRes, 1)
+	go func() {
+		r, e := rt.RoundTrip(req)
+		if e != nil {
+			_ = pr.CloseWithError(e)
+		}
+		rtCh <- udpRTRes{r, e}
+	}()
+
+	openTO := time.NewTimer(8 * time.Second)
+	var resp *http.Response
+	select {
+	case res := <-rtCh:
+		openTO.Stop()
+		if res.err != nil {
+			ucancel()
+			_ = pr.Close()
+			_ = pw.Close()
+			if !s.closed.Load() {
+				if h3Lease != nil {
+					h3Lease.MarkBroken()
+				}
+				if h2Lease != nil {
+					h2Lease.MarkBroken()
+				}
+			}
+			if h3Lease != nil {
+				h3Lease.Release()
+			}
+			if h2Lease != nil {
+				h2Lease.Release()
+			}
+			return
+		}
+		resp = res.resp
+	case <-openTO.C:
+		ucancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		if h3Lease != nil {
+			h3Lease.MarkBroken()
+		}
+		if h2Lease != nil {
+			h2Lease.MarkBroken()
+		}
+		go func() {
+			if late := <-rtCh; late.resp != nil && late.resp.Body != nil {
+				_ = late.resp.Body.Close()
+			}
+			if h3Lease != nil {
+				h3Lease.Release()
+			}
+			if h2Lease != nil {
+				h2Lease.Release()
+			}
+		}()
+		return
+	case <-s.ctx.Done():
+		openTO.Stop()
+		ucancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		go func() {
+			if late := <-rtCh; late.resp != nil && late.resp.Body != nil {
+				_ = late.resp.Body.Close()
+			}
+			if h3Lease != nil {
+				h3Lease.Release()
+			}
+			if h2Lease != nil {
+				h2Lease.Release()
+			}
+		}()
+		return
+	}
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 		ucancel()
+		_ = pr.Close()
 		_ = pw.Close()
 		if h3Lease != nil {
 			h3Lease.Release()
@@ -1154,9 +1263,11 @@ func (s *ClientSession) openDirectQUICStream(ctx context.Context) (*quic.Stream,
 	return qc.OpenStreamSync(ctx)
 }
 
-func (s *ClientSession) launchHTTPDataStream(st *Stream, body io.ReadCloser) {
+func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 	var rt http.RoundTripper
 	var reqURL string
+	var h3Lease *carrier.SharedH3Lease
+	var h2Lease *carrier.SharedH2Lease
 
 	if s.realityH2 != nil {
 		rt = s.realityH2
@@ -1164,57 +1275,119 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body io.ReadCloser) {
 	} else if s.useH3.Load() {
 		l, err := carrier.AcquireSharedH3WithLimit(st.ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn)
 		if err != nil {
-			st.setHTTPResponse(nil, err)
-			return
-		}
-		st.respMu.Lock()
-		if st.closed.Load() {
+			// Seamless H3 -> H2 data-stream fallback when UDP/443 fails mid-session!
+			if !st.closed.Load() && !strings.EqualFold(strings.TrimSpace(s.ep.ALPNMode), "h3") {
+				if s.h3DataErrs.Add(1) >= 2 {
+					go s.rolloverEdgeToH2()
+				}
+				h2l := carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
+				st.respMu.Lock()
+				if st.closed.Load() {
+					st.respMu.Unlock()
+					h2l.Release()
+					body.CloseBoth()
+					st.setHTTPResponse(nil, net.ErrClosed)
+					return
+				}
+				st.h2Lease = h2l
+				st.respMu.Unlock()
+				h2Lease = h2l
+				rt = h2l
+				reqURL = s.nextEdgeURL()
+			} else {
+				body.CloseBoth()
+				st.setHTTPResponse(nil, err)
+				return
+			}
+		} else {
+			st.respMu.Lock()
+			if st.closed.Load() {
+				st.respMu.Unlock()
+				l.Release()
+				body.CloseBoth()
+				st.setHTTPResponse(nil, net.ErrClosed)
+				return
+			}
+			st.h3Lease = l
 			st.respMu.Unlock()
-			l.Release()
-			st.setHTTPResponse(nil, net.ErrClosed)
-			return
+			h3Lease = l
+			rt = l
+			reqURL = s.nextEdgeURL()
 		}
-		st.h3Lease = l
-		st.respMu.Unlock()
-		rt = l
-		reqURL = s.nextEdgeURL()
 	} else {
 		l := carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
 		st.respMu.Lock()
 		if st.closed.Load() {
 			st.respMu.Unlock()
 			l.Release()
+			body.CloseBoth()
 			st.setHTTPResponse(nil, net.ErrClosed)
 			return
 		}
 		st.h2Lease = l
 		st.respMu.Unlock()
+		h2Lease = l
 		rt = l
 		reqURL = s.nextEdgeURL()
 	}
 
 	req, err := http.NewRequestWithContext(st.ctx, http.MethodPost, reqURL, body)
 	if err != nil {
+		body.CloseBoth()
 		st.setHTTPResponse(nil, err)
 		return
 	}
 	carrier.ApplyHostHeader(req, s.ep)
 	carrier.ApplyStealthHeaders(req.Header, s.ep)
+	// Critical Cloudflare Tunnel full-duplex trigger (matches Quanta & Vortex!)
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store, no-transform")
 	req.ContentLength = -1
 
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
+		if !st.closed.Load() && st.ctx.Err() == nil {
+			if h3Lease != nil {
+				h3Lease.MarkBroken()
+				if !strings.EqualFold(strings.TrimSpace(s.ep.ALPNMode), "h3") && s.h3DataErrs.Add(1) >= 2 {
+					go s.rolloverEdgeToH2()
+				}
+			}
+			if h2Lease != nil {
+				h2Lease.MarkBroken()
+			}
+		}
+		body.CloseBoth()
 		st.setHTTPResponse(nil, err)
 		return
 	}
 	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
 		_ = resp.Body.Close()
+		body.CloseBoth()
 		st.setHTTPResponse(nil, ErrAuthFailed)
 		return
 	}
+	if h3Lease != nil {
+		s.h3DataErrs.Store(0)
+	}
 	st.setHTTPResponse(resp, nil)
+}
+
+func (s *ClientSession) rolloverEdgeToH2() {
+	if s.closed.Load() || s.directMode || !s.useH3.Load() || !s.reconnecting.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.reconnecting.Store(false)
+	ctx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
+	defer cancel()
+	if err := s.dialEdgeControl(ctx, false, ModeResume); err == nil {
+		s.h3DataErrs.Store(0)
+		s.lastH3TryNs.Store(time.Now().UnixNano())
+		go s.openPriorityUDPLane(0)
+		go s.openPriorityUDPLane(1)
+	}
 }
 
 func (s *ClientSession) startBackgroundLoops() {

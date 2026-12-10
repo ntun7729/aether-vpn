@@ -64,6 +64,7 @@ type Stream struct {
 	openedFlag    atomic.Bool
 	openErr       error
 	openTimer     *time.Timer
+	openedCh      chan struct{}
 	initWriteDone chan struct{}
 	h3Lease       *carrier.SharedH3Lease
 	h2Lease       *carrier.SharedH2Lease
@@ -110,6 +111,7 @@ func newClientStream(
 		epoch:      epoch,
 		epochKey:   epochKey,
 		salt:       salt,
+		openedCh:   make(chan struct{}),
 		respReady:  make(chan struct{}),
 		readDeadCh: make(chan struct{}, 1),
 	}
@@ -213,6 +215,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 		s.opened = true
 		s.openErr = err
 		s.openedFlag.Store(true)
+		close(s.openedCh)
 		s.openMu.Unlock()
 		return false, err
 	}
@@ -225,6 +228,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 			s.opened = true
 			s.openErr = cerr
 			s.openedFlag.Store(true)
+			close(s.openedCh)
 			s.openMu.Unlock()
 			return false, cerr
 		}
@@ -242,6 +246,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 		s.opened = true
 		s.openErr = lerr
 		s.openedFlag.Store(true)
+		close(s.openedCh)
 		s.openMu.Unlock()
 		return false, lerr
 	}
@@ -259,6 +264,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 		s.opened = true
 		s.openErr = rerr
 		s.openedFlag.Store(true)
+		close(s.openedCh)
 		s.openMu.Unlock()
 		return false, rerr
 	}
@@ -277,6 +283,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 	s.initWriteDone = initDone
 	s.opened = true
 	s.openedFlag.Store(true)
+	close(s.openedCh)
 	s.openMu.Unlock()
 
 	go func() {
@@ -447,9 +454,19 @@ func (s *Stream) CloseWrite() error {
 }
 
 func (s *Stream) waitClientResponse() (io.ReadCloser, error) {
+	// Wait briefly for Write() (TLS ClientHello) or the 12ms openTimer to perform 0-RTT open
+	// instead of eagerly racing ahead with an empty open header on Android TUN io.Copy!
 	if !s.openedFlag.Load() {
-		if _, err := s.ensureOpenedWithFirst(nil, 0); err != nil {
-			return nil, err
+		select {
+		case <-s.openedCh:
+		case <-s.ctx.Done():
+			return nil, net.ErrClosed
+		}
+		s.openMu.Lock()
+		oerr := s.openErr
+		s.openMu.Unlock()
+		if oerr != nil {
+			return nil, oerr
 		}
 	}
 

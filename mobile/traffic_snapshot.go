@@ -11,12 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
 	"github.com/aether-vpn/aether/core/carrier"
 )
@@ -239,10 +235,11 @@ func ClearTrafficSnapshot() {
 	}
 }
 
-// injectFullConeUDPv4 injects a raw IPv4/UDP packet directly into the Android TUN gVisor channel
-// so unsolicited Full-Cone NAT replies from alternate peers (STUN/P2P/games/VoIP) reach the client socket!
-func injectFullConeUDPv4(linkEP *channel.Endpoint, srcIPStr string, srcPort uint16, dstIPStr string, dstPort uint16, payload []byte) bool {
-	if linkEP == nil || len(payload) > 65000 {
+// writeFullConeUDPv4ToTUN crafts a valid IPv4/UDP packet and writes it directly to the Android TUN fd
+// (outward toward Android's kernel) so unsolicited Full-Cone NAT replies from alternate peers
+// (STUN/P2P/games/VoIP) reach the local app socket!
+func writeFullConeUDPv4ToTUN(inst *vpnInstance, srcIPStr string, srcPort uint16, dstIPStr string, dstPort uint16, payload []byte) bool {
+	if inst == nil || inst.tunFile == nil || len(payload) > 65000 {
 		return false
 	}
 	srcAddr, err1 := netip.ParseAddr(srcIPStr)
@@ -281,11 +278,8 @@ func injectFullConeUDPv4(linkEP *channel.Endpoint, srcIPStr string, srcPort uint
 	}
 	binary.BigEndian.PutUint16(udpSlice[6:8], ^xsum)
 
-	v := buffer.NewViewWithData(raw)
-	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload: buffer.MakeWithView(v),
-	})
-	linkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
-	pkt.DecRef()
-	return true
+	inst.tunWriteMu.Lock()
+	_, werr := inst.tunFile.Write(raw)
+	inst.tunWriteMu.Unlock()
+	return werr == nil
 }
