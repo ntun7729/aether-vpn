@@ -2733,6 +2733,7 @@ func main() {
 		})
 	}
 	srv.cfMgr = NewCloudflaredManager(srv.psk, srv.statePath, debugLogs, ensureLocalH2)
+	srv.cfMgr.SetHostsCallback(srv.mergeDiscoveredCFHosts)
 	srv.cfMgr.StartIfConfigured()
 
 	sigCh := make(chan os.Signal, 1)
@@ -2751,6 +2752,52 @@ func main() {
 		_ = lh2.Shutdown(ctx)
 	}
 	_ = httpSrv.Shutdown(ctx)
+}
+
+func (s *Server) mergeDiscoveredCFHosts(hosts []string) {
+	if len(hosts) == 0 {
+		return
+	}
+	s.cfgMu.Lock()
+	combined := make([]string, 0, len(s.domainPool)+len(hosts))
+	combined = append(combined, s.domainPool...)
+	combined = append(combined, hosts...)
+	s.domainPool = parseDomainPool(combined)
+	if s.mainDomain == "" {
+		// Prefer a non-up/non-down hostname as Main if present, else the first discovered host.
+		picked := ""
+		for _, h := range hosts {
+			low := strings.ToLower(h)
+			if !strings.HasPrefix(low, "up.") && !strings.HasPrefix(low, "ul.") &&
+				!strings.HasPrefix(low, "down.") && !strings.HasPrefix(low, "dl.") {
+				picked = h
+				break
+			}
+		}
+		if picked == "" {
+			picked = hosts[0]
+		}
+		s.mainDomain = cleanDomainValue(picked)
+	}
+	if s.uploadDomain == "" {
+		for _, h := range hosts {
+			low := strings.ToLower(h)
+			if strings.HasPrefix(low, "up.") || strings.HasPrefix(low, "ul.") || strings.HasPrefix(low, "tx.") {
+				s.uploadDomain = cleanDomainValue(h)
+				break
+			}
+		}
+	}
+	if s.downloadDomain == "" {
+		for _, h := range hosts {
+			low := strings.ToLower(h)
+			if strings.HasPrefix(low, "down.") || strings.HasPrefix(low, "dl.") || strings.HasPrefix(low, "rx.") {
+				s.downloadDomain = cleanDomainValue(h)
+				break
+			}
+		}
+	}
+	s.cfgMu.Unlock()
 }
 
 func normalizeDomainMode(raw string) string {

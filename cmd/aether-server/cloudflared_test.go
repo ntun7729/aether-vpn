@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -42,5 +43,32 @@ func TestCloudflaredManagerEncryptedTokenAndEnvFallback(t *testing.T) {
 	stCleared := mgr2.Apply("", "", true)
 	if stCleared.Source != "env" || stCleared.Protocol != "quic" {
 		t.Fatalf("expected fallback to env after clear, got %+v", stCleared)
+	}
+}
+
+func TestExtractCloudflaredIngressHosts(t *testing.T) {
+	consoleLine := `2026-12-10T09:18:00Z INF Updated to new configuration config="{\"ingress\":[{\"hostname\":\"cdn.tfuu.tech\",\"service\":\"https://127.0.0.1:8443\"},{\"hostname\":\"up.tfuu.tech\",\"service\":\"https://127.0.0.1:8443\"},{\"hostname\":\"down.tfuu.tech\",\"service\":\"https://127.0.0.1:8443\"},{\"hostname\":\"*.wild.tfuu.tech\",\"service\":\"https://127.0.0.1:8443\"},{\"service\":\"http_status:404\"}],\"warp-routing\":{\"enabled\":false}}" version=2`
+	want := []string{"cdn.tfuu.tech", "up.tfuu.tech", "down.tfuu.tech"}
+	if got := extractCloudflaredIngressHosts(consoleLine); !reflect.DeepEqual(got, want) {
+		t.Fatalf("consoleLine: got %v, want %v", got, want)
+	}
+
+	jsonLine := `{"level":"info","config":{"ingress":[{"hostname":"main.example.com","service":"https://127.0.0.1:8443"},{"hostname":"up.example.com","service":"https://127.0.0.1:8443"},{"service":"http_status:404"}]},"message":"Updated to new configuration"}`
+	want2 := []string{"main.example.com", "up.example.com"}
+	if got := extractCloudflaredIngressHosts(jsonLine); !reflect.DeepEqual(got, want2) {
+		t.Fatalf("jsonLine: got %v, want %v", got, want2)
+	}
+
+	var tapped []string
+	tap := &cloudflaredLogTap{
+		onLine: func(l string) {
+			if h := extractCloudflaredIngressHosts(l); len(h) > 0 {
+				tapped = h
+			}
+		},
+	}
+	_, _ = tap.Write([]byte("noise line\n" + consoleLine + "\n"))
+	if !reflect.DeepEqual(tapped, want) {
+		t.Fatalf("logTap: got %v, want %v", tapped, want)
 	}
 }

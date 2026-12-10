@@ -21,6 +21,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -112,9 +114,10 @@ type CloudflaredStatus struct {
 	Protocol      string `json:"protocol"` // "quic" | "http2" | "auto"
 	MaskedPreview string `json:"masked_preview,omitempty"`
 	StartedAt     int64  `json:"started_at,omitempty"`
-	Restarts      int    `json:"restarts"`
-	Persisted     bool   `json:"persisted"`
-	LastError     string `json:"last_error,omitempty"`
+	Restarts        int      `json:"restarts"`
+	Persisted       bool     `json:"persisted"`
+	DiscoveredHosts []string `json:"discovered_hosts,omitempty"`
+	LastError       string   `json:"last_error,omitempty"`
 }
 
 type encryptedTunnelFile struct {
@@ -131,13 +134,15 @@ type CloudflaredManager struct {
 	psk           []byte
 	statePath     string
 	debugLogs     bool
-	binPath       string
-	ensureLocalH2 func()
+	binPath           string
+	ensureLocalH2     func()
+	onHostsDiscovered func([]string)
 
-	envToken       string
-	envProto       string
-	dashboardToken string
-	dashboardProto string
+	envToken        string
+	envProto        string
+	dashboardToken  string
+	dashboardProto  string
+	discoveredHosts []string
 
 	cancelRun context.CancelFunc
 	runGen    uint64
@@ -375,20 +380,35 @@ func (m *CloudflaredManager) Status() CloudflaredStatus {
 	return m.statusLocked()
 }
 
+func (m *CloudflaredManager) SetHostsCallback(fn func([]string)) {
+	m.mu.Lock()
+	m.onHostsDiscovered = fn
+	hosts := append([]string(nil), m.discoveredHosts...)
+	m.mu.Unlock()
+	if fn != nil && len(hosts) > 0 {
+		fn(hosts)
+	}
+}
+
 func (m *CloudflaredManager) statusLocked() CloudflaredStatus {
 	tok, proto, src := m.activeTokenAndProtoLocked()
+	var hosts []string
+	if len(m.discoveredHosts) > 0 {
+		hosts = append([]string(nil), m.discoveredHosts...)
+	}
 	return CloudflaredStatus{
-		Available:     m.binPath != "",
-		Running:       m.running,
-		Configured:    tok != "",
-		Source:        src,
-		EnvConfigured: m.envToken != "",
-		Protocol:      proto,
-		MaskedPreview: maskTunnelToken(tok),
-		StartedAt:     m.startedAt,
-		Restarts:      m.restarts,
-		Persisted:     m.statePath != "",
-		LastError:     m.lastError,
+		Available:       m.binPath != "",
+		Running:         m.running,
+		Configured:      tok != "",
+		Source:          src,
+		EnvConfigured:   m.envToken != "",
+		Protocol:        proto,
+		MaskedPreview:   maskTunnelToken(tok),
+		StartedAt:       m.startedAt,
+		Restarts:        m.restarts,
+		Persisted:       m.statePath != "",
+		DiscoveredHosts: hosts,
+		LastError:       m.lastError,
 	}
 }
 
@@ -400,6 +420,177 @@ func (m *CloudflaredManager) stopLocked() {
 	m.runGen++
 	m.running = false
 	m.startedAt = 0
+	m.discoveredHosts = nil
+}
+
+func (m *CloudflaredManager) recordDiscoveredHosts(gen uint64, hosts []string) {
+	if len(hosts) == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.runGen != gen {
+		m.mu.Unlock()
+		return
+	}
+	m.discoveredHosts = append([]string(nil), hosts...)
+	cb := m.onHostsDiscovered
+	m.mu.Unlock()
+	if cb != nil {
+		cb(hosts)
+	}
+}
+
+var cfHostnameRE = regexp.MustCompile(`"hostname"\s*:\s*"([^"]+)"`)
+
+func isValidPublicCFHost(h string) bool {
+	h = strings.ToLower(strings.TrimSpace(h))
+	h = strings.TrimSuffix(h, ".")
+	if h == "" || strings.Contains(h, "*") || !strings.Contains(h, ".") || h == "localhost" {
+		return false
+	}
+	if net.ParseIP(h) != nil {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return !strings.HasPrefix(h, ".") && !strings.HasPrefix(h, "-") && !strings.HasSuffix(h, "-")
+}
+
+// extractCloudflaredIngressHosts parses live tunnel public hostnames logged by cloudflared
+// ("Updated to new configuration config=\"{\\\"ingress\\\":[...]}\"" or JSON log equivalents).
+func extractCloudflaredIngressHosts(line string) []string {
+	if !strings.Contains(line, "ingress") && !strings.Contains(line, "hostname") {
+		return nil
+	}
+	type ingressRule struct {
+		Hostname string `json:"hostname"`
+	}
+	type ingressPayload struct {
+		Ingress []ingressRule `json:"ingress"`
+	}
+	type jsonLogLine struct {
+		Config  *ingressPayload `json:"config"`
+		Ingress []ingressRule   `json:"ingress"`
+	}
+
+	collect := func(rules []ingressRule) []string {
+		seen := make(map[string]struct{}, len(rules))
+		out := make([]string, 0, len(rules))
+		for _, r := range rules {
+			h := strings.ToLower(strings.TrimSpace(r.Hostname))
+			if !isValidPublicCFHost(h) {
+				continue
+			}
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			out = append(out, h)
+		}
+		return out
+	}
+
+	// 1. Try cloudflared console log format: config="{\"ingress\":[...]}"
+	if idx := strings.Index(line, `config="`); idx >= 0 {
+		rest := line[idx+len(`config=`):]
+		// Find matching unescaped closing quote.
+		end := -1
+		for i := 1; i < len(rest); i++ {
+			if rest[i] == '\\' {
+				i++
+				continue
+			}
+			if rest[i] == '"' {
+				end = i + 1
+				break
+			}
+		}
+		if end > 0 {
+			if unq, err := strconv.Unquote(rest[:end]); err == nil {
+				var p ingressPayload
+				if json.Unmarshal([]byte(unq), &p) == nil && len(p.Ingress) > 0 {
+					if hosts := collect(p.Ingress); len(hosts) > 0 {
+						return hosts
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Try structured JSON log line directly.
+	if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "{") {
+		var jl jsonLogLine
+		if json.Unmarshal([]byte(trimmed), &jl) == nil {
+			if jl.Config != nil && len(jl.Config.Ingress) > 0 {
+				if hosts := collect(jl.Config.Ingress); len(hosts) > 0 {
+					return hosts
+				}
+			}
+			if len(jl.Ingress) > 0 {
+				if hosts := collect(jl.Ingress); len(hosts) > 0 {
+					return hosts
+				}
+			}
+		}
+	}
+
+	// 3. Fallback regex on unescaped quotes if the line carries an ingress array.
+	if strings.Contains(line, "ingress") {
+		norm := strings.ReplaceAll(line, `\"`, `"`)
+		matches := cfHostnameRE.FindAllStringSubmatch(norm, -1)
+		seen := make(map[string]struct{}, len(matches))
+		out := make([]string, 0, len(matches))
+		for _, mm := range matches {
+			if len(mm) < 2 {
+				continue
+			}
+			h := strings.ToLower(strings.TrimSpace(mm[1]))
+			if !isValidPublicCFHost(h) {
+				continue
+			}
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			out = append(out, h)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
+// cloudflaredLogTap scans lines from cloudflared stdout/stderr without unbounded memory growth.
+type cloudflaredLogTap struct {
+	forward io.Writer
+	onLine  func(string)
+	buf     []byte
+}
+
+func (t *cloudflaredLogTap) Write(p []byte) (int, error) {
+	if t.forward != nil {
+		_, _ = t.forward.Write(p)
+	}
+	const maxLine = 64 << 10
+	for _, b := range p {
+		if b == '\n' {
+			if len(t.buf) > 0 && t.onLine != nil {
+				t.onLine(string(t.buf))
+			}
+			t.buf = t.buf[:0]
+			continue
+		}
+		if len(t.buf) < maxLine {
+			t.buf = append(t.buf, b)
+		}
+	}
+	return len(p), nil
 }
 
 func (m *CloudflaredManager) startLocked(token, proto string) {
@@ -451,12 +642,17 @@ func (m *CloudflaredManager) startLocked(token, proto string) {
 				"GOMEMLIMIT=160MiB",
 				"TUNNEL_TOKEN=" + token,
 			}
+			onLogLine := func(line string) {
+				if hosts := extractCloudflaredIngressHosts(line); len(hosts) > 0 {
+					m.recordDiscoveredHosts(myGen, hosts)
+				}
+			}
 			if debugLogs {
-				cmd.Stdout = os.Stdout
-				cmd.Stderr = os.Stderr
+				cmd.Stdout = &cloudflaredLogTap{forward: os.Stdout, onLine: onLogLine}
+				cmd.Stderr = &cloudflaredLogTap{forward: os.Stderr, onLine: onLogLine}
 			} else {
-				cmd.Stdout = io.Discard
-				cmd.Stderr = io.Discard
+				cmd.Stdout = &cloudflaredLogTap{onLine: onLogLine}
+				cmd.Stderr = &cloudflaredLogTap{onLine: onLogLine}
 			}
 			started := time.Now()
 			err := cmd.Run()

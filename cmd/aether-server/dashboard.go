@@ -3116,6 +3116,11 @@ const dashboardHTML = `<!doctype html>
             <button type="button" class="btn btn-ghost" id="btnClearCfTunnel" title="Clear dashboard override and revert to CF_TUNNEL_TOKEN env">Clear</button>
           </form>
 
+          <div id="cfDiscoveredWrap" style="display:none;margin-bottom:8px;padding:7px 9px;border-radius:8px;background:rgba(16,185,129,0.07);border:1px solid rgba(16,185,129,0.22);font-size:11.5px">
+            <span style="color:var(--text-dim);margin-right:6px">Tunnel Hostnames (auto-detected):</span>
+            <span id="cfDiscoveredList" style="font-family:var(--font-mono);color:var(--accent)"></span>
+          </div>
+
           <fieldset style="margin-bottom:8px">
             <legend class="field-label">Domain Routing Mode (All Protocols)</legend>
             <div class="seg-group" role="radiogroup" aria-label="Domain routing mode">
@@ -3128,39 +3133,51 @@ const dashboardHTML = `<!doctype html>
           <form id="domainRoutingForm" style="display:grid;grid-template-columns:1fr 1fr;gap:8px" novalidate>
             <div style="grid-column:1 / -1">
               <label class="field-label" for="mainDomainInput">Main Domain</label>
-              <input
-                type="text"
-                id="mainDomainInput"
-                list="domainPoolList"
-                class="text-input"
-                placeholder="cdn.example.com"
-                autocomplete="off"
-                spellcheck="false"
-              >
+              <div style="display:flex;gap:6px">
+                <select id="mainDomainSelect" class="text-input" style="flex:0 0 42%;min-width:120px" aria-label="Choose Main Domain"></select>
+                <input
+                  type="text"
+                  id="mainDomainInput"
+                  list="domainPoolList"
+                  class="text-input"
+                  style="flex:1"
+                  placeholder="cdn.example.com"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
             </div>
             <div id="splitUpWrap">
               <label class="field-label" for="uploadDomainInput">Upload Domain (TX)</label>
-              <input
-                type="text"
-                id="uploadDomainInput"
-                list="domainPoolList"
-                class="text-input"
-                placeholder="up.example.com"
-                autocomplete="off"
-                spellcheck="false"
-              >
+              <div style="display:flex;gap:6px">
+                <select id="uploadDomainSelect" class="text-input" style="flex:0 0 44%;min-width:100px" aria-label="Choose Upload Domain"></select>
+                <input
+                  type="text"
+                  id="uploadDomainInput"
+                  list="domainPoolList"
+                  class="text-input"
+                  style="flex:1"
+                  placeholder="up.example.com"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
             </div>
             <div id="splitDownWrap">
               <label class="field-label" for="downloadDomainInput">Download Domain (RX)</label>
-              <input
-                type="text"
-                id="downloadDomainInput"
-                list="domainPoolList"
-                class="text-input"
-                placeholder="down.example.com"
-                autocomplete="off"
-                spellcheck="false"
-              >
+              <div style="display:flex;gap:6px">
+                <select id="downloadDomainSelect" class="text-input" style="flex:0 0 44%;min-width:100px" aria-label="Choose Download Domain"></select>
+                <input
+                  type="text"
+                  id="downloadDomainInput"
+                  list="domainPoolList"
+                  class="text-input"
+                  style="flex:1"
+                  placeholder="down.example.com"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
             </div>
             <div style="grid-column:1 / -1;display:flex;gap:8px;align-items:center">
               <input
@@ -3938,6 +3955,11 @@ const dashboardHTML = `<!doctype html>
     }
     var poolInp = document.getElementById('domainPoolInput');
     var poolArr = Array.isArray(sc.domain_pool) ? sc.domain_pool.slice() : [];
+    var discArr = (lastData && lastData.cf_tunnel && Array.isArray(lastData.cf_tunnel.discovered_hosts))
+      ? lastData.cf_tunnel.discovered_hosts : [];
+    discArr.forEach(function (h) {
+      if (h && poolArr.indexOf(h) === -1) poolArr.push(h);
+    });
     if (window.location && window.location.hostname && poolArr.indexOf(window.location.hostname) === -1) {
       poolArr.unshift(window.location.hostname);
     }
@@ -3950,6 +3972,26 @@ const dashboardHTML = `<!doctype html>
         return '<option value="' + escapeHtml(d) + '"></option>';
       }).join('');
     }
+    function syncDomainSelect(selId, curVal) {
+      var sel = document.getElementById(selId);
+      if (!sel || document.activeElement === sel) return;
+      var opts = ['<option value="">Choose domain...</option>'];
+      var matched = false;
+      poolArr.forEach(function (d) {
+        var isSel = curVal && d.toLowerCase() === curVal.toLowerCase();
+        if (isSel) matched = true;
+        opts.push('<option value="' + escapeHtml(d) + '"' + (isSel ? ' selected' : '') + '>' + escapeHtml(d) + '</option>');
+      });
+      if (curVal && !matched) {
+        opts.push('<option value="' + escapeHtml(curVal) + '" selected>' + escapeHtml(curVal) + ' (custom)</option>');
+      }
+      var html = opts.join('');
+      if (sel.innerHTML !== html) sel.innerHTML = html;
+      sel.value = curVal || '';
+    }
+    syncDomainSelect('mainDomainSelect', sc.main_domain || '');
+    syncDomainSelect('uploadDomainSelect', sc.upload_domain || '');
+    syncDomainSelect('downloadDomainSelect', sc.download_domain || '');
     var aaaaChk = document.getElementById('chkFilterAaaa');
     if (aaaaChk && typeof sc.filter_aaaa === 'boolean') {
       aaaaChk.checked = sc.filter_aaaa;
@@ -4721,6 +4763,17 @@ const dashboardHTML = `<!doctype html>
           if (tokInp && d.cf_tunnel.masked_preview) {
             tokInp.placeholder = 'Active (' + d.cf_tunnel.source + '): ' + d.cf_tunnel.masked_preview + ' — paste new token to replace';
           }
+          var discWrap = document.getElementById('cfDiscoveredWrap');
+          var discList = document.getElementById('cfDiscoveredList');
+          if (discWrap && discList) {
+            var dh = Array.isArray(d.cf_tunnel.discovered_hosts) ? d.cf_tunnel.discovered_hosts : [];
+            if (dh.length > 0) {
+              discWrap.style.display = 'block';
+              discList.textContent = dh.join('  ·  ');
+            } else {
+              discWrap.style.display = 'none';
+            }
+          }
         }
 
         syncProfileControls(sc);
@@ -5039,6 +5092,18 @@ const dashboardHTML = `<!doctype html>
     });
   }
 
+  function bindDomainSelect(selId, inpId) {
+    var sel = document.getElementById(selId);
+    var inp = document.getElementById(inpId);
+    if (!sel || !inp) return;
+    sel.addEventListener('change', function () {
+      if (sel.value) inp.value = sel.value;
+    });
+  }
+  bindDomainSelect('mainDomainSelect', 'mainDomainInput');
+  bindDomainSelect('uploadDomainSelect', 'uploadDomainInput');
+  bindDomainSelect('downloadDomainSelect', 'downloadDomainInput');
+
   function postTunnelAction(payload, okMsg) {
     fetch(base + '/api/tunnel', {
       method: 'POST',
@@ -5049,7 +5114,9 @@ const dashboardHTML = `<!doctype html>
         var inp = document.getElementById('cfTokenInput');
         if (inp) inp.value = '';
         toast(okMsg, 'ok');
-        setTimeout(function () { poll(false); }, 600);
+        setTimeout(function () { poll(false); }, 800);
+        setTimeout(function () { poll(false); }, 2500);
+        setTimeout(function () { poll(false); }, 5000);
       }).catch(function () { toast('Failed to update Cloudflare Tunnel', 'error'); });
   }
 
