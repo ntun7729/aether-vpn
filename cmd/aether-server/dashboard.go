@@ -17,7 +17,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "18.0.2"
+const serverVersion = "18.1.0"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -170,6 +170,18 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) bool {
 			}()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "adblock_stats": s.adblockMgr.Stats()})
+		return true
+
+	case subPath == "/api/tunnel" && r.Method == http.MethodGet:
+		var st CloudflaredStatus
+		if s.cfMgr != nil {
+			st = s.cfMgr.Status()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cf_tunnel": st})
+		return true
+
+	case subPath == "/api/tunnel" && r.Method == http.MethodPost:
+		s.handleAPITunnel(w, r)
 		return true
 	}
 
@@ -527,6 +539,12 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		"dns_cache_size":    s.udpDNSCache.Size(),
 		"dns_cache_hit_pct": hitPct,
 		"adblock_stats":     s.adblockMgr.Stats(),
+		"cf_tunnel": func() CloudflaredStatus {
+			if s.cfMgr != nil {
+				return s.cfMgr.Status()
+			}
+			return CloudflaredStatus{}
+		}(),
 		"ws_url":            wsURL,
 		"fallback_default":  sc.FallbackURL,
 		"psk_set":           len(s.psk) > 0,
@@ -579,6 +597,12 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"rekey_interval_min":  sc.RekeyIntervalMin,
 			"dial_timeout_sec":    sc.DialTimeoutSec,
 			"auto_return_primary": sc.AutoReturnPrimary,
+			"auto_heal_ip":        sc.AutoHealIP,
+			"domain_mode":         sc.DomainMode,
+			"main_domain":         sc.MainDomain,
+			"upload_domain":       sc.UploadDomain,
+			"download_domain":     sc.DownloadDomain,
+			"domain_pool":         sc.DomainPool,
 			"session_ttl_sec":     sc.SessionTTLSec,
 			"decoy_url":           sc.DecoyURL,
 			"idle_power":          sc.IdlePower,
@@ -612,6 +636,34 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 		"block_dot":    updated.BlockDoT,
 		"adblock_sni":  updated.AdblockSNI,
 	})
+}
+
+func (s *Server) handleAPITunnel(w http.ResponseWriter, r *http.Request) {
+	if s.cfMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "tunnel manager unavailable"})
+		return
+	}
+	var body struct {
+		Action   string `json:"action"` // save | restart | stop | clear
+		Token    string `json:"token"`
+		Protocol string `json:"protocol"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	var st CloudflaredStatus
+	switch strings.ToLower(strings.TrimSpace(body.Action)) {
+	case "restart":
+		st = s.cfMgr.Restart()
+	case "stop":
+		st = s.cfMgr.Stop()
+	case "clear":
+		st = s.cfMgr.Apply("", "", true)
+	default:
+		st = s.cfMgr.Apply(body.Token, body.Protocol, false)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cf_tunnel": st})
 }
 
 func (s *Server) handleAPIKick(w http.ResponseWriter, r *http.Request) {
@@ -2756,12 +2808,19 @@ const dashboardHTML = `<!doctype html>
                 </span>
                 <input type="checkbox" role="switch" id="chkZeroRtt" class="toggle-switch" checked>
               </label>
-              <label class="switch-row" for="chkAsymmetricSwarm">
+              <label class="switch-row" for="chkGamingMode">
                 <span class="switch-copy">
-                  <span class="switch-title">Asymmetric Swarm (UL&#8800;DL)</span>
-                  <span class="switch-desc">Split upload and download across separate lanes in PHANTOM mode</span>
+                  <span class="switch-title">Gaming Mode (Low-Latency QoS)</span>
+                  <span class="switch-desc">Anti-bufferbloat pacing &amp; mirrored anti-loss UDP lanes</span>
                 </span>
-                <input type="checkbox" role="switch" id="chkAsymmetricSwarm" class="toggle-switch" checked>
+                <input type="checkbox" role="switch" id="chkGamingMode" class="toggle-switch">
+              </label>
+              <label class="switch-row" for="chkAutoHealIp">
+                <span class="switch-copy">
+                  <span class="switch-title">Silent Clean-IP Auto-Heal</span>
+                  <span class="switch-desc">Auto-swap sluggish Cloudflare edge IPs on RTT spikes</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkAutoHealIp" class="toggle-switch" checked>
               </label>
             </div>
           </div>
@@ -2892,6 +2951,23 @@ const dashboardHTML = `<!doctype html>
           <button type="submit" class="btn" id="btnApplyCustomDns">Apply</button>
         </form>
 
+        <fieldset style="margin-top:10px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+            <legend class="field-label" style="margin:0">Server-Side AdBlock Filter List</legend>
+            <span class="pill pill-mono" id="adblockStatsPill">0 rules · 0 blocked</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+            <div class="seg-group seg-wrap" role="radiogroup" aria-label="AdBlock preset">
+              <label class="seg-pill"><input type="radio" name="adblock_preset" value="off">Off</label>
+              <label class="seg-pill"><input type="radio" name="adblock_preset" value="hagezi_light" checked>HaGeZi Light</label>
+              <label class="seg-pill"><input type="radio" name="adblock_preset" value="hagezi_pro">HaGeZi Pro</label>
+              <label class="seg-pill"><input type="radio" name="adblock_preset" value="oisd_small">OISD Small</label>
+              <label class="seg-pill"><input type="radio" name="adblock_preset" value="oisd_big">OISD Big</label>
+            </div>
+            <button type="button" class="btn btn-ghost" id="btnRefreshAdblock">Refresh Lists</button>
+          </div>
+        </fieldset>
+
         <form id="adblockListsForm" class="inline-form" style="margin-top:10px;flex-wrap:wrap;gap:8px" novalidate>
           <input
             type="text"
@@ -3013,6 +3089,94 @@ const dashboardHTML = `<!doctype html>
       </div>
 
       <div class="panel-body">
+        <!-- Cloudflare Tunnel Token & Domain Routing Manager -->
+        <div style="padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2, rgba(255,255,255,0.02));margin-bottom:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+            <span class="field-label" style="margin:0">Cloudflare Tunnel &amp; Domains</span>
+            <span class="pill pill-mono" id="cfTunnelStatusPill">Not Configured</span>
+          </div>
+
+          <form id="cfTunnelForm" class="inline-form" style="flex-wrap:wrap;gap:8px;margin-bottom:10px" novalidate>
+            <input
+              type="password"
+              id="cfTokenInput"
+              class="text-input"
+              style="flex:2 1 200px"
+              placeholder="Cloudflare Tunnel Token (eyJ... · Env or Dashboard override)"
+              autocomplete="new-password"
+              spellcheck="false"
+            >
+            <select id="cfProtoSelect" class="text-input" style="flex:0 0 110px" aria-label="Cloudflare Tunnel protocol">
+              <option value="quic">QUIC</option>
+              <option value="http2">HTTP/2</option>
+              <option value="auto">Auto</option>
+            </select>
+            <button type="submit" class="btn btn-primary" id="btnSaveCfTunnel">Apply</button>
+            <button type="button" class="btn btn-ghost" id="btnRestartCfTunnel">Restart</button>
+            <button type="button" class="btn btn-ghost" id="btnClearCfTunnel" title="Clear dashboard override and revert to CF_TUNNEL_TOKEN env">Clear</button>
+          </form>
+
+          <fieldset style="margin-bottom:8px">
+            <legend class="field-label">Domain Routing Mode (All Protocols)</legend>
+            <div class="seg-group" role="radiogroup" aria-label="Domain routing mode">
+              <label class="seg-pill"><input type="radio" name="domain_mode" value="main" checked>Main (1 Domain)</label>
+              <label class="seg-pill"><input type="radio" name="domain_mode" value="split">Split (Upload + Download)</label>
+            </div>
+          </fieldset>
+
+          <datalist id="domainPoolList"></datalist>
+          <form id="domainRoutingForm" style="display:grid;grid-template-columns:1fr 1fr;gap:8px" novalidate>
+            <div style="grid-column:1 / -1">
+              <label class="field-label" for="mainDomainInput">Main Domain</label>
+              <input
+                type="text"
+                id="mainDomainInput"
+                list="domainPoolList"
+                class="text-input"
+                placeholder="cdn.example.com"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+            <div id="splitUpWrap">
+              <label class="field-label" for="uploadDomainInput">Upload Domain (TX)</label>
+              <input
+                type="text"
+                id="uploadDomainInput"
+                list="domainPoolList"
+                class="text-input"
+                placeholder="up.example.com"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+            <div id="splitDownWrap">
+              <label class="field-label" for="downloadDomainInput">Download Domain (RX)</label>
+              <input
+                type="text"
+                id="downloadDomainInput"
+                list="domainPoolList"
+                class="text-input"
+                placeholder="down.example.com"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+            <div style="grid-column:1 / -1;display:flex;gap:8px;align-items:center">
+              <input
+                type="text"
+                id="domainPoolInput"
+                class="text-input"
+                style="flex:1"
+                placeholder="Saved Domains Pool (e.g. cdn.example.com, up.example.com, down.example.com)"
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button type="submit" class="btn" id="btnSaveDomains">Save Domains</button>
+            </div>
+          </form>
+        </div>
+
         <div>
           <label class="field-label" for="fallbackInput">Fallback Tunnel URL</label>
           <form id="fallbackForm" class="inline-form" novalidate>
@@ -3743,9 +3907,48 @@ const dashboardHTML = `<!doctype html>
     if (zrChk && typeof sc.zero_rtt === 'boolean') {
       zrChk.checked = sc.zero_rtt;
     }
-    var asymChk = document.getElementById('chkAsymmetricSwarm');
-    if (asymChk && typeof sc.asymmetric_swarm === 'boolean') {
-      asymChk.checked = sc.asymmetric_swarm;
+    var gmChk = document.getElementById('chkGamingMode');
+    if (gmChk && typeof sc.gaming_mode === 'boolean') {
+      gmChk.checked = sc.gaming_mode;
+    }
+    var ahChk = document.getElementById('chkAutoHealIp');
+    if (ahChk && typeof sc.auto_heal_ip === 'boolean') {
+      ahChk.checked = sc.auto_heal_ip;
+    }
+    if (sc.adblock_preset) {
+      setCheckedVal('adblock_preset', sc.adblock_preset);
+    }
+    var domMode = sc.domain_mode === 'split' ? 'split' : 'main';
+    setCheckedVal('domain_mode', domMode);
+    var upWrap = document.getElementById('splitUpWrap');
+    var dnWrap = document.getElementById('splitDownWrap');
+    if (upWrap) upWrap.style.opacity = domMode === 'split' ? '1' : '0.55';
+    if (dnWrap) dnWrap.style.opacity = domMode === 'split' ? '1' : '0.55';
+    var mainDomInp = document.getElementById('mainDomainInput');
+    if (mainDomInp && document.activeElement !== mainDomInp) {
+      mainDomInp.value = sc.main_domain || '';
+    }
+    var upDomInp = document.getElementById('uploadDomainInput');
+    if (upDomInp && document.activeElement !== upDomInp) {
+      upDomInp.value = sc.upload_domain || '';
+    }
+    var dnDomInp = document.getElementById('downloadDomainInput');
+    if (dnDomInp && document.activeElement !== dnDomInp) {
+      dnDomInp.value = sc.download_domain || '';
+    }
+    var poolInp = document.getElementById('domainPoolInput');
+    var poolArr = Array.isArray(sc.domain_pool) ? sc.domain_pool.slice() : [];
+    if (window.location && window.location.hostname && poolArr.indexOf(window.location.hostname) === -1) {
+      poolArr.unshift(window.location.hostname);
+    }
+    if (poolInp && document.activeElement !== poolInp && Array.isArray(sc.domain_pool)) {
+      poolInp.value = sc.domain_pool.join(', ');
+    }
+    var dlEl = document.getElementById('domainPoolList');
+    if (dlEl) {
+      dlEl.innerHTML = poolArr.map(function (d) {
+        return '<option value="' + escapeHtml(d) + '"></option>';
+      }).join('');
     }
     var aaaaChk = document.getElementById('chkFilterAaaa');
     if (aaaaChk && typeof sc.filter_aaaa === 'boolean') {
@@ -3851,8 +4054,16 @@ const dashboardHTML = `<!doctype html>
     var totpPaths = typeof sc.totp_paths === 'boolean' ? sc.totp_paths : Boolean(totpChkEl && totpChkEl.checked);
     var zrChkEl = document.getElementById('chkZeroRtt');
     var zeroRtt = typeof sc.zero_rtt === 'boolean' ? sc.zero_rtt : (zrChkEl ? Boolean(zrChkEl.checked) : true);
-    var asymChkEl = document.getElementById('chkAsymmetricSwarm');
-    var asymmetricSwarm = typeof sc.asymmetric_swarm === 'boolean' ? sc.asymmetric_swarm : (asymChkEl ? Boolean(asymChkEl.checked) : true);
+    var gmChkEl = document.getElementById('chkGamingMode');
+    var gamingMode = typeof sc.gaming_mode === 'boolean' ? sc.gaming_mode : Boolean(gmChkEl && gmChkEl.checked);
+    var ahChkEl = document.getElementById('chkAutoHealIp');
+    var autoHealIp = typeof sc.auto_heal_ip === 'boolean' ? sc.auto_heal_ip : (ahChkEl ? Boolean(ahChkEl.checked) : true);
+    var adblockPreset = sc.adblock_preset || getCheckedVal('adblock_preset', 'hagezi_light');
+    var domainMode = sc.domain_mode || getCheckedVal('domain_mode', 'main');
+    var mainDomain = (typeof sc.main_domain === 'string' ? sc.main_domain : ((document.getElementById('mainDomainInput') || {}).value || '')).trim();
+    var uploadDomain = (typeof sc.upload_domain === 'string' ? sc.upload_domain : ((document.getElementById('uploadDomainInput') || {}).value || '')).trim();
+    var downloadDomain = (typeof sc.download_domain === 'string' ? sc.download_domain : ((document.getElementById('downloadDomainInput') || {}).value || '')).trim();
+    var asymmetricSwarm = domainMode === 'split';
     var rcChk = document.getElementById('chkRedundantCtrl');
     var redundantCtrl = typeof sc.redundant_ctrl === 'boolean' ? sc.redundant_ctrl : Boolean(rcChk && rcChk.checked);
     var fakeIpChk = document.getElementById('chkFakeIp');
@@ -3901,13 +4112,25 @@ const dashboardHTML = `<!doctype html>
       return low.indexOf('.railway.app') !== -1 || low.indexOf('.onrender.com') !== -1;
     }
 
+    var effectivePrimaryUrl = lastData.ws_url || '';
+    if (mainDomain) {
+      var pPath = customPath || defaultPath || '/ws/sync';
+      if (pPath.charAt(0) !== '/') pPath = '/' + pPath;
+      effectivePrimaryUrl = 'wss://' + mainDomain.replace(/^https?:\/\/|^wss?:\/\//i, '').replace(/\/.*$/, '') + pPath;
+    }
+
     var endpoints = [];
-    if (lastData.ws_url) {
-      var primaryEp = { name: 'Primary', url: lastData.ws_url, priority: 0 };
-      if (cip && !isDirectPaasUrl(lastData.ws_url)) primaryEp.resolve_ip = cip;
+    if (effectivePrimaryUrl) {
+      var primaryEp = { name: 'Primary', url: effectivePrimaryUrl, priority: 0 };
+      if (cip && !isDirectPaasUrl(effectivePrimaryUrl)) primaryEp.resolve_ip = cip;
       if (sniHost) primaryEp.sni_host = sniHost;
       if (hostHeader) primaryEp.host_header = hostHeader;
       if (customPath) primaryEp.custom_path = customPath;
+      if (domainMode === 'split') {
+        primaryEp.domain_mode = 'split';
+        if (uploadDomain) primaryEp.upload_url = uploadDomain;
+        if (downloadDomain) primaryEp.download_url = downloadDomain;
+      }
       endpoints.push(primaryEp);
     }
     if (fb) {
@@ -3925,7 +4148,7 @@ const dashboardHTML = `<!doctype html>
     }
     var obj = {
       psk: activePsk,
-      primary_url: lastData.ws_url,
+      primary_url: effectivePrimaryUrl,
       endpoints: endpoints,
       protocol_profile: protocolProfile,
       carriers: carriers,
@@ -3939,8 +4162,12 @@ const dashboardHTML = `<!doctype html>
       filter_aaaa: filterAaaa,
       block_dot: blockDot,
       adblock_sni: adblockSni,
+      adblock_preset: adblockPreset,
       adblock_block: adblockBlock,
       adblock_allow: adblockAllow,
+      gaming_mode: gamingMode,
+      auto_heal_ip: autoHealIp,
+      domain_mode: domainMode,
       dns_preset: dnsPreset,
       auto_return_primary: autoReturnPrimary,
       fingerprint: fingerprint,
@@ -3969,6 +4196,9 @@ const dashboardHTML = `<!doctype html>
       dial_timeout_sec: dialTimeoutSec,
       idle_power: idlePower
     };
+    if (mainDomain) obj.main_domain = mainDomain;
+    if (uploadDomain) obj.upload_domain = uploadDomain;
+    if (downloadDomain) obj.download_domain = downloadDomain;
     if (customDns) obj.custom_dns = customDns;
     if (sniHost) obj.sni_host = sniHost;
     if (hostHeader) obj.host_header = hostHeader;
@@ -4464,6 +4694,35 @@ const dashboardHTML = `<!doctype html>
         document.getElementById('chkBlockDot').checked = Boolean(sc.block_dot);
         document.getElementById('chkAdblockSni').checked = Boolean(sc.adblock_sni);
 
+        if (d.adblock_stats) {
+          var adbPill = document.getElementById('adblockStatsPill');
+          if (adbPill) {
+            var cnt = Number(d.adblock_stats.domain_count || 0).toLocaleString();
+            var blk = Number(d.adblock_stats.blocked_total || 0).toLocaleString();
+            adbPill.textContent = cnt + ' rules · ' + blk + ' blocked' + (d.adblock_stats.refreshing ? ' (updating...)' : '');
+          }
+        }
+        if (d.cf_tunnel) {
+          var cfPill = document.getElementById('cfTunnelStatusPill');
+          if (cfPill) {
+            if (d.cf_tunnel.running) {
+              cfPill.textContent = 'Running · ' + (d.cf_tunnel.protocol || 'auto').toUpperCase() + ' · ' + (d.cf_tunnel.source || 'env');
+            } else if (d.cf_tunnel.configured) {
+              cfPill.textContent = 'Configured (' + (d.cf_tunnel.source || 'env') + ') · Stopped';
+            } else {
+              cfPill.textContent = d.cf_tunnel.available ? 'Not Configured' : 'cloudflared N/A';
+            }
+          }
+          var protoSel = document.getElementById('cfProtoSelect');
+          if (protoSel && document.activeElement !== protoSel && d.cf_tunnel.protocol) {
+            protoSel.value = d.cf_tunnel.protocol;
+          }
+          var tokInp = document.getElementById('cfTokenInput');
+          if (tokInp && d.cf_tunnel.masked_preview) {
+            tokInp.placeholder = 'Active (' + d.cf_tunnel.source + '): ' + d.cf_tunnel.masked_preview + ' — paste new token to replace';
+          }
+        }
+
         syncProfileControls(sc);
 
         var nextSyncSig = [
@@ -4477,6 +4736,13 @@ const dashboardHTML = `<!doctype html>
           sc.fake_ip ? '1' : '0',
           sc.block_dot ? '1' : '0',
           sc.adblock_sni ? '1' : '0',
+          sc.adblock_preset || '',
+          sc.gaming_mode ? '1' : '0',
+          sc.auto_heal_ip ? '1' : '0',
+          sc.domain_mode || 'main',
+          sc.main_domain || '',
+          sc.upload_domain || '',
+          sc.download_domain || '',
           Array.isArray(sc.adblock_block) ? sc.adblock_block.join(',') : '',
           Array.isArray(sc.adblock_allow) ? sc.adblock_allow.join(',') : '',
           sc.dns_preset || '',
@@ -4698,9 +4964,116 @@ const dashboardHTML = `<!doctype html>
     setSyncField('zero_rtt', ev.target.checked, '0-RTT Resumption Tickets (' + (ev.target.checked ? 'On' : 'Off') + ')');
   });
 
-  document.getElementById('chkAsymmetricSwarm').addEventListener('change', function (ev) {
-    setSyncField('asymmetric_swarm', ev.target.checked, 'Asymmetric Swarm UL≠DL (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  document.getElementById('chkGamingMode').addEventListener('change', function (ev) {
+    setSyncField('gaming_mode', ev.target.checked, 'Gaming Mode (' + (ev.target.checked ? 'On' : 'Off') + ')');
   });
+
+  document.getElementById('chkAutoHealIp').addEventListener('change', function (ev) {
+    setSyncField('auto_heal_ip', ev.target.checked, 'Silent Clean-IP Auto-Heal (' + (ev.target.checked ? 'On' : 'Off') + ')');
+  });
+
+  var adbPresetRadios = document.querySelectorAll('input[name="adblock_preset"]');
+  for (var ap = 0; ap < adbPresetRadios.length; ap++) {
+    adbPresetRadios[ap].addEventListener('change', function (ev) {
+      if (ev.target.checked) {
+        setSyncField('adblock_preset', ev.target.value, 'AdBlock Preset (' + ev.target.value + ')');
+      }
+    });
+  }
+
+  var btnRefAdb = document.getElementById('btnRefreshAdblock');
+  if (btnRefAdb) {
+    btnRefAdb.addEventListener('click', function () {
+      fetch(base + '/api/adblock/refresh', { method: 'POST' })
+        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function () { toast('Refreshing AdBlock filter lists...', 'ok'); setTimeout(function () { poll(false); }, 1500); })
+        .catch(function () { toast('Failed to refresh AdBlock lists', 'error'); });
+    });
+  }
+
+  var domModeRadios = document.querySelectorAll('input[name="domain_mode"]');
+  for (var dm = 0; dm < domModeRadios.length; dm++) {
+    domModeRadios[dm].addEventListener('change', function (ev) {
+      if (ev.target.checked) {
+        var v = ev.target.value;
+        var upWrap = document.getElementById('splitUpWrap');
+        var dnWrap = document.getElementById('splitDownWrap');
+        if (upWrap) upWrap.style.opacity = v === 'split' ? '1' : '0.55';
+        if (dnWrap) dnWrap.style.opacity = v === 'split' ? '1' : '0.55';
+        setSyncField('domain_mode', v, 'Domain Mode (' + (v === 'split' ? 'Split Up+Down' : 'Main 1-Domain') + ')');
+      }
+    });
+  }
+
+  var domForm = document.getElementById('domainRoutingForm');
+  if (domForm) {
+    domForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      lastLocalMutationAt = Date.now();
+      var mainD = (document.getElementById('mainDomainInput').value || '').trim();
+      var upD = (document.getElementById('uploadDomainInput').value || '').trim();
+      var dnD = (document.getElementById('downloadDomainInput').value || '').trim();
+      var poolRaw = (document.getElementById('domainPoolInput').value || '').trim();
+      var poolArr = poolRaw ? poolRaw.split(/[\s,;]+/).map(function (x) { return x.trim().toLowerCase(); }).filter(Boolean) : [];
+      var modeVal = getCheckedVal('domain_mode', 'main');
+      fetch(base + '/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          domain_mode: modeVal,
+          main_domain: mainD,
+          upload_domain: upD,
+          download_domain: dnD,
+          domain_pool: poolArr
+        })
+      }).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (res) {
+          if (lastData && res && res.sync_config) {
+            lastData.sync_config = res.sync_config;
+            syncProfileControls(res.sync_config);
+            renderLinks();
+          }
+          toast('Domains saved & synced to clients', 'ok');
+          poll(false);
+        }).catch(function () { toast('Failed to save domains', 'error'); });
+    });
+  }
+
+  function postTunnelAction(payload, okMsg) {
+    fetch(base + '/api/tunnel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function () {
+        var inp = document.getElementById('cfTokenInput');
+        if (inp) inp.value = '';
+        toast(okMsg, 'ok');
+        setTimeout(function () { poll(false); }, 600);
+      }).catch(function () { toast('Failed to update Cloudflare Tunnel', 'error'); });
+  }
+
+  var cfForm = document.getElementById('cfTunnelForm');
+  if (cfForm) {
+    cfForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var tok = (document.getElementById('cfTokenInput').value || '').trim();
+      var proto = (document.getElementById('cfProtoSelect').value || 'quic').trim();
+      postTunnelAction({ action: 'save', token: tok, protocol: proto }, tok ? 'Cloudflare Tunnel token saved & started' : 'Cloudflare Tunnel protocol applied');
+    });
+  }
+  var btnRestartCf = document.getElementById('btnRestartCfTunnel');
+  if (btnRestartCf) {
+    btnRestartCf.addEventListener('click', function () {
+      postTunnelAction({ action: 'restart' }, 'Cloudflare Tunnel restarted');
+    });
+  }
+  var btnClearCf = document.getElementById('btnClearCfTunnel');
+  if (btnClearCf) {
+    btnClearCf.addEventListener('click', function () {
+      postTunnelAction({ action: 'clear' }, 'Cleared dashboard override (using env if set)');
+    });
+  }
 
   document.getElementById('chkFilterAaaa').addEventListener('change', function (ev) {
     setSyncField('filter_aaaa', ev.target.checked, 'IPv6 AAAA Filter (' + (ev.target.checked ? 'On' : 'Off') + ')');

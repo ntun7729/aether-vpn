@@ -1,6 +1,7 @@
 package spectra
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -164,6 +165,17 @@ type ClientSession struct {
 	host        string
 	port        string
 	isCleartext bool
+	splitDomain bool
+	ulEp        carrier.Endpoint
+	ulBaseURL   string
+	ulHost      string
+	ulPort      string
+	ulCleartext bool
+	dlEp        carrier.Endpoint
+	dlBaseURL   string
+	dlHost      string
+	dlPort      string
+	dlCleartext bool
 	directMode  bool
 	psk         []byte
 	hsCfg       HandshakeConfig
@@ -376,8 +388,22 @@ func DialSession(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig
 	}
 	s.activeTransport.Store("spectra-h2")
 	s.udpMode.Store("priority-lane")
+	if ep.IsSplitDomain() {
+		ulEp := carrier.ResolveEndpointPersona(ep.EndpointForUpload())
+		dlEp := carrier.ResolveEndpointPersona(ep.EndpointForDownload())
+		if ub, uh, up, uc, uerr := parseSpectraEndpoint(ulEp); uerr == nil {
+			if db, dh, dp, dc, derr := parseSpectraEndpoint(dlEp); derr == nil {
+				s.splitDomain = true
+				s.ulEp, s.ulBaseURL, s.ulHost, s.ulPort, s.ulCleartext = ulEp, ub, uh, up, uc
+				s.dlEp, s.dlBaseURL, s.dlHost, s.dlPort, s.dlCleartext = dlEp, db, dh, dp, dc
+			}
+		}
+	}
 
 	mode := resolveSpectraMode(ep, host, isClear)
+	if s.splitDomain && mode == "auto" {
+		mode = "edge"
+	}
 	var lastErr error
 
 	// Pre-resolve the fastest reachable IP once before handshake timers start.
@@ -1373,6 +1399,153 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 		s.h3DataErrs.Store(0)
 	}
 	st.setHTTPResponse(resp, nil)
+}
+
+func (s *ClientSession) nextEdgeURLFor(base string, ep carrier.Endpoint) string {
+	if ep.TOTPEnabled && strings.TrimSpace(ep.PSK) != "" {
+		return carrier.RefreshTOTPURL(base, ep, "/sp")
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return base
+	}
+	idx := int(s.pathSeq.Add(1)-1) % len(RotatingEdgePaths)
+	u.Path = RotatingEdgePaths[idx]
+	u.RawQuery = ""
+	return u.String()
+}
+
+func (s *ClientSession) acquireSplitTransport(st *Stream, ep carrier.Endpoint, host, port string, isClear, isUL bool) (http.RoundTripper, *carrier.SharedH3Lease, *carrier.SharedH2Lease, error) {
+	if s.useH3.Load() && !isClear {
+		l, err := carrier.AcquireSharedH3WithLimit(st.ctx, ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn)
+		if err == nil {
+			st.respMu.Lock()
+			if st.closed.Load() {
+				st.respMu.Unlock()
+				l.Release()
+				return nil, nil, nil, net.ErrClosed
+			}
+			if isUL {
+				st.ulH3Lease = l
+			} else {
+				st.h3Lease = l
+			}
+			st.respMu.Unlock()
+			return l, l, nil, nil
+		}
+		if strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
+			return nil, nil, nil, err
+		}
+	}
+	h2l := carrier.AcquireSharedH2WithLimit(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn)
+	st.respMu.Lock()
+	if st.closed.Load() {
+		st.respMu.Unlock()
+		h2l.Release()
+		return nil, nil, nil, net.ErrClosed
+	}
+	if isUL {
+		st.ulH2Lease = h2l
+	} else {
+		st.h2Lease = h2l
+	}
+	st.respMu.Unlock()
+	return h2l, nil, h2l, nil
+}
+
+// launchSplitDownloadStream opens the Download leg on DownloadURL (tiny fixed open envelope body,
+// streaming all remote->client encrypted chunks back in resp.Body).
+func (s *ClientSession) launchSplitDownloadStream(st *Stream, dlEnvWire []byte) {
+	rt, h3Lease, h2Lease, err := s.acquireSplitTransport(st, s.dlEp, s.dlHost, s.dlPort, s.dlCleartext, false)
+	if err != nil {
+		st.setHTTPResponse(nil, err)
+		return
+	}
+	reqURL := s.nextEdgeURLFor(s.dlBaseURL, s.dlEp)
+	req, err := http.NewRequestWithContext(st.ctx, http.MethodPost, reqURL, bytes.NewReader(dlEnvWire))
+	if err != nil {
+		st.setHTTPResponse(nil, err)
+		return
+	}
+	carrier.ApplyHostHeader(req, s.dlEp)
+	carrier.ApplyStealthHeaders(req.Header, s.dlEp)
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store, no-transform")
+	req.ContentLength = int64(len(dlEnvWire))
+
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		if !st.closed.Load() && st.ctx.Err() == nil {
+			if h3Lease != nil {
+				h3Lease.MarkBroken()
+			}
+			if h2Lease != nil {
+				h2Lease.MarkBroken()
+			}
+		}
+		st.setHTTPResponse(nil, err)
+		return
+	}
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		_ = resp.Body.Close()
+		st.setHTTPResponse(nil, ErrAuthFailed)
+		return
+	}
+	st.setHTTPResponse(resp, nil)
+}
+
+// launchSplitUploadStream opens the Upload leg on UploadURL (streaming all client->remote encrypted
+// chunks up in req.Body; server returns 200 OK ready chunk and closes cleanly when upload hits FIN).
+func (s *ClientSession) launchSplitUploadStream(st *Stream, body *asyncPipe) {
+	rt, h3Lease, h2Lease, err := s.acquireSplitTransport(st, s.ulEp, s.ulHost, s.ulPort, s.ulCleartext, true)
+	if err != nil {
+		body.CloseBoth()
+		st.setHTTPResponse(nil, err)
+		return
+	}
+	reqURL := s.nextEdgeURLFor(s.ulBaseURL, s.ulEp)
+	req, err := http.NewRequestWithContext(st.ctx, http.MethodPost, reqURL, body)
+	if err != nil {
+		body.CloseBoth()
+		st.setHTTPResponse(nil, err)
+		return
+	}
+	carrier.ApplyHostHeader(req, s.ulEp)
+	carrier.ApplyStealthHeaders(req.Header, s.ulEp)
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store, no-transform")
+	req.ContentLength = -1
+
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		if !st.closed.Load() && st.ctx.Err() == nil {
+			if h3Lease != nil {
+				h3Lease.MarkBroken()
+			}
+			if h2Lease != nil {
+				h2Lease.MarkBroken()
+			}
+		}
+		body.CloseBoth()
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+}
+
+// UpdateResolveIP updates the runtime Cloudflare clean IP for silent background Auto-Heal.
+func (s *ClientSession) UpdateResolveIP(ip string) {
+	s.knobMu.Lock()
+	s.ep.ResolveIP = ip
+	if s.splitDomain {
+		s.ulEp.ResolveIP = ip
+		s.dlEp.ResolveIP = ip
+	}
+	s.knobMu.Unlock()
 }
 
 func (s *ClientSession) rolloverEdgeToH2() {

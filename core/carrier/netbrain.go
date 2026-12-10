@@ -296,6 +296,46 @@ func RankIPsForNetwork(host string, ips []string) []string {
 	return out
 }
 
+// KnownBrainIPsForHost returns learned healthy IPs for (activeNetwork, host) sorted fastest-first.
+func KnownBrainIPsForHost(host string) []string {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return nil
+	}
+	now := time.Now()
+	brainMu.RLock()
+	var cands []*ipScore
+	if hosts := brainProfiles[activeNetProf]; hosts != nil {
+		if hb := hosts[h]; hb != nil && len(hb.IPs) > 0 {
+			for _, sc := range hb.IPs {
+				if sc == nil || sc.IP == "" || isIPPenalized(sc.IP, now) {
+					continue
+				}
+				if sc.Successes > 0 && sc.LastSuccess >= sc.LastFailure {
+					cp := *sc
+					cands = append(cands, &cp)
+				}
+			}
+		}
+	}
+	brainMu.RUnlock()
+	sort.Slice(cands, func(i, j int) bool {
+		ri, rj := cands[i].EWMAms, cands[j].EWMAms
+		if ri <= 0 {
+			ri = 9999
+		}
+		if rj <= 0 {
+			rj = 9999
+		}
+		return ri < rj
+	})
+	out := make([]string, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.IP)
+	}
+	return out
+}
+
 // FlushNetworkBrain persists the learned per-network cache atomically if configured.
 func FlushNetworkBrain() {
 	brainMu.Lock()

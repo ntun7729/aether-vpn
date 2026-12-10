@@ -167,6 +167,10 @@ data class AetherConfig(
     val primaryUrl: String = "",
     val fallbackUrl: String = "",
     val cfCleanIp: String = "",
+    val domainMode: String = "main", // main | split (1-domain vs Upload+Download 2-domain across all protocols)
+    val uploadDomain: String = "",   // Upload-leg domain/URL when domainMode == "split"
+    val downloadDomain: String = "", // Download-leg domain/URL when domainMode == "split"
+    val autoHealIp: Boolean = true,  // Silent Clean-IP Auto-Heal on RTT spike/stall
     val protocolProfile: String = "mux", // quanta | strata | phantom | mux | fast | ghost | custom
     val transport: String = "auto", // quanta | strata | phantom | auto | vortex | helix | ws | h3
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
@@ -457,6 +461,11 @@ data class AetherConfig(
                 val nodeDirectPort = matchedNode?.directPort ?: 0
                 if (nodeDirectPort in 1..65535) put("direct_port", nodeDirectPort)
                 if (directZeroCopy) put("direct_zero_copy", true)
+                if (domainMode.equals("split", ignoreCase = true) && priority == 0) {
+                    put("domain_mode", "split")
+                    if (uploadDomain.isNotBlank()) put("upload_url", uploadDomain.trim())
+                    if (downloadDomain.isNotBlank()) put("download_url", downloadDomain.trim())
+                }
                 put("priority", priority)
             }
         }
@@ -482,7 +491,7 @@ data class AetherConfig(
             put("fec_mode", fecMode.trim().ifBlank { "auto" })
             put("totp_paths", totpPaths)
             put("zero_rtt", zeroRtt)
-            put("asymmetric_swarm", asymmetricSwarm)
+            put("asymmetric_swarm", domainMode.equals("split", ignoreCase = true))
             if (directZeroCopy) put("direct_zero_copy", true)
             put("quic_mode", quicMode.trim().ifBlank { "full" })
             put("chaff_mode", chaffMode.trim().ifBlank { "off" })
@@ -492,6 +501,7 @@ data class AetherConfig(
             put("rekey_interval_min", rekeyIntervalMin)
             put("dial_timeout_sec", dialTimeoutSec.coerceIn(3, 30))
             put("auto_return_primary", autoReturnPrimary)
+            put("auto_heal_ip", autoHealIp)
             put("pq_enabled", pqEnabled)
             put("pq_level", pqLevel.trim().ifBlank { if (pqEnabled) "768" else "off" })
             put("fake_ip", fakeIp)
@@ -543,7 +553,7 @@ data class AetherConfig(
         put("fec_mode", fecMode.ifBlank { "auto" })
         put("totp_paths", totpPaths)
         put("zero_rtt", zeroRtt)
-        put("asymmetric_swarm", asymmetricSwarm)
+        put("asymmetric_swarm", domainMode.equals("split", ignoreCase = true))
         put("direct_zero_copy", directZeroCopy)
         put("ua_profile", uaProfile.ifBlank { "auto" })
         put("custom_referer", customReferer.trim())
@@ -562,6 +572,10 @@ data class AetherConfig(
         put("rekey_interval_min", rekeyIntervalMin)
         put("dial_timeout_sec", dialTimeoutSec.coerceIn(3, 30))
         put("auto_return_primary", autoReturnPrimary)
+        put("auto_heal_ip", autoHealIp)
+        put("domain_mode", if (domainMode.equals("split", ignoreCase = true)) "split" else "main")
+        put("upload_domain", uploadDomain.trim())
+        put("download_domain", downloadDomain.trim())
         put("session_ttl_sec", sessionTtlSec.coerceIn(30, 600))
         put("idle_power", idlePower)
         put("carriers", carriers.coerceIn(1, 8))
@@ -611,6 +625,10 @@ data class AetherConfig(
             rekeyIntervalMin == other.rekeyIntervalMin &&
             dialTimeoutSec == other.dialTimeoutSec &&
             autoReturnPrimary == other.autoReturnPrimary &&
+            autoHealIp == other.autoHealIp &&
+            domainMode == other.domainMode &&
+            uploadDomain == other.uploadDomain &&
+            downloadDomain == other.downloadDomain &&
             filterAaaa == other.filterAaaa &&
             sessionTtlSec == other.sessionTtlSec &&
             decoyUrl == other.decoyUrl &&
@@ -678,6 +696,12 @@ data class AetherConfig(
             val nextRekey = if (!j.isNull("rekey_interval_min")) j.optInt("rekey_interval_min", rekeyIntervalMin) else rekeyIntervalMin
             val nextDialTimeout = if (!j.isNull("dial_timeout_sec")) j.optInt("dial_timeout_sec", dialTimeoutSec).coerceIn(3, 30) else dialTimeoutSec
             val nextAutoReturn = if (!j.isNull("auto_return_primary")) j.optBoolean("auto_return_primary", autoReturnPrimary) else autoReturnPrimary
+            val nextAutoHealIp = if (!j.isNull("auto_heal_ip")) j.optBoolean("auto_heal_ip", autoHealIp) else autoHealIp
+            val nextDomainMode = if (!j.isNull("domain_mode")) {
+                if (j.optNonNullString("domain_mode", domainMode).equals("split", ignoreCase = true)) "split" else "main"
+            } else domainMode
+            val nextUploadDomain = if (!j.isNull("upload_domain")) j.optNonNullString("upload_domain", uploadDomain).trim() else uploadDomain
+            val nextDownloadDomain = if (!j.isNull("download_domain")) j.optNonNullString("download_domain", downloadDomain).trim() else downloadDomain
             val nextFilterAaaa = if (!j.isNull("filter_aaaa")) j.optBoolean("filter_aaaa", filterAaaa) else filterAaaa
             val nextSessionTtl = if (!j.isNull("session_ttl_sec")) j.optInt("session_ttl_sec", sessionTtlSec).coerceIn(30, 600) else sessionTtlSec
             val nextDecoy = if (!j.isNull("decoy_url")) j.optNonNullString("decoy_url", decoyUrl).trim() else decoyUrl
@@ -739,6 +763,9 @@ data class AetherConfig(
                 nextZeroRtt != zeroRtt ||
                 nextDirectZeroCopy != directZeroCopy ||
                 nextDialTimeout != dialTimeoutSec ||
+                nextDomainMode != domainMode ||
+                nextUploadDomain != uploadDomain ||
+                nextDownloadDomain != downloadDomain ||
                 nextCarriers != carriers
 
             val updated = copy(
@@ -779,6 +806,10 @@ data class AetherConfig(
                 rekeyIntervalMin = nextRekey,
                 dialTimeoutSec = nextDialTimeout,
                 autoReturnPrimary = nextAutoReturn,
+                autoHealIp = nextAutoHealIp,
+                domainMode = nextDomainMode,
+                uploadDomain = nextUploadDomain,
+                downloadDomain = nextDownloadDomain,
                 filterAaaa = nextFilterAaaa,
                 sessionTtlSec = nextSessionTtl,
                 decoyUrl = nextDecoy,
@@ -856,7 +887,7 @@ data class AetherConfig(
             put("fec_mode", fecMode)
             put("totp_paths", totpPaths)
             put("zero_rtt", zeroRtt)
-            put("asymmetric_swarm", asymmetricSwarm)
+            put("asymmetric_swarm", domainMode.equals("split", ignoreCase = true))
             if (directZeroCopy) put("direct_zero_copy", true)
             put("fake_ip", fakeIp)
             put("filter_aaaa", filterAaaa)
@@ -890,6 +921,10 @@ data class AetherConfig(
             put("rekey_interval_min", rekeyIntervalMin)
             put("dial_timeout_sec", dialTimeoutSec)
             put("auto_return_primary", autoReturnPrimary)
+            put("auto_heal_ip", autoHealIp)
+            put("domain_mode", if (domainMode.equals("split", ignoreCase = true)) "split" else "main")
+            if (uploadDomain.isNotBlank()) put("upload_domain", uploadDomain.trim())
+            if (downloadDomain.isNotBlank()) put("download_domain", downloadDomain.trim())
             put("session_ttl_sec", sessionTtlSec)
             put("idle_power", idlePower)
             put("carriers", carriers)
@@ -1069,6 +1104,12 @@ data class AetherConfig(
                     rekeyIntervalMin = j.optInt("rekey_interval_min", current.rekeyIntervalMin),
                     dialTimeoutSec = j.optInt("dial_timeout_sec", current.dialTimeoutSec).coerceIn(3, 30),
                     autoReturnPrimary = j.optBoolean("auto_return_primary", current.autoReturnPrimary),
+                    autoHealIp = j.optBoolean("auto_heal_ip", current.autoHealIp),
+                    domainMode = if (!j.isNull("domain_mode")) {
+                        if (j.optNonNullString("domain_mode", current.domainMode).equals("split", ignoreCase = true)) "split" else "main"
+                    } else current.domainMode,
+                    uploadDomain = if (!j.isNull("upload_domain")) j.optNonNullString("upload_domain", current.uploadDomain).trim() else current.uploadDomain,
+                    downloadDomain = if (!j.isNull("download_domain")) j.optNonNullString("download_domain", current.downloadDomain).trim() else current.downloadDomain,
                     sessionTtlSec = j.optInt("session_ttl_sec", current.sessionTtlSec).coerceIn(30, 600),
                     idlePower = j.optBoolean("idle_power", current.idlePower),
                     carriers = j.optInt("carriers", current.carriers).coerceIn(1, 8),
@@ -1102,6 +1143,10 @@ object ConfigStore {
             primaryUrl = primary,
             fallbackUrl = fallback,
             cfCleanIp = cleanIp,
+            domainMode = if ((p.getString("domain_mode", "main") ?: "main").equals("split", ignoreCase = true)) "split" else "main",
+            uploadDomain = p.getString("upload_domain", "") ?: "",
+            downloadDomain = p.getString("download_domain", "") ?: "",
+            autoHealIp = p.getBoolean("auto_heal_ip", true),
             protocolProfile = (p.getString("protocol_profile", "mux") ?: "mux").let {
                 if (it.equals("prism", ignoreCase = true)) "strata" else it
             },
@@ -1185,6 +1230,10 @@ object ConfigStore {
             .putString("primary_url", cfg.primaryUrl)
             .putString("fallback_url", cfg.fallbackUrl)
             .putString("cf_clean_ip", cfg.cfCleanIp)
+            .putString("domain_mode", if (cfg.domainMode.equals("split", ignoreCase = true)) "split" else "main")
+            .putString("upload_domain", cfg.uploadDomain.trim())
+            .putString("download_domain", cfg.downloadDomain.trim())
+            .putBoolean("auto_heal_ip", cfg.autoHealIp)
             .putString("protocol_profile", cfg.protocolProfile)
             .putString("transport", cfg.transport)
             .putBoolean("ech_enabled", cfg.echEnabled)

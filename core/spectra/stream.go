@@ -79,6 +79,8 @@ type Stream struct {
 	initWriteDone chan struct{}
 	h3Lease       *carrier.SharedH3Lease
 	h2Lease       *carrier.SharedH2Lease
+	ulH3Lease     *carrier.SharedH3Lease
+	ulH2Lease     *carrier.SharedH2Lease
 
 	respReady chan struct{}
 	respOnce  sync.Once
@@ -289,7 +291,97 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 		return nil
 	}
 
-	// Branch 2: HTTP/3, HTTP/2, or REALITY H2 full-duplex streaming POST with 256KB buffered upload pipe
+	// Branch 2: Split 2-Domain Edge Mode (Upload POST on UploadURL, Download POST on DownloadURL, paired by SID+Salt!)
+	if st.clientSess.splitDomain && !st.directMode {
+		ulEnvWire, uerr := BuildStreamOpenEnvelope(
+			st.clientSess.psk,
+			EnvKindSplitUL,
+			st.clientSess.sid,
+			st.epoch,
+			st.salt,
+			false,
+			st.addr,
+			nil,
+		)
+		if uerr != nil {
+			st.openErr = uerr
+			st.opened = true
+			st.openedFlag.Store(true)
+			close(st.openedCh)
+			close(st.initWriteDone)
+			st.openMu.Unlock()
+			return uerr
+		}
+		dlEnvWire, derr := BuildStreamOpenEnvelope(
+			st.clientSess.psk,
+			EnvKindSplitDL,
+			st.clientSess.sid,
+			st.epoch,
+			st.salt,
+			false,
+			st.addr,
+			nil,
+		)
+		if derr != nil {
+			st.openErr = derr
+			st.opened = true
+			st.openedFlag.Store(true)
+			close(st.openedCh)
+			close(st.initWriteDone)
+			st.openMu.Unlock()
+			return derr
+		}
+		ap := newAsyncPipe(256 * 1024)
+		st.pipe = ap
+		st.opened = true
+		st.openedFlag.Store(true)
+		close(st.openedCh)
+		st.openMu.Unlock()
+
+		go st.clientSess.launchSplitDownloadStream(st, dlEnvWire)
+		go st.clientSess.launchSplitUploadStream(st, ap)
+
+		if _, werr := ap.Write(ulEnvWire); werr != nil {
+			close(st.initWriteDone)
+			_ = st.Close()
+			return werr
+		}
+		if st.onTx != nil {
+			st.onTx(int64(len(ulEnvWire) + len(dlEnvWire)))
+		}
+		// Write any initial payload as normal encrypted chunk onto the Upload leg!
+		if len(initialPayload) > 0 && len(initialPayload) <= MaxZeroRTTInitialData {
+			st.writeMu.Lock()
+			shaper := PaddingShaper{}
+			if st.shaperFn != nil {
+				shaper = st.shaperFn()
+			}
+			padLen := shaper.ComputePad(st.txChunks, len(initialPayload))
+			var wire []byte
+			var cerr error
+			wire, cerr = st.sc.EncodeChunk(st.txBuf, initialPayload, 0, padLen)
+			if cerr == nil {
+				st.txBuf = wire[:0]
+				_, cerr = ap.Write(wire)
+				if cerr == nil {
+					st.txChunks++
+					if st.onTx != nil {
+						st.onTx(int64(len(wire)))
+					}
+				}
+			}
+			st.writeMu.Unlock()
+			if cerr != nil {
+				close(st.initWriteDone)
+				_ = st.Close()
+				return cerr
+			}
+		}
+		close(st.initWriteDone)
+		return nil
+	}
+
+	// Branch 3: HTTP/3, HTTP/2, or REALITY H2 full-duplex streaming POST with 256KB buffered upload pipe
 	ap := newAsyncPipe(256 * 1024)
 	st.pipe = ap
 	st.opened = true
@@ -709,12 +801,22 @@ func (st *Stream) Close() error {
 		st.h3Lease = nil
 		h2L := st.h2Lease
 		st.h2Lease = nil
+		ulH3L := st.ulH3Lease
+		st.ulH3Lease = nil
+		ulH2L := st.ulH2Lease
+		st.ulH2Lease = nil
 		st.respMu.Unlock()
 		if h3L != nil {
 			h3L.Release()
 		}
 		if h2L != nil {
 			h2L.Release()
+		}
+		if ulH3L != nil {
+			ulH3L.Release()
+		}
+		if ulH2L != nil {
+			ulH2L.Release()
 		}
 		if st.onClose != nil {
 			st.onClose()

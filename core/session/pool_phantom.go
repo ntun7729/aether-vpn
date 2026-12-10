@@ -17,7 +17,15 @@ func (m *ClientManager) wantsStandalonePhantom(ep carrier.Endpoint) bool {
 	return norm == "phantom"
 }
 
-func (m *ClientManager) phantomEndpointForLane(ep carrier.Endpoint) carrier.Endpoint {
+func (m *ClientManager) phantomEndpointForLane(ep carrier.Endpoint, laneID uint32) carrier.Endpoint {
+	if ep.IsSplitDomain() {
+		// PHANTOM server biases even laneIDs (0, 2, ...) for Download and client biases odd laneIDs (1, 3, ...) for Upload!
+		if laneID%2 == 1 {
+			ep = ep.EndpointForUpload()
+		} else {
+			ep = ep.EndpointForDownload()
+		}
+	}
 	if m.cfg.TOTPPaths {
 		slot := int(m.pathSeq.Add(1)-1) % carrier.TOTPSlotCount
 		ep.CustomPath = carrier.TOTPPathForSlot(m.psk, time.Now(), slot)
@@ -57,7 +65,16 @@ func (m *ClientManager) applyPhantomRuntimeKnobs(ps *phantom.Session) {
 	wp := strings.TrimSpace(m.cfg.WindowProfile)
 	sm := strings.TrimSpace(m.cfg.StripedMode)
 	redCtrl := m.cfg.RedundantCtrl
-	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
+	asym := false
+	if m.cfg.AsymmetricSwarm != nil {
+		asym = *m.cfg.AsymmetricSwarm
+	}
+	for _, ep := range m.cfg.Endpoints {
+		if ep.IsSplitDomain() {
+			asym = true
+			break
+		}
+	}
 	fm := strings.TrimSpace(m.cfg.FECMode)
 	m.mu.RUnlock()
 	if pm == "" {
@@ -85,7 +102,7 @@ func (m *ClientManager) applyPhantomRuntimeKnobs(ps *phantom.Session) {
 }
 
 func (m *ClientManager) dialNewPhantomSession(ctx context.Context, ep carrier.Endpoint) (*phantom.Session, error) {
-	dialEp := m.phantomEndpointForLane(ep)
+	dialEp := m.phantomEndpointForLane(ep, 0)
 	m.ticketMu.Lock()
 	var ticket []byte
 	var root [32]byte
@@ -159,7 +176,8 @@ func (m *ClientManager) attachExtraPhantomLaneWithID(ps *phantom.Session, ep car
 	}
 	defer m.inFlightDials.Add(-1)
 
-	dialEp := m.phantomEndpointForLane(ep)
+	laneID := m.phantomLaneSeq.Add(1)
+	dialEp := m.phantomEndpointForLane(ep, laneID)
 	lowURL := strings.ToLower(dialEp.URL)
 	isTCPOnly := strings.Contains(lowURL, "railway.app") || strings.Contains(lowURL, "onrender.com") ||
 		strings.HasPrefix(lowURL, "ws://") || strings.HasPrefix(lowURL, "http://")
@@ -167,7 +185,6 @@ func (m *ClientManager) attachExtraPhantomLaneWithID(ps *phantom.Session, ep car
 	// Stratum v13: Keep default PHANTOM lanes homogeneous full-duplex uTLS binary (/p) so ping stays
 	// rock-solid flat with zero mixed-transport jitter; use pipelined UDP-443 HTTP/3 QUIC when ALPN=h3.
 	useH3 := !isTCPOnly && (alpn == "h3" || alpn == "http/3" || alpn == "http3" || alpn == "quic")
-	laneID := m.phantomLaneSeq.Add(1)
 
 	dctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 	defer cancel()

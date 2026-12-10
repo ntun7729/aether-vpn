@@ -5,12 +5,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/aether-vpn/aether/core/carrier"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
 )
 
@@ -247,6 +249,8 @@ type Server struct {
 	replay     *ReplayCache
 	mu         sync.RWMutex
 	sessions   map[[16]byte]*ServerSession
+	splitMu    sync.Mutex
+	splitPairs map[qSplitKey]*qSplitPair
 	archivedTx atomic.Uint64
 	archivedRx atomic.Uint64
 
@@ -272,6 +276,7 @@ func NewServer(
 		ttlFn:      ttlFn,
 		replay:     NewReplayCache(4096, 5*time.Minute),
 		sessions:   make(map[[16]byte]*ServerSession, 64),
+		splitPairs: make(map[qSplitKey]*qSplitPair, 64),
 		stopCh:     make(chan struct{}),
 	}
 	go sv.gcLoop()
@@ -311,6 +316,10 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sv.handleControlStream(w, r, flusher)
 	case "s":
 		sv.handleDataStream(w, r, flusher)
+	case "su":
+		sv.handleSplitDataUL(w, r, flusher)
+	case "sd":
+		sv.handleSplitDataDL(w, r, flusher)
 	default:
 		sv.decoy(w, r)
 	}
@@ -648,6 +657,180 @@ func (sv *Server) handleDataStream(w http.ResponseWriter, r *http.Request, flush
 		addr,
 		sc,
 		r.Body,
+		w,
+		flusher,
+		matchedSess.currentShaper,
+		func(n int64) {
+			matchedSess.txBytes.Add(uint64(n))
+			rec.txBytes.Add(uint64(n))
+			matchedSess.touch()
+		},
+		func(n int64) {
+			matchedSess.rxBytes.Add(uint64(n))
+			rec.rxBytes.Add(uint64(n))
+			matchedSess.touch()
+		},
+		func() {
+			rec.status.Store(1)
+			matchedSess.activeStreams.Add(-1)
+		},
+	)
+	defer st.Close()
+
+	if sv.onStream != nil {
+		sv.onStream(r.Context(), matchedSess, st, addr)
+	}
+}
+
+type qSplitKey struct {
+	sid  [16]byte
+	salt [12]byte
+}
+
+type qSplitPair struct {
+	ulPipe    *carrier.AsyncPipe
+	createdAt time.Time
+}
+
+func (sv *Server) getOrCreateSplitPair(sid [16]byte, salt [12]byte) *qSplitPair {
+	key := qSplitKey{sid: sid, salt: salt}
+	sv.splitMu.Lock()
+	defer sv.splitMu.Unlock()
+	if existing, ok := sv.splitPairs[key]; ok {
+		delete(sv.splitPairs, key)
+		return existing
+	}
+	pair := &qSplitPair{
+		ulPipe:    carrier.NewAsyncPipe(256 * 1024),
+		createdAt: time.Now(),
+	}
+	sv.splitPairs[key] = pair
+	time.AfterFunc(12*time.Second, func() {
+		sv.splitMu.Lock()
+		cur, ok := sv.splitPairs[key]
+		if ok && cur == pair {
+			delete(sv.splitPairs, key)
+		}
+		sv.splitMu.Unlock()
+		if ok && cur == pair {
+			pair.ulPipe.CloseBoth()
+		}
+	})
+	return pair
+}
+
+func (sv *Server) authSplitStreamOpen(w http.ResponseWriter, r *http.Request, dirTag byte) (*ServerSession, [16]byte, [12]byte, [32]byte, Address, bool) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var matchedSess *ServerSession
+	sid, _, salt, epochKey, addr, err := ReadStreamOpen(r.Body, sv.psk, func(sid [16]byte, epoch uint32, salt [12]byte) ([32]byte, bool) {
+		sv.mu.RLock()
+		sess := sv.sessions[sid]
+		sv.mu.RUnlock()
+		if sess == nil || sess.closed.Load() {
+			return [32]byte{}, false
+		}
+		var rk [24]byte
+		copy(rk[:12], salt[:])
+		rk[12] = dirTag
+		if !sess.saltReplay.CheckAndAdd(rk) {
+			return [32]byte{}, false
+		}
+		sess.epochMu.RLock()
+		ek, ok := sess.epochs[epoch]
+		sess.epochMu.RUnlock()
+		if !ok {
+			return [32]byte{}, false
+		}
+		matchedSess = sess
+		return ek, true
+	})
+	_ = rc.SetReadDeadline(time.Time{})
+	if err != nil || matchedSess == nil {
+		return nil, sid, salt, epochKey, addr, false
+	}
+	matchedSess.touch()
+	return matchedSess, sid, salt, epochKey, addr, true
+}
+
+func (sv *Server) handleSplitDataUL(w http.ResponseWriter, r *http.Request, flusher http.Flusher) {
+	matchedSess, sid, salt, _, _, ok := sv.authSplitStreamOpen(w, r, 'u')
+	if !ok {
+		sv.decoy(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, werr := w.Write([]byte(StreamPreamble)); werr != nil {
+		return
+	}
+	flusher.Flush()
+
+	pair := sv.getOrCreateSplitPair(sid, salt)
+	buf := make([]byte, 64*1024)
+	for {
+		n, rerr := r.Body.Read(buf)
+		if n > 0 {
+			matchedSess.touch()
+			if _, werr := pair.ulPipe.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				_ = pair.ulPipe.CloseWrite()
+			} else {
+				pair.ulPipe.CloseBoth()
+			}
+			return
+		}
+	}
+}
+
+func (sv *Server) handleSplitDataDL(w http.ResponseWriter, r *http.Request, flusher http.Flusher) {
+	matchedSess, sid, salt, epochKey, addr, ok := sv.authSplitStreamOpen(w, r, 'd')
+	if !ok {
+		sv.decoy(w, r)
+		return
+	}
+	sc, serr := NewStreamCipher(epochKey, salt[:], matchedSess.cipherID, true, "data")
+	if serr != nil {
+		sv.decoy(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, werr := w.Write([]byte(StreamPreamble)); werr != nil {
+		return
+	}
+	flusher.Flush()
+
+	pair := sv.getOrCreateSplitPair(sid, salt)
+	defer pair.ulPipe.CloseBoth()
+
+	tr := "quanta-h3"
+	if v, ok := matchedSess.activeProto.Load().(string); ok && v != "" {
+		tr = v
+	}
+	rec := &connRecEntry{
+		id:        matchedSess.streamSeq.Add(1),
+		host:      addr.Host,
+		port:      addr.Port,
+		transport: tr + "-split",
+		startedAt: time.Now().Unix(),
+	}
+	matchedSess.recordConn(rec)
+	matchedSess.activeStreams.Add(1)
+
+	st := newServerStream(
+		r.Context(),
+		addr,
+		sc,
+		pair.ulPipe,
 		w,
 		flusher,
 		matchedSess.currentShaper,

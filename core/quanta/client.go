@@ -118,6 +118,17 @@ type ClientSession struct {
 	port        string
 	isCleartext bool
 	isDirect    bool
+	splitDomain bool
+	ulEp        carrier.Endpoint
+	ulBaseURL   string
+	ulHost      string
+	ulPort      string
+	ulCleartext bool
+	dlEp        carrier.Endpoint
+	dlBaseURL   string
+	dlHost      string
+	dlPort      string
+	dlCleartext bool
 	psk         []byte
 	hsCfg       HandshakeConfig
 	dialTimeout time.Duration
@@ -274,6 +285,27 @@ func DialSession(
 	if err != nil {
 		return nil, err
 	}
+	var splitDom bool
+	var ulEp, dlEp carrier.Endpoint
+	var ulBase, ulHost, ulPort, dlBase, dlHost, dlPort string
+	var ulClear, dlClear bool
+	if ep.IsSplitDomain() {
+		ulEp = carrier.ResolveEndpointPersona(ep.EndpointForUpload())
+		dlEp = carrier.ResolveEndpointPersona(ep.EndpointForDownload())
+		if ulEp.PSK == "" {
+			ulEp.PSK = string(hsCfg.PSK)
+		}
+		if dlEp.PSK == "" {
+			dlEp.PSK = string(hsCfg.PSK)
+		}
+		if ub, _, uh, up, uc, uerr := buildQuantaBaseURL(ulEp); uerr == nil {
+			if db, _, dh, dp, dc, derr := buildQuantaBaseURL(dlEp); derr == nil {
+				splitDom = true
+				ulBase, ulHost, ulPort, ulClear = ub, uh, up, uc
+				dlBase, dlHost, dlPort, dlClear = db, dh, dp, dc
+			}
+		}
+	}
 	if !isClear {
 		preCtx, preCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		_ = carrier.ResolveEndpointDialAddr(preCtx, ep, host, port)
@@ -293,6 +325,17 @@ func DialSession(
 		port:             port,
 		isCleartext:      isClear,
 		isDirect:         isDirectOriginHost(host, isClear),
+		splitDomain:      splitDom,
+		ulEp:             ulEp,
+		ulBaseURL:        ulBase,
+		ulHost:           ulHost,
+		ulPort:           ulPort,
+		ulCleartext:      ulClear,
+		dlEp:             dlEp,
+		dlBaseURL:        dlBase,
+		dlHost:           dlHost,
+		dlPort:           dlPort,
+		dlCleartext:      dlClear,
 		psk:              append([]byte(nil), hsCfg.PSK...),
 		hsCfg:            hsCfg,
 		dialTimeout:      timeout,
@@ -701,6 +744,38 @@ func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.E
 	}
 	h2Lease := carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
 	return reqURL, s.ep, nil, h2Lease, nil
+}
+
+func (s *ClientSession) acquireSplitLease(ctx context.Context, isUL bool) (string, carrier.Endpoint, *carrier.SharedH3Lease, *carrier.SharedH2Lease, error) {
+	ep := s.dlEp
+	base := s.dlBaseURL
+	host, port, isClear := s.dlHost, s.dlPort, s.dlCleartext
+	modeQ := "sd"
+	if isUL {
+		ep = s.ulEp
+		base = s.ulBaseURL
+		host, port, isClear = s.ulHost, s.ulPort, s.ulCleartext
+		modeQ = "su"
+	}
+	reqURL := carrier.RefreshTOTPURL(base, ep, "/q") + "?m=" + modeQ
+	if s.useH3.Load() && !isClear {
+		if h3l, err := carrier.AcquireSharedH3WithLimit(ctx, ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn); err == nil {
+			return reqURL, ep, h3l, nil, nil
+		}
+	}
+	h2l := carrier.AcquireSharedH2WithLimit(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn)
+	return reqURL, ep, nil, h2l, nil
+}
+
+// UpdateResolveIP updates the runtime Cloudflare clean IP for silent background Auto-Heal.
+func (s *ClientSession) UpdateResolveIP(ip string) {
+	s.knobMu.Lock()
+	s.ep.ResolveIP = ip
+	if s.splitDomain {
+		s.ulEp.ResolveIP = ip
+		s.dlEp.ResolveIP = ip
+	}
+	s.knobMu.Unlock()
 }
 
 // OpenStream opens a 1:1 Zero-Mux native QUIC/H3 (or H2) stream directly to host:port.

@@ -771,11 +771,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "18.0.2"
+    val name = pi.versionName ?: "18.1.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "18.0.2" to 59L
+    "18.1.0" to 60L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -1910,6 +1910,13 @@ private fun AetherApp(
                                                         )
                                                     }
                                                 }
+                                                DomainRoutingCard(
+                                                    cfg = cfg,
+                                                    pullGen = dnsPullGen,
+                                                    onApplyAndSync = { updated ->
+                                                        syncToRailway(updated, reconnectIfNeeded = true)
+                                                    }
+                                                )
                                                 NodesFleetScreen(
                                                     cfg = cfg,
                                                     pullGen = dnsPullGen,
@@ -3222,7 +3229,7 @@ private fun MenuHubTab(
         )
         MenuHubRow(
             title = "Server & Routes",
-            subtitle = "${extractHost(cfg.primaryUrl)} → ${extractHost(cfg.fallbackUrl)}${if (cfg.autoFastestNode) " · Auto-Fastest" else ""}",
+            subtitle = "${extractHost(cfg.primaryUrl)}${if (cfg.domainMode == "split") " · Split Up/Down" else ""}${if (cfg.fallbackUrl.isNotBlank()) " → ${extractHost(cfg.fallbackUrl)}" else ""}${if (cfg.autoFastestNode) " · Auto-Fastest" else ""}",
             icon = { RoutesTabIcon(color = SignalEmeraldBright, modifier = Modifier.size(18.dp)) },
             onClick = { onOpen(MenuRoute.ROUTES) }
         )
@@ -3328,6 +3335,108 @@ private fun MenuHubRow(
 // ---------------------------------------------------------------------------
 
 @Composable
+private fun DomainRoutingCard(
+    cfg: AetherConfig,
+    pullGen: Int,
+    onApplyAndSync: (AetherConfig) -> Unit
+) {
+    var modeDraft by remember(cfg.domainMode, pullGen) {
+        mutableStateOf(if (cfg.domainMode.equals("split", ignoreCase = true)) "split" else "main")
+    }
+    var upDraft by remember(cfg.uploadDomain, pullGen) { mutableStateOf(cfg.uploadDomain) }
+    var downDraft by remember(cfg.downloadDomain, pullGen) { mutableStateOf(cfg.downloadDomain) }
+    val isSplit = modeDraft == "split"
+    val dirty = modeDraft != (if (cfg.domainMode.equals("split", ignoreCase = true)) "split" else "main") ||
+        upDraft.trim() != cfg.uploadDomain.trim() ||
+        downDraft.trim() != cfg.downloadDomain.trim()
+
+    SectionCard(
+        title = "DOMAIN ROUTING MODE",
+        trailing = {
+            Text(
+                text = if (isSplit) "SPLIT UP/DOWN" else "MAIN (1 DOMAIN)",
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isSplit) SignalCyan else SignalEmeraldBright,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    ) {
+        Text(
+            text = "Applies to all protocols (Spectra, Quanta, Strata, PHANTOM, Vortex, Helix, H3, WS).",
+            fontSize = 11.sp,
+            color = TextSecondary,
+            lineHeight = 15.sp
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf("main" to "Main (1 Domain)", "split" to "Split (Up + Down)").forEach { (key, label) ->
+                val sel = modeDraft == key
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (sel) SignalEmeraldDim else SurfaceRecessed)
+                        .border(1.dp, if (sel) SignalEmerald else BorderHairline, RoundedCornerShape(10.dp))
+                        .tactileClickable(pressedScale = 0.96f) {
+                            modeDraft = key
+                            if (key == "main") {
+                                onApplyAndSync(
+                                    cfg.copy(
+                                        domainMode = "main",
+                                        asymmetricSwarm = false
+                                    )
+                                )
+                            }
+                        }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                        color = if (sel) SignalEmeraldBright else TextSecondary,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+        if (isSplit) {
+            AetherTextField(
+                value = upDraft,
+                onValueChange = { upDraft = it },
+                label = "Upload Domain (TX)",
+                placeholder = "up.example.com"
+            )
+            AetherTextField(
+                value = downDraft,
+                onValueChange = { downDraft = it },
+                label = "Download Domain (RX)",
+                placeholder = "down.example.com"
+            )
+            PrimaryActionButton(
+                label = if (dirty) "Apply Split Domains & Sync" else "Split Domains Active",
+                onClick = {
+                    onApplyAndSync(
+                        cfg.copy(
+                            domainMode = "split",
+                            uploadDomain = upDraft.trim(),
+                            downloadDomain = downDraft.trim(),
+                            asymmetricSwarm = true
+                        )
+                    )
+                }
+            )
+        }
+    }
+}
+
+@Composable
 private fun ProtocolSubScreen(
     cfg: AetherConfig,
     pullGen: Int = 0,
@@ -3346,7 +3455,7 @@ private fun ProtocolSubScreen(
     var redundantCtrl by remember(cfg.redundantCtrl, pullGen) { mutableStateOf(cfg.redundantCtrl) }
     var selectedFecMode by remember(cfg.fecMode, pullGen) { mutableStateOf(cfg.fecMode.ifBlank { "auto" }) }
     var zeroRtt by remember(cfg.zeroRtt, pullGen) { mutableStateOf(cfg.zeroRtt) }
-    var asymmetricSwarm by remember(cfg.asymmetricSwarm, pullGen) { mutableStateOf(cfg.asymmetricSwarm) }
+    var autoHealIp by remember(cfg.autoHealIp, pullGen) { mutableStateOf(cfg.autoHealIp) }
     var directZeroCopy by remember(cfg.directZeroCopy, pullGen) { mutableStateOf(cfg.directZeroCopy) }
 
     fun buildProtocolConfig(): AetherConfig {
@@ -3361,7 +3470,7 @@ private fun ProtocolSubScreen(
             redundantCtrl = redundantCtrl,
             fecMode = selectedFecMode,
             zeroRtt = zeroRtt,
-            asymmetricSwarm = asymmetricSwarm,
+            autoHealIp = autoHealIp,
             directZeroCopy = directZeroCopy
         )
         return next.copy(protocolProfile = inferProtocolProfile(next))
@@ -3383,13 +3492,13 @@ private fun ProtocolSubScreen(
         redundantCtrl != cfg.redundantCtrl ||
         !selectedFecMode.equals(cfg.fecMode.ifBlank { "auto" }, ignoreCase = true) ||
         zeroRtt != cfg.zeroRtt ||
-        asymmetricSwarm != cfg.asymmetricSwarm ||
+        autoHealIp != cfg.autoHealIp ||
         directZeroCopy != cfg.directZeroCopy
 
     LaunchedEffect(
         isDirty, selectedTransport, selectedCarriers, selectedWindow,
         selectedStriped, selectedConnRotate, selectedPingSec, idlePower, redundantCtrl,
-        selectedFecMode, zeroRtt, asymmetricSwarm, directZeroCopy, cfg
+        selectedFecMode, zeroRtt, autoHealIp, directZeroCopy, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
@@ -3477,7 +3586,6 @@ private fun ProtocolSubScreen(
                         selectedStriped = applied.stripedMode
                         selectedFecMode = applied.fecMode
                         zeroRtt = applied.zeroRtt
-                        asymmetricSwarm = applied.asymmetricSwarm
                         redundantCtrl = applied.redundantCtrl
                         idlePower = applied.idlePower
                         selectedConnRotate = applied.connRotateSec
@@ -3778,12 +3886,12 @@ private fun ProtocolSubScreen(
             )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
             SwitchSettingRow(
-                title = "Asymmetric Split-Path Swarm (UL ≠ DL)",
-                subtitle = "Separate upload and download onto different lanes across Strata, PHANTOM, Vortex & WS swarms to break ML flow correlation",
-                checked = asymmetricSwarm,
+                title = "Silent Clean-IP Auto-Heal (Live)",
+                subtitle = "Automatically re-probe & hot-swap to a faster Cloudflare edge IP if RTT spikes or stalls",
+                checked = autoHealIp,
                 onCheckedChange = {
-                    asymmetricSwarm = it
-                    applyLiveKnob { c -> c.copy(asymmetricSwarm = it) }
+                    autoHealIp = it
+                    applyLiveKnob { c -> c.copy(autoHealIp = it) }
                 }
             )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)

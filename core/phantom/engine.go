@@ -1408,13 +1408,13 @@ func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *
 		if preferFullDuplex && lc.raw.LaneKind() != "p-ws" && lc.raw.LaneKind() != "p-h2" {
 			score += 60_000_000
 		}
-		// Asymmetric UL/DL lane separation when >= 3 healthy lanes exist:
-		// Client biases odd laneIDs for UL-heavy flows, server biases even laneIDs for DL-heavy flows!
-		if !forControl && s.asymmetricSwarm.Load() && healthyCount >= 3 {
+		// Asymmetric UL/DL lane separation when >= 2 healthy lanes exist (auto-enabled in Split 2-Domain mode):
+		// Client biases odd laneIDs (UploadURL) for UL-heavy flows, server biases even laneIDs (DownloadURL) for DL-heavy flows!
+		if !forControl && s.asymmetricSwarm.Load() && healthyCount >= 2 {
 			if s.isClient && (lc.laneID%2 == 0) {
-				score += 22_000_000
+				score += 45_000_000
 			} else if !s.isClient && (lc.laneID%2 == 1) {
-				score += 22_000_000
+				score += 45_000_000
 			}
 		}
 		if mode == "pinned" && !forControl && i > 0 {

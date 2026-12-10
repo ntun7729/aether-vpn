@@ -73,6 +73,12 @@ type VortexCarrier struct {
 	quicConn       atomic.Pointer[quic.Conn]
 	rawDgOK        atomic.Bool
 	httpClient     *http.Client
+	// Optional Split 2-Domain upload leg (UploadURL != DownloadURL)
+	ulEndpoint     Endpoint
+	ulBaseURL      string
+	ulHTTPClient   *http.Client
+	ulH2Lease      *SharedH2Lease
+	ulH3Lease      *SharedH3Lease
 
 	dlBody   io.ReadCloser
 	dlMask   *acrypto.WireMask
@@ -235,6 +241,12 @@ func (c *VortexCarrier) Close() error {
 		if c.h3Lease != nil {
 			c.h3Lease.Release()
 		}
+		if c.ulH2Lease != nil {
+			c.ulH2Lease.Release()
+		}
+		if c.ulH3Lease != nil {
+			c.ulH3Lease.Release()
+		}
 		if c.qtr != nil {
 			_ = c.qtr.Close()
 		}
@@ -377,6 +389,10 @@ func DialVortexH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn
 // dialVortexH3Auto tries Mode 1 Full-Duplex Shared-QUIC H3-gRPC stream-one first (wins in ~200ms on CF Tunnel!),
 // caching per-host capability and seamlessly falling back to Shared-QUIC split H3 on CF Workers.
 func dialVortexH3Auto(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
+	// Split 2-Domain mode routes GET downlink over DownloadURL and POST uplink over UploadURL.
+	if ep.IsSplitDomain() {
+		return dialVortexSplitH3(ctx, ep, u, host, port, timeout)
+	}
 	state := StreamOneState(host, "h3")
 	if state != -1 {
 		probeTO := timeout
@@ -406,6 +422,9 @@ func dialVortexH3Auto(ctx context.Context, ep Endpoint, u *url.URL, host, port s
 // dialVortexH2Auto tries Mode 1 Full-Duplex H2-gRPC stream-one first (wins on Railway Direct & CF Tunnel!),
 // caching per-host capability and seamlessly falling back to split H2 on CF Workers.
 func dialVortexH2Auto(ctx context.Context, ep Endpoint, u *url.URL, host, port string, direct bool, timeout time.Duration) (Conn, error) {
+	if ep.IsSplitDomain() {
+		return dialVortexSplitH2(ctx, ep, u, host, port, timeout)
+	}
 	state := StreamOneState(host, "h2")
 	if direct || state != -1 {
 		probeTO := timeout
@@ -856,31 +875,105 @@ func (c *VortexCarrier) streamOneWriterLoop() {
 
 // Mode 2/3 over HTTP/3 QUIC (UDP/443) — shares pooled QUIC connection across all H3 carriers!
 func dialVortexSplitH3(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
-	lease, err := AcquireSharedH3(ctx, ep, host, port, timeout)
+	dlEp := ep
+	dlU, dlHost, dlPort := u, host, port
+	if ep.IsSplitDomain() {
+		dlEp = ep.EndpointForDownload()
+		if du, dh, dp, err := buildVortexURL(dlEp); err == nil {
+			dlU, dlHost, dlPort = du, dh, dp
+		}
+	}
+	lease, err := AcquireSharedH3(ctx, dlEp, dlHost, dlPort, timeout)
 	if err != nil {
 		return nil, err
+	}
+	var ulLease *SharedH3Lease
+	var ulHC *http.Client
+	var ulEp Endpoint
+	var ulU *url.URL
+	if ep.IsSplitDomain() {
+		ulEp = ep.EndpointForUpload()
+		if uu, uh, up, uerr := buildVortexURL(ulEp); uerr == nil {
+			ulLease, uerr = AcquireSharedH3(ctx, ulEp, uh, up, timeout)
+			if uerr != nil {
+				lease.Release()
+				return nil, uerr
+			}
+			ulHC = &http.Client{Transport: ulLease}
+			ulU = uu
+		}
 	}
 	var dialedQC atomic.Pointer[quic.Conn]
 	if qc := lease.QUICConn(); qc != nil {
 		dialedQC.Store(qc)
 	}
 	hc := &http.Client{Transport: lease}
-	c, err := openVortexSplit(ctx, ep, u, hc, nil, nil, nil, nil, lease, nil, nil, &dialedQC, true, timeout)
+	c, err := openVortexSplit(ctx, dlEp, dlU, hc, nil, nil, nil, nil, lease, nil, nil, &dialedQC, true, timeout)
 	if err != nil {
 		lease.Release()
+		if ulLease != nil {
+			ulLease.Release()
+		}
 		return nil, err
+	}
+	if vc, ok := c.(*VortexCarrier); ok && ulHC != nil && ulU != nil {
+		ulCopy := *ulU
+		uq := ulCopy.Query()
+		uq.Set("id", vc.vortexID)
+		ulCopy.RawQuery = uq.Encode()
+		vc.ulEndpoint = ulEp
+		vc.ulBaseURL = ulCopy.String()
+		vc.ulHTTPClient = ulHC
+		vc.ulH3Lease = ulLease
+	} else if ulLease != nil {
+		ulLease.Release()
 	}
 	return c, nil
 }
 
 // Mode 2/3 over HTTP/2 (TCP/443) — shares pooled HTTP/2 connection across carriers!
 func dialVortexSplitH2(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
-	h2Lease := AcquireSharedH2(ep, host, port, u.Scheme == "http", timeout)
+	dlEp := ep
+	dlU, dlHost, dlPort := u, host, port
+	if ep.IsSplitDomain() {
+		dlEp = ep.EndpointForDownload()
+		if du, dh, dp, err := buildVortexURL(dlEp); err == nil {
+			dlU, dlHost, dlPort = du, dh, dp
+		}
+	}
+	h2Lease := AcquireSharedH2(dlEp, dlHost, dlPort, dlU.Scheme == "http", timeout)
+	var ulH2Lease *SharedH2Lease
+	var ulHC *http.Client
+	var ulEp Endpoint
+	var ulU *url.URL
+	if ep.IsSplitDomain() {
+		ulEp = ep.EndpointForUpload()
+		if uu, uh, up, uerr := buildVortexURL(ulEp); uerr == nil {
+			ulH2Lease = AcquireSharedH2(ulEp, uh, up, uu.Scheme == "http", timeout)
+			ulHC = &http.Client{Transport: ulH2Lease}
+			ulU = uu
+		}
+	}
 	hc := &http.Client{Transport: h2Lease}
-	c, err := openVortexSplit(ctx, ep, u, hc, nil, h2Lease, nil, nil, nil, nil, nil, nil, false, timeout)
+	c, err := openVortexSplit(ctx, dlEp, dlU, hc, nil, h2Lease, nil, nil, nil, nil, nil, nil, false, timeout)
 	if err != nil {
 		h2Lease.Release()
+		if ulH2Lease != nil {
+			ulH2Lease.Release()
+		}
 		return nil, err
+	}
+	if vc, ok := c.(*VortexCarrier); ok && ulHC != nil && ulU != nil {
+		ulCopy := *ulU
+		uq := ulCopy.Query()
+		uq.Set("id", vc.vortexID)
+		ulCopy.RawQuery = uq.Encode()
+		vc.ulEndpoint = ulEp
+		vc.ulBaseURL = ulCopy.String()
+		vc.ulHTTPClient = ulHC
+		vc.ulH2Lease = ulH2Lease
+	} else if ulH2Lease != nil {
+		ulH2Lease.Release()
 	}
 	return c, nil
 }
@@ -1127,7 +1220,15 @@ func (c *VortexCarrier) splitUplinkLoop(forceBurst bool) {
 
 func (c *VortexCarrier) openStreamUpPipe() (*AsyncPipe, *acrypto.WireMask, error) {
 	seq := c.ulSeq.Add(1)
-	u, err := url.Parse(c.baseURL)
+	rawBase := c.baseURL
+	ulEp := c.endpoint
+	ulHC := c.httpClient
+	if c.ulBaseURL != "" && c.ulHTTPClient != nil {
+		rawBase = c.ulBaseURL
+		ulEp = c.ulEndpoint
+		ulHC = c.ulHTTPClient
+	}
+	u, err := url.Parse(rawBase)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1140,7 +1241,7 @@ func (c *VortexCarrier) openStreamUpPipe() (*AsyncPipe, *acrypto.WireMask, error
 		mask, _ = acrypto.NewWireMask(c.psk, c.vortexID+"-"+strconv.FormatUint(seq, 10), "vx-ul-c2s")
 	}
 	u.RawQuery = q.Encode()
-	postURL := RefreshTOTPURL(u.String(), c.endpoint, vortexPathSuffix)
+	postURL := RefreshTOTPURL(u.String(), ulEp, vortexPathSuffix)
 
 	pw := NewAsyncPipe(256 * 1024)
 	req, err := http.NewRequestWithContext(c.runCtx, http.MethodPost, postURL, pw)
@@ -1148,8 +1249,8 @@ func (c *VortexCarrier) openStreamUpPipe() (*AsyncPipe, *acrypto.WireMask, error
 		pw.CloseBoth()
 		return nil, nil, err
 	}
-	applyHostHeader(req, c.endpoint)
-	applyStealthHeaders(req.Header, c.endpoint)
+	applyHostHeader(req, ulEp)
+	applyStealthHeaders(req.Header, ulEp)
 	if c.h1Tr == nil {
 		req.Header.Set("Content-Type", "application/grpc")
 		req.Header.Set("TE", "trailers")
@@ -1159,7 +1260,7 @@ func (c *VortexCarrier) openStreamUpPipe() (*AsyncPipe, *acrypto.WireMask, error
 	req.Header.Set("Cache-Control", "no-store")
 
 	go func() {
-		resp, derr := c.httpClient.Do(req)
+		resp, derr := ulHC.Do(req)
 		if derr != nil {
 			_ = pw.CloseWithError(derr)
 			return
@@ -1376,7 +1477,15 @@ func (c *VortexCarrier) runZeroHoLBurstLoop(initialPkt []byte) {
 }
 
 func (c *VortexCarrier) sendZeroHoLPost(plainBody []byte, payloadBytes int) {
-	u, err := url.Parse(c.baseURL)
+	rawBase := c.baseURL
+	ulEp := c.endpoint
+	ulHC := c.httpClient
+	if c.ulBaseURL != "" && c.ulHTTPClient != nil {
+		rawBase = c.ulBaseURL
+		ulEp = c.ulEndpoint
+		ulHC = c.ulHTTPClient
+	}
+	u, err := url.Parse(rawBase)
 	if err != nil {
 		return
 	}
@@ -1393,7 +1502,7 @@ func (c *VortexCarrier) sendZeroHoLPost(plainBody []byte, payloadBytes int) {
 		}
 	}
 	u.RawQuery = q.Encode()
-	postURL := RefreshTOTPURL(u.String(), c.endpoint, vortexPathSuffix)
+	postURL := RefreshTOTPURL(u.String(), ulEp, vortexPathSuffix)
 
 	for attempt := 0; attempt < 2 && !c.closed.Load(); attempt++ {
 		if attempt > 0 {
@@ -1406,13 +1515,13 @@ func (c *VortexCarrier) sendZeroHoLPost(plainBody []byte, payloadBytes int) {
 			return
 		}
 		req.ContentLength = int64(len(body))
-		applyHostHeader(req, c.endpoint)
-		applyStealthHeaders(req.Header, c.endpoint)
+		applyHostHeader(req, ulEp)
+		applyStealthHeaders(req.Header, ulEp)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("Cache-Control", "no-store")
 
 		t0 := time.Now()
-		resp, err := c.httpClient.Do(req)
+		resp, err := ulHC.Do(req)
 		if err != nil {
 			cancel()
 			continue

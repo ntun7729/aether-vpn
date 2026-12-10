@@ -113,8 +113,17 @@ func (p *carrierPacer) PaceBulkCopa(bytes int, deliveryRateBps int64, queueLen i
 		p.lastRef = now
 	}
 
-	// Only engage sleep pacing when meaningful queue depth (>= 6 frames) OR real bloat above target forms!
-	if queueLen < 6 && bloatMs <= targetBloatMs {
+	// When standing bufferbloat is within budget (bloatMs <= targetBloatMs), NEVER artificially
+	// sleep-throttle healthy bulk streams just because queueLen >= 6 (underlying TCP/QUIC BBR/CUBIC
+	// already paces the wire; sleeping here on uncongested multi-stream bursts caused a 32 Mbps
+	// self-throttling cap and delivery-rate decay spiral!).
+	if bloatMs <= targetBloatMs {
+		p.mu.Unlock()
+		return 0
+	}
+	// Even when bloat exceeds target, wait for a real measured delivery rate instead of inventing
+	// a tiny 4 MB/s prior on a brand-new carrier.
+	if effectiveBw <= 0 {
 		p.mu.Unlock()
 		return 0
 	}

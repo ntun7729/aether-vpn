@@ -1,6 +1,7 @@
 package quanta
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -68,6 +69,8 @@ type Stream struct {
 	initWriteDone chan struct{}
 	h3Lease       *carrier.SharedH3Lease
 	h2Lease       *carrier.SharedH2Lease
+	ulH3Lease     *carrier.SharedH3Lease
+	ulH2Lease     *carrier.SharedH2Lease
 
 	respReady    chan struct{}
 	respOnce     sync.Once
@@ -239,6 +242,143 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 		consumedFirst = true
 	} else {
 		initWire = openHdr
+	}
+
+	if s.clientSess.splitDomain {
+		dlURL, dlEp, dlH3, dlH2, dlErr := s.clientSess.acquireSplitLease(s.ctx, false)
+		if dlErr != nil {
+			s.opened = true
+			s.openErr = dlErr
+			s.openedFlag.Store(true)
+			close(s.openedCh)
+			s.openMu.Unlock()
+			return false, dlErr
+		}
+		ulURL, ulEp, ulH3, ulH2, ulErr := s.clientSess.acquireSplitLease(s.ctx, true)
+		if ulErr != nil {
+			if dlH3 != nil {
+				dlH3.Release()
+			}
+			if dlH2 != nil {
+				dlH2.Release()
+			}
+			s.opened = true
+			s.openErr = ulErr
+			s.openedFlag.Store(true)
+			close(s.openedCh)
+			s.openMu.Unlock()
+			return false, ulErr
+		}
+		ap := carrier.NewAsyncPipe(256 * 1024)
+		ulReq, uerr := http.NewRequestWithContext(s.ctx, http.MethodPost, ulURL, ap)
+		dlReq, derr := http.NewRequestWithContext(s.ctx, http.MethodPost, dlURL, bytes.NewReader(openHdr))
+		if uerr != nil || derr != nil {
+			ap.CloseBoth()
+			if dlH3 != nil {
+				dlH3.Release()
+			}
+			if dlH2 != nil {
+				dlH2.Release()
+			}
+			if ulH3 != nil {
+				ulH3.Release()
+			}
+			if ulH2 != nil {
+				ulH2.Release()
+			}
+			errOut := uerr
+			if errOut == nil {
+				errOut = derr
+			}
+			s.opened = true
+			s.openErr = errOut
+			s.openedFlag.Store(true)
+			close(s.openedCh)
+			s.openMu.Unlock()
+			return false, errOut
+		}
+		for _, pair := range []struct {
+			r *http.Request
+			e carrier.Endpoint
+		}{{ulReq, ulEp}, {dlReq, dlEp}} {
+			carrier.ApplyStealthHeaders(pair.r.Header, pair.e)
+			carrier.ApplyHostHeader(pair.r, pair.e)
+			pair.r.Header.Set("Content-Type", "application/grpc")
+			pair.r.Header.Set("TE", "trailers")
+			pair.r.Header.Set("Cache-Control", "no-store, no-transform")
+		}
+		dlReq.ContentLength = int64(len(openHdr))
+
+		initDone := make(chan struct{})
+		s.pipe = ap
+		s.h3Lease = dlH3
+		s.h2Lease = dlH2
+		s.ulH3Lease = ulH3
+		s.ulH2Lease = ulH2
+		s.initWriteDone = initDone
+		s.opened = true
+		s.openedFlag.Store(true)
+		close(s.openedCh)
+		s.openMu.Unlock()
+
+		// Launch Download leg (feeds st.Read)
+		go func() {
+			var resp *http.Response
+			var rtErr error
+			if dlH3 != nil {
+				resp, rtErr = dlH3.RoundTrip(dlReq)
+			} else {
+				resp, rtErr = dlH2.RoundTrip(dlReq)
+			}
+			if rtErr != nil {
+				if !s.closed.Load() && s.ctx.Err() == nil {
+					if dlH3 != nil {
+						dlH3.MarkBroken()
+					}
+					if dlH2 != nil {
+						dlH2.MarkBroken()
+					}
+				}
+				s.setResp(nil, rtErr)
+				return
+			}
+			s.setResp(resp, nil)
+		}()
+		// Launch Upload leg (streams ap -> server)
+		go func() {
+			var resp *http.Response
+			var rtErr error
+			if ulH3 != nil {
+				resp, rtErr = ulH3.RoundTrip(ulReq)
+			} else {
+				resp, rtErr = ulH2.RoundTrip(ulReq)
+			}
+			if rtErr != nil {
+				if !s.closed.Load() && s.ctx.Err() == nil {
+					if ulH3 != nil {
+						ulH3.MarkBroken()
+					}
+					if ulH2 != nil {
+						ulH2.MarkBroken()
+					}
+				}
+				_ = ap.CloseWithError(rtErr)
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}()
+
+		_, werr := ap.Write(initWire)
+		close(initDone)
+		if werr != nil {
+			_ = s.Close()
+			return false, werr
+		}
+		if s.onTx != nil && consumedFirst {
+			s.onTx(int64(len(firstChunk)))
+		}
+		return consumedFirst, nil
 	}
 
 	reqURL, ep, h3Lease, h2Lease, lerr := s.clientSess.acquireDataLease(s.ctx)
@@ -651,8 +791,12 @@ func (s *Stream) Close() error {
 			ap := s.pipe
 			h3Lease := s.h3Lease
 			h2Lease := s.h2Lease
+			ulH3Lease := s.ulH3Lease
+			ulH2Lease := s.ulH2Lease
 			s.h3Lease = nil
 			s.h2Lease = nil
+			s.ulH3Lease = nil
+			s.ulH2Lease = nil
 			s.openMu.Unlock()
 
 			if ap != nil {
@@ -669,6 +813,12 @@ func (s *Stream) Close() error {
 			}
 			if h2Lease != nil {
 				h2Lease.Release()
+			}
+			if ulH3Lease != nil {
+				ulH3Lease.Release()
+			}
+			if ulH2Lease != nil {
+				ulH2Lease.Release()
 			}
 		}
 

@@ -1679,12 +1679,12 @@ func (s *Session) pickDataCarrier() carrier.Conn {
 		} else if healthyCount >= 2 && cid == expressID {
 			score += 80
 		}
-		// Asymmetric UL/DL role bias when enabled across >= 3 carriers
-		if s.asymmetricSwarm.Load() && s.pathBrain != nil && healthyCount >= 3 {
+		// Asymmetric UL/DL role bias when enabled across >= 2 carriers (auto-enabled in Split 2-Domain mode)
+		if s.asymmetricSwarm.Load() && s.pathBrain != nil && healthyCount >= 2 {
 			if !s.IsServer && s.pathBrain.Role(cid) == RoleUL {
-				score -= 18
+				score -= 40
 			} else if s.IsServer && s.pathBrain.IsPreferredDL(cid) {
-				score -= 18
+				score -= 40
 			}
 		}
 		if c.Degraded() {

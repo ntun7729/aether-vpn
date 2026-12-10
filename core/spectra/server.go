@@ -341,6 +341,8 @@ type Server struct {
 	realityReplay *ReplayCache
 	mu            sync.RWMutex
 	sessions      map[[16]byte]*ServerSession
+	splitMu       sync.Mutex
+	splitPairs    map[splitPairKey]*splitPendingPair
 	archivedTx    atomic.Uint64
 	archivedRx    atomic.Uint64
 
@@ -372,6 +374,7 @@ func NewServer(
 		replay:        NewReplayCache(4096, 5*time.Minute),
 		realityReplay: NewReplayCache(4096, 5*time.Minute),
 		sessions:      make(map[[16]byte]*ServerSession, 64),
+		splitPairs:    make(map[splitPairKey]*splitPendingPair, 64),
 		stopCh:        make(chan struct{}),
 	}
 	go sv.gcLoop()
@@ -424,6 +427,10 @@ func (sv *Server) serveHTTPWithMode(w http.ResponseWriter, r *http.Request, isRe
 		sv.handleHTTPControl(w, r, flusher, plain, nonce, isRealityDirect)
 	case EnvKindStream:
 		sv.handleHTTPStream(w, r, flusher, plain, isRealityDirect)
+	case EnvKindSplitUL:
+		sv.handleHTTPSplitUL(w, r, flusher, plain)
+	case EnvKindSplitDL:
+		sv.handleHTTPSplitDL(w, r, flusher, plain)
 	case EnvKindUDPLane:
 		sv.handleHTTPUDPLane(w, r, flusher, plain)
 	default:
@@ -561,6 +568,157 @@ func (sv *Server) handleHTTPStream(w http.ResponseWriter, r *http.Request, flush
 		isRealityDirect && sess.directMode,
 		isRealityDirect && sess.zeroCopyActive && openReq.ZeroCopyReq,
 		openReq.InitialData,
+		sess.currentShaper,
+		func(n int64) {
+			sess.txBytes.Add(uint64(n))
+			rec.txBytes.Add(uint64(n))
+			sess.touch()
+		},
+		func(n int64) {
+			sess.rxBytes.Add(uint64(n))
+			rec.rxBytes.Add(uint64(n))
+			sess.touch()
+		},
+		func() {
+			sess.activeStreams.Add(-1)
+			rec.status.Store(1)
+		},
+	)
+	if sv.onStream != nil {
+		sv.onStream(st.ctx, sess, st, openReq.Addr)
+	}
+	_ = st.Close()
+}
+
+type splitPairKey struct {
+	sid  [16]byte
+	salt [12]byte
+}
+
+type splitPendingPair struct {
+	ulPipe    *asyncPipe
+	createdAt time.Time
+	paired    bool
+}
+
+func (sv *Server) getOrCreateSplitPair(sid [16]byte, salt [12]byte) *splitPendingPair {
+	key := splitPairKey{sid: sid, salt: salt}
+	sv.splitMu.Lock()
+	defer sv.splitMu.Unlock()
+	if existing, ok := sv.splitPairs[key]; ok {
+		existing.paired = true
+		delete(sv.splitPairs, key)
+		return existing
+	}
+	pair := &splitPendingPair{
+		ulPipe:    newAsyncPipe(256 * 1024),
+		createdAt: time.Now(),
+	}
+	sv.splitPairs[key] = pair
+	// Sweeps any orphaned unpaired leg after 12s so abandoned half-legs never leak memory.
+	time.AfterFunc(12*time.Second, func() {
+		sv.splitMu.Lock()
+		cur, stillThere := sv.splitPairs[key]
+		if stillThere && cur == pair {
+			delete(sv.splitPairs, key)
+		}
+		sv.splitMu.Unlock()
+		if stillThere && cur == pair {
+			pair.ulPipe.CloseBoth()
+		}
+	})
+	return pair
+}
+
+func (sv *Server) handleHTTPSplitUL(w http.ResponseWriter, r *http.Request, flusher http.Flusher, plain []byte) {
+	openReq, err := ParseStreamOpenEnvelope(plain)
+	if err != nil {
+		sv.decoy(w, r)
+		return
+	}
+	sess, sc, ok := sv.authorizeStreamOpen(openReq)
+	if !ok {
+		sv.decoy(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if readyWire, rerr := sc.EncodeChunk(nil, nil, 0, 0); rerr == nil {
+		if _, werr := w.Write(readyWire); werr != nil {
+			return
+		}
+	}
+	flusher.Flush()
+
+	pair := sv.getOrCreateSplitPair(openReq.SessionID, openReq.StreamSalt)
+	buf := make([]byte, 64*1024)
+	for {
+		n, rerr := r.Body.Read(buf)
+		if n > 0 {
+			sess.touch()
+			if _, werr := pair.ulPipe.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				_ = pair.ulPipe.CloseWrite()
+			} else {
+				pair.ulPipe.CloseBoth()
+			}
+			return
+		}
+	}
+}
+
+func (sv *Server) handleHTTPSplitDL(w http.ResponseWriter, r *http.Request, flusher http.Flusher, plain []byte) {
+	openReq, err := ParseStreamOpenEnvelope(plain)
+	if err != nil {
+		sv.decoy(w, r)
+		return
+	}
+	sess, sc, ok := sv.authorizeStreamOpen(openReq)
+	if !ok {
+		sv.decoy(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if readyWire, rerr := sc.EncodeChunk(nil, nil, 0, 0); rerr == nil {
+		if _, werr := w.Write(readyWire); werr != nil {
+			return
+		}
+	}
+	flusher.Flush()
+
+	pair := sv.getOrCreateSplitPair(openReq.SessionID, openReq.StreamSalt)
+	defer pair.ulPipe.CloseBoth()
+
+	tr, _ := sess.activeProto.Load().(string)
+	rec := &connRecEntry{
+		id:        sess.streamSeq.Add(1),
+		host:      openReq.Addr.Host,
+		port:      openReq.Addr.Port,
+		transport: tr + "-split",
+		startedAt: time.Now().Unix(),
+	}
+	sess.recordConn(rec)
+	sess.activeStreams.Add(1)
+
+	st := newServerHTTPStream(
+		r.Context(),
+		pair.ulPipe,
+		w,
+		flusher,
+		openReq.Addr,
+		sc,
+		false,
+		false,
+		nil,
 		sess.currentShaper,
 		func(n int64) {
 			sess.txBytes.Add(uint64(n))
@@ -1031,6 +1189,7 @@ func (sv *Server) authorizeStreamOpen(openReq *DecodedStreamOpen) (*ServerSessio
 	var saltKey [24]byte
 	copy(saltKey[:12], openReq.StreamSalt[:])
 	binary.BigEndian.PutUint32(saltKey[12:16], openReq.Epoch)
+	saltKey[16] = openReq.Kind // Separate replay namespace for Split UL (0x04) vs DL (0x05) legs
 	if !sess.saltReplay.CheckAndAdd(saltKey) {
 		return nil, nil, false
 	}

@@ -104,6 +104,9 @@ type Endpoint struct {
 	RealitySNI     string `json:"reality_sni,omitempty"`      // Optional REALITY cover SNI for Direct VPS mode (e.g. "www.microsoft.com")
 	DirectPort     int    `json:"direct_port,omitempty"`      // Optional Direct VPS UDP/TCP port (default 443)
 	DirectZeroCopy bool   `json:"direct_zero_copy,omitempty"` // Opt-in Direct VPS Vision zero-copy after opening schedule
+	DomainMode     string `json:"domain_mode,omitempty"`      // "main" (default, 1 domain) | "split" (2 domains: upload_url + download_url)
+	UploadURL      string `json:"upload_url,omitempty"`       // Optional Upload-leg domain or URL for Split 2-Domain mode
+	DownloadURL    string `json:"download_url,omitempty"`     // Optional Download-leg domain or URL for Split 2-Domain mode
 	TOTPSlot       int    `json:"-"`                          // Internal TOTP path slot (0..3)
 	PSK            string `json:"-"`                          // Internal runtime PSK for wire masking & TOTP (never serialized!)
 }

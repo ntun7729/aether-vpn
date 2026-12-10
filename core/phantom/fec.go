@@ -70,24 +70,19 @@ func (p *lanePacer) PaceBulk(bytes int, rateBps int64, queueLen int, bloatMs, ta
 		effectiveBw = float64(rateBps)
 	}
 
-	if queueLen < 6 && bloatMs <= targetBloatMs {
+	// Never sleep-throttle healthy uncongested lanes (bloatMs <= targetBloatMs); underlying
+	// TCP/QUIC congestion control already paces the wire, and artificial sleeps on queueLen >= 6
+	// caused multi-stream/upload self-throttling down to 24-40 Mbps!
+	if bloatMs <= targetBloatMs || effectiveBw <= 0 {
 		p.lastRef = now
 		p.mu.Unlock()
 		return 0
 	}
 
-	gain := 1.25
-	if bloatMs > targetBloatMs {
-		gain = 0.88
-	}
-	var rate float64
-	if effectiveBw > 0 {
-		rate = effectiveBw * gain
-		if rate < phantomPacerMinRate {
-			rate = phantomPacerMinRate
-		}
-	} else {
-		rate = phantomPacerFallback * gain
+	gain := 0.88
+	rate := effectiveBw * gain
+	if rate < phantomPacerMinRate {
+		rate = phantomPacerMinRate
 	}
 	maxBurst := float64(phantomPacerMaxBurst)
 	if laneBDP > 0 {
@@ -109,6 +104,9 @@ func (p *lanePacer) PaceBulk(bytes int, rateBps int64, queueLen int, bloatMs, ta
 		p.lastRef = now
 	}
 	p.tokens -= float64(bytes)
+	if p.tokens < -maxBurst {
+		p.tokens = -maxBurst
+	}
 	deficit := -p.tokens
 	p.mu.Unlock()
 

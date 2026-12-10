@@ -33,9 +33,11 @@ const (
 	ProtocolVersion byte = 0x01
 
 	// Envelope kinds inside zero-magic AEAD opening envelopes (never sent in plaintext!).
-	EnvKindControl  byte = 0x01
-	EnvKindStream   byte = 0x02
-	EnvKindUDPLane  byte = 0x03
+	EnvKindControl byte = 0x01
+	EnvKindStream  byte = 0x02
+	EnvKindUDPLane byte = 0x03
+	EnvKindSplitUL byte = 0x04 // Split 2-Domain upload leg (client -> server on UploadURL)
+	EnvKindSplitDL byte = 0x05 // Split 2-Domain download leg (server -> client on DownloadURL)
 
 	// Control handshake modes.
 	ModeNewSession byte = 0x00
@@ -771,7 +773,7 @@ func BuildStreamOpenEnvelope(psk []byte, kind byte, sid [16]byte, epoch uint32, 
 	plain = binary.BigEndian.AppendUint32(plain, epoch)
 	plain = append(plain, sid[:]...)
 	plain = append(plain, salt[:]...)
-	if kind == EnvKindStream {
+	if kind == EnvKindStream || kind == EnvKindSplitUL || kind == EnvKindSplitDL {
 		var err error
 		plain, err = encodeAddress(plain, addr)
 		if err != nil {
@@ -796,7 +798,7 @@ func ParseStreamOpenEnvelope(plain []byte) (*DecodedStreamOpen, error) {
 		return nil, ErrAuthFailed
 	}
 	kind := plain[0]
-	if kind != EnvKindStream && kind != EnvKindUDPLane {
+	if kind != EnvKindStream && kind != EnvKindUDPLane && kind != EnvKindSplitUL && kind != EnvKindSplitDL {
 		return nil, ErrAuthFailed
 	}
 	flags := plain[2]
@@ -807,7 +809,7 @@ func ParseStreamOpenEnvelope(plain []byte) (*DecodedStreamOpen, error) {
 	copy(salt[:], plain[23:35])
 	off := 35
 	var addr Address
-	if kind == EnvKindStream {
+	if kind == EnvKindStream || kind == EnvKindSplitUL || kind == EnvKindSplitDL {
 		var n int
 		var err error
 		addr, n, err = decodeAddress(plain[off:])

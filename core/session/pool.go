@@ -127,6 +127,7 @@ type ClientConfig struct {
 	RekeyIntervalMin  int                `json:"rekey_interval_min"`         // 0=off, 2 | 5 | 10 (default) | 30
 	DialTimeoutSec    int                `json:"dial_timeout_sec"`           // 5 | 8 (default) | 15
 	AutoReturnPrimary *bool              `json:"auto_return_primary"`        // Auto-switch back to primary when it recovers (default true)
+	AutoHealIP        *bool              `json:"auto_heal_ip,omitempty"`     // Silent background Clean-IP auto-heal on RTT spike/stall (default true)
 	PQEnabled         *bool              `json:"pq_enabled"`                 // Post-Quantum Hybrid X25519 + ML-KEM-768/1024 (default true)
 	PQLevel           string             `json:"pq_level,omitempty"`         // "768" (default) | "1024" | "off"
 	IdlePower         bool               `json:"idle_power"`                 // Auto-scale carriers N->1 when idle >60s
@@ -171,6 +172,10 @@ type ClientManager struct {
 	idleMode          atomic.Bool
 	idlePower         atomic.Bool
 	autoReturnPrimary atomic.Bool
+	autoHealIP        atomic.Bool
+	autoHealing       atomic.Bool
+	autoHeals         atomic.Uint64
+	healedIP          atomic.Value // string
 	connRotateSec     atomic.Int64
 	pingIntervalSec   atomic.Int64
 	rekeyIntervalMin  atomic.Int64
@@ -266,6 +271,7 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 	cm.lastActivity.Store(time.Now().Unix())
 	cm.idlePower.Store(cfg.IdlePower)
 	cm.autoReturnPrimary.Store(cfg.AutoReturnPrimary == nil || *cfg.AutoReturnPrimary)
+	cm.autoHealIP.Store(cfg.AutoHealIP == nil || *cfg.AutoHealIP)
 	cm.connRotateSec.Store(int64(cfg.ConnRotateSec))
 	pingSec := cfg.PingIntervalSec
 	if pingSec <= 0 {
@@ -399,6 +405,22 @@ func (m *ClientManager) SetAsymmetricSwarm(enabled bool) {
 	}
 }
 
+// SetAutoHealIP toggles Silent Clean-IP Auto-Heal live.
+func (m *ClientManager) SetAutoHealIP(enabled bool) {
+	m.autoHealIP.Store(enabled)
+}
+
+// AutoHealCount returns how many times Silent Clean-IP Auto-Heal rotated to a healthier edge IP.
+func (m *ClientManager) AutoHealCount() uint64 {
+	return m.autoHeals.Load()
+}
+
+// ActiveCleanIP returns the most recent Auto-Healed Cloudflare clean IP (empty if unchanged).
+func (m *ClientManager) ActiveCleanIP() string {
+	v, _ := m.healedIP.Load().(string)
+	return v
+}
+
 // SetConnRotateSec updates seamless connection rotation interval live (0=SSE-only 75s, -1=off, >0=all protocols).
 func (m *ClientManager) SetConnRotateSec(sec int) {
 	m.connRotateSec.Store(int64(sec))
@@ -500,22 +522,38 @@ func (m *ClientManager) runtimeTuningFor(ep carrier.Endpoint) carrier.RuntimeTun
 	}
 }
 
+func (m *ClientManager) effectiveAsym(ep carrier.Endpoint) bool {
+	if ep.IsSplitDomain() {
+		return true
+	}
+	if m.cfg.AsymmetricSwarm != nil {
+		return *m.cfg.AsymmetricSwarm
+	}
+	return false
+}
+
 func (m *ClientManager) endpointForDial(ep carrier.Endpoint) (carrier.Endpoint, string, string) {
 	normTr := carrier.NormalizeTransport(ep.Transport)
+	isSplit := ep.IsSplitDomain()
 	tcpOnly := isTCPOnlyURL(ep.URL)
 	m.mu.RLock()
-	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
+	asym := m.effectiveAsym(ep)
 	totalCarriers := m.cfg.Carriers
 	totpPaths := m.cfg.TOTPPaths
 	rotatePaths := m.cfg.RotatePaths
 	cfgPSK := m.cfg.PSK
 	m.mu.RUnlock()
+	if isSplit && totalCarriers < 2 {
+		totalCarriers = 2
+	}
 
 	plane := ""
 	role := RoleBoth
+	slotIdx := 0
 
 	if normTr == "strata" {
 		seq := int(m.hybridSeq.Add(1) - 1)
+		slotIdx = seq
 		total := totalCarriers
 		if total < 1 {
 			total = 1
@@ -558,8 +596,28 @@ func (m *ClientManager) endpointForDial(ep carrier.Endpoint) (carrier.Endpoint, 
 				}
 			}
 		}
+		// In Split 2-Domain mode, route non-Vortex/H3 slots (ws/helix) strictly to UploadURL (odd) vs DownloadURL (even).
+		// Vortex and H3 carriers already split GET-DL / POST-UL natively across DownloadURL and UploadURL!
+		if isSplit && ep.Transport != "vortex" && ep.Transport != "h3" {
+			if slotIdx%2 == 1 {
+				role = RoleUL
+				ep = ep.EndpointForUpload()
+			} else {
+				role = RoleDL
+				ep = ep.EndpointForDownload()
+			}
+		}
 	} else {
-		if asym && totalCarriers >= 3 {
+		if isSplit && normTr != "vortex" && normTr != "h3" {
+			slot := int(m.hybridSeq.Add(1) - 1)
+			if slot%2 == 1 {
+				role = RoleUL
+				ep = ep.EndpointForUpload()
+			} else {
+				role = RoleDL
+				ep = ep.EndpointForDownload()
+			}
+		} else if asym && totalCarriers >= 3 {
 			slot := int(m.hybridSeq.Add(1)-1) % totalCarriers
 			if slot == 0 {
 				role = RoleBoth
@@ -1510,7 +1568,7 @@ func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.En
 	s.SetRekeyIntervalMin(int(m.rekeyIntervalMin.Load()))
 	isStrata := carrier.NormalizeTransport(ep.Transport) == "strata"
 	s.SetStrataMode(isStrata)
-	s.SetAsymmetricSwarm(asym && m.cfg.Carriers >= 3)
+	s.SetAsymmetricSwarm(ep.IsSplitDomain() || (asym && m.cfg.Carriers >= 3))
 	s.SetZeroRTTUsed(sh.EarlyAccepted)
 	s.SetTicketHandler(func(blob []byte) {
 		m.ticketMu.Lock()
@@ -1923,6 +1981,9 @@ func (m *ClientManager) watchdogLoop() {
 	lastRekeyAt := now
 	lastRotateAt := now
 	lastShadowHealAt := now
+	lastAutoHealAt := time.Time{}
+	var baseRTTMs int64
+	spikeStreak := 0
 
 	for {
 		select {
@@ -2088,6 +2149,74 @@ func (m *ClientManager) watchdogLoop() {
 							}
 						}(s, ep, badCID)
 					}
+				}
+			}
+
+			// 3c. Silent Clean-IP Auto-Heal: when active RTT spikes (>2.5x baseline and >220ms for 3 ticks)
+			//     on a Cloudflare Anycast endpoint, silently probe cleaner edge IPs and hot-swap Make-Before-Break!
+			if m.autoHealIP.Load() && !m.idleMode.Load() && hasActiveEp && carrier.IsAutoHealEligible(activeEp) &&
+				(lastAutoHealAt.IsZero() || tickNow.Sub(lastAutoHealAt) >= 3*time.Minute) {
+				var curRTT int64
+				switch {
+				case ss != nil:
+					curRTT = ss.Stats(0).RTTMs
+				case qs != nil:
+					curRTT = qs.Stats(0).RTTMs
+				case ps != nil:
+					curRTT = ps.Stats(0).RTTMs
+				case s != nil:
+					curRTT = s.Stats().RTTMs
+				}
+				if curRTT > 0 {
+					if baseRTTMs == 0 || curRTT < baseRTTMs {
+						baseRTTMs = curRTT
+					} else {
+						// Slowly relax baseline upward over time if link conditions shift
+						baseRTTMs = (baseRTTMs*31 + curRTT) / 32
+					}
+					if curRTT > 220 && baseRTTMs > 0 && curRTT*2 > baseRTTMs*5 {
+						spikeStreak++
+					} else {
+						spikeStreak = 0
+					}
+				}
+				if spikeStreak >= 3 && m.autoHealing.CompareAndSwap(false, true) {
+					spikeStreak = 0
+					lastAutoHealAt = tickNow
+					epCopy := activeEp
+					idxCopy := epIdx
+					rttSnap := curRTT
+					go func() {
+						defer m.autoHealing.Store(false)
+						pctx, pcancel := context.WithTimeout(m.ctx, 4*time.Second)
+						defer pcancel()
+						curIP := epCopy.ResolveIP
+						if healed, ok := m.healedIP.Load().(string); ok && healed != "" {
+							curIP = healed
+						}
+						bestIP, _, ok := carrier.ProbeBetterCleanIP(pctx, epCopy, curIP, rttSnap, false, nil)
+						if !ok || bestIP == "" {
+							return
+						}
+						m.mu.Lock()
+						if idxCopy < len(m.cfg.Endpoints) {
+							m.cfg.Endpoints[idxCopy].ResolveIP = bestIP
+						}
+						curSS := m.spectraSess
+						curQS := m.quantaSess
+						m.mu.Unlock()
+						m.healedIP.Store(bestIP)
+						m.autoHeals.Add(1)
+						if curSS != nil {
+							curSS.UpdateResolveIP(bestIP)
+						}
+						if curQS != nil {
+							curQS.UpdateResolveIP(bestIP)
+						}
+						carrier.EvictSharedH3All()
+						carrier.EvictSharedH2All()
+						m.TriggerRoaming()
+					}()
 				}
 			}
 

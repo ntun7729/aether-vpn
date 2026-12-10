@@ -131,6 +131,12 @@ type SyncConfig struct {
 	RekeyIntervalMin  int      `json:"rekey_interval_min"` // -1=off, 2|5|10|30
 	DialTimeoutSec    int      `json:"dial_timeout_sec"`   // 5|8|15
 	AutoReturnPrimary bool     `json:"auto_return_primary"`
+	AutoHealIP        bool     `json:"auto_heal_ip"`
+	DomainMode        string   `json:"domain_mode"` // "main" | "split"
+	MainDomain        string   `json:"main_domain,omitempty"`
+	UploadDomain      string   `json:"upload_domain,omitempty"`
+	DownloadDomain    string   `json:"download_domain,omitempty"`
+	DomainPool        []string `json:"domain_pool,omitempty"`
 	SessionTTLSec     int      `json:"session_ttl_sec"` // 60|90|180
 	DecoyURL          string   `json:"decoy_url"`       // live reverse-proxy decoy website URL
 	IdlePower         bool     `json:"idle_power"`
@@ -207,6 +213,12 @@ type SyncPatch struct {
 	RekeyIntervalMin  *int                `json:"rekey_interval_min"`
 	DialTimeoutSec    *int                `json:"dial_timeout_sec"`
 	AutoReturnPrimary *bool               `json:"auto_return_primary"`
+	AutoHealIP        *bool               `json:"auto_heal_ip"`
+	DomainMode        string              `json:"domain_mode"`
+	MainDomain        *string             `json:"main_domain"`
+	UploadDomain      *string             `json:"upload_domain"`
+	DownloadDomain    *string             `json:"download_domain"`
+	DomainPool        *FlexibleStringList `json:"domain_pool"`
 	SessionTTLSec     *int                `json:"session_ttl_sec"`
 	DecoyURL          *string             `json:"decoy_url"`
 	IdlePower         *bool               `json:"idle_power"`
@@ -285,6 +297,12 @@ type Server struct {
 	rekeyIntervalMin  int
 	dialTimeoutSec    int
 	autoReturnPrimary bool
+	autoHealIP        bool
+	domainMode        string
+	mainDomain        string
+	uploadDomain      string
+	downloadDomain    string
+	domainPool        []string
 	sessionTTLSec     int
 	decoyURL          string
 	idlePower         bool
@@ -294,6 +312,7 @@ type Server struct {
 	cfgModified       bool
 	statePath         string
 	stateMu           sync.Mutex
+	cfMgr             *CloudflaredManager
 
 	// Smooth 3-second rolling throughput meter (eliminates Envoy burst & browser poll jitter!)
 	rateMu      sync.RWMutex
@@ -515,7 +534,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		fecMode:           "auto",
 		totpPaths:         false,
 		zeroRTT:           true,
-		asymmetricSwarm:   true,
+		asymmetricSwarm:   strings.EqualFold(strings.TrimSpace(os.Getenv("DOMAIN_MODE")), "split"),
 		uaProfile:         "auto",
 		alpnMode:          "auto",
 		quicMode:          "full",
@@ -528,6 +547,12 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		rekeyIntervalMin:  10,
 		dialTimeoutSec:    8,
 		autoReturnPrimary: true,
+		autoHealIP:        true,
+		domainMode:        normalizeDomainMode(os.Getenv("DOMAIN_MODE")),
+		mainDomain:        cleanDomainValue(os.Getenv("MAIN_DOMAIN")),
+		uploadDomain:      cleanDomainValue(os.Getenv("UPLOAD_DOMAIN")),
+		downloadDomain:    cleanDomainValue(os.Getenv("DOWNLOAD_DOMAIN")),
+		domainPool:        parseDomainPool(strings.Split(os.Getenv("DOMAIN_POOL"), ",")),
 		sessionTTLSec:     90,
 		decoyURL:          strings.TrimSpace(decoyURL),
 		idlePower:         false,
@@ -866,6 +891,12 @@ func (s *Server) getSyncConfig() SyncConfig {
 		RekeyIntervalMin:  s.rekeyIntervalMin,
 		DialTimeoutSec:    s.dialTimeoutSec,
 		AutoReturnPrimary: s.autoReturnPrimary,
+		AutoHealIP:        s.autoHealIP,
+		DomainMode:        s.domainMode,
+		MainDomain:        s.mainDomain,
+		UploadDomain:      s.uploadDomain,
+		DownloadDomain:    s.downloadDomain,
+		DomainPool:        append([]string(nil), s.domainPool...),
 		SessionTTLSec:     s.sessionTTLSec,
 		DecoyURL:          s.decoyURL,
 		IdlePower:         s.idlePower,
@@ -1410,6 +1441,32 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	if patch.AutoReturnPrimary != nil {
 		s.autoReturnPrimary = *patch.AutoReturnPrimary
+	}
+	if patch.AutoHealIP != nil {
+		s.autoHealIP = *patch.AutoHealIP
+	}
+	if strings.TrimSpace(patch.DomainMode) != "" {
+		s.domainMode = normalizeDomainMode(patch.DomainMode)
+		// Auto-drive internal AsymmetricSwarm strictly from DomainMode (split => true, main => false).
+		s.asymmetricSwarm = s.domainMode == "split"
+	}
+	if patch.MainDomain != nil {
+		s.mainDomain = cleanDomainValue(*patch.MainDomain)
+		s.domainPool = addToDomainPool(s.domainPool, s.mainDomain)
+	}
+	if patch.UploadDomain != nil {
+		s.uploadDomain = cleanDomainValue(*patch.UploadDomain)
+		s.domainPool = addToDomainPool(s.domainPool, s.uploadDomain)
+	}
+	if patch.DownloadDomain != nil {
+		s.downloadDomain = cleanDomainValue(*patch.DownloadDomain)
+		s.domainPool = addToDomainPool(s.domainPool, s.downloadDomain)
+	}
+	if patch.DomainPool != nil {
+		s.domainPool = parseDomainPool([]string(*patch.DomainPool))
+		s.domainPool = addToDomainPool(s.domainPool, s.mainDomain)
+		s.domainPool = addToDomainPool(s.domainPool, s.uploadDomain)
+		s.domainPool = addToDomainPool(s.domainPool, s.downloadDomain)
 	}
 	if patch.SessionTTLSec != nil {
 		v := *patch.SessionTTLSec
@@ -2663,23 +2720,98 @@ func main() {
 		}
 	}()
 
-	// Optional embedded Cloudflare Tunnel connector (activated only when CF_TUNNEL_TOKEN is configured).
-	cfCtx, cfCancel := context.WithCancel(context.Background())
+	// Optional embedded Cloudflare Tunnel connector (supports CF_TUNNEL_TOKEN env OR live Dashboard override!).
+	var localH2Once sync.Once
+	var localH2Mu sync.Mutex
 	var localH2Srv *http.Server
-	if cfToken := strings.TrimSpace(os.Getenv("CF_TUNNEL_TOKEN")); cfToken != "" {
-		localH2Srv = startLocalH2Listener(srv, h2s, debugLogs)
-		startCloudflaredSupervisor(cfCtx, cfToken, debugLogs)
+	ensureLocalH2 := func() {
+		localH2Once.Do(func() {
+			s := startLocalH2Listener(srv, h2s, debugLogs)
+			localH2Mu.Lock()
+			localH2Srv = s
+			localH2Mu.Unlock()
+		})
 	}
+	srv.cfMgr = NewCloudflaredManager(srv.psk, srv.statePath, debugLogs, ensureLocalH2)
+	srv.cfMgr.StartIfConfigured()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
-	cfCancel()
+	if srv.cfMgr != nil {
+		srv.cfMgr.Stop()
+	}
 	srv.CloseAll()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if localH2Srv != nil {
-		_ = localH2Srv.Shutdown(ctx)
+	localH2Mu.Lock()
+	lh2 := localH2Srv
+	localH2Mu.Unlock()
+	if lh2 != nil {
+		_ = lh2.Shutdown(ctx)
 	}
 	_ = httpSrv.Shutdown(ctx)
+}
+
+func normalizeDomainMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "split") {
+		return "split"
+	}
+	return "main"
+}
+
+func cleanDomainValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			return strings.ToLower(strings.TrimSuffix(u.Host, "."))
+		}
+	}
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+}
+
+func parseDomainPool(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == '\n' || r == '\r' || r == ';' || r == ' ' || r == '\t'
+		}) {
+			d := cleanDomainValue(tok)
+			if d == "" {
+				continue
+			}
+			if _, dup := seen[d]; dup {
+				continue
+			}
+			seen[d] = struct{}{}
+			out = append(out, d)
+			if len(out) >= 16 {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func addToDomainPool(pool []string, dom string) []string {
+	d := cleanDomainValue(dom)
+	if d == "" {
+		return pool
+	}
+	for _, existing := range pool {
+		if strings.EqualFold(existing, d) {
+			return pool
+		}
+	}
+	if len(pool) >= 16 {
+		return pool
+	}
+	return append(pool, d)
 }
