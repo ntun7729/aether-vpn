@@ -47,6 +47,7 @@ type Guard struct {
 	AllowPrivate       bool
 	Resolver           *net.Resolver
 	LookupFn           func(ctx context.Context, host string) ([]net.IP, error)
+	FilterIPv6Fn       func() bool // When true and IPv4 candidates exist, skip IPv6 to avoid dead-v6 container stalls
 	MaxConcurrentDials int
 
 	semOnce sync.Once
@@ -136,6 +137,9 @@ func (g *Guard) ResolveAllAndValidate(ctx context.Context, host string) ([]net.I
 		} else {
 			v6 = append(v6, ip)
 		}
+	}
+	if g.FilterIPv6Fn != nil && g.FilterIPv6Fn() && len(v4) > 0 {
+		v6 = nil
 	}
 	// RFC 8305 interleaved address family order (IPv4 first for IPv4-first cloud containers)
 	ordered := make([]net.IP, 0, len(v4)+len(v6))
@@ -233,9 +237,9 @@ func (g *Guard) DialTCP(ctx context.Context, host string, port uint16, timeout t
 		}(ip)
 	}
 
-	// Launch IP #0 immediately; trigger next IP after 250ms OR instantly if an attempt fails fast!
+	// Launch IP #0 immediately; trigger next IP after 100ms OR instantly if an attempt fails fast!
 	launch(ips[0])
-	stagger := time.NewTimer(250 * time.Millisecond)
+	stagger := time.NewTimer(100 * time.Millisecond)
 	defer stagger.Stop()
 
 	var lastErr error
@@ -275,14 +279,14 @@ func (g *Guard) DialTCP(ctx context.Context, host string, port uint16, timeout t
 				}
 				launch(ips[started])
 				if started < maxTries {
-					stagger.Reset(250 * time.Millisecond)
+					stagger.Reset(100 * time.Millisecond)
 				}
 			}
 		case <-timerC:
 			if started < maxTries {
 				launch(ips[started])
 				if started < maxTries {
-					stagger.Reset(250 * time.Millisecond)
+					stagger.Reset(100 * time.Millisecond)
 				}
 			}
 		case <-dialCtx.Done():

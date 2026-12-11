@@ -152,6 +152,7 @@ type vpnInstance struct {
 	gamingMode    atomic.Bool
 	blocker       atomic.Pointer[adblock.Blocker]
 	router        atomic.Pointer[routing.Router]
+	hasCIDRRules  atomic.Bool
 	trafficSnap   *trafficSnapshot
 	rulesMu       sync.Mutex
 	adblockBlock  []string
@@ -316,6 +317,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		ProxyCIDRs:    routing.ParseRuleList(cfg.ProxyCIDRs),
 		BlockCIDRs:    routing.ParseRuleList(cfg.BlockCIDRs),
 	}
+	inst.hasCIDRRules.Store(len(inst.routingCfg.DirectCIDRs) > 0 || len(inst.routingCfg.ProxyCIDRs) > 0 || len(inst.routingCfg.BlockCIDRs) > 0)
 	if rtr := routing.New(inst.routingCfg); rtr != nil {
 		inst.router.Store(rtr)
 	}
@@ -467,12 +469,14 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &cc)
 	delay := tcpip.TCPDelayEnabled(false)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &delay)
-	rcvMax := 1 << 20
-	sndMax := 2 << 20
+	rcvMax := 4 << 20
+	sndMax := 4 << 20
+	tcpFwdWin := 2 << 20
 	if cfg.GamingMode {
 		// Anti-Bufferbloat: bound bulk TCP window so background updates never spike game/VoIP ping!
 		rcvMax = 256 * 1024
 		sndMax = 256 * 1024
+		tcpFwdWin = 512 << 10
 	}
 	rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: rcvMax}
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)
@@ -496,9 +500,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		{Destination: header.IPv6EmptySubnet, NIC: nicID},
 	})
 
-	// Forward all TCP connections with TCP_NODELAY + 0-RTT OpenStream + 512 KB lean forwarder window
+	// Forward all TCP connections with TCP_NODELAY + 0-RTT OpenStream + adaptive BDP forwarder window
 	// + immediate bidirectional abort on client RST/close (kills zombie downloads & uploads immediately!)
-	tcpFwd := tcp.NewForwarder(s, 512<<10, 1024, func(r *tcp.ForwarderRequest) {
+	tcpFwd := tcp.NewForwarder(s, tcpFwdWin, 1024, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
 		dstIP := id.LocalAddress.String()
 		// Instant local TCP RST for DoT (port 853) when BlockDoT is enabled or probing virtual DNS IP
@@ -536,13 +540,17 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		srcIP := id.RemoteAddress.String()
 		srcPort := int(id.RemotePort)
 		if routeAct == routing.ActionBlock {
-			inst.trafficSnap.Record(resolveAppLabel(6, srcIP, srcPort, dstIP, int(id.LocalPort)), dstHost, "BLOCK", "TCP", 0, 0)
+			go func(host string) {
+				inst.trafficSnap.Record(resolveAppLabel(6, srcIP, srcPort, dstIP, int(id.LocalPort)), host, "BLOCK", "TCP", 0, 0)
+			}(dstHost)
 			r.Complete(true)
 			return
 		}
 		if routeAct != routing.ActionDirect && dstHost != dstIP {
 			if blk := inst.blocker.Load(); blk != nil && blk.IsBlocked(dstHost) {
-				inst.trafficSnap.Record(resolveAppLabel(6, srcIP, srcPort, dstIP, int(id.LocalPort)), dstHost, "ADBLOCK", "TCP", 0, 0)
+				go func(host string) {
+					inst.trafficSnap.Record(resolveAppLabel(6, srcIP, srcPort, dstIP, int(id.LocalPort)), host, "ADBLOCK", "TCP", 0, 0)
+				}(dstHost)
 				r.Complete(true)
 				return
 			}
@@ -558,14 +566,21 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		localConn := gonet.NewTCPConn(&wq, ep)
 		go func() {
 			defer localConn.Close()
-			appLabel := resolveAppLabel(6, srcIP, srcPort, dstIP, int(id.LocalPort))
+			// Resolve Android UID -> App label off the TCP/TLS handshake hot path so JNI/Binder IPC
+			// never adds latency to ClientHello or OpenStreamWithEarlyData!
+			var appLabel string
+			appReady := make(chan struct{})
+			go func() {
+				appLabel = resolveAppLabel(6, srcIP, srcPort, dstIP, int(id.LocalPort))
+				close(appReady)
+			}()
 			var peeked []byte
 			// When FakeIP is OFF, peek TLS ClientHello SNI on port 443 so local AdBlock & domain routing still work!
 			if dstHost == dstIP && id.LocalPort == 443 {
 				blk := inst.blocker.Load()
 				rtr := inst.router.Load()
 				if (blk != nil && blk.Enabled()) || (rtr != nil && rtr.HasRules()) {
-					peekBuf := make([]byte, 2048)
+					peekBuf := make([]byte, 4096)
 					_ = localConn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 					n, perr := localConn.Read(peekBuf)
 					_ = localConn.SetReadDeadline(time.Time{})
@@ -577,11 +592,17 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 								routeAct = rtr.Match(dstHost, dstIP)
 							}
 							if routeAct == routing.ActionBlock {
-								inst.trafficSnap.Record(appLabel, dstHost, "BLOCK", "TCP", 0, 0)
+								go func(host string) {
+									<-appReady
+									inst.trafficSnap.Record(appLabel, host, "BLOCK", "TCP", 0, 0)
+								}(dstHost)
 								return
 							}
 							if routeAct != routing.ActionDirect && blk != nil && blk.IsBlocked(dstHost) {
-								inst.trafficSnap.Record(appLabel, dstHost, "ADBLOCK", "TCP", 0, 0)
+								go func(host string) {
+									<-appReady
+									inst.trafficSnap.Record(appLabel, host, "ADBLOCK", "TCP", 0, 0)
+								}(dstHost)
 								return
 							}
 						}
@@ -589,9 +610,28 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 						return
 					}
 				}
+			} else if dstHost != dstIP && routeAct != routing.ActionDirect && (id.LocalPort == 443 || id.LocalPort == 80) {
+				// Fast 0-RTT ClientHello / HTTP GET peek (<=6ms cap): Android writes ClientHello into local TUN
+				// in <1ms after TCP handshake, letting it ride inside the 0-RTT StreamOpen envelope in ONE flight!
+				peekBuf := make([]byte, 4096)
+				_ = localConn.SetReadDeadline(time.Now().Add(6 * time.Millisecond))
+				n, perr := localConn.Read(peekBuf)
+				_ = localConn.SetReadDeadline(time.Time{})
+				if n > 0 {
+					peeked = peekBuf[:n]
+				} else if perr != nil {
+					if ne, ok := perr.(net.Error); !ok || !ne.Timeout() {
+						return
+					}
+				}
 			}
 			if routeAct == routing.ActionDirect {
-				inst.trafficSnap.Record(appLabel, dstHost, "DIRECT", "TCP", 0, 0)
+				recDone := make(chan struct{})
+				go func(host string) {
+					<-appReady
+					inst.trafficSnap.Record(appLabel, host, "DIRECT", "TCP", 0, 0)
+					close(recDone)
+				}(dstHost)
 				dialer := &net.Dialer{Timeout: 10 * time.Second}
 				directConn, derr := dialer.DialContext(inst.ctx, "tcp", net.JoinHostPort(dstHost, strconv.Itoa(int(id.LocalPort))))
 				if derr != nil {
@@ -621,6 +661,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					n, cerr := io.CopyBuffer(directConn, localConn, *bufPtr)
 					if n > 0 {
 						inst.directTx.Add(uint64(n))
+						<-recDone
 						inst.trafficSnap.AddBytes(appLabel, dstHost, "DIRECT", uint64(n), 0)
 					}
 					if cerr != nil {
@@ -639,6 +680,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					n, cerr := io.CopyBuffer(localConn, directConn, *bufPtr)
 					if n > 0 {
 						inst.directRx.Add(uint64(n))
+						<-recDone
 						inst.trafficSnap.AddBytes(appLabel, dstHost, "DIRECT", 0, uint64(n))
 					}
 					if cerr != nil {
@@ -651,7 +693,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				wg.Wait()
 				return
 			}
-			inst.trafficSnap.Record(appLabel, dstHost, "PROXY", "TCP", 0, 0)
+			recDone := make(chan struct{})
+			go func(host string) {
+				<-appReady
+				inst.trafficSnap.Record(appLabel, host, "PROXY", "TCP", 0, 0)
+				close(recDone)
+			}(dstHost)
 			openCtx, openCancel := context.WithTimeout(inst.ctx, 15*time.Second)
 			st, err := mgr.OpenStreamWithEarlyData(openCtx, dstHost, id.LocalPort, peeked)
 			openCancel()
@@ -672,6 +719,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				defer session.CopyBufPool.Put(bufPtr)
 				n, cerr := io.CopyBuffer(st, localConn, *bufPtr)
 				if n > 0 {
+					<-recDone
 					inst.trafficSnap.AddBytes(appLabel, dstHost, "PROXY", uint64(n), 0)
 				}
 				if cerr != nil {
@@ -688,6 +736,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				defer session.CopyBufPool.Put(bufPtr)
 				n, cerr := io.CopyBuffer(localConn, st, *bufPtr)
 				if n > 0 {
+					<-recDone
 					inst.trafficSnap.AddBytes(appLabel, dstHost, "PROXY", 0, uint64(n))
 				}
 				if cerr != nil {
@@ -845,7 +894,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			inst.udpFlows[flowID] = entry
 			inst.udpMu.Unlock()
 			if isFakeUDP {
-				inst.trafficSnap.Record(resolveAppLabel(17, clientSrcIP, int(clientSrcPort), dstIP, int(id.LocalPort)), dstHost, "PROXY", "UDP", 0, 0)
+				go func(host string) {
+					inst.trafficSnap.Record(resolveAppLabel(17, clientSrcIP, int(clientSrcPort), dstIP, int(id.LocalPort)), host, "PROXY", "UDP", 0, 0)
+				}(dstHost)
 			}
 		} else {
 			// True Full-Cone NAT (RFC 4787 Endpoint-Independent Mapping):
@@ -878,7 +929,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				inst.natFlowBySrc[natKey] = flowID
 			}
 			inst.udpMu.Unlock()
-			inst.trafficSnap.Record(resolveAppLabel(17, clientSrcIP, int(clientSrcPort), dstIP, int(id.LocalPort)), dstHost, "PROXY", "UDP", 0, 0)
+			go func(host string) {
+				inst.trafficSnap.Record(resolveAppLabel(17, clientSrcIP, int(clientSrcPort), dstIP, int(id.LocalPort)), host, "PROXY", "UDP", 0, 0)
+			}(dstHost)
 		}
 
 		idleTTL := udpIdleTTL
@@ -960,14 +1013,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					}
 					// FakeIP Zero-Latency DNS (<0.5ms local A resolution -> 1-RTT TCP/QUIC open via server DNS cache!)
 					// Skip FakeIP allocation when CIDR routing rules are active so real IPs match CIDR rules accurately.
-					hasCIDRRules := false
-					inst.rulesMu.Lock()
-					hasCIDRRules = len(inst.routingCfg.DirectCIDRs) > 0 || len(inst.routingCfg.ProxyCIDRs) > 0 || len(inst.routingCfg.BlockCIDRs) > 0
-					inst.rulesMu.Unlock()
-					if inst.fakeIPEnabled.Load() && !hasCIDRRules {
+					if inst.fakeIPEnabled.Load() && !inst.hasCIDRRules.Load() {
 						if dom, ok := adns.ParseAQuery(pkt); ok {
 							if fakeAddr := inst.fakeIP.Allocate(dom); fakeAddr != nil {
-								if resp := adns.BuildAResponse(pkt, fakeAddr, 15); resp != nil {
+								if resp := adns.BuildAResponse(pkt, fakeAddr, 60); resp != nil {
 									_, _ = localUDP.Write(resp)
 									continue
 								}
@@ -1407,8 +1456,8 @@ func (inst *vpnInstance) applyGamingModeLive(enabled bool) {
 		inst.mgr.SetGamingMode(enabled)
 	}
 	if inst.ipStack != nil {
-		rcvMax := 1 << 20
-		sndMax := 2 << 20
+		rcvMax := 4 << 20
+		sndMax := 4 << 20
 		if enabled {
 			rcvMax = 256 * 1024
 			sndMax = 256 * 1024
@@ -1585,6 +1634,7 @@ func PushConfigJSON(configJSON string) error {
 			if hasBC {
 				inst.routingCfg.BlockCIDRs = routing.ParseRuleList(p.BlockCIDRs)
 			}
+			inst.hasCIDRRules.Store(len(inst.routingCfg.DirectCIDRs) > 0 || len(inst.routingCfg.ProxyCIDRs) > 0 || len(inst.routingCfg.BlockCIDRs) > 0)
 			inst.router.Store(routing.New(inst.routingCfg))
 			inst.rulesMu.Unlock()
 			inst.dnsCache.Flush()

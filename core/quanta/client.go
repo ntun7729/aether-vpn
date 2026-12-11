@@ -738,7 +738,11 @@ func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.E
 	}
 	reqURL := s.dataURL()
 	if s.useH3.Load() {
-		lane := int(s.h3LaneRR.Add(1) % 2)
+		lanes := uint64(2)
+		if s.activeStreams.Load() >= 8 {
+			lanes = 3 // Adaptive 3rd QUIC lane during parallel image/web bursts (e.g. Manhua chapters)
+		}
+		lane := int(s.h3LaneRR.Add(1) % lanes)
 		lease, err := carrier.AcquireSharedH3Lane(ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		if err == nil {
 			return reqURL, s.ep, lease, nil, nil

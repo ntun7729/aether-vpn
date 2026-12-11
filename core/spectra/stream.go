@@ -241,8 +241,8 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 	}
 
 	var initEmbed []byte
-	// Allow up to 2560B 0-RTT piggybacking so modern PQ TLS 1.3 ClientHellos (~1.5KB)
-	// ride inside the opening envelope in a single flight (fits cleanly inside maxEnvelopeWire=4096).
+	// Allow up to 3200B 0-RTT piggybacking so modern PQ TLS 1.3 ClientHellos (even with large
+	// extensions / cookies) ride inside the opening envelope in a single flight (fits cleanly inside maxEnvelopeWire=4096).
 	if len(initialPayload) > 0 && len(initialPayload) <= MaxZeroRTTInitialData {
 		initEmbed = initialPayload
 	}
@@ -466,7 +466,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 			return 0, err
 		}
 		st.txBuf = wire[:0]
-		if err := st.writeFramedBytesLocked(wire); err != nil {
+		if err := st.writeFramedBytesLocked(wire, true); err != nil {
 			return 0, err
 		}
 		st.txRaw = true
@@ -487,19 +487,25 @@ func (st *Stream) Write(p []byte) (int, error) {
 		st.txChunks++
 		wire, err := st.sc.EncodeChunk(st.txBuf, chunk, 0, padLen)
 		if err != nil {
+			if st.isServer && st.flusher != nil && written > 0 {
+				st.flusher.Flush()
+			}
 			return written, err
 		}
 		st.txBuf = wire[:0]
-		if err := st.writeFramedBytesLocked(wire); err != nil {
+		if err := st.writeFramedBytesLocked(wire, false); err != nil {
 			return written, err
 		}
 		written += len(chunk)
 		p = p[len(chunk):]
 	}
+	if st.isServer && st.flusher != nil && written > 0 {
+		st.flusher.Flush()
+	}
 	return written, nil
 }
 
-func (st *Stream) writeFramedBytesLocked(wire []byte) error {
+func (st *Stream) writeFramedBytesLocked(wire []byte, flush bool) error {
 	if st.qStream != nil {
 		n, err := st.qStream.Write(wire)
 		if n > 0 && st.onTx != nil {
@@ -515,7 +521,9 @@ func (st *Stream) writeFramedBytesLocked(wire []byte) error {
 		if err != nil {
 			return err
 		}
-		st.flusher.Flush()
+		if flush && st.flusher != nil {
+			st.flusher.Flush()
+		}
 		return nil
 	}
 	n, err := st.pipe.Write(wire)
@@ -567,7 +575,7 @@ func (st *Stream) CloseWrite() error {
 	if !st.txRaw && st.sc != nil && (st.qStream != nil || st.isServer || st.pipe != nil) {
 		if wire, err := st.sc.EncodeChunk(st.txBuf, nil, FlagFIN, 0); err == nil {
 			st.txBuf = wire[:0]
-			_ = st.writeFramedBytesLocked(wire)
+			_ = st.writeFramedBytesLocked(wire, true)
 		}
 	}
 	if st.qStream != nil {

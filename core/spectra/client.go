@@ -1303,7 +1303,11 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 		rt = s.realityH2
 		reqURL = fmt.Sprintf("https://%s%s", net.JoinHostPort(s.realityCoverSNI(), s.directTargetPort()), RotatingEdgePaths[int(s.pathSeq.Add(1))%len(RotatingEdgePaths)])
 	} else if s.useH3.Load() {
-		lane := int(s.h3LaneRR.Add(1) % 2)
+		lanes := uint64(2)
+		if s.activeStreams.Load() >= 8 {
+			lanes = 3 // Adaptive 3rd QUIC lane during parallel image/web bursts (e.g. Manhua chapters)
+		}
+		lane := int(s.h3LaneRR.Add(1) % lanes)
 		l, err := carrier.AcquireSharedH3Lane(st.ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		if err != nil {
 			// Seamless H3 -> H2 data-stream fallback when UDP/443 fails mid-session!

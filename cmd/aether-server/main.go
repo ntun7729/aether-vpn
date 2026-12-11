@@ -579,6 +579,12 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		ticketReplay: acrypto.NewTicketReplayGuard(),
 		sessions:     make(map[[16]byte]*serverSession),
 	}
+	guard.FilterIPv6Fn = func() bool {
+		s.cfgMu.RLock()
+		v := s.filterAAAA
+		s.cfgMu.RUnlock()
+		return v
+	}
 	s.loadPersistedConfig()
 	s.adblockMgr.Start(s.stopCh)
 	s.initPhantomServer()
@@ -2674,8 +2680,9 @@ func main() {
 
 	srv := NewServer(psk, adminKey, tunnelPath, allowPrivate, adblockSNI, blockDoT, upstreamDNS, decoyURL)
 	h2s := &http2.Server{
+		MaxConcurrentStreams:         1024,
 		MaxReadFrameSize:             256 * 1024,
-		MaxUploadBufferPerConnection: 8 << 20,
+		MaxUploadBufferPerConnection: 16 << 20,
 		MaxUploadBufferPerStream:     4 << 20,
 		ReadIdleTimeout:              30 * time.Second,
 		PingTimeout:                  10 * time.Second,
