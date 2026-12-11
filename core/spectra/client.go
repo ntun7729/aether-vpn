@@ -194,6 +194,9 @@ type ClientSession struct {
 	udpMode         atomic.Value // datagram | priority-lane | control
 	pathSeq         atomic.Uint64
 	h3LaneRR        atomic.Uint64
+	laneStreams     [3]atomic.Int32
+	laneBulk        [3]atomic.Int32
+	lane2Warming    atomic.Bool
 
 	// Direct VPS QUIC state
 	directMu      sync.RWMutex
@@ -382,7 +385,7 @@ func DialSession(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig
 		windowProfile:    "auto",
 		rekeyIntervalMin: 10,
 		ctrlHiCh:         make(chan ctrlMsg, 128),
-		udpSendCh:        [2]chan ctrlMsg{make(chan ctrlMsg, 256), make(chan ctrlMsg, 256)},
+		udpSendCh:        [2]chan ctrlMsg{make(chan ctrlMsg, 1024), make(chan ctrlMsg, 1024)},
 		ctx:              sctx,
 		cancel:           scancel,
 		onDead:           onDead,
@@ -1293,6 +1296,39 @@ func (s *ClientSession) openDirectQUICStream(ctx context.Context) (*quic.Stream,
 	return qc.OpenStreamSync(ctx)
 }
 
+// pickAdaptiveH3Lane chooses a warm QUIC/HTTP3 lane adaptively for every workload:
+//   - Single / light interactive flow with no active bulk streams -> warm Lane 0 (zero CWND competition).
+//   - Bulk video/download active -> routes new interactive/seek/comment streams onto the uncongested warm lane.
+//   - Never stalls a live request on a cold/unprewarmed QUIC handshake; warms Lane 2 asynchronously only under heavy bursts.
+func (s *ClientSession) pickAdaptiveH3Lane() int {
+	warm1 := carrier.IsSharedH3LaneWarm(s.ep, s.host, s.port, MaxStreamsPerSharedConn, 1)
+	warm2 := carrier.IsSharedH3LaneWarm(s.ep, s.host, s.port, MaxStreamsPerSharedConn, 2)
+	if !warm2 && s.activeStreams.Load() >= 12 && s.lane2Warming.CompareAndSwap(false, true) {
+		carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 2)
+	}
+	if !warm1 {
+		return 0
+	}
+	totalBulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
+	if totalBulk == 0 && s.activeStreams.Load() <= 2 {
+		return 0
+	}
+	bestLane := 0
+	bestScore := s.laneBulk[0].Load()*100 + s.laneStreams[0].Load()
+	score1 := s.laneBulk[1].Load()*100 + s.laneStreams[1].Load()
+	if score1 < bestScore {
+		bestLane = 1
+		bestScore = score1
+	}
+	if warm2 {
+		score2 := s.laneBulk[2].Load()*100 + s.laneStreams[2].Load()
+		if score2 < bestScore {
+			bestLane = 2
+		}
+	}
+	return bestLane
+}
+
 func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 	var rt http.RoundTripper
 	var reqURL string
@@ -1303,11 +1339,7 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 		rt = s.realityH2
 		reqURL = fmt.Sprintf("https://%s%s", net.JoinHostPort(s.realityCoverSNI(), s.directTargetPort()), RotatingEdgePaths[int(s.pathSeq.Add(1))%len(RotatingEdgePaths)])
 	} else if s.useH3.Load() {
-		lanes := uint64(2)
-		if s.activeStreams.Load() >= 8 {
-			lanes = 3 // Adaptive 3rd QUIC lane during parallel image/web bursts (e.g. Manhua chapters)
-		}
-		lane := int(s.h3LaneRR.Add(1) % lanes)
+		lane := s.pickAdaptiveH3Lane()
 		l, err := carrier.AcquireSharedH3Lane(st.ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		if err != nil {
 			// Seamless H3 -> H2 data-stream fallback when UDP/443 fails mid-session!
@@ -1345,6 +1377,7 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 			}
 			st.h3Lease = l
 			st.respMu.Unlock()
+			st.attachH3Lane(lane)
 			h3Lease = l
 			rt = l
 			reqURL = s.nextEdgeURL()
@@ -1982,13 +2015,23 @@ func (s *ClientSession) SendUDP(flowID uint32, host string, port uint16, payload
 		}
 		return nil
 	}
-	slot := int(flowID & 1)
+	// Isolate Express Interactive UDP (DNS, Gaming, VoIP, small QUIC control/ACKs) on Slot 0
+	// away from Bulk UDP/443 media (YouTube/Instagram QUIC video) on Slot 1!
+	slot := 0
+	if port == 443 && len(payload) > 600 {
+		slot = 1
+	}
 	select {
 	case s.udpSendCh[slot] <- ctrlMsg{msgType: CtrlUDP, payload: buf}:
 		return nil
 	default:
 		return nil
 	}
+}
+
+// DatagramActive reports whether true unreliable RFC 9221 QUIC datagrams (Direct VPS) are active.
+func (s *ClientSession) DatagramActive() bool {
+	return s.datagramActive.Load()
 }
 
 func (s *ClientSession) SendConfigSync(payload []byte) error {

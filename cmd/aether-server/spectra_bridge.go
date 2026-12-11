@@ -203,12 +203,12 @@ func (s *Server) handleSpectraUDP(sess *spectra.ServerSession, flowID uint32, ad
 		)
 		return
 	}
-	if quicMode == "dns_only" || (quicMode == "force_tcp" && addr.Port == 443) {
-		return
-	}
 	if blocker != nil && blocker.Enabled() && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
 		s.adblockMgr.RecordBlocked(addr.Host)
 		sess.RecordBlockedConn(addr.Host, addr.Port)
+		return
+	}
+	if quicMode == "dns_only" || (quicMode == "force_tcp" && addr.Port == 443) || (quicMode == "auto" && addr.Port == 443 && !sess.DatagramActive()) {
 		return
 	}
 

@@ -750,7 +750,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 
 		// Keep per-stream strict FIFO ordering: priority can only monotonically step down (P0 -> P1 -> P2).
 		prio := 2
-		if !s.bulkMode.Load() && len(chunk) <= interactiveMaxBytes && s.txCells.Load() < 8 && s.txBytes.Load() < 16*1024 {
+		if !s.bulkMode.Load() && len(chunk) <= 16*1024 && s.txBytes.Load() < 64*1024 {
 			prio = 1
 		} else {
 			s.bulkMode.Store(true)

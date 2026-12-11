@@ -17,7 +17,7 @@ import (
 	"github.com/aether-vpn/aether/core/session"
 )
 
-const serverVersion = "18.2.1"
+const serverVersion = "18.2.2"
 
 // readMemUsageMB reads heap live bytes & total runtime memory lock-free via runtime/metrics (zero STW pause!).
 func readMemUsageMB() (allocMB, sysMB float64) {
@@ -2891,7 +2891,8 @@ const dashboardHTML = `<!doctype html>
           <fieldset class="sync-col-2">
             <legend class="field-label">QUIC / UDP Mode</legend>
             <div class="seg-group seg-wrap" role="radiogroup" aria-label="QUIC and UDP mode">
-              <label class="seg-pill"><input type="radio" name="quic_mode" value="full" data-label="Full QUIC" checked>Full QUIC</label>
+              <label class="seg-pill"><input type="radio" name="quic_mode" value="auto" data-label="Auto Smart" checked>Auto (Smart)</label>
+              <label class="seg-pill"><input type="radio" name="quic_mode" value="full" data-label="Full QUIC">Full QUIC</label>
               <label class="seg-pill"><input type="radio" name="quic_mode" value="force_tcp" data-label="Force TCP">Force TCP</label>
               <label class="seg-pill"><input type="radio" name="quic_mode" value="dns_only" data-label="DNS Only">DNS Only</label>
             </div>
@@ -4359,7 +4360,7 @@ const dashboardHTML = `<!doctype html>
     var fragDelayMs = typeof sc.frag_delay_ms === 'number' ? sc.frag_delay_ms : parseInt(getCheckedVal('frag_delay_ms', '0'), 10);
     var uaProfile = sc.ua_profile || getCheckedVal('ua_profile', 'auto');
     var alpnMode = sc.alpn_mode || getCheckedVal('alpn_mode', 'auto');
-    var quicMode = sc.quic_mode || getCheckedVal('quic_mode', 'full');
+    var quicMode = sc.quic_mode || getCheckedVal('quic_mode', 'auto');
     var windowProfile = sc.window_profile || getCheckedVal('window_profile', 'auto');
     var stripedMode = sc.striped_mode || getCheckedVal('striped_mode', 'smart');
     var chaffMode = sc.chaff_mode || getCheckedVal('chaff_mode', 'off');

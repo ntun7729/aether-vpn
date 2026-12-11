@@ -72,6 +72,12 @@ type Stream struct {
 	ulH3Lease     *carrier.SharedH3Lease
 	ulH2Lease     *carrier.SharedH2Lease
 
+	laneMu     sync.Mutex
+	h3Lane     int
+	laneBulk   bool
+	laneClosed bool
+	totalIO    atomic.Int64
+
 	respReady    chan struct{}
 	respOnce     sync.Once
 	respMu       sync.Mutex
@@ -117,6 +123,7 @@ func newClientStream(
 		openedCh:   make(chan struct{}),
 		respReady:  make(chan struct{}),
 		readDeadCh: make(chan struct{}, 1),
+		h3Lane:     -1,
 	}
 	// If app opens a server-speaks-first protocol and neither Reads nor Writes immediately,
 	// flush the 0-RTT Open Header after 12ms so server dials immediately.
@@ -159,6 +166,56 @@ func newServerStream(
 	st.opened = true
 	st.openedFlag.Store(true)
 	return st
+}
+
+func (s *Stream) attachH3Lane(lane int) {
+	if s.isServer || s.clientSess == nil || lane < 0 || lane >= 3 {
+		return
+	}
+	s.laneMu.Lock()
+	if s.laneClosed || s.h3Lane >= 0 {
+		s.laneMu.Unlock()
+		return
+	}
+	s.h3Lane = lane
+	s.clientSess.laneStreams[lane].Add(1)
+	if s.laneBulk {
+		s.clientSess.laneBulk[lane].Add(1)
+	}
+	s.laneMu.Unlock()
+}
+
+func (s *Stream) trackStreamIO(n int64) {
+	if s.isServer || s.clientSess == nil || n <= 0 {
+		return
+	}
+	if s.totalIO.Add(n) < 256*1024 {
+		return
+	}
+	s.laneMu.Lock()
+	if !s.laneClosed && !s.laneBulk {
+		s.laneBulk = true
+		if s.h3Lane >= 0 && s.h3Lane < 3 {
+			s.clientSess.laneBulk[s.h3Lane].Add(1)
+		}
+	}
+	s.laneMu.Unlock()
+}
+
+func (s *Stream) detachH3Lane() {
+	if s.isServer || s.clientSess == nil {
+		return
+	}
+	s.laneMu.Lock()
+	s.laneClosed = true
+	if s.h3Lane >= 0 && s.h3Lane < 3 {
+		s.clientSess.laneStreams[s.h3Lane].Add(-1)
+		if s.laneBulk {
+			s.clientSess.laneBulk[s.h3Lane].Add(-1)
+		}
+		s.h3Lane = -1
+	}
+	s.laneMu.Unlock()
 }
 
 func (s *Stream) setResp(resp *http.Response, err error) {
@@ -381,7 +438,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 		return consumedFirst, nil
 	}
 
-	reqURL, ep, h3Lease, h2Lease, lerr := s.clientSess.acquireDataLease(s.ctx)
+	reqURL, ep, h3Lease, h2Lease, h3Lane, lerr := s.clientSess.acquireDataLease(s.ctx)
 	if lerr != nil {
 		s.opened = true
 		s.openErr = lerr
@@ -420,6 +477,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 	s.pipe = ap
 	s.h3Lease = h3Lease
 	s.h2Lease = h2Lease
+	s.attachH3Lane(h3Lane)
 	s.initWriteDone = initDone
 	s.opened = true
 	s.openedFlag.Store(true)
@@ -533,6 +591,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 			}
 		}
 		writtenPayload += len(chunks[i])
+		s.trackStreamIO(int64(len(chunks[i])))
 		if s.onTx != nil {
 			s.onTx(int64(len(chunks[i])))
 		}
@@ -756,8 +815,11 @@ func (s *Stream) Read(p []byte) (int, error) {
 			}
 			return 0, err
 		}
-		if len(payload) > 0 && s.onRx != nil {
-			s.onRx(int64(len(payload)))
+		if len(payload) > 0 {
+			s.trackStreamIO(int64(len(payload)))
+			if s.onRx != nil {
+				s.onRx(int64(len(payload)))
+			}
 		}
 		if flags&FlagFIN != 0 {
 			s.eof = true
@@ -780,6 +842,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 func (s *Stream) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.detachH3Lane()
 		s.cancel()
 
 		if !s.isServer {

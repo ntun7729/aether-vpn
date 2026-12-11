@@ -197,7 +197,7 @@ data class AetherConfig(
     val uaProfile: String = "auto", // auto | chrome | firefox | safari | ios | api_sdk | random
     val customReferer: String = "",
     val alpnMode: String = "auto", // auto | http/1.1 | h2 | h3
-    val quicMode: String = "full", // full | force_tcp | dns_only
+    val quicMode: String = "auto", // auto | full | force_tcp | dns_only
     val windowProfile: String = "auto", // auto | max | balanced | gaming
     val stripedMode: String = "smart", // smart | pinned | striped
     val customPath: String = "/ws/sync", // e.g. /ws/sync, /api/v2/events, /cdn/assets/sync
@@ -493,7 +493,7 @@ data class AetherConfig(
             put("zero_rtt", zeroRtt)
             put("asymmetric_swarm", domainMode.equals("split", ignoreCase = true))
             if (directZeroCopy) put("direct_zero_copy", true)
-            put("quic_mode", quicMode.trim().ifBlank { "full" })
+            put("quic_mode", quicMode.trim().ifBlank { "auto" })
             put("chaff_mode", chaffMode.trim().ifBlank { "off" })
             put("rotate_paths", rotatePaths)
             put("conn_rotate_sec", connRotateSec)
@@ -558,7 +558,7 @@ data class AetherConfig(
         put("ua_profile", uaProfile.ifBlank { "auto" })
         put("custom_referer", customReferer.trim())
         put("alpn_mode", alpnMode.ifBlank { "auto" })
-        put("quic_mode", quicMode.ifBlank { "full" })
+        put("quic_mode", quicMode.ifBlank { "auto" })
         put("window_profile", windowProfile.ifBlank { "auto" })
         put("striped_mode", stripedMode.ifBlank { "smart" })
         val cleanPath = customPath.trim().trimEnd('/').let { if (it.isBlank() || it == "/health") "/ws/sync" else if (it.startsWith("/")) it else "/$it" }
@@ -1175,7 +1175,7 @@ object ConfigStore {
             uaProfile = p.getString("ua_profile", "auto") ?: "auto",
             customReferer = p.getString("custom_referer", "") ?: "",
             alpnMode = p.getString("alpn_mode", "auto") ?: "auto",
-            quicMode = p.getString("quic_mode", "full") ?: "full",
+            quicMode = p.getString("quic_mode", "auto") ?: "auto",
             windowProfile = p.getString("window_profile", "auto") ?: "auto",
             stripedMode = p.getString("striped_mode", "smart") ?: "smart",
             customPath = p.getString("custom_path", "/ws/sync") ?: "/ws/sync",

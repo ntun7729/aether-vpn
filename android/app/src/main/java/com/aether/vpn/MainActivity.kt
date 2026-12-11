@@ -771,11 +771,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "18.2.1"
+    val name = pi.versionName ?: "18.2.2"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "18.2.1" to 62L
+    "18.2.2" to 63L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -4875,7 +4875,7 @@ private fun DnsShieldSubScreen(
     val palette = LocalAetherPalette.current
     var selectedDns by remember(cfg.dnsPreset, pullGen) { mutableStateOf(cfg.dnsPreset.ifBlank { "adguard" }) }
     var customDns by remember(cfg.customDns, pullGen) { mutableStateOf(cfg.customDns) }
-    var selectedQuic by remember(cfg.quicMode, pullGen) { mutableStateOf(cfg.quicMode.ifBlank { "full" }) }
+    var selectedQuic by remember(cfg.quicMode, pullGen) { mutableStateOf(cfg.quicMode.ifBlank { "auto" }) }
     var blockDot by remember(cfg.blockDot, pullGen) { mutableStateOf(cfg.blockDot) }
     var selectedAdblockPreset by remember(cfg.adblockPreset, pullGen) { mutableStateOf(cfg.adblockPreset.ifBlank { "hagezi_light" }) }
     var adblockCustomUrls by remember(cfg.adblockCustomUrls, pullGen) { mutableStateOf(cfg.adblockCustomUrls) }
@@ -4907,7 +4907,7 @@ private fun DnsShieldSubScreen(
 
     val isDirty = !selectedDns.equals(cfg.dnsPreset.ifBlank { "adguard" }, ignoreCase = true) ||
         customDns.trim() != cfg.customDns.trim() ||
-        !selectedQuic.equals(cfg.quicMode.ifBlank { "full" }, ignoreCase = true) ||
+        !selectedQuic.equals(cfg.quicMode.ifBlank { "auto" }, ignoreCase = true) ||
         blockDot != cfg.blockDot ||
         !selectedAdblockPreset.equals(cfg.adblockPreset.ifBlank { "hagezi_light" }, ignoreCase = true) ||
         adblockCustomUrls.trim() != cfg.adblockCustomUrls.trim() ||
@@ -4954,6 +4954,7 @@ private fun DnsShieldSubScreen(
     )
 
     val quicModes = listOf(
+        Triple("auto", "Auto (Smart)", "Best YT/Apps"),
         Triple("full", "Full QUIC", "All UDP"),
         Triple("force_tcp", "Force TCP", "Block UDP 443"),
         Triple("dns_only", "DNS Only", "UDP 53 Only")

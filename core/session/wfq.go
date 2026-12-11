@@ -14,7 +14,7 @@ const (
 	TierRealtimeUDP     = 2 // Gaming / Voice / QUIC UDP
 	TierBulk            = 3 // Sustained bulk TCP downloads/uploads (>= 32 KB)
 
-	FastStartByteBudget = 32 * 1024 // First 32 KB of every stream stays in Tier 1 for instant page opens!
+	FastStartByteBudget = 64 * 1024 // First 64 KB of every stream stays in Tier 1 (TLS, comments, seek headers, page opens!)
 	CoalesceMaxBytes    = 1360      // Max target bundle size for tiny interactive frames
 	CoalesceMaxFrames   = 8
 	CoalesceMicroWindow = 2 * time.Millisecond

@@ -82,6 +82,12 @@ type Stream struct {
 	ulH3Lease     *carrier.SharedH3Lease
 	ulH2Lease     *carrier.SharedH2Lease
 
+	laneMu     sync.Mutex
+	h3Lane     int
+	laneBulk   bool
+	laneClosed bool
+	totalIO    atomic.Int64
+
 	respReady chan struct{}
 	respOnce  sync.Once
 	respMu    sync.Mutex
@@ -131,6 +137,7 @@ func newClientStream(
 		openedCh:       make(chan struct{}),
 		initWriteDone:  make(chan struct{}),
 		respReady:      make(chan struct{}),
+		h3Lane:         -1,
 	}
 	// Protect openTimer under openMu to avoid data race with Close().
 	// Allow 12ms for the app's TLS ClientHello to arrive via Write() for true 0-RTT piggybacking,
@@ -505,6 +512,56 @@ func (st *Stream) Write(p []byte) (int, error) {
 	return written, nil
 }
 
+func (st *Stream) attachH3Lane(lane int) {
+	if st.isServer || st.clientSess == nil || lane < 0 || lane >= 3 {
+		return
+	}
+	st.laneMu.Lock()
+	if st.laneClosed || st.h3Lane >= 0 {
+		st.laneMu.Unlock()
+		return
+	}
+	st.h3Lane = lane
+	st.clientSess.laneStreams[lane].Add(1)
+	if st.laneBulk {
+		st.clientSess.laneBulk[lane].Add(1)
+	}
+	st.laneMu.Unlock()
+}
+
+func (st *Stream) trackStreamIO(n int64) {
+	if st.isServer || st.clientSess == nil || n <= 0 {
+		return
+	}
+	if st.totalIO.Add(n) < 256*1024 {
+		return
+	}
+	st.laneMu.Lock()
+	if !st.laneClosed && !st.laneBulk {
+		st.laneBulk = true
+		if st.h3Lane >= 0 && st.h3Lane < 3 {
+			st.clientSess.laneBulk[st.h3Lane].Add(1)
+		}
+	}
+	st.laneMu.Unlock()
+}
+
+func (st *Stream) detachH3Lane() {
+	if st.isServer || st.clientSess == nil {
+		return
+	}
+	st.laneMu.Lock()
+	st.laneClosed = true
+	if st.h3Lane >= 0 && st.h3Lane < 3 {
+		st.clientSess.laneStreams[st.h3Lane].Add(-1)
+		if st.laneBulk {
+			st.clientSess.laneBulk[st.h3Lane].Add(-1)
+		}
+		st.h3Lane = -1
+	}
+	st.laneMu.Unlock()
+}
+
 func (st *Stream) writeFramedBytesLocked(wire []byte, flush bool) error {
 	if st.qStream != nil {
 		n, err := st.qStream.Write(wire)
@@ -527,8 +584,11 @@ func (st *Stream) writeFramedBytesLocked(wire []byte, flush bool) error {
 		return nil
 	}
 	n, err := st.pipe.Write(wire)
-	if n > 0 && st.onTx != nil {
-		st.onTx(int64(n))
+	if n > 0 {
+		st.trackStreamIO(int64(n))
+		if st.onTx != nil {
+			st.onTx(int64(n))
+		}
 	}
 	return err
 }
@@ -749,8 +809,11 @@ func (st *Stream) Read(p []byte) (int, error) {
 			}
 			return 0, err
 		}
-		if len(payload) > 0 && st.onRx != nil {
-			st.onRx(int64(len(payload)))
+		if len(payload) > 0 {
+			st.trackStreamIO(int64(len(payload)))
+			if st.onRx != nil {
+				st.onRx(int64(len(payload)))
+			}
 		}
 		if flags&FlagSwitchRaw != 0 && st.directZeroCopy {
 			st.rxRaw = true
@@ -785,6 +848,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 func (st *Stream) Close() error {
 	st.closeOnce.Do(func() {
 		st.closed.Store(true)
+		st.detachH3Lane()
 		st.openMu.Lock()
 		if st.openTimer != nil {
 			st.openTimer.Stop()

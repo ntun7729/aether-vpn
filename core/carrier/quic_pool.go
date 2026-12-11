@@ -276,6 +276,29 @@ func PrewarmSharedH3Lane(ep Endpoint, host, port string, timeout time.Duration, 
 	}()
 }
 
+// IsSharedH3LaneWarm reports whether a healthy, ready QUIC/HTTP3 connection already exists on lane
+// with available stream capacity (allowing adaptive schedulers to avoid stalling live requests on cold handshakes).
+func IsSharedH3LaneWarm(ep Endpoint, host, port string, maxStreams int, lane int) bool {
+	if maxStreams < 1 {
+		maxStreams = maxStreamsPerSharedQUIC
+	}
+	if lane < 0 {
+		lane = 0
+	}
+	key := sharedH3KeyLane(ep, host, port, lane)
+	sharedH3Mu.Lock()
+	defer sharedH3Mu.Unlock()
+	for _, c := range sharedH3Conns[key] {
+		c.mu.Lock()
+		ok := !c.broken && !c.closed.Load() && c.refs < maxStreams && c.qc.Context().Err() == nil
+		c.mu.Unlock()
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
 // AcquireSharedH3Lane returns a leased stream slot on a specific numbered QUIC/HTTP3 connection lane (0, 1, ...)
 // for the target endpoint, isolating independent congestion windows across parallel streams and UL/DL carriers.
 func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, timeout time.Duration, maxStreams int, lane int) (*SharedH3Lease, error) {
@@ -414,10 +437,10 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		KeepAlivePeriod:                10 * time.Second,
 		EnableDatagrams:                true,
 		InitialPacketSize:              quicInitialPacketSize(ep),
-		InitialStreamReceiveWindow:     4 * 1024 * 1024,
-		MaxStreamReceiveWindow:         16 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 12 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     48 * 1024 * 1024,
+		InitialStreamReceiveWindow:     1536 * 1024,
+		MaxStreamReceiveWindow:         8 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     24 * 1024 * 1024,
 	}
 	tlsCfg := &tls.Config{
 		ServerName:                     sni,

@@ -295,7 +295,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		inst.cfgFECMode = "auto"
 	}
 	if cfg.QUICMode == "" {
-		cfg.QUICMode = "full"
+		cfg.QUICMode = "auto"
 	}
 	inst.quicMode.Store(cfg.QUICMode)
 	inst.filterAAAA.Store(cfg.FilterAAAA == nil || *cfg.FilterAAAA)
@@ -469,18 +469,18 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &cc)
 	delay := tcpip.TCPDelayEnabled(false)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &delay)
-	rcvMax := 4 << 20
-	sndMax := 4 << 20
-	tcpFwdWin := 2 << 20
+	rcvMax := 2 << 20
+	sndMax := 2 << 20
+	tcpFwdWin := 512 << 10
 	if cfg.GamingMode {
 		// Anti-Bufferbloat: bound bulk TCP window so background updates never spike game/VoIP ping!
 		rcvMax = 256 * 1024
 		sndMax = 256 * 1024
-		tcpFwdWin = 512 << 10
+		tcpFwdWin = 256 << 10
 	}
-	rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: rcvMax}
+	rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 32 * 1024, Default: 128 * 1024, Max: rcvMax}
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)
-	sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: sndMax}
+	sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 32 * 1024, Default: 128 * 1024, Max: sndMax}
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)
 	modRcv := tcpip.TCPModerateReceiveBufferOption(true)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modRcv)
@@ -575,11 +575,13 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				close(appReady)
 			}()
 			var peeked []byte
+			didPeek := false
 			// When FakeIP is OFF, peek TLS ClientHello SNI on port 443 so local AdBlock & domain routing still work!
 			if dstHost == dstIP && id.LocalPort == 443 {
 				blk := inst.blocker.Load()
 				rtr := inst.router.Load()
 				if (blk != nil && blk.Enabled()) || (rtr != nil && rtr.HasRules()) {
+					didPeek = true
 					peekBuf := make([]byte, 4096)
 					_ = localConn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 					n, perr := localConn.Read(peekBuf)
@@ -610,9 +612,11 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 						return
 					}
 				}
-			} else if dstHost != dstIP && routeAct != routing.ActionDirect && (id.LocalPort == 443 || id.LocalPort == 80) {
-				// Fast 0-RTT ClientHello / HTTP GET peek (<=6ms cap): Android writes ClientHello into local TUN
-				// in <1ms after TCP handshake, letting it ride inside the 0-RTT StreamOpen envelope in ONE flight!
+			}
+			// Always-on fast 0-RTT ClientHello / HTTP GET peek (<=6ms cap) regardless of FakeIP or AdBlock state:
+			// Android writes ClientHello into local TUN in <1ms after TCP handshake, letting it ride inside
+			// the 0-RTT StreamOpen envelope in ONE single flight!
+			if !didPeek && routeAct != routing.ActionDirect && (id.LocalPort == 443 || id.LocalPort == 80) {
 				peekBuf := make([]byte, 4096)
 				_ = localConn.SetReadDeadline(time.Now().Add(6 * time.Millisecond))
 				n, perr := localConn.Read(peekBuf)
@@ -790,7 +794,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			}
 			if routeAct != routing.ActionDirect {
 				qm, _ := inst.quicMode.Load().(string)
-				if qm == "dns_only" || (qm == "force_tcp" && id.LocalPort == 443) {
+				if qm == "dns_only" || (qm == "force_tcp" && id.LocalPort == 443) || (qm == "auto" && id.LocalPort == 443 && !mgr.HasNativeDatagrams()) {
 					return false
 				}
 			}
@@ -1041,7 +1045,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				}
 				if !isDNS {
 					qm, _ := inst.quicMode.Load().(string)
-					if qm == "dns_only" || (qm == "force_tcp" && dstPort == 443) {
+					if qm == "dns_only" || (qm == "force_tcp" && dstPort == 443) || (qm == "auto" && dstPort == 443 && !mgr.HasNativeDatagrams()) {
 						return
 					}
 				}
@@ -1456,15 +1460,15 @@ func (inst *vpnInstance) applyGamingModeLive(enabled bool) {
 		inst.mgr.SetGamingMode(enabled)
 	}
 	if inst.ipStack != nil {
-		rcvMax := 4 << 20
-		sndMax := 4 << 20
+		rcvMax := 2 << 20
+		sndMax := 2 << 20
 		if enabled {
 			rcvMax = 256 * 1024
 			sndMax = 256 * 1024
 		}
-		rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: rcvMax}
+		rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 32 * 1024, Default: 128 * 1024, Max: rcvMax}
 		_ = inst.ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)
-		sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 32 * 1024, Default: 256 * 1024, Max: sndMax}
+		sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 32 * 1024, Default: 128 * 1024, Max: sndMax}
 		_ = inst.ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)
 	}
 }

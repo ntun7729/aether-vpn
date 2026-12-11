@@ -538,7 +538,7 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		asymmetricSwarm:   strings.EqualFold(strings.TrimSpace(os.Getenv("DOMAIN_MODE")), "split"),
 		uaProfile:         "auto",
 		alpnMode:          "auto",
-		quicMode:          "full",
+		quicMode:          "auto",
 		windowProfile:     "auto",
 		stripedMode:       "smart",
 		customPath:        tunnelPath,
@@ -1352,7 +1352,7 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	if patch.QUICMode != "" {
 		switch strings.ToLower(strings.TrimSpace(patch.QUICMode)) {
-		case "full", "force_tcp", "dns_only":
+		case "auto", "full", "force_tcp", "dns_only":
 			s.quicMode = strings.ToLower(strings.TrimSpace(patch.QUICMode))
 		}
 	}
@@ -2454,13 +2454,13 @@ func (s *Server) handleUDPPacket(ss *serverSession, flowID uint32, addr proto.Ad
 		return
 	}
 
-	if quicMode == "dns_only" || (quicMode == "force_tcp" && addr.Port == 443) {
-		return
-	}
-
 	if blocker != nil && blocker.Enabled() && net.ParseIP(addr.Host) == nil && blocker.IsBlocked(addr.Host) {
 		s.adblockMgr.RecordBlocked(addr.Host)
 		ss.sess.RecordBlockedConn(addr.Host, addr.Port)
+		return
+	}
+
+	if quicMode == "dns_only" || ((quicMode == "force_tcp" || quicMode == "auto") && addr.Port == 443) {
 		return
 	}
 

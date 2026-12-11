@@ -121,6 +121,13 @@ func (ss *ServerSession) SetGamingMode(enabled bool) {
 	ss.gamingMode.Store(enabled)
 }
 
+func (ss *ServerSession) DatagramActive() bool {
+	ss.directMu.RLock()
+	qc := ss.directQC
+	ss.directMu.RUnlock()
+	return qc != nil && qc.ConnectionState().SupportsDatagrams.Remote
+}
+
 func (ss *ServerSession) currentShaper() PaddingShaper {
 	ss.knobMu.RLock()
 	ps := PaddingShaper{PaddingMode: ss.paddingMode, MorphMode: ss.morphMode}
@@ -183,7 +190,12 @@ func (ss *ServerSession) SendUDP(flowID uint32, host string, port uint16, payloa
 			}
 			return nil
 		}
-		slot := int(flowID & 1)
+		// Isolate Express Interactive UDP (DNS, Gaming, VoIP, small packets) on Slot 0
+		// away from Bulk UDP/443 media (YouTube/Instagram QUIC video) on Slot 1!
+		slot := 0
+		if port == 443 && len(payload) > 600 {
+			slot = 1
+		}
 		if !ss.udpLaneUp[slot].Load() && ss.udpLaneUp[1-slot].Load() {
 			slot = 1 - slot
 		}
@@ -1151,7 +1163,7 @@ func (sv *Server) createSession(
 		morphMode:       "off",
 		windowProfile:   "auto",
 		ctrlHiCh:        make(chan ctrlMsg, 128),
-		udpSendCh:       [2]chan ctrlMsg{make(chan ctrlMsg, 256), make(chan ctrlMsg, 256)},
+		udpSendCh:       [2]chan ctrlMsg{make(chan ctrlMsg, 1024), make(chan ctrlMsg, 1024)},
 	}
 	sess.activeProto.Store(activeProto)
 	sess.udpMode.Store(udpMode)

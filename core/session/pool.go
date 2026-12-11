@@ -917,6 +917,15 @@ func (m *ClientManager) OpenStreamWithEarlyData(ctx context.Context, host string
 	return st, nil
 }
 
+// HasNativeDatagrams reports whether the active session transports UDP via true unreliable
+// RFC 9221 QUIC datagrams (Direct VPS) rather than tunneling UDP inside a reliable HTTP/3/H2/WS stream.
+func (m *ClientManager) HasNativeDatagrams() bool {
+	m.mu.RLock()
+	ss := m.spectraSess
+	m.mu.RUnlock()
+	return ss != nil && ss.DatagramActive()
+}
+
 // SendUDP sends a UDP datagram on the active session (Spectra, Quanta, standalone PHANTOM, or V5).
 func (m *ClientManager) SendUDP(flowID uint32, host string, port uint16, payload []byte) error {
 	m.lastActivity.Store(time.Now().Unix())
