@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -343,6 +344,50 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 			}
 		}
 	}
+	// Pass 2b: Cross-carrier Head-of-Line stall rescue (for TCP/H2/WS/Vortex/Helix/Strata!).
+	// On reliable TCP carriers, a single lost packet stalls that carrier in-order so same-carrier
+	// maxAckedByLane never advances — while DIFFERENT sibling carriers keep delivering higher packets.
+	// Only fires when >= 4 higher packets have been SACKed AND a DIFFERENT carrier has already acked
+	// past seq (so same-carrier Express-vs-Bulk lane overtaking NEVER triggers a false retransmit!)
+	// AND the head-blocking entry (cumAck+1..cumAck+4) has waited >= max(150ms, 1.8*SRTT) (zero
+	// spurious retransmits under normal <=120ms cross-carrier latency skew!).
+	ackedAbove := bits.OnesCount64(sackLo) + bits.OnesCount64(sackHi)
+	if ackedAbove >= 4 && len(fastRetrans) < MaxRetransmitsPerTick {
+		crossWin := time.Duration(r.srttNs * 18 / 10)
+		if crossWin < 150*time.Millisecond {
+			crossWin = 150 * time.Millisecond
+		} else if crossWin > 280*time.Millisecond {
+			crossWin = 280 * time.Millisecond
+		}
+		for seq := cumAck + 1; seq <= cumAck+4 && len(fastRetrans) < MaxRetransmitsPerTick; seq++ {
+			e, exists := r.entries[seq]
+			if !exists || e.carrierID == 0 || e.retries > 0 {
+				continue
+			}
+			if now.Sub(e.sentAt) < crossWin {
+				continue
+			}
+			// Require proof that a DIFFERENT carrier has delivered a packet beyond seq.
+			hasOtherCarrierAhead := false
+			for lk, mseq := range r.maxAckedByLane {
+				if lk.carrierID != e.carrierID && mseq > seq {
+					hasOtherCarrierAhead = true
+					break
+				}
+			}
+			if !hasOtherCarrierAhead {
+				continue
+			}
+			e.sackSkips = 0
+			e.retries++
+			e.sentAt = now
+			r.recordLossSampleLocked(1)
+			r.retransmits.Add(1)
+			cp := *e
+			fastRetrans = append(fastRetrans, &cp)
+		}
+	}
+
 	if freedAny {
 		r.cond.Broadcast()
 	}

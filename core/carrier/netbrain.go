@@ -35,9 +35,10 @@ type transportScore struct {
 }
 
 type hostBrain struct {
-	IPs        map[string]*ipScore        `json:"ips,omitempty"`
-	Transports map[string]*transportScore `json:"transports,omitempty"`
-	UpdatedAt  int64                      `json:"updated_at"`
+	IPs          map[string]*ipScore        `json:"ips,omitempty"`
+	Transports   map[string]*transportScore `json:"transports,omitempty"`
+	PreferBonded bool                       `json:"prefer_bonded,omitempty"`
+	UpdatedAt    int64                      `json:"updated_at"`
 }
 
 type networkBrainFile struct {
@@ -220,6 +221,61 @@ func RecordNetworkTransportOutcome(host, transport string, rttMs int64, ok bool)
 	shouldSave := brainStorePath != "" && time.Since(brainLastSave) > 15*time.Second
 	brainMu.Unlock()
 
+	if shouldSave {
+		go FlushNetworkBrain()
+	}
+}
+
+func cleanBrainHostKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.LastIndex(s, ":"); i > 0 && !strings.Contains(s, "]") {
+		s = s[:i]
+	}
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+}
+
+// PreferBondedForNetwork reports whether the active network profile previously exhibited mobile jitter/loss
+// where 4-lane bonded PHANTOM beats 1:1 Zero-Mux Spectra by 3x-4x.
+func PreferBondedForNetwork(rawURL string) bool {
+	h := cleanBrainHostKey(rawURL)
+	if h == "" || isLocalOrNonPublicHost(h) {
+		return false
+	}
+	brainMu.RLock()
+	defer brainMu.RUnlock()
+	if hosts := brainProfiles[activeNetProf]; hosts != nil {
+		if hb := hosts[h]; hb != nil {
+			return hb.PreferBonded
+		}
+	}
+	return false
+}
+
+// RecordNetworkBondedPreference records per-network whether auto-mode should start on 4-lane bonded
+// PHANTOM (lossy/jittery Wi-Fi/4G) vs 1:1 Zero-Mux Spectra (clean low-loss fiber).
+func RecordNetworkBondedPreference(rawURL string, preferBonded bool) {
+	h := cleanBrainHostKey(rawURL)
+	if h == "" || isLocalOrNonPublicHost(h) {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	brainMu.Lock()
+	hb := getOrCreateHostBrainLocked(activeNetProf, h, nowMs)
+	if hb.PreferBonded == preferBonded {
+		brainMu.Unlock()
+		return
+	}
+	hb.PreferBonded = preferBonded
+	hb.UpdatedAt = nowMs
+	brainDirty = true
+	shouldSave := brainStorePath != "" && time.Since(brainLastSave) > 15*time.Second
+	brainMu.Unlock()
 	if shouldSave {
 		go FlushNetworkBrain()
 	}

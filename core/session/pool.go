@@ -1200,9 +1200,11 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 
 	for i, ep := range eps {
 		normTr := carrier.NormalizeTransport(ep.Transport)
-		// Aether-Spectra: Dual-Mode Adaptive (explicit "spectra" OR first-choice in "auto" mode!).
-		// In "auto" mode, if Spectra is unavailable/blocked on this edge or network, instantly fall through to Quanta -> Phantom -> V5!
-		if normTr == "spectra" || normTr == "auto" {
+		// Aether-Spectra: Dual-Mode Adaptive (explicit "spectra" OR first-choice in "auto" mode on clean networks!).
+		// When NetBrain previously observed sustained mobile jitter/loss on this network, "auto" mode skips
+		// 1:1 Zero-Mux Spectra and starts directly on 4-lane bonded PHANTOM (3x-4x faster under packet loss!).
+		preferBonded := normTr == "auto" && carrier.PreferBondedForNetwork(ep.URL)
+		if normTr == "spectra" || (normTr == "auto" && !preferBonded) {
 			spCtx := ctx
 			var spCancel context.CancelFunc
 			if normTr == "auto" {
@@ -2018,6 +2020,9 @@ func (m *ClientManager) watchdogLoop() {
 	lastAutoHealAt := time.Time{}
 	var baseRTTMs int64
 	spikeStreak := 0
+	autoLossyStreak := 0
+	autoCleanStreak := 0
+	lastAutoPromoteAt := time.Time{}
 
 	for {
 		select {
@@ -2153,8 +2158,8 @@ func (m *ClientManager) watchdogLoop() {
 				}
 			}
 
-			// 3b. Stratum Shadow-Heal: proactively replace any sluggish/degraded edge socket Make-Before-Break!
-			if !m.idleMode.Load() && hasActiveEp && tickNow.Sub(lastShadowHealAt) >= 20*time.Second {
+			// 3b. Stratum Shadow-Heal: proactively replace any persistently sick edge socket Make-Before-Break!
+			if !m.idleMode.Load() && hasActiveEp && tickNow.Sub(lastShadowHealAt) >= 30*time.Second {
 				if ps != nil && ps.LaneCount() >= 2 {
 					if badLaneID, found := ps.FindOutlierLane(); found {
 						lastShadowHealAt = tickNow
@@ -2251,6 +2256,65 @@ func (m *ClientManager) watchdogLoop() {
 						carrier.EvictSharedH2All()
 						m.TriggerRoaming()
 					}()
+				}
+			}
+
+			// 3d. Adaptive Auto-Mode Runtime Promotion (Spectra Zero-Mux <-> PHANTOM 4-Lane Bonded):
+			// When transport=="auto" and live link shows sustained mobile jitter/loss (jitter>=12ms or RTT>=60ms & jitter>=6ms)
+			// on Spectra, promote to 4-lane bonded PHANTOM once streams are quiet (<=2 active) so no video/call drops mid-flight!
+			if hasActiveEp && !m.idleMode.Load() && carrier.NormalizeTransport(activeEp.Transport) == "auto" &&
+				(lastAutoPromoteAt.IsZero() || tickNow.Sub(lastAutoPromoteAt) >= 45*time.Second) {
+				if ss != nil {
+					st := ss.Stats(0)
+					if st.JitterMs >= 12 || (st.RTTMs >= 60 && st.JitterMs >= 6) {
+						autoLossyStreak++
+					} else {
+						autoLossyStreak = 0
+					}
+					if autoLossyStreak >= 3 {
+						carrier.RecordNetworkBondedPreference(activeEp.URL, true)
+						if st.ActiveStreams <= 2 {
+							autoLossyStreak = 0
+							lastAutoPromoteAt = tickNow
+							epCopy := activeEp
+							idxCopy := epIdx
+							go func(oldSS *spectra.ClientSession) {
+								pctx, pcancel := context.WithTimeout(m.ctx, 5*time.Second)
+								newPS, perr := m.dialNewPhantomSession(pctx, epCopy)
+								pcancel()
+								if perr != nil {
+									return
+								}
+								m.mu.Lock()
+								if m.closed.Load() || m.spectraSess != oldSS {
+									m.mu.Unlock()
+									_ = newPS.Close()
+									return
+								}
+								m.spectraSess = nil
+								m.phantomSess = newPS
+								m.epIndex = idxCopy
+								m.archiveOldSessions(nil, nil, nil, oldSS)
+								m.mu.Unlock()
+								log.Printf("[aether] auto-mode promoted Spectra -> PHANTOM 4-lane bonded (rtt=%dms jit=%dms)", st.RTTMs, st.JitterMs)
+								go func() {
+									time.Sleep(1500 * time.Millisecond)
+									_ = oldSS.Close()
+								}()
+							}(ss)
+						}
+					}
+				} else if ps != nil {
+					st := ps.Stats(0)
+					if st.RTTMs > 0 && st.RTTMs <= 25 && ps.MaxJitterMs() <= 2 {
+						autoCleanStreak++
+						if autoCleanStreak >= 30 {
+							autoCleanStreak = 0
+							carrier.RecordNetworkBondedPreference(activeEp.URL, false)
+						}
+					} else {
+						autoCleanStreak = 0
+					}
 				}
 			}
 

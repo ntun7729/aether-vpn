@@ -82,11 +82,14 @@ type Stream struct {
 	ulH3Lease     *carrier.SharedH3Lease
 	ulH2Lease     *carrier.SharedH2Lease
 
-	laneMu     sync.Mutex
-	h3Lane     int
-	laneBulk   bool
-	laneClosed bool
-	totalIO    atomic.Int64
+	laneMu       sync.Mutex
+	laneIsH3     bool
+	laneIdx      int
+	laneBulk     bool
+	laneClosed   bool
+	sampleBytes  int64
+	sampleStart  time.Time
+	totalIO      atomic.Int64
 
 	respReady chan struct{}
 	respOnce  sync.Once
@@ -137,13 +140,13 @@ func newClientStream(
 		openedCh:       make(chan struct{}),
 		initWriteDone:  make(chan struct{}),
 		respReady:      make(chan struct{}),
-		h3Lane:         -1,
+		laneIdx:        -1,
 	}
 	// Protect openTimer under openMu to avoid data race with Close().
-	// Allow 12ms for the app's TLS ClientHello to arrive via Write() for true 0-RTT piggybacking,
+	// Allow 5ms for the app's TLS ClientHello to arrive via Write() for true 0-RTT piggybacking,
 	// while still opening server-speaks-first protocols (SSH/SMTP) promptly.
 	st.openMu.Lock()
-	st.openTimer = time.AfterFunc(12*time.Millisecond, func() {
+	st.openTimer = time.AfterFunc(5*time.Millisecond, func() {
 		if !st.closed.Load() && !st.openedFlag.Load() {
 			_ = st.ensureOpened(nil)
 		}
@@ -512,19 +515,34 @@ func (st *Stream) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-func (st *Stream) attachH3Lane(lane int) {
-	if st.isServer || st.clientSess == nil || lane < 0 || lane >= 3 {
+func (st *Stream) attachLane(isH3 bool, lane int) {
+	if st.isServer || st.clientSess == nil || lane < 0 {
+		return
+	}
+	if isH3 && lane >= 3 {
+		return
+	}
+	if !isH3 && lane >= 4 {
 		return
 	}
 	st.laneMu.Lock()
-	if st.laneClosed || st.h3Lane >= 0 {
+	if st.laneClosed || st.laneIdx >= 0 {
 		st.laneMu.Unlock()
 		return
 	}
-	st.h3Lane = lane
-	st.clientSess.laneStreams[lane].Add(1)
-	if st.laneBulk {
-		st.clientSess.laneBulk[lane].Add(1)
+	st.laneIsH3 = isH3
+	st.laneIdx = lane
+	st.sampleStart = time.Now()
+	if isH3 {
+		st.clientSess.laneStreams[lane].Add(1)
+		if st.laneBulk {
+			st.clientSess.laneBulk[lane].Add(1)
+		}
+	} else {
+		st.clientSess.h2LaneStreams[lane].Add(1)
+		if st.laneBulk {
+			st.clientSess.h2LaneBulk[lane].Add(1)
+		}
 	}
 	st.laneMu.Unlock()
 }
@@ -533,33 +551,76 @@ func (st *Stream) trackStreamIO(n int64) {
 	if st.isServer || st.clientSess == nil || n <= 0 {
 		return
 	}
-	if st.totalIO.Add(n) < 256*1024 {
+	tot := st.totalIO.Add(n)
+	needBulk := tot >= 256*1024
+	st.laneMu.Lock()
+	if st.laneClosed {
+		st.laneMu.Unlock()
 		return
 	}
-	st.laneMu.Lock()
-	if !st.laneClosed && !st.laneBulk {
+	if needBulk && !st.laneBulk {
 		st.laneBulk = true
-		if st.h3Lane >= 0 && st.h3Lane < 3 {
-			st.clientSess.laneBulk[st.h3Lane].Add(1)
+		if st.laneIdx >= 0 {
+			if st.laneIsH3 && st.laneIdx < 3 {
+				st.clientSess.laneBulk[st.laneIdx].Add(1)
+			} else if !st.laneIsH3 && st.laneIdx < 4 {
+				st.clientSess.h2LaneBulk[st.laneIdx].Add(1)
+			}
+		}
+	}
+	if st.laneIdx >= 0 {
+		if st.sampleStart.IsZero() {
+			st.sampleStart = time.Now()
+		}
+		st.sampleBytes += n
+		if st.sampleBytes >= 512*1024 {
+			elapsed := time.Since(st.sampleStart)
+			if elapsed >= 15*time.Millisecond {
+				sb := st.sampleBytes
+				isH3 := st.laneIsH3
+				st.sampleBytes = 0
+				st.sampleStart = time.Now()
+				st.laneMu.Unlock()
+				st.clientSess.hybridBrain.RecordThroughput(isH3, sb, elapsed)
+				return
+			}
 		}
 	}
 	st.laneMu.Unlock()
 }
 
-func (st *Stream) detachH3Lane() {
+func (st *Stream) detachLane() {
 	if st.isServer || st.clientSess == nil {
 		return
 	}
+	var finalBytes int64
+	var finalElapsed time.Duration
+	var finalH3 bool
 	st.laneMu.Lock()
 	st.laneClosed = true
-	if st.h3Lane >= 0 && st.h3Lane < 3 {
-		st.clientSess.laneStreams[st.h3Lane].Add(-1)
-		if st.laneBulk {
-			st.clientSess.laneBulk[st.h3Lane].Add(-1)
+	if st.laneIdx >= 0 {
+		if st.sampleBytes >= 128*1024 && !st.sampleStart.IsZero() {
+			finalBytes = st.sampleBytes
+			finalElapsed = time.Since(st.sampleStart)
+			finalH3 = st.laneIsH3
 		}
-		st.h3Lane = -1
+		if st.laneIsH3 && st.laneIdx < 3 {
+			st.clientSess.laneStreams[st.laneIdx].Add(-1)
+			if st.laneBulk {
+				st.clientSess.laneBulk[st.laneIdx].Add(-1)
+			}
+		} else if !st.laneIsH3 && st.laneIdx < 4 {
+			st.clientSess.h2LaneStreams[st.laneIdx].Add(-1)
+			if st.laneBulk {
+				st.clientSess.h2LaneBulk[st.laneIdx].Add(-1)
+			}
+		}
+		st.laneIdx = -1
 	}
 	st.laneMu.Unlock()
+	if finalBytes > 0 {
+		st.clientSess.hybridBrain.RecordThroughput(finalH3, finalBytes, finalElapsed)
+	}
 }
 
 func (st *Stream) writeFramedBytesLocked(wire []byte, flush bool) error {
@@ -848,7 +909,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 func (st *Stream) Close() error {
 	st.closeOnce.Do(func() {
 		st.closed.Store(true)
-		st.detachH3Lane()
+		st.detachLane()
 		st.openMu.Lock()
 		if st.openTimer != nil {
 			st.openTimer.Stop()

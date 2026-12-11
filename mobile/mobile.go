@@ -618,7 +618,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			// the 0-RTT StreamOpen envelope in ONE single flight!
 			if !didPeek && routeAct != routing.ActionDirect && (id.LocalPort == 443 || id.LocalPort == 80) {
 				peekBuf := make([]byte, 4096)
-				_ = localConn.SetReadDeadline(time.Now().Add(6 * time.Millisecond))
+				_ = localConn.SetReadDeadline(time.Now().Add(4 * time.Millisecond))
 				n, perr := localConn.Read(peekBuf)
 				_ = localConn.SetReadDeadline(time.Time{})
 				if n > 0 {

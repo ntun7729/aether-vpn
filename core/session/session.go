@@ -253,8 +253,9 @@ type Session struct {
 	carrierRateBps   map[uint64]*atomic.Int64      // Per-carrier live EWMA write-drain throughput (bytes/sec)
 	carrierRateAt    map[uint64]*atomic.Int64      // UnixNano of last carrierRateBps sample
 	carrierRxRateBps map[uint64]*atomic.Int64      // Per-carrier live EWMA RX throughput (bytes/sec)
-	carrierPacer     map[uint64]*carrierPacer      // Per-carrier BBR-inspired delivery-rate pacer (Pillar 4B)
-	carrierPongWait  map[uint64]chan time.Duration // Make-Before-Break PingCarrier probe waiters
+	carrierPacer         map[uint64]*carrierPacer      // Per-carrier BBR-inspired delivery-rate pacer (Pillar 4B)
+	carrierPongWait      map[uint64]chan time.Duration // Make-Before-Break PingCarrier probe waiters
+	carrierOutlierStreak map[uint64]int                // Consecutive outlier detections before Shadow-Heal retires socket
 	serverProbeOnce  sync.Once
 	pickIdx          atomic.Uint64
 	carrierWait      chan struct{} // closed & replaced on attach to broadcast to all waiters
@@ -1701,13 +1702,18 @@ func (s *Session) pickDataCarrier() carrier.Conn {
 	return cands[start]
 }
 
-// FindOutlierCarrier detects a persistently degraded or high-RTT/jitter outlier carrier when >= 2 exist
+// FindOutlierCarrier detects a persistently sick/stalled carrier when >= 2 exist
 // so Shadow-Heal can proactively dial a fresh replacement carrier before retiring the slow socket.
+// Requires 3 consecutive outlier checks (>=60-90s of sustained degradation) so normal bulk downloads
+// or transient packet loss never trigger self-inflicted carrier churn!
 func (s *Session) FindOutlierCarrier() (uint64, bool) {
-	s.carrierMu.RLock()
-	defer s.carrierMu.RUnlock()
+	s.carrierMu.Lock()
+	defer s.carrierMu.Unlock()
 	if len(s.carriers) < 2 {
 		return 0, false
+	}
+	if s.carrierOutlierStreak == nil {
+		s.carrierOutlierStreak = make(map[uint64]int, len(s.carriers))
 	}
 	var bestRTT int64
 	for _, c := range s.carriers {
@@ -1718,9 +1724,9 @@ func (s *Session) FindOutlierCarrier() (uint64, bool) {
 			bestRTT = r
 		}
 	}
-	threshold := int64(450 * time.Millisecond)
+	threshold := int64(850 * time.Millisecond)
 	if bestRTT > 0 {
-		if dyn := bestRTT*3 + int64(150*time.Millisecond); dyn > threshold {
+		if dyn := bestRTT*4 + int64(300*time.Millisecond); dyn > threshold {
 			threshold = dyn
 		}
 	}
@@ -1732,13 +1738,17 @@ func (s *Session) FindOutlierCarrier() (uint64, bool) {
 		}
 		cid := c.CarrierID()
 		eff := s.carrierRTTNs[cid] + s.carrierJitterNs[cid]*2
-		// Require sustained outlier latency or degraded+backed-up queue so normal burst writes don't churn healthy sockets.
-		isOutlier := (eff > threshold && bestRTT > 0) || (c.Degraded() && (eff > threshold || c.QueueLen() >= 8))
+		isOutlier := (eff > threshold && bestRTT > 0) || (c.Degraded() && eff > threshold)
 		if isOutlier {
-			if worstID == 0 || eff > worstEff {
-				worstID = cid
-				worstEff = eff
+			s.carrierOutlierStreak[cid]++
+			if s.carrierOutlierStreak[cid] >= 3 {
+				if worstID == 0 || eff > worstEff {
+					worstID = cid
+					worstEff = eff
+				}
 			}
+		} else {
+			delete(s.carrierOutlierStreak, cid)
 		}
 	}
 	return worstID, worstID != 0
@@ -1910,8 +1920,10 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		return true
 	}
 
-	// Smart mode stickiness: stay glued to cur when cur is eligible AND competitive with the fastest
-	// carrier (avoiding getting trapped on a slower heterogeneous carrier like xhttp when prism/helix/ws/h3 is faster!).
+	// Smart mode stickiness: stay glued to cur on ultra-clean low-RTT links (<35ms, <4ms jitter)
+	// until cur queues up; on higher-RTT or lossy/jittery mobile links (>=35ms RTT or >=4ms jitter),
+	// allow contiguous-burst bonding across homogeneous sibling bulk carriers to defeat the single-TCP
+	// Mathis throughput ceiling while keeping the Express carrier uncongested!
 	if smart && isEligible(cur) {
 		curCid := cur.CarrierID()
 		curBaseRTT := s.carrierBaseRTTNs[curCid]
@@ -1919,56 +1931,80 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 			curBaseRTT = s.carrierRTTNs[curCid]
 		}
 		curIsCompetitive := bestBaseRTT <= 0 || curBaseRTT <= 0 || curBaseRTT <= bestBaseRTT+int64(25*time.Millisecond)
-		spillQueue := 8
+		lossyOrHighRTT := s.jitterMs.Load() >= 4 || curBaseRTT >= int64(35*time.Millisecond)
+		spillQueue := 4
 		if activeStreams >= 4 {
-			spillQueue = 10
+			spillQueue = 6
 		}
-		if cur.QueueLen() < spillQueue && curIsCompetitive {
+		if !lossyOrHighRTT && cur.QueueLen() < spillQueue && curIsCompetitive {
 			return cur
 		}
-		estFrameMs := func(cid uint64) int64 {
-			if bps := freshRateBps(cid); bps >= 64*1024 {
-				fm := (chunkBytes * 1000) / bps
-				if fm < 2 {
-					return 2
+		if !lossyOrHighRTT {
+			estFrameMs := func(cid uint64) int64 {
+				if bps := freshRateBps(cid); bps >= 64*1024 {
+					fm := (chunkBytes * 1000) / bps
+					if fm < 2 {
+						return 2
+					}
+					if fm > 100 {
+						return 100
+					}
+					return fm
 				}
-				if fm > 100 {
-					return 100
+				return 10
+			}
+			var bestIdle carrier.Conn
+			bestIdleETA := int64(1 << 60)
+			for _, c := range s.carriers {
+				if c.CarrierID() == curCid || !isEligible(c) || c.QueueLen() > 2 {
+					continue
 				}
-				return fm
+				cid := c.CarrierID()
+				eta := s.carrierRTTNs[cid] / int64(time.Millisecond)
+				if eta <= 0 {
+					eta = s.carrierBaseRTTNs[cid] / int64(time.Millisecond)
+				}
+				eta += (s.carrierJitterNs[cid] / int64(time.Millisecond)) * 2
+				eta += int64(c.QueueLen()+1) * estFrameMs(cid)
+				tr := strings.ToLower(c.GetEndpoint().Transport)
+				if tr == "xhttp" || tr == "range" || tr == "pulse" || tr == "doh" {
+					eta += 30
+				}
+				if eta < bestIdleETA {
+					bestIdleETA = eta
+					bestIdle = c
+				}
 			}
-			return 10
+			if bestIdle != nil {
+				curETA := s.carrierRTTNs[curCid]/int64(time.Millisecond) + (s.carrierJitterNs[curCid]/int64(time.Millisecond))*2 + int64(cur.QueueLen()+1)*estFrameMs(curCid)
+				if !curIsCompetitive || (cur.QueueLen() >= spillQueue && bestIdleETA <= curETA+15) {
+					return bestIdle
+				}
+			}
+			return cur
 		}
-		var bestIdle carrier.Conn
-		bestIdleETA := int64(1 << 60)
-		for _, c := range s.carriers {
-			if c.CarrierID() == curCid || !isEligible(c) || c.QueueLen() > 2 {
-				continue
-			}
-			cid := c.CarrierID()
-			eta := s.carrierRTTNs[cid] / int64(time.Millisecond)
-			if eta <= 0 {
-				eta = s.carrierBaseRTTNs[cid] / int64(time.Millisecond)
-			}
-			eta += (s.carrierJitterNs[cid] / int64(time.Millisecond)) * 2
-			eta += int64(c.QueueLen()+1) * estFrameMs(cid)
-			// Prefer low-overhead full-duplex carriers (prism/helix/h3/h2/ws) over chunked HTTP pairs when spilling
-			tr := strings.ToLower(c.GetEndpoint().Transport)
-			if tr == "xhttp" || tr == "range" || tr == "pulse" || tr == "doh" {
-				eta += 30
-			}
-			if eta < bestIdleETA {
-				bestIdleETA = eta
-				bestIdle = c
+	}
+
+	// Protect the Express carrier from bulk bonding whenever >= 3 eligible carriers exist!
+	var expressCID uint64
+	expressRTT := int64(1 << 60)
+	eligibleCount := 0
+	for _, c := range s.carriers {
+		if !isEligible(c) {
+			continue
+		}
+		eligibleCount++
+		cid := c.CarrierID()
+		if s.carrierPlane[cid] == "express" {
+			expressCID = cid
+			expressRTT = -1
+		} else if expressRTT >= 0 {
+			r := s.carrierRTTNs[cid] + s.carrierJitterNs[cid]*2
+			if r < expressRTT {
+				expressRTT = r
+				expressCID = cid
 			}
 		}
-		if bestIdle != nil {
-			curETA := s.carrierRTTNs[curCid]/int64(time.Millisecond) + (s.carrierJitterNs[curCid]/int64(time.Millisecond))*2 + int64(cur.QueueLen()+1)*estFrameMs(curCid)
-			if !curIsCompetitive || (cur.QueueLen() >= spillQueue && bestIdleETA <= curETA+15) {
-				return bestIdle
-			}
-		}
-		return cur
 	}
 
 	bestRTTMs := bestBaseRTT / int64(time.Millisecond)
@@ -2017,6 +2053,9 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		if qLen >= 8 {
 			score += 200
 		}
+		if eligibleCount >= 3 && cid == expressCID && s.getWindowProfile() != "max" {
+			score += 120
+		}
 		if !eligible {
 			score += 500000
 		}
@@ -2026,8 +2065,8 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		if _, retired := s.retiredCarriers[cid]; retired {
 			score += 2000000
 		}
-		// In striped mode, after completing a contiguous burst on cur, rotate smoothly across equally fast siblings.
-		if !smart && cur != nil && cid == cur.CarrierID() {
+		// After completing a contiguous burst on cur, rotate smoothly across equally fast sibling bulk carriers.
+		if cur != nil && cid == cur.CarrierID() {
 			score += 10
 		}
 		if score < bestScore {
@@ -3005,28 +3044,29 @@ func (s *Session) smartStripeParams() (threshold uint64, burstFrames int, spillQ
 
 	jit := s.jitterMs.Load()
 	if activeStreams <= 2 {
-		threshold = 256 * 1024
-		spillQueue = 8
+		threshold = 192 * 1024
+		spillQueue = 4
 		if jit < 20 {
-			burstFrames = 8
+			burstFrames = 6
 		} else {
-			burstFrames = 14
+			burstFrames = 8
 		}
 		return
 	}
-	threshold = SmartStripeThreshold
-	spillQueue = 10
-	burstFrames = SmartBurstFrames
+	threshold = 256 * 1024
+	spillQueue = 6
+	burstFrames = 8
 	return
 }
 
 // selectCarrierForWrite must be called with st.writeMu held.
 func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 	mode := st.mode.Load()
-	// Strata Multi-ALPN Swarm strictly pins every stream to ONE ALPN plane (eliminates cross-ALPN reorder stalls!).
-	// Also keep early AnyTLS opening splits (seq <= 4 or < FastStartByteBudget) pinned to the OpenStream carrier
-	// even in "striped" mode so seq=2 never arrives on Carrier B ahead of FrameStreamOpen on Carrier A!
-	if mode == stripeModePinned || st.sess.strataMode.Load() || (!st.sess.IsServer && (seq <= 4 || st.txBytes.Load() < FastStartByteBudget)) {
+	// Keep early AnyTLS opening splits (seq <= 4 or < FastStartByteBudget) pinned to the OpenStream carrier
+	// so seq=2 never arrives on Carrier B ahead of FrameStreamOpen on Carrier A!
+	// In Strata Multi-ALPN Swarm, pickStripedCarrier's homogeneous family check keeps Express H3 strictly
+	// isolated while letting Bulk TCP streams bond across homogeneous sibling TCP carriers!
+	if mode == stripeModePinned || (!st.sess.IsServer && (seq <= 4 || st.txBytes.Load() < FastStartByteBudget)) {
 		return st.getPinnedOrHealthy()
 	}
 	if mode == stripeModeSmart {
@@ -3515,9 +3555,13 @@ func (st *Stream) Write(p []byte) (int, error) {
 		c := st.selectCarrierForWrite(seq)
 
 		pad := st.sess.morphPadBytes(len(chunk))
-		// 4-Tier WFQ Express Lane: first 32 KB of every stream (TLS handshakes, HTTP/2 headers, API JSON, images)
-		// rides Tier 1 highPriority so concurrent downloads NEVER lag interactive browsing!
-		highPrio := !st.sentBulk && (curTx < FastStartByteBudget || (seq <= 4 && len(chunk) <= 8192))
+		// 4-Tier WFQ Express Lane: first 64 KB (uplink) / 256 KB (downlink YouTube seek keyframe & web bundles)
+		// rides Tier 1 highPriority so concurrent downloads NEVER lag interactive browsing or seeks!
+		expressBudget := uint64(FastStartByteBudget)
+		if st.sess.IsServer {
+			expressBudget = uint64(SeekExpressByteBudget)
+		}
+		highPrio := !st.sentBulk && (curTx < expressBudget || (seq <= 4 && len(chunk) <= 8192))
 		if !highPrio {
 			st.sentBulk = true
 		}

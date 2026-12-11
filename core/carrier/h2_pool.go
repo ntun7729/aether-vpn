@@ -30,10 +30,30 @@ type sharedH2Conn struct {
 	tr          *http2.Transport
 	mu          sync.Mutex
 	activeConns map[net.Conn]struct{}
+	preDialed   net.Conn
+	preDialedAt time.Time
+	preDialing  bool
 	refs        int
 	broken      bool
 	closed      atomic.Bool
 	idleTimer   *time.Timer
+}
+
+func (s *sharedH2Conn) popPreDialed() net.Conn {
+	s.mu.Lock()
+	nc := s.preDialed
+	at := s.preDialedAt
+	s.preDialed = nil
+	s.preDialedAt = time.Time{}
+	s.mu.Unlock()
+	if nc == nil {
+		return nil
+	}
+	if time.Since(at) > 20*time.Second {
+		_ = nc.Close()
+		return nil
+	}
+	return nc
 }
 
 func (s *sharedH2Conn) trackConn(c net.Conn) net.Conn {
@@ -80,9 +100,13 @@ func (s *sharedH2Conn) closeNow() {
 		s.idleTimer.Stop()
 		s.idleTimer = nil
 	}
-	conns := make([]net.Conn, 0, len(s.activeConns))
+	conns := make([]net.Conn, 0, len(s.activeConns)+1)
 	for c := range s.activeConns {
 		conns = append(conns, c)
+	}
+	if s.preDialed != nil {
+		conns = append(conns, s.preDialed)
+		s.preDialed = nil
 	}
 	s.activeConns = nil
 	s.mu.Unlock()
@@ -99,9 +123,13 @@ func (s *sharedH2Conn) closeIfIdle() {
 	}
 	s.closed.Store(true)
 	s.idleTimer = nil
-	conns := make([]net.Conn, 0, len(s.activeConns))
+	conns := make([]net.Conn, 0, len(s.activeConns)+1)
 	for c := range s.activeConns {
 		conns = append(conns, c)
+	}
+	if s.preDialed != nil {
+		conns = append(conns, s.preDialed)
+		s.preDialed = nil
 	}
 	s.activeConns = nil
 	s.mu.Unlock()
@@ -212,28 +240,129 @@ func EvictSharedH2All() {
 }
 
 func sharedH2Key(ep Endpoint, host, port string, isCleartext bool) string {
+	return sharedH2KeyLane(ep, host, port, isCleartext, 0)
+}
+
+func sharedH2KeyLane(ep Endpoint, host, port string, isCleartext bool, lane int) string {
 	sni := effectiveSNI(ep, host)
-	return fmt.Sprintf("%s|%s|%s|%s|%v|%s|%s|%s|%d|%v|%s|%v",
+	base := fmt.Sprintf("%s|%s|%s|%s|%v|%s|%s|%s|%d|%v|%s|%v",
 		strings.ToLower(host), port, strings.ToLower(sni),
 		strings.TrimSpace(ep.ResolveIP), ep.ECHEnabled, strings.ToLower(strings.TrimSpace(ep.ECHDomain)),
 		strings.ToLower(strings.TrimSpace(ep.Fingerprint)), strings.ToLower(strings.TrimSpace(ep.FragmentMode)),
 		ep.FragDelayMs, ep.RecordSplit, strings.TrimSpace(ep.BindInterface), isCleartext)
+	if lane > 0 {
+		return fmt.Sprintf("%s|L%d", base, lane)
+	}
+	return base
 }
 
 // AcquireSharedH2 returns a leased stream slot on a pooled HTTP/2 transport (default cap 6 streams/conn).
 func AcquireSharedH2(ep Endpoint, host, port string, isCleartext bool, timeout time.Duration) *SharedH2Lease {
-	return AcquireSharedH2WithLimit(ep, host, port, isCleartext, timeout, maxStreamsPerSharedH2)
+	return AcquireSharedH2Lane(ep, host, port, isCleartext, timeout, maxStreamsPerSharedH2, 0)
 }
 
 // AcquireSharedH2WithLimit returns a leased stream slot on a pooled HTTP/2 transport with custom maxStreams.
 func AcquireSharedH2WithLimit(ep Endpoint, host, port string, isCleartext bool, timeout time.Duration, maxStreams int) *SharedH2Lease {
+	return AcquireSharedH2Lane(ep, host, port, isCleartext, timeout, maxStreams, 0)
+}
+
+// IsSharedH2LaneWarm reports whether a healthy pooled Kernel-TCP HTTP/2 lane already has an active
+// or pre-dialed TLS/TCP connection ready for zero-handshake stream multiplexing.
+func IsSharedH2LaneWarm(ep Endpoint, host, port string, isCleartext bool, maxStreams int, lane int) bool {
 	if maxStreams < 1 {
 		maxStreams = maxStreamsPerSharedH2
+	}
+	if lane < 0 {
+		lane = 0
+	}
+	key := sharedH2KeyLane(ep, host, port, isCleartext, lane)
+	sharedH2Mu.Lock()
+	defer sharedH2Mu.Unlock()
+	for _, c := range sharedH2Conns[key] {
+		c.mu.Lock()
+		ok := !c.broken && !c.closed.Load() && c.refs < maxStreams &&
+			(len(c.activeConns) > 0 || (c.preDialed != nil && time.Since(c.preDialedAt) <= 20*time.Second))
+		c.mu.Unlock()
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// PrewarmSharedH2Lane asynchronously establishes the outer TCP+TLS (ALPN h2) connection for a numbered
+// H2 lane in the background (zero HTTP bytes sent on wire!) so adaptive Hybrid H3+H2 schedulers can shift
+// streams onto Kernel-TCP CUBIC/BBR lanes with 0ms handshake delay.
+func PrewarmSharedH2Lane(ep Endpoint, host, port string, isCleartext bool, timeout time.Duration, maxStreams int, lane int) {
+	if lane < 0 || strings.TrimSpace(host) == "" {
+		return
+	}
+	if IsSharedH2LaneWarm(ep, host, port, isCleartext, maxStreams, lane) {
+		return
+	}
+	go func() {
+		lease := AcquireSharedH2Lane(ep, host, port, isCleartext, timeout, maxStreams, lane)
+		if lease == nil || lease.conn == nil {
+			return
+		}
+		c := lease.conn
+		c.mu.Lock()
+		if c.closed.Load() || c.broken || len(c.activeConns) > 0 || c.preDialed != nil || c.preDialing {
+			c.mu.Unlock()
+			lease.Release()
+			return
+		}
+		c.preDialing = true
+		c.mu.Unlock()
+
+		dialTO := timeout
+		if dialTO <= 0 || dialTO > 6*time.Second {
+			dialTO = 5 * time.Second
+		}
+		dctx, dcancel := context.WithTimeout(context.Background(), dialTO)
+		addr := net.JoinHostPort(host, port)
+		var nc net.Conn
+		var err error
+		if isCleartext {
+			nc, err = DialStealthTCP(dctx, ep, "tcp", addr, port, dialTO)
+		} else {
+			epH2 := ep
+			epH2.ALPNMode = "h2"
+			nc, err = DialStealthTLS(dctx, epH2, "tcp", addr, host, port, []string{"h2"}, dialTO)
+		}
+		dcancel()
+
+		c.mu.Lock()
+		c.preDialing = false
+		if err == nil && nc != nil {
+			if c.closed.Load() || c.broken || len(c.activeConns) > 0 || c.preDialed != nil {
+				c.mu.Unlock()
+				_ = nc.Close()
+			} else {
+				c.preDialed = nc
+				c.preDialedAt = time.Now()
+				c.mu.Unlock()
+			}
+		} else {
+			c.mu.Unlock()
+		}
+		lease.Release()
+	}()
+}
+
+// AcquireSharedH2Lane returns a leased stream slot on a specific numbered Kernel-TCP HTTP/2 lane (0..3),
+// giving HTTP/2 independent TCP CUBIC/BBR congestion windows and eliminating cross-lane TCP HoL blocking!
+func AcquireSharedH2Lane(ep Endpoint, host, port string, isCleartext bool, timeout time.Duration, maxStreams int, lane int) *SharedH2Lease {
+	if maxStreams < 1 {
+		maxStreams = maxStreamsPerSharedH2
+	}
+	if lane < 0 {
+		lane = 0
 	}
 	if timeout <= 0 {
 		timeout = 8 * time.Second
 	}
-	key := sharedH2Key(ep, host, port, isCleartext)
+	key := sharedH2KeyLane(ep, host, port, isCleartext, lane)
 
 	sharedH2Mu.Lock()
 	for _, c := range sharedH2Conns[key] {
@@ -283,9 +412,13 @@ func AcquireSharedH2WithLimit(ep Endpoint, host, port string, isCleartext bool, 
 				if c.closed.Load() {
 					return nil, net.ErrClosed
 				}
-				nc, err := DialStealthTCP(dctx, epCopy, network, addr, port, effectiveDialTimeout(dctx))
-				if err != nil {
-					return nil, err
+				nc := c.popPreDialed()
+				var err error
+				if nc == nil {
+					nc, err = DialStealthTCP(dctx, epCopy, network, addr, port, effectiveDialTimeout(dctx))
+					if err != nil {
+						return nil, err
+					}
 				}
 				tc := c.trackConn(nc)
 				if tc == nil {
@@ -304,11 +437,15 @@ func AcquireSharedH2WithLimit(ep Endpoint, host, port string, isCleartext bool, 
 				if c.closed.Load() {
 					return nil, net.ErrClosed
 				}
-				epH2 := epCopy
-				epH2.ALPNMode = "h2"
-				nc, err := DialStealthTLS(dctx, epH2, network, addr, host, port, []string{"h2"}, effectiveDialTimeout(dctx))
-				if err != nil {
-					return nil, err
+				nc := c.popPreDialed()
+				var err error
+				if nc == nil {
+					epH2 := epCopy
+					epH2.ALPNMode = "h2"
+					nc, err = DialStealthTLS(dctx, epH2, network, addr, host, port, []string{"h2"}, effectiveDialTimeout(dctx))
+					if err != nil {
+						return nil, err
+					}
 				}
 				tc := c.trackConn(nc)
 				if tc == nil {

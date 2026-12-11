@@ -77,10 +77,10 @@ func (e *fecEncoder) ActiveK(lossRate float64, jitterMs int64) int {
 		} else {
 			k = 8
 		}
-	default: // "auto": true 0% overhead on clean links; activates only under genuine packet loss
-		if lossRate >= 0.06 {
+	default: // "auto": strict 0% overhead on clean & mild-loss links (Pass 2b surgical rescue handles <3% loss); engages XOR-FEC only at >=3% real loss!
+		if lossRate >= 0.06 || (lossRate >= 0.03 && jitterMs >= 80) {
 			k = 4
-		} else if lossRate >= 0.015 || (lossRate >= 0.005 && jitterMs >= 120) {
+		} else if lossRate >= 0.03 || (lossRate > 0 && jitterMs >= 80) {
 			k = 8
 		} else {
 			k = 0

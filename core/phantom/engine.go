@@ -120,6 +120,7 @@ type laneConn struct {
 	rxBytes       atomic.Uint64
 	sessTx        *atomic.Uint64
 	degraded      atomic.Bool
+	outlierStreak atomic.Int32
 	closed        atomic.Bool
 	closeOnce     sync.Once
 	closeCh       chan struct{}
@@ -486,6 +487,9 @@ func (s *Stream) deliverSeqData(seq uint32, data []byte, fin bool) {
 		copy(cp, data)
 		s.reorderBuf[seq] = cp
 		s.reorderBytes += len(cp)
+		if len(s.reorderBuf) >= 3 && s.sess != nil {
+			s.sess.recordReorderStall()
+		}
 	}
 	if fin {
 		s.finSeq = seq
@@ -750,7 +754,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 
 		// Keep per-stream strict FIFO ordering: priority can only monotonically step down (P0 -> P1 -> P2).
 		prio := 2
-		if !s.bulkMode.Load() && len(chunk) <= 16*1024 && s.txBytes.Load() < 64*1024 {
+		if !s.bulkMode.Load() && len(chunk) <= 64*1024 && s.txBytes.Load() < 256*1024 {
 			prio = 1
 		} else {
 			s.bulkMode.Store(true)
@@ -951,6 +955,8 @@ type Session struct {
 	fecMode         atomic.Value // string
 	fecEnc          *phantomFECEncoder
 	fecDec          *phantomFECDecoder
+	reorderStalls   atomic.Int32
+	lastStallNs     atomic.Int64
 
 	// Forward-secret ratchet state
 	ratchetMu   sync.Mutex
@@ -1131,17 +1137,31 @@ func (s *Session) HasClientTuning() bool {
 	return s.hasClientTuning.Load()
 }
 
+func (s *Session) recordReorderStall() {
+	now := time.Now().UnixNano()
+	prev := s.lastStallNs.Swap(now)
+	if now-prev > int64(10*time.Second) {
+		s.reorderStalls.Store(1)
+		return
+	}
+	if s.reorderStalls.Load() < 32 {
+		s.reorderStalls.Add(1)
+	}
+}
+
 func (s *Session) activeFECK() int {
 	if s.fecEnc == nil {
 		return 0
 	}
 	s.lanesMu.RLock()
 	degraded := 0
+	activeLanes := 0
 	var maxJ int64
 	for _, lc := range s.lanes {
 		if lc.closed.Load() {
 			continue
 		}
+		activeLanes++
 		if lc.degraded.Load() {
 			degraded++
 		}
@@ -1150,7 +1170,12 @@ func (s *Session) activeFECK() int {
 		}
 	}
 	s.lanesMu.RUnlock()
-	return s.fecEnc.ActiveK(degraded, maxJ)
+	stalls := int(s.reorderStalls.Load())
+	if last := s.lastStallNs.Load(); last > 0 && time.Now().UnixNano()-last > int64(10*time.Second) {
+		stalls = 0
+		s.reorderStalls.Store(0)
+	}
+	return s.fecEnc.ActiveKAdaptive(degraded, maxJ, stalls, activeLanes)
 }
 
 func (s *Session) targetBloatMs() int64 {
@@ -1279,6 +1304,9 @@ func (s *Session) adaptiveChunkSize(streamTxBytes uint64) int {
 	}
 	return base
 }
+
+// MaxJitterMs returns the highest live EWMA jitter (ms) across active PHANTOM lanes.
+func (s *Session) MaxJitterMs() int64 { return s.maxJitterMs() }
 
 func (s *Session) maxJitterMs() int64 {
 	s.lanesMu.RLock()
@@ -1446,9 +1474,10 @@ func (st *Stream) shouldUseMultiLaneStripe() bool {
 		}
 		return false
 	}
-	// "smart": stay strictly pinned on clean links (e.g. 16 Mbps Wi-Fi); engage only if pinned lane actually queues up!
-	if st.txBytes.Load() >= 256*1024 {
-		if lc := st.pinned.Load(); lc != nil && (lc.queueLen() >= 8 || lc.degraded.Load()) {
+	// "smart": stay pinned for tiny flows (<192 KB); once a stream proves bulk on a high-RTT/jittery
+	// or queued lane, engage multi-lane bonding to multiply the single-TCP Mathis throughput limit!
+	if st.txBytes.Load() >= 192*1024 {
+		if lc := st.pinned.Load(); lc != nil && (lc.queueLen() >= 3 || lc.degraded.Load() || lc.jitterNs.Load() >= int64(4*time.Millisecond) || lc.rttNs.Load() >= int64(35*time.Millisecond)) {
 			st.stripedActive.Store(true)
 			return true
 		}
@@ -1462,6 +1491,23 @@ func (s *Session) pickStripedLane(cur *laneConn, smart bool) *laneConn {
 	if len(s.lanes) <= 1 {
 		return cur
 	}
+	// Protect the lowest-RTT Express Lane from bulk striping whenever >= 3 healthy lanes exist
+	// so YouTube Comments, Timestamp Seeks, DNS, and Page Opens NEVER queue behind bulk video!
+	var expressLane *laneConn
+	expressRTT := int64(1 << 60)
+	healthyCount := 0
+	for _, lc := range s.lanes {
+		if lc.closed.Load() || lc.degraded.Load() {
+			continue
+		}
+		healthyCount++
+		r := lc.rttNs.Load() + lc.jitterNs.Load()*2
+		if r < expressRTT {
+			expressRTT = r
+			expressLane = lc
+		}
+	}
+	wp, _ := s.windowProfile.Load().(string)
 	var best *laneConn
 	bestScore := int64(1 << 60)
 	for _, lc := range s.lanes {
@@ -1483,8 +1529,15 @@ func (s *Session) pickStripedLane(cur *laneConn, smart bool) *laneConn {
 		}
 		// EDT estimated arrival time in ms
 		sc := rttMs + int64(lc.queueLen()+1)*frameMs
-		if !smart && cur != nil && lc == cur {
-			sc += 8
+		if healthyCount >= 3 && lc == expressLane && wp != "max" {
+			sc += 120
+		}
+		if cur != nil && lc == cur {
+			if !smart {
+				sc += 8
+			} else {
+				sc += 6 // Smooth contiguous-burst bonding across equally fast bulk lanes
+			}
 		}
 		if sc < bestScore {
 			bestScore = sc
@@ -1500,10 +1553,28 @@ func (s *Session) pickStripedLane(cur *laneConn, smart bool) *laneConn {
 func (s *Session) pickBackupLane(primaryID uint64) *laneConn {
 	s.lanesMu.RLock()
 	defer s.lanesMu.RUnlock()
+	// Protect the lowest-RTT Express Lane from bulk FEC parity traffic when >= 3 healthy lanes exist!
+	var expressLane *laneConn
+	expressRTT := int64(1 << 60)
+	healthyCount := 0
+	for _, lc := range s.lanes {
+		if lc.closed.Load() || lc.degraded.Load() {
+			continue
+		}
+		healthyCount++
+		r := lc.rttNs.Load() + lc.jitterNs.Load()*2
+		if r < expressRTT {
+			expressRTT = r
+			expressLane = lc
+		}
+	}
 	var best *laneConn
 	bestQ := 1 << 30
 	for _, lc := range s.lanes {
 		if lc.closed.Load() || lc.id == primaryID || lc.degraded.Load() {
+			continue
+		}
+		if healthyCount >= 3 && lc == expressLane {
 			continue
 		}
 		if q := lc.queueLen(); q < bestQ {
@@ -1577,32 +1648,34 @@ func (s *Session) sendDataCell(st *Stream, prio int, cell Cell, padLen int, stri
 		}
 	}
 
-	// Optional cross-lane XOR-FEC (0% overhead on clean links in "auto" mode!)
-	if k := s.activeFECK(); k >= 2 && s.fecEnc != nil && len(cell.Payload)+6 <= phantomFECMaxPayload {
-		rawRec := make([]byte, 6+len(cell.Payload))
-		rawRec[0] = cell.Type
-		rawRec[1] = cell.Flags
-		binary.BigEndian.PutUint32(rawRec[2:6], cell.StreamID)
-		copy(rawRec[6:], cell.Payload)
-		if gid, idx, parity := s.fecEnc.AddCell(k, rawRec); gid > 0 {
-			tagged := make([]byte, 6+len(cell.Payload))
-			binary.BigEndian.PutUint32(tagged[0:4], gid)
-			tagged[4] = byte(k)
-			tagged[5] = idx
-			copy(tagged[6:], cell.Payload)
-			cell.Flags |= FlagFEC
-			cell.Payload = tagged
-			if err := lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen}); err != nil {
-				return err
-			}
-			if len(parity) > 0 {
-				backup := s.pickBackupLane(lc.id)
-				if backup == nil {
-					backup = lc
+	// Optional cross-lane XOR-FEC on multi-lane striped bulk flows (0% overhead on clean links in "auto" mode!)
+	if striped && s.fecEnc != nil && len(cell.Payload)+6 <= phantomFECMaxPayload {
+		if k := s.activeFECK(); k >= 2 {
+			rawRec := make([]byte, 6+len(cell.Payload))
+			rawRec[0] = cell.Type
+			rawRec[1] = cell.Flags
+			binary.BigEndian.PutUint32(rawRec[2:6], cell.StreamID)
+			copy(rawRec[6:], cell.Payload)
+			if gid, idx, parity := s.fecEnc.AddCell(k, rawRec); gid > 0 {
+				tagged := make([]byte, 6+len(cell.Payload))
+				binary.BigEndian.PutUint32(tagged[0:4], gid)
+				tagged[4] = byte(k)
+				tagged[5] = idx
+				copy(tagged[6:], cell.Payload)
+				cell.Flags |= FlagFEC
+				cell.Payload = tagged
+				if err := lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen}); err != nil {
+					return err
 				}
-				_ = backup.enqueue(2, outboundCell{cell: Cell{Type: CellFEC, Payload: parity}})
+				if len(parity) > 0 {
+					backup := s.pickBackupLane(lc.id)
+					if backup == nil {
+						backup = lc
+					}
+					_ = backup.enqueue(2, outboundCell{cell: Cell{Type: CellFEC, Payload: parity}})
+				}
+				return nil
 			}
-			return nil
 		}
 	}
 	return lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen})
@@ -2499,9 +2572,9 @@ func (s *Session) FindOutlierLane() (uint32, bool) {
 	}
 	var worst *laneConn
 	var worstScore int64
-	threshold := int64(450 * time.Millisecond)
+	threshold := int64(850 * time.Millisecond)
 	if bestRTT > 0 {
-		if dyn := bestRTT*3 + int64(150*time.Millisecond); dyn > threshold {
+		if dyn := bestRTT*4 + int64(300*time.Millisecond); dyn > threshold {
 			threshold = dyn
 		}
 	}
@@ -2510,12 +2583,14 @@ func (s *Session) FindOutlierLane() (uint32, bool) {
 			continue
 		}
 		eff := lc.rttNs.Load() + lc.jitterNs.Load()*2
-		isOutlier := (eff > threshold && bestRTT > 0) || (lc.degraded.Load() && (eff > threshold || len(lc.p2Ch) >= 12))
+		isOutlier := (eff > threshold && bestRTT > 0) || (lc.degraded.Load() && eff > threshold)
 		if isOutlier {
-			if eff > worstScore || worst == nil {
+			if lc.outlierStreak.Add(1) >= 3 && (eff > worstScore || worst == nil) {
 				worst = lc
 				worstScore = eff
 			}
+		} else {
+			lc.outlierStreak.Store(0)
 		}
 	}
 	if worst != nil {

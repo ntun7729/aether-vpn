@@ -144,6 +144,10 @@ type ClientSession struct {
 	laneStreams     [3]atomic.Int32
 	laneBulk        [3]atomic.Int32
 	lane2Warming    atomic.Bool
+	h2LaneStreams   [4]atomic.Int32
+	h2LaneBulk      [4]atomic.Int32
+	h2Warming       atomic.Bool
+	hybridBrain     *carrier.HybridTransportBrain
 
 	epochMu      sync.RWMutex
 	masterSecret [32]byte
@@ -355,6 +359,7 @@ func DialSession(
 		rekeyIntervalMin: 5,
 		ctrlHiCh:         make(chan ctrlMsg, 128),
 		ctrlSendCh:       make(chan ctrlMsg, 128),
+		hybridBrain:      carrier.NewHybridTransportBrain(),
 		ctx:              sctx,
 		cancel:           scancel,
 		onDead:           onDead,
@@ -401,8 +406,15 @@ func DialSession(
 			go sess.ctrlReadLoop(cp)
 			go sess.ctrlWriteLoop()
 			go sess.pingAndRekeyLoop()
-			if tryH3 && !sess.splitDomain {
-				carrier.PrewarmSharedH3Lane(sess.ep, sess.host, sess.port, sess.dialTimeout, MaxStreamsPerSharedConn, 1)
+			if !sess.splitDomain {
+				if tryH3 {
+					carrier.PrewarmSharedH3Lane(sess.ep, sess.host, sess.port, sess.dialTimeout, MaxStreamsPerSharedConn, 1)
+				}
+				alpn := strings.ToLower(strings.TrimSpace(sess.ep.ALPNMode))
+				if alpn != "h3" && alpn != "http/3" && alpn != "http3" && alpn != "quic" {
+					carrier.PrewarmSharedH2Lane(sess.ep, sess.host, sess.port, sess.isCleartext, sess.dialTimeout, MaxStreamsPerSharedConn, 0)
+					carrier.PrewarmSharedH2Lane(sess.ep, sess.host, sess.port, sess.isCleartext, sess.dialTimeout, MaxStreamsPerSharedConn, 1)
+				}
 			}
 			return sess, nil
 		}
@@ -764,23 +776,57 @@ func (s *ClientSession) pickAdaptiveH3Lane() int {
 	return bestLane
 }
 
-func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.Endpoint, *carrier.SharedH3Lease, *carrier.SharedH2Lease, int, error) {
+func (s *ClientSession) pickAdaptiveH2Lane() int {
+	warm0 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0)
+	warm1 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1)
+	warm2 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 2)
+	warm3 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 3)
+
+	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
+	if (!warm2 || !warm3) && (s.activeStreams.Load() >= 1 || h2Bulk > 0) && s.h2Warming.CompareAndSwap(false, true) {
+		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 2)
+		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3)
+	}
+
+	if !warm0 && !warm1 {
+		return int(s.h3LaneRR.Add(1) % 2)
+	}
+	cands := [4]bool{true, warm1, warm2, warm3}
+	bestLane := 0
+	bestScore := int32(1 << 30)
+	for l := 0; l < 4; l++ {
+		if !cands[l] {
+			continue
+		}
+		sc := s.h2LaneBulk[l].Load()*100 + s.h2LaneStreams[l].Load()
+		if sc < bestScore {
+			bestScore = sc
+			bestLane = l
+		}
+	}
+	return bestLane
+}
+
+func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.Endpoint, *carrier.SharedH3Lease, *carrier.SharedH2Lease, bool, int, error) {
 	if s.closed.Load() {
-		return "", s.ep, nil, nil, -1, ErrSessionClosed
+		return "", s.ep, nil, nil, false, -1, ErrSessionClosed
 	}
 	reqURL := s.dataURL()
-	if s.useH3.Load() {
+	h3Bulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
+	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
+	h2Warm := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0) ||
+		carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1)
+	if s.hybridBrain.PickTransport(s.ep.ALPNMode, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk) {
 		lane := s.pickAdaptiveH3Lane()
 		lease, err := carrier.AcquireSharedH3Lane(ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		if err == nil {
-			return reqURL, s.ep, lease, nil, lane, nil
+			return reqURL, s.ep, lease, nil, true, lane, nil
 		}
-		// Seamless per-stream H2 fallback if UDP path momentarily vanished
-		h2Lease := carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
-		return reqURL, s.ep, nil, h2Lease, -1, nil
+		s.hybridBrain.RecordError(true)
 	}
-	h2Lease := carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn)
-	return reqURL, s.ep, nil, h2Lease, -1, nil
+	h2Lane := s.pickAdaptiveH2Lane()
+	h2Lease := carrier.AcquireSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
+	return reqURL, s.ep, nil, h2Lease, false, h2Lane, nil
 }
 
 func (s *ClientSession) acquireSplitLease(ctx context.Context, isUL bool) (string, carrier.Endpoint, *carrier.SharedH3Lease, *carrier.SharedH2Lease, error) {
@@ -971,6 +1017,7 @@ func (s *ClientSession) handleCtrlMessage(msgType byte, body []byte) {
 				pj := s.jitterMs.Load()
 				s.jitterMs.Store((pj*3 + diff) / 4)
 			}
+			s.hybridBrain.UpdateControlHealth(s.rttMs.Load(), s.jitterMs.Load())
 		}
 	case CtrlUDP:
 		if len(body) < 8 || s.onUDP == nil {
@@ -1046,8 +1093,14 @@ func (s *ClientSession) sendPingNow() error {
 }
 
 func (s *ClientSession) pingAndRekeyLoop() {
-	// Immediate initial ping so UI gets live RTT within ~50ms of connect!
+	// Immediate dual startup pings (0ms + 120ms) so UI gets live RTT and HybridTransportBrain
+	// measures real link jitter within 150ms of connect!
 	_ = s.sendPingNow()
+	time.AfterFunc(120*time.Millisecond, func() {
+		if !s.closed.Load() {
+			_ = s.sendPingNow()
+		}
+	})
 
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
