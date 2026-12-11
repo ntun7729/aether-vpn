@@ -78,8 +78,10 @@ func (p *carrierPacer) PaceBulkCopa(bytes int, deliveryRateBps int64, queueLen i
 	}
 
 	gain := 1.25
-	if bloatMs > targetBloatMs {
-		gain = 0.88
+	if bloatMs > targetBloatMs*3 {
+		gain = 0.65
+	} else if bloatMs > targetBloatMs {
+		gain = 0.82
 	}
 
 	var rate float64

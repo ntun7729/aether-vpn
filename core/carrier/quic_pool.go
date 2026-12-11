@@ -232,28 +232,60 @@ func EvictSharedH3All() {
 }
 
 func sharedH3Key(ep Endpoint, host, port string) string {
+	return sharedH3KeyLane(ep, host, port, 0)
+}
+
+func sharedH3KeyLane(ep Endpoint, host, port string, lane int) string {
 	sni := effectiveSNI(ep, host)
 	fragOn := (strings.TrimSpace(ep.FragmentMode) != "" && strings.ToLower(strings.TrimSpace(ep.FragmentMode)) != "off") || ep.RecordSplit
-	return fmt.Sprintf("%s|%s|%s|%s|%v|%s|%s|%v",
+	base := fmt.Sprintf("%s|%s|%s|%s|%v|%s|%s|%v",
 		strings.ToLower(host), port, strings.ToLower(sni),
 		strings.TrimSpace(ep.ResolveIP), ep.ECHEnabled, strings.ToLower(strings.TrimSpace(ep.ECHDomain)),
 		strings.TrimSpace(ep.BindInterface), fragOn)
+	if lane > 0 {
+		return fmt.Sprintf("%s|L%d", base, lane)
+	}
+	return base
 }
 
 // AcquireSharedH3 returns a leased stream slot on a pooled QUIC/HTTP3 connection for the target endpoint
 // (default cap 6 concurrent streams per QUIC connection for tunnel-mux carriers).
 func AcquireSharedH3(ctx context.Context, ep Endpoint, host, port string, timeout time.Duration) (*SharedH3Lease, error) {
-	return AcquireSharedH3WithLimit(ctx, ep, host, port, timeout, maxStreamsPerSharedQUIC)
+	return AcquireSharedH3Lane(ctx, ep, host, port, timeout, maxStreamsPerSharedQUIC, 0)
 }
 
 // AcquireSharedH3WithLimit returns a leased stream slot on a pooled QUIC/HTTP3 connection with a custom
 // concurrent stream budget (e.g. 64 streams per QUIC connection for 1:1 Zero-Mux Aether-Quanta!).
 // Concurrent callers to the same endpoint coalesce onto ONE UDP/443 QUIC handshake!
 func AcquireSharedH3WithLimit(ctx context.Context, ep Endpoint, host, port string, timeout time.Duration, maxStreams int) (*SharedH3Lease, error) {
+	return AcquireSharedH3Lane(ctx, ep, host, port, timeout, maxStreams, 0)
+}
+
+// PrewarmSharedH3Lane asynchronously establishes an extra QUIC/HTTP3 connection lane in the background
+// so multi-stream browsing bursts, simultaneous DL+UL, and lossy cellular links have 2x independent QUIC CWNDs ready.
+func PrewarmSharedH3Lane(ep Endpoint, host, port string, timeout time.Duration, maxStreams int, lane int) {
+	if lane <= 0 || strings.TrimSpace(host) == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if l, err := AcquireSharedH3Lane(ctx, ep, host, port, timeout, maxStreams, lane); err == nil && l != nil {
+			l.Release()
+		}
+	}()
+}
+
+// AcquireSharedH3Lane returns a leased stream slot on a specific numbered QUIC/HTTP3 connection lane (0, 1, ...)
+// for the target endpoint, isolating independent congestion windows across parallel streams and UL/DL carriers.
+func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, timeout time.Duration, maxStreams int, lane int) (*SharedH3Lease, error) {
 	if maxStreams < 1 {
 		maxStreams = maxStreamsPerSharedQUIC
 	}
-	key := sharedH3Key(ep, host, port)
+	if lane < 0 {
+		lane = 0
+	}
+	key := sharedH3KeyLane(ep, host, port, lane)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -382,10 +414,10 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		KeepAlivePeriod:                10 * time.Second,
 		EnableDatagrams:                true,
 		InitialPacketSize:              quicInitialPacketSize(ep),
-		InitialStreamReceiveWindow:     2 * 1024 * 1024,
+		InitialStreamReceiveWindow:     4 * 1024 * 1024,
 		MaxStreamReceiveWindow:         16 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 12 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     48 * 1024 * 1024,
 	}
 	tlsCfg := &tls.Config{
 		ServerName:                     sni,

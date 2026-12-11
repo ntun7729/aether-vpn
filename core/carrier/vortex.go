@@ -117,8 +117,9 @@ func (c *VortexCarrier) ActiveMode() string {
 	return ""
 }
 
-// NeedsRotation triggers seamless Make-Before-Break replacement at 64 MB uploaded on Cloudflare edges
-// (well below Cloudflare Free's 100 MB single-POST body limit while keeping downloads unlimited!).
+// NeedsRotation triggers seamless staggered Make-Before-Break replacement at 48–66 MB uploaded on
+// Cloudflare edges (well below Cloudflare Free's 100 MB single-POST body limit, staggered per carrier
+// ID so 4 parallel carriers never rotate at the exact same millisecond while keeping downloads unlimited!).
 func (c *VortexCarrier) NeedsRotation() bool {
 	if c.isDirectOrigin || c.closed.Load() {
 		return false
@@ -127,7 +128,8 @@ func (c *VortexCarrier) NeedsRotation() bool {
 	if m != "stream-one-h3" && m != "stream-one" {
 		return false
 	}
-	return c.txStreamBytes.Load() >= 64*1024*1024
+	limit := int64(48*1024*1024) + int64(c.id%4)*6*1024*1024
+	return c.txStreamBytes.Load() >= limit
 }
 
 func (c *VortexCarrier) SetOnWritten(fn func(int)) {
@@ -657,10 +659,14 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	return vc, nil
 }
 
+var vortexH3LaneRR atomic.Uint64
+
 // Mode 1 (H3): Single full-duplex HTTP/3 QUIC bidirectional gRPC stream over Shared-QUIC Pool!
+// Spreads parallel Vortex/H3 carriers across 2 independent QUIC lanes so DL and UL never fight over 1 CWND.
 // Uses full dialTimeout for QUIC+ECH handshake and streamProbeTimeout ONLY for the stream-one RoundTrip/preamble.
 func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, port string, dialTimeout, streamProbeTimeout time.Duration) (Conn, bool, error) {
-	lease, err := AcquireSharedH3(ctx, ep, host, port, dialTimeout)
+	lane := int(vortexH3LaneRR.Add(1) % 2)
+	lease, err := AcquireSharedH3Lane(ctx, ep, host, port, dialTimeout, maxStreamsPerSharedQUIC, lane)
 	if err != nil {
 		return nil, false, err
 	}
@@ -883,7 +889,8 @@ func dialVortexSplitH3(ctx context.Context, ep Endpoint, u *url.URL, host, port 
 			dlU, dlHost, dlPort = du, dh, dp
 		}
 	}
-	lease, err := AcquireSharedH3(ctx, dlEp, dlHost, dlPort, timeout)
+	dlLane := int(vortexH3LaneRR.Add(1) % 2)
+	lease, err := AcquireSharedH3Lane(ctx, dlEp, dlHost, dlPort, timeout, maxStreamsPerSharedQUIC, dlLane)
 	if err != nil {
 		return nil, err
 	}

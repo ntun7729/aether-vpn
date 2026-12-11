@@ -1790,6 +1790,29 @@ func (s *Session) RetireCarrier(cid uint64) {
 //     genuine sustained per-flow saturation, and instantly migrating off cur if cur degrades/spikes.
 //   - Striped mode: routes across strictly eligible RTT/jitter/goodput-matched carriers by minimum estimated
 //     delivery time (ETA = RTT + 2*jitter + (QueueLen+1)*frameServiceMs), keeping warm bursts on low-queue carriers.
+// carrierTransportFamily classifies a carrier as "quic" or "tcp" so single-flow striping
+// (e.g. Strata's mixed H3 + Vortex + WS pool) never splits one TCP stream across mismatched
+// QUIC/TCP congestion & loss-recovery domains (eliminating cross-transport reordering stalls).
+func carrierTransportFamily(c carrier.Conn) string {
+	if c == nil {
+		return ""
+	}
+	if _, ok := c.(*carrier.H3Carrier); ok {
+		return "quic"
+	}
+	if vc, ok := c.(*carrier.VortexCarrier); ok {
+		if strings.HasSuffix(vc.ActiveMode(), "-h3") {
+			return "quic"
+		}
+		return "tcp"
+	}
+	tr := strings.ToLower(strings.TrimSpace(c.GetEndpoint().Transport))
+	if tr == "h3" || tr == "quic" {
+		return "quic"
+	}
+	return "tcp"
+}
+
 func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn {
 	// CRITICAL: Compute chunkBytes & activeStreams BEFORE acquiring s.carrierMu.RLock()!
 	// Calling s.getChunkSize() inside carrierMu.RLock() caused a recursive RLock self-deadlock
@@ -1856,9 +1879,15 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		rateFloor = bestRate * 40 / 100
 	}
 
+	curFamily := carrierTransportFamily(cur)
 	isEligible := func(c carrier.Conn) bool {
 		if c == nil || c.IsClosed() || c.Degraded() {
 			return false
+		}
+		if smart && curFamily != "" && cur != nil && !cur.IsClosed() && !cur.Degraded() {
+			if carrierTransportFamily(c) != curFamily {
+				return false
+			}
 		}
 		cid := c.CarrierID()
 		if _, retired := s.retiredCarriers[cid]; retired {
@@ -2648,6 +2677,21 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 		if backup := s.pickBackupCarrier(c.CarrierID()); backup != nil {
 			_ = s.sendOnCarrier(backup, openFrame, s.getMaxPad(), true)
 		}
+	}
+	return st, nil
+}
+
+// OpenStreamWithEarlyData opens a 0-RTT multiplexed TCP stream and immediately flushes
+// initial app payload (e.g. TLS ClientHello / HTTP GET) via Tier-1 express priority
+// right behind FrameStreamOpen (preserving AnyTLS splitting & V5 reliable retransmission).
+func (s *Session) OpenStreamWithEarlyData(ctx context.Context, host string, port uint16, earlyData []byte) (*Stream, error) {
+	st, err := s.OpenStream(ctx, host, port)
+	if err != nil || len(earlyData) == 0 {
+		return st, err
+	}
+	if _, werr := st.Write(earlyData); werr != nil {
+		_ = st.Close()
+		return nil, werr
 	}
 	return st, nil
 }

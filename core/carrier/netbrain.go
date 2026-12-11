@@ -47,6 +47,7 @@ type networkBrainFile struct {
 
 var (
 	brainMu        sync.RWMutex
+	brainSaveMu    sync.Mutex
 	activeNetProf  = "default"
 	brainProfiles  = make(map[string]map[string]*hostBrain)
 	brainStorePath string
@@ -338,6 +339,8 @@ func KnownBrainIPsForHost(host string) []string {
 
 // FlushNetworkBrain persists the learned per-network cache atomically if configured.
 func FlushNetworkBrain() {
+	brainSaveMu.Lock()
+	defer brainSaveMu.Unlock()
 	brainMu.Lock()
 	if !brainDirty || brainStorePath == "" {
 		brainMu.Unlock()

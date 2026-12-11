@@ -140,6 +140,7 @@ type ClientSession struct {
 	handshakeMs     int64
 	useH3           atomic.Bool
 	activeTransport atomic.Value // "quanta-h3" | "quanta-h2"
+	h3LaneRR        atomic.Uint64
 
 	epochMu      sync.RWMutex
 	masterSecret [32]byte
@@ -397,6 +398,9 @@ func DialSession(
 			go sess.ctrlReadLoop(cp)
 			go sess.ctrlWriteLoop()
 			go sess.pingAndRekeyLoop()
+			if tryH3 && !sess.splitDomain {
+				carrier.PrewarmSharedH3Lane(sess.ep, sess.host, sess.port, sess.dialTimeout, MaxStreamsPerSharedConn, 1)
+			}
 			return sess, nil
 		}
 		lastErr = derr
@@ -734,7 +738,8 @@ func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.E
 	}
 	reqURL := s.dataURL()
 	if s.useH3.Load() {
-		lease, err := carrier.AcquireSharedH3WithLimit(ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn)
+		lane := int(s.h3LaneRR.Add(1) % 2)
+		lease, err := carrier.AcquireSharedH3Lane(ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		if err == nil {
 			return reqURL, s.ep, lease, nil, nil
 		}
@@ -1169,7 +1174,12 @@ func (s *ClientSession) TriggerRoaming() {
 	}
 	carrier.EvictSharedH3All()
 	carrier.EvictSharedH2All()
-	go s.reconnectControl(false)
+	go func() {
+		s.reconnectControl(false)
+		if !s.closed.Load() && !s.splitDomain && s.useH3.Load() {
+			carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+		}
+	}()
 }
 
 // TriggerRekey forces an immediate forward-secret epoch ratchet (used by tests & manual rekey).

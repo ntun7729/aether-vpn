@@ -653,7 +653,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			}
 			inst.trafficSnap.Record(appLabel, dstHost, "PROXY", "TCP", 0, 0)
 			openCtx, openCancel := context.WithTimeout(inst.ctx, 15*time.Second)
-			st, err := mgr.OpenStream(openCtx, dstHost, id.LocalPort)
+			st, err := mgr.OpenStreamWithEarlyData(openCtx, dstHost, id.LocalPort, peeked)
 			openCancel()
 			if err != nil {
 				return
@@ -664,11 +664,6 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			})
 			defer stopSt()
 			defer st.Close()
-			if len(peeked) > 0 {
-				if _, werr := st.Write(peeked); werr != nil {
-					return
-				}
-			}
 			var wg sync.WaitGroup
 			wg.Add(2)
 			go func() {

@@ -65,9 +65,9 @@ func (m *ClientManager) applyPhantomRuntimeKnobs(ps *phantom.Session) {
 	wp := strings.TrimSpace(m.cfg.WindowProfile)
 	sm := strings.TrimSpace(m.cfg.StripedMode)
 	redCtrl := m.cfg.RedundantCtrl
-	asym := false
-	if m.cfg.AsymmetricSwarm != nil {
-		asym = *m.cfg.AsymmetricSwarm
+	asym := m.cfg.Carriers >= 4
+	if m.cfg.AsymmetricSwarm != nil && *m.cfg.AsymmetricSwarm {
+		asym = true
 	}
 	for _, ep := range m.cfg.Endpoints {
 		if ep.IsSplitDomain() {

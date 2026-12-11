@@ -843,7 +843,7 @@ func WrapConnWithWireMask(conn *websocket.Conn, ep Endpoint, psk []byte, maskID 
 		sendMask: sendMask,
 		recvMask: recvMask,
 		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 16),
+		bulkCh:   make(chan []byte, 8),
 		pongCh:   make(chan struct{}, 1),
 		closeCh:  make(chan struct{}),
 	}
@@ -889,7 +889,7 @@ func (c *Carrier) writerLoop() {
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
 			fn(n)
 		}
-		c.degraded.Store(time.Since(t0) > 600*time.Millisecond)
+		c.degraded.Store(time.Since(t0) > 220*time.Millisecond)
 		return true
 	}
 

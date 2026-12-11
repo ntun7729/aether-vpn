@@ -617,11 +617,9 @@ func (m *ClientManager) endpointForDial(ep carrier.Endpoint) (carrier.Endpoint, 
 				role = RoleDL
 				ep = ep.EndpointForDownload()
 			}
-		} else if asym && totalCarriers >= 3 {
+		} else if (asym || totalCarriers >= 4) && totalCarriers >= 3 {
 			slot := int(m.hybridSeq.Add(1)-1) % totalCarriers
-			if slot == 0 {
-				role = RoleBoth
-			} else if slot%2 == 1 {
+			if slot%2 == 1 {
 				role = RoleUL
 			} else {
 				role = RoleDL
@@ -710,7 +708,7 @@ func (m *ClientManager) TriggerRoaming() {
 	}
 	nowNs := time.Now().UnixNano()
 	prevNs := m.lastRoamNs.Load()
-	if nowNs-prevNs < int64(1500*time.Millisecond) {
+	if nowNs-prevNs < int64(500*time.Millisecond) {
 		return
 	}
 	if !m.roaming.CompareAndSwap(false, true) {
@@ -890,6 +888,33 @@ func (m *ClientManager) OpenStream(ctx context.Context, host string, port uint16
 		}
 	}
 	return s.OpenStream(ctx, host, port)
+}
+
+// OpenStreamWithEarlyData opens a 0-RTT stream and piggybacks initial client bytes (e.g. TLS ClientHello)
+// in the opening flight across all 8 protocols (Spectra, Quanta, PHANTOM, Strata, Vortex, Helix, H3, WS).
+func (m *ClientManager) OpenStreamWithEarlyData(ctx context.Context, host string, port uint16, earlyData []byte) (*Stream, error) {
+	if len(earlyData) == 0 {
+		return m.OpenStream(ctx, host, port)
+	}
+	m.mu.RLock()
+	ss := m.spectraSess
+	qs := m.quantaSess
+	ps := m.phantomSess
+	s := m.sess
+	m.mu.RUnlock()
+	if ss == nil && qs == nil && ps == nil && s != nil {
+		m.lastActivity.Store(time.Now().Unix())
+		return s.OpenStreamWithEarlyData(ctx, host, port, earlyData)
+	}
+	st, err := m.OpenStream(ctx, host, port)
+	if err != nil {
+		return nil, err
+	}
+	if _, werr := st.Write(earlyData); werr != nil {
+		_ = st.Close()
+		return nil, werr
+	}
+	return st, nil
 }
 
 // SendUDP sends a UDP datagram on the active session (Spectra, Quanta, standalone PHANTOM, or V5).
@@ -1548,7 +1573,7 @@ func (m *ClientManager) dialNewSessionVersion(ctx context.Context, ep carrier.En
 	morphMode := m.cfg.MorphMode
 	redCtrl := m.cfg.RedundantCtrl
 	fecMode := m.cfg.FECMode
-	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm
+	asym := m.cfg.AsymmetricSwarm == nil || *m.cfg.AsymmetricSwarm || m.cfg.Carriers >= 4
 	m.mu.RUnlock()
 
 	s := New(sessID, cipher, false, nil, m.onUDP)

@@ -603,7 +603,9 @@ func (c *HelixCarrier) attachBulkSlot(slot int) {
 		}
 		prev := c.bSlots[slot].Swap(stB)
 		if prev != nil {
-			prev.close()
+			// Grace-drain prev strand briefly so any in-flight bulkSlotWriterLoop write finishes cleanly
+			// instead of racing into "use of closed network connection".
+			time.AfterFunc(400*time.Millisecond, prev.close)
 		}
 		if c.closed.Load() {
 			if c.bSlots[slot].CompareAndSwap(stB, nil) {
@@ -697,15 +699,15 @@ func (c *HelixCarrier) scaleControllerLoop() {
 				go c.attachBulkSlot(2)
 			}
 
-			// Scale down B2/B1 after 35s of low/idle bulk traffic
+			// Scale down B2/B1 after 35s of low/idle bulk traffic (with 400ms grace drain for in-flight writes)
 			lastNs := c.lastBulkAtNs.Load()
 			if lastNs > 0 && now.UnixNano()-lastNs > int64(35*time.Second) {
 				if st2 := c.bSlots[2].Swap(nil); st2 != nil {
-					st2.close()
+					time.AfterFunc(400*time.Millisecond, st2.close)
 				}
 				if now.UnixNano()-lastNs > int64(45*time.Second) {
 					if st1 := c.bSlots[1].Swap(nil); st1 != nil {
-						st1.close()
+						time.AfterFunc(400*time.Millisecond, st1.close)
 					}
 				}
 			}

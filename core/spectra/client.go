@@ -193,6 +193,7 @@ type ClientSession struct {
 	activeTransport atomic.Value // spectra-quic | spectra-reality | spectra-h3-dgram | spectra-h3 | spectra-h2
 	udpMode         atomic.Value // datagram | priority-lane | control
 	pathSeq         atomic.Uint64
+	h3LaneRR        atomic.Uint64
 
 	// Direct VPS QUIC state
 	directMu      sync.RWMutex
@@ -456,6 +457,9 @@ func DialSession(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig
 		return nil, err
 	}
 	s.startBackgroundLoops()
+	if !s.directMode && !s.splitDomain && s.useH3.Load() {
+		carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+	}
 	return s, nil
 }
 
@@ -1299,7 +1303,8 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 		rt = s.realityH2
 		reqURL = fmt.Sprintf("https://%s%s", net.JoinHostPort(s.realityCoverSNI(), s.directTargetPort()), RotatingEdgePaths[int(s.pathSeq.Add(1))%len(RotatingEdgePaths)])
 	} else if s.useH3.Load() {
-		l, err := carrier.AcquireSharedH3WithLimit(st.ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn)
+		lane := int(s.h3LaneRR.Add(1) % 2)
+		l, err := carrier.AcquireSharedH3Lane(st.ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		if err != nil {
 			// Seamless H3 -> H2 data-stream fallback when UDP/443 fails mid-session!
 			if !st.closed.Load() && !strings.EqualFold(strings.TrimSpace(s.ep.ALPNMode), "h3") {
@@ -2065,6 +2070,9 @@ func (s *ClientSession) TriggerRoaming() {
 			if err := s.dialEdgeResumeAdaptive(ctx, wantH3); err == nil {
 				go s.openPriorityUDPLane(0)
 				go s.openPriorityUDPLane(1)
+				if !s.splitDomain && s.useH3.Load() {
+					carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+				}
 			} else if s.onDead != nil && !s.closed.Load() {
 				s.onDead()
 			}
