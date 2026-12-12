@@ -183,9 +183,10 @@ func (l *SharedH3Lease) Release() {
 }
 
 type sharedH3Waiter struct {
-	done chan struct{}
-	conn *sharedH3Conn
-	err  error
+	done  chan struct{}
+	epoch uint64
+	conn  *sharedH3Conn
+	err   error
 }
 
 var (
@@ -193,7 +194,25 @@ var (
 	sharedH3Conns   = make(map[string][]*sharedH3Conn)
 	sharedH3Dialing = make(map[string]*sharedH3Waiter)
 	sharedH3Epoch   atomic.Uint64
+
+	lastUDPRcvBuf atomic.Int64
+	lastUDPSndBuf atomic.Int64
 )
+
+func recordEffectiveUDPBuffers(rcv, snd int) {
+	if rcv > 0 {
+		lastUDPRcvBuf.Store(int64(rcv))
+	}
+	if snd > 0 {
+		lastUDPSndBuf.Store(int64(snd))
+	}
+}
+
+// EffectiveUDPSocketBuffers returns the last kernel-granted SO_RCVBUF and SO_SNDBUF sizes (in bytes)
+// observed when opening a QUIC/UDP socket, for local diagnostics.
+func EffectiveUDPSocketBuffers() (rcvBuf, sndBuf int) {
+	return int(lastUDPRcvBuf.Load()), int(lastUDPSndBuf.Load())
+}
 
 func evictSharedH3Conn(target *sharedH3Conn) {
 	sharedH3Mu.Lock()
@@ -216,15 +235,17 @@ func evictSharedH3Conn(target *sharedH3Conn) {
 }
 
 // EvictSharedH3All closes and removes all cached QUIC connections (e.g. on disconnect or network change),
-// and bumps sharedH3Epoch so any in-flight dials started before eviction immediately close instead of polluting the pool.
+// invalidates all pending singleflight dial waiters, and bumps sharedH3Epoch so any in-flight dials
+// started before eviction immediately close instead of polluting the pool or failing the new network.
 func EvictSharedH3All() {
-	sharedH3Epoch.Add(1)
 	sharedH3Mu.Lock()
+	sharedH3Epoch.Add(1)
 	var all []*sharedH3Conn
 	for k, list := range sharedH3Conns {
 		all = append(all, list...)
 		delete(sharedH3Conns, k)
 	}
+	clear(sharedH3Dialing)
 	sharedH3Mu.Unlock()
 	for _, c := range all {
 		c.closeNow()
@@ -263,11 +284,24 @@ func AcquireSharedH3WithLimit(ctx context.Context, ep Endpoint, host, port strin
 
 // PrewarmSharedH3Lane asynchronously establishes an extra QUIC/HTTP3 connection lane in the background
 // so multi-stream browsing bursts, simultaneous DL+UL, and lossy cellular links have 2x independent QUIC CWNDs ready.
-func PrewarmSharedH3Lane(ep Endpoint, host, port string, timeout time.Duration, maxStreams int, lane int) {
+// Optional onDone callbacks run on every completion path so callers can safely reset in-progress flags.
+func PrewarmSharedH3Lane(ep Endpoint, host, port string, timeout time.Duration, maxStreams int, lane int, onDone ...func()) {
 	if lane <= 0 || strings.TrimSpace(host) == "" {
+		for _, fn := range onDone {
+			if fn != nil {
+				fn()
+			}
+		}
 		return
 	}
 	go func() {
+		defer func() {
+			for _, fn := range onDone {
+				if fn != nil {
+					fn()
+				}
+			}
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if l, err := AcquireSharedH3Lane(ctx, ep, host, port, timeout, maxStreams, lane); err == nil && l != nil {
@@ -332,11 +366,15 @@ func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, ti
 			}
 			c.mu.Unlock()
 		}
-		// 2. If another goroutine is already dialing this key, wait for its singleflight handshake!
-		if w := sharedH3Dialing[key]; w != nil {
+		// 2. If another goroutine is already dialing this key in the CURRENT network generation, wait for it!
+		curEpoch := sharedH3Epoch.Load()
+		if w := sharedH3Dialing[key]; w != nil && w.epoch == curEpoch {
 			sharedH3Mu.Unlock()
 			select {
 			case <-w.done:
+				if w.epoch != sharedH3Epoch.Load() {
+					continue
+				}
 				if w.err != nil {
 					return nil, w.err
 				}
@@ -348,8 +386,8 @@ func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, ti
 		}
 		// 3. Become the singleflight dialer with a detached bounded context so a single short-timeout
 		// caller cancelling never aborts the shared QUIC handshake for other concurrent callers.
-		dialEpoch := sharedH3Epoch.Load()
-		w := &sharedH3Waiter{done: make(chan struct{})}
+		dialEpoch := curEpoch
+		w := &sharedH3Waiter{done: make(chan struct{}), epoch: dialEpoch}
 		sharedH3Dialing[key] = w
 		sharedH3Mu.Unlock()
 
@@ -365,15 +403,17 @@ func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, ti
 			defer sfCancel()
 			conn, err := dialFreshSharedH3(sfCtx, epCopy, host, port, dialTO, key)
 
-			// If EvictSharedH3All ran while we were dialing, discard the stale socket immediately!
-			if err == nil && conn != nil && sharedH3Epoch.Load() != epoch {
-				conn.closeNow()
+			var discardConn *sharedH3Conn
+			sharedH3Mu.Lock()
+			if sharedH3Dialing[key] == waiter {
+				delete(sharedH3Dialing, key)
+			}
+			// Check generation UNDER sharedH3Mu so eviction cannot interleave between check and publication!
+			if sharedH3Epoch.Load() != epoch {
+				discardConn = conn
 				conn = nil
 				err = net.ErrClosed
 			}
-
-			sharedH3Mu.Lock()
-			delete(sharedH3Dialing, key)
 			if err == nil && conn != nil {
 				// Arm idle timer under c.mu so if all waiters already timed out, conn still gets reclaimed.
 				conn.mu.Lock()
@@ -388,10 +428,16 @@ func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, ti
 			}
 			close(waiter.done)
 			sharedH3Mu.Unlock()
+			if discardConn != nil {
+				discardConn.closeNow()
+			}
 		}(ep, sfTimeout, dialEpoch, w)
 
 		select {
 		case <-w.done:
+			if w.epoch != sharedH3Epoch.Load() {
+				continue
+			}
 			if w.err != nil {
 				return nil, w.err
 			}

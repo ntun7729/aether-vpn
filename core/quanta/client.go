@@ -144,9 +144,11 @@ type ClientSession struct {
 	laneStreams     [3]atomic.Int32
 	laneBulk        [3]atomic.Int32
 	lane2Warming    atomic.Bool
+	lastH3WarmNs    atomic.Int64
 	h2LaneStreams   [4]atomic.Int32
 	h2LaneBulk      [4]atomic.Int32
 	h2Warming       atomic.Bool
+	lastH2WarmNs    atomic.Int64
 	hybridBrain     *carrier.HybridTransportBrain
 
 	epochMu      sync.RWMutex
@@ -750,8 +752,12 @@ func (s *ClientSession) dialControl(
 func (s *ClientSession) pickAdaptiveH3Lane() int {
 	warm1 := carrier.IsSharedH3LaneWarm(s.ep, s.host, s.port, MaxStreamsPerSharedConn, 1)
 	warm2 := carrier.IsSharedH3LaneWarm(s.ep, s.host, s.port, MaxStreamsPerSharedConn, 2)
-	if !warm2 && s.activeStreams.Load() >= 12 && s.lane2Warming.CompareAndSwap(false, true) {
-		carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 2)
+	nowNs := time.Now().UnixNano()
+	if !warm2 && s.activeStreams.Load() >= 12 && nowNs-s.lastH3WarmNs.Load() >= int64(5*time.Second) && s.lane2Warming.CompareAndSwap(false, true) {
+		s.lastH3WarmNs.Store(nowNs)
+		carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 2, func() {
+			s.lane2Warming.Store(false)
+		})
 	}
 	if !warm1 {
 		return 0
@@ -783,9 +789,18 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 	warm3 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 3)
 
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
-	if (!warm2 || !warm3) && (s.activeStreams.Load() >= 1 || h2Bulk > 0) && s.h2Warming.CompareAndSwap(false, true) {
-		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 2)
-		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3)
+	nowNs := time.Now().UnixNano()
+	if (!warm2 || !warm3) && (s.activeStreams.Load() >= 1 || h2Bulk > 0) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
+		s.lastH2WarmNs.Store(nowNs)
+		var rem atomic.Int32
+		rem.Store(2)
+		onDone := func() {
+			if rem.Add(-1) == 0 {
+				s.h2Warming.Store(false)
+			}
+		}
+		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 2, onDone)
+		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3, onDone)
 	}
 
 	if !warm0 && !warm1 {
@@ -1252,13 +1267,13 @@ func (s *ClientSession) SetHandlers(onUDP func(uint32, Address, []byte), onSync 
 	s.onSync = onSync
 }
 
-// TriggerRoaming evicts stale QUIC/H2 connections after a Wi-Fi <-> 5G handoff and resumes control.
+// TriggerRoaming resumes control on the new interface after ClientManager.TriggerRoaming() evicts stale pools.
 func (s *ClientSession) TriggerRoaming() {
 	if s.closed.Load() {
 		return
 	}
-	carrier.EvictSharedH3All()
-	carrier.EvictSharedH2All()
+	s.lastH3WarmNs.Store(0)
+	s.lastH2WarmNs.Store(0)
 	go func() {
 		s.reconnectControl(false)
 		if !s.closed.Load() && !s.splitDomain && s.useH3.Load() {

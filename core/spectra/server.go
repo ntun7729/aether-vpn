@@ -501,11 +501,35 @@ func (sv *Server) handleHTTPControl(w http.ResponseWriter, r *http.Request, flus
 		return
 	}
 
+	var ctrlSC *StreamCipher
+	var onStart func(*ServerSession)
+	installedNew := false
+	if status == HSStatusOK {
+		if req.Mode == ModeNewSession {
+			masterSecret = derivedMaster
+			pqActive = pqAct
+			sess, onStart = sv.installSession(req, masterSecret, pqActive, isRealityDirect, zeroCopyOK, isRealityDirect, r.RemoteAddr, detectEdgeProto(r, isRealityDirect), "priority-lane", nil)
+			installedNew = true
+		}
+		var cerr error
+		ctrlSC, cerr = NewStreamCipher(masterSecret, req.ClientNonce[:], sess.cipherID, true, "ctrl")
+		if cerr != nil {
+			if installedNew {
+				sv.rollbackSession(sess)
+			}
+			sv.decoy(w, r)
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	if _, werr := w.Write(respWire); werr != nil {
+		if installedNew {
+			sv.rollbackSession(sess)
+		}
 		return
 	}
 	flusher.Flush()
@@ -513,16 +537,8 @@ func (sv *Server) handleHTTPControl(w http.ResponseWriter, r *http.Request, flus
 	if status != HSStatusOK {
 		return
 	}
-
-	if req.Mode == ModeNewSession {
-		masterSecret = derivedMaster
-		pqActive = pqAct
-		sess = sv.createSession(req, masterSecret, pqActive, isRealityDirect, zeroCopyOK, isRealityDirect, r.RemoteAddr, detectEdgeProto(r, isRealityDirect), "priority-lane", nil)
-	}
-
-	ctrlSC, err := NewStreamCipher(masterSecret, req.ClientNonce[:], sess.cipherID, true, "ctrl")
-	if err != nil {
-		return
+	if onStart != nil {
+		onStart(sess)
 	}
 	sv.runControlSessionLoop(r.Context(), sess, ctrlSC, r.Body, func(wire []byte) error {
 		if _, err := w.Write(wire); err != nil {
@@ -959,23 +975,27 @@ func (sv *Server) serveDirectQUICConn(ctx context.Context, qc *quic.Conn) {
 		_ = ctrlStream.Close()
 		return
 	}
-	if _, err := ctrlStream.Write(respWire); err != nil {
-		_ = ctrlStream.Close()
-		return
-	}
-
 	udpMode := "control"
 	if dgramOK {
 		udpMode = "datagram"
 	}
-	sess := sv.createSession(req, masterSecret, pqAct, true, zeroCopyOK, false, qc.RemoteAddr().String(), "spectra-quic", udpMode, qc)
+	sess, onStart := sv.installSession(req, masterSecret, pqAct, true, zeroCopyOK, false, qc.RemoteAddr().String(), "spectra-quic", udpMode, qc)
+	ctrlSC, err := NewStreamCipher(masterSecret, req.ClientNonce[:], sess.cipherID, true, "ctrl")
+	if err != nil {
+		sv.rollbackSession(sess)
+		_ = ctrlStream.Close()
+		return
+	}
+	if _, err := ctrlStream.Write(respWire); err != nil {
+		sv.rollbackSession(sess)
+		_ = ctrlStream.Close()
+		return
+	}
 	defer func() {
 		sv.removeSession(sess)
 	}()
-
-	ctrlSC, err := NewStreamCipher(masterSecret, req.ClientNonce[:], sess.cipherID, true, "ctrl")
-	if err != nil {
-		return
+	if onStart != nil {
+		onStart(sess)
 	}
 
 	// RFC 9221 unreliable UDP datagram receive loop!
@@ -1131,13 +1151,13 @@ func (sv *Server) StartDirectReality(ctx context.Context, tcpAddr, realityDest, 
 	return ln.Addr(), nil
 }
 
-func (sv *Server) createSession(
+func (sv *Server) installSession(
 	req *DecodedClientHandshake,
 	masterSecret [32]byte,
 	pqActive, directMode, zeroCopyActive, realityActive bool,
 	remoteAddr, activeProto, udpMode string,
 	directQC *quic.Conn,
-) *ServerSession {
+) (*ServerSession, func(*ServerSession)) {
 	sctx, scancel := context.WithCancel(context.Background())
 	sess := &ServerSession{
 		sid:             req.SessionID,
@@ -1185,10 +1205,19 @@ func (sv *Server) createSession(
 	sv.sessions[sess.sid] = sess
 	onStart := sv.onSessStart
 	sv.mu.Unlock()
-	if onStart != nil {
-		onStart(sess)
+	return sess, onStart
+}
+
+func (sv *Server) rollbackSession(sess *ServerSession) {
+	if sess == nil {
+		return
 	}
-	return sess
+	sv.mu.Lock()
+	if cur, ok := sv.sessions[sess.sid]; ok && cur == sess {
+		delete(sv.sessions, sess.sid)
+	}
+	sv.mu.Unlock()
+	_ = sess.Close()
 }
 
 func (sv *Server) authorizeStreamOpen(openReq *DecodedStreamOpen) (*ServerSession, *StreamCipher, bool) {

@@ -722,34 +722,46 @@ class AetherVpnService : VpnService() {
         hadActiveNetwork = false
         networkLostPending = false
         lastLinkSignature = ""
+        val cbLock = Any()
+        var lastRoamedHandle = -1L
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val prev = lastNetwork
-                val wasActive = hadActiveNetwork
-                val wasLost = networkLostPending
-                lastNetwork = network
-                hadActiveNetwork = true
-                if (prev != network) {
-                    // Prevent onLinkPropertiesChanged on the new Network from triggering a duplicate roaming teardown!
-                    lastLinkSignature = ""
-                }
-                try {
-                    setUnderlyingNetworks(arrayOf(network))
-                } catch (_: Throwable) {
-                }
-                // Wait for NET_CAPABILITY_VALIDATED if capabilities aren't validated yet so captive portals
-                // or associating Wi-Fi don't waste the roaming window; treat null caps as unvalidated!
-                val caps = try { cm.getNetworkCapabilities(network) } catch (_: Throwable) { null }
-                val validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (!validated) {
-                    if (wasActive && (wasLost || (prev != null && prev != network))) {
-                        networkLostPending = true
+                val shouldRoam: Boolean
+                val netTag: String
+                synchronized(cbLock) {
+                    val prev = lastNetwork
+                    val wasActive = hadActiveNetwork
+                    val wasLost = networkLostPending
+                    lastNetwork = network
+                    hadActiveNetwork = true
+                    if (prev != network) {
+                        // Prevent onLinkPropertiesChanged on the new Network from triggering a duplicate roaming teardown!
+                        lastLinkSignature = ""
+                        lastRoamedHandle = -1L
                     }
-                    return
+                    try {
+                        setUnderlyingNetworks(arrayOf(network))
+                    } catch (_: Throwable) {
+                    }
+                    // Wait for NET_CAPABILITY_VALIDATED if capabilities aren't validated yet so captive portals
+                    // or associating Wi-Fi don't waste the roaming window; treat null caps as unvalidated!
+                    val caps = try { cm.getNetworkCapabilities(network) } catch (_: Throwable) { null }
+                    val validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    if (!validated) {
+                        if (wasActive && (wasLost || (prev != null && prev != network))) {
+                            networkLostPending = true
+                        }
+                        return
+                    }
+                    networkLostPending = false
+                    val handle = network.networkHandle
+                    val wantRoam = wasActive && (wasLost || (prev != null && prev != network))
+                    shouldRoam = wantRoam && lastRoamedHandle != handle
+                    if (shouldRoam) {
+                        lastRoamedHandle = handle
+                    }
+                    netTag = buildNetworkProfileTag(cm, network)
                 }
-                networkLostPending = false
-                val shouldRoam = wasActive && (wasLost || (prev != null && prev != network))
-                val netTag = buildNetworkProfileTag(cm, network)
                 vpnExecutor.execute {
                     try {
                         Aethermobile.setNetworkProfile(netTag)
@@ -762,34 +774,44 @@ class AetherVpnService : VpnService() {
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                if (network == lastNetwork && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) && networkLostPending) {
+                val netTag: String
+                synchronized(cbLock) {
+                    val handle = network.networkHandle
+                    if (network != lastNetwork || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) || !networkLostPending || lastRoamedHandle == handle) {
+                        return
+                    }
                     networkLostPending = false
-                    val netTag = buildNetworkProfileTag(cm, network)
-                    vpnExecutor.execute {
-                        try {
-                            Aethermobile.setNetworkProfile(netTag)
-                            if (Aethermobile.isRunning()) {
-                                Aethermobile.onNetworkChanged()
-                            }
-                        } catch (_: Throwable) {
+                    lastRoamedHandle = handle
+                    netTag = buildNetworkProfileTag(cm, network)
+                }
+                vpnExecutor.execute {
+                    try {
+                        Aethermobile.setNetworkProfile(netTag)
+                        if (Aethermobile.isRunning()) {
+                            Aethermobile.onNetworkChanged()
                         }
+                    } catch (_: Throwable) {
                     }
                 }
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                if (network != lastNetwork) return
-                // Only watch interface + sorted IPv4 changes so routine IPv6 SLAAC/privacy-address rotations never tear down active tunnels!
-                val sig = (linkProperties.interfaceName ?: "") + "|" +
-                    linkProperties.linkAddresses
-                        .filter { it.address is Inet4Address }
-                        .mapNotNull { it.address.hostAddress }
-                        .sorted()
-                        .joinToString(",")
-                val prevSig = lastLinkSignature
-                lastLinkSignature = sig
+                val changed: Boolean
+                synchronized(cbLock) {
+                    if (network != lastNetwork) return
+                    // Only watch interface + sorted IPv4 changes so routine IPv6 SLAAC/privacy-address rotations never tear down active tunnels!
+                    val sig = (linkProperties.interfaceName ?: "") + "|" +
+                        linkProperties.linkAddresses
+                            .filter { it.address is Inet4Address }
+                            .mapNotNull { it.address.hostAddress }
+                            .sorted()
+                            .joinToString(",")
+                    val prevSig = lastLinkSignature
+                    lastLinkSignature = sig
+                    changed = prevSig.isNotEmpty() && prevSig != sig
+                }
                 // Trigger roaming on DHCP renewal or LTE<->5G bearer IPv4 change on the same Network handle!
-                if (prevSig.isNotEmpty() && prevSig != sig) {
+                if (changed) {
                     vpnExecutor.execute {
                         try {
                             if (Aethermobile.isRunning()) {
@@ -802,13 +824,16 @@ class AetherVpnService : VpnService() {
             }
 
             override fun onLost(network: Network) {
-                if (lastNetwork == network) {
-                    lastNetwork = null
-                    networkLostPending = true
-                    lastLinkSignature = ""
-                    try {
-                        setUnderlyingNetworks(null)
-                    } catch (_: Throwable) {
+                synchronized(cbLock) {
+                    if (lastNetwork == network) {
+                        lastNetwork = null
+                        networkLostPending = true
+                        lastLinkSignature = ""
+                        lastRoamedHandle = -1L
+                        try {
+                            setUnderlyingNetworks(null)
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
             }

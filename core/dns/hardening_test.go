@@ -211,3 +211,75 @@ func TestCacheFilterAAAASkipsAAAAOnUDPUpstreamsAndUsesRealTTL(t *testing.T) {
 		t.Fatalf("expected real 600s RR TTL on UDP upstream, got remaining=%v", rem)
 	}
 }
+
+// F10: With filterAAAA=false, a fast A answer must not wait for a slow AAAA family;
+// the slow family must still merge asynchronously into the cache.
+func TestAuditF10DualStackFastFirstDelivery(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			q := append([]byte(nil), buf[:n]...)
+			go func(pkt []byte, dst net.Addr) {
+				qEnd, ok := questionEnd(pkt)
+				if !ok {
+					return
+				}
+				qtype := binary.BigEndian.Uint16(pkt[qEnd-4 : qEnd-2])
+				resp := make([]byte, qEnd)
+				copy(resp, pkt[:qEnd])
+				resp[2] = (pkt[2] & 0x01) | 0x80
+				resp[3] = 0x80
+				binary.BigEndian.PutUint16(resp[4:6], 1)
+				binary.BigEndian.PutUint16(resp[8:10], 0)
+				binary.BigEndian.PutUint16(resp[10:12], 0)
+				if qtype == 1 {
+					binary.BigEndian.PutUint16(resp[6:8], 1)
+					resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0x01, 0x2c, 0, 4)
+					resp = append(resp, net.IPv4(203, 0, 113, 10).To4()...)
+				} else if qtype == 28 {
+					time.Sleep(220 * time.Millisecond)
+					binary.BigEndian.PutUint16(resp[6:8], 1)
+					resp = append(resp, 0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0, 0, 0x01, 0x2c, 0, 16)
+					resp = append(resp, net.ParseIP("2001:db8::10").To16()...)
+				}
+				_, _ = pc.WriteTo(resp, dst)
+			}(q, addr)
+		}
+	}()
+
+	c := NewCache(60 * time.Second)
+	c.SetFilterAAAA(false)
+	c.SetUpstreams([]string{pc.LocalAddr().String()})
+
+	t0 := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ips, err := c.LookupIP(ctx, "dualstack.unit.test")
+	elapsed := time.Since(t0)
+	if err != nil || len(ips) == 0 || !ips[0].Equal(net.IPv4(203, 0, 113, 10)) {
+		t.Fatalf("unexpected fast-first result: ips=%v err=%v", ips, err)
+	}
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("dual-stack LookupIP waited for slow AAAA family: elapsed=%v", elapsed)
+	}
+
+	// After slow AAAA arrives, cache must asynchronously hold both v4 and v6!
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		ips2, _ := c.LookupIP(ctx, "dualstack.unit.test")
+		if len(ips2) >= 2 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("expected slow AAAA record to merge into cache asynchronously")
+}

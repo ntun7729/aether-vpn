@@ -39,6 +39,19 @@ func tuneUDPSocketBuffers(uc *net.UDPConn) *net.UDPConn {
 			break
 		}
 	}
+	// Read back kernel-granted SO_RCVBUF / SO_SNDBUF for local diagnostics (Android/Linux may clamp silently).
+	if raw, err := uc.SyscallConn(); err == nil {
+		var rcv, snd int
+		_ = raw.Control(func(fd uintptr) {
+			if v, gerr := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF); gerr == nil {
+				rcv = v
+			}
+			if v, gerr := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF); gerr == nil {
+				snd = v
+			}
+		})
+		recordEffectiveUDPBuffers(rcv, snd)
+	}
 	return uc
 }
 

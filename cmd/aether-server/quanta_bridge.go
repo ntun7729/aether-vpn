@@ -146,7 +146,10 @@ func (s *Server) handleQuantaStream(ctx context.Context, sess *quanta.ServerSess
 			_ = st.Close()
 			return
 		}
-		_ = st.CloseWrite()
+		if err := st.CloseWrite(); err != nil {
+			_ = remote.Close()
+			_ = st.Close()
+		}
 	}()
 
 	wg.Wait()

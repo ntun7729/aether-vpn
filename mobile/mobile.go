@@ -692,7 +692,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 						_ = localConn.Close()
 						return
 					}
-					_ = localConn.CloseWrite()
+					if err := localConn.CloseWrite(); err != nil {
+						_ = directConn.Close()
+						_ = localConn.Close()
+					}
 				}()
 				wg.Wait()
 				return
@@ -732,7 +735,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					_ = localConn.Close()
 					return
 				}
-				_ = st.CloseWrite()
+				if err := st.CloseWrite(); err != nil {
+					_ = st.Close()
+					_ = localConn.Close()
+				}
 			}()
 			go func() {
 				defer wg.Done()
@@ -750,7 +756,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					_ = localConn.Close()
 					return
 				}
-				_ = localConn.CloseWrite()
+				if err := localConn.CloseWrite(); err != nil {
+					_ = st.Close()
+					_ = localConn.Close()
+				}
 			}()
 			wg.Wait()
 		}()
@@ -1315,14 +1324,13 @@ func IsRunning() bool {
 }
 
 // OnNetworkChanged notifies the tunnel core when Android switches between Wi-Fi and 5G/LTE.
+// Eviction and recovery are owned by ClientManager.TriggerRoaming() after its debounce gate so
+// duplicate Android ConnectivityManager callbacks never evict fresh connections on the new network.
 func OnNetworkChanged() {
 	instMu.Lock()
 	inst := active
 	instMu.Unlock()
 	if inst != nil && inst.mgr != nil {
-		carrier.EvictSharedH3All()
-		carrier.EvictSharedH2All()
-		carrier.ClearCleanDomainCache()
 		inst.mgr.TriggerRoaming()
 	}
 }

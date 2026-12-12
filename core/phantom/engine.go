@@ -349,19 +349,22 @@ type Stream struct {
 	consumed     int
 	recvWindow   int
 	readDead     time.Time
+	readTimer    *time.Timer
 
-	writeMu       sync.Mutex
-	writeCond     *sync.Cond
-	sendWindow    int
-	nextSendSeq   uint32
-	seqDecided    bool
-	seqEnabled    atomic.Bool
-	stripedActive atomic.Bool
-	activeLane    atomic.Pointer[laneConn]
-	burstCells    int
-	localFinSent  bool
-	writeClosed   bool
-	writeDead     time.Time
+	writeMu           sync.Mutex
+	writeCond         *sync.Cond
+	sendWindow        int
+	nextSendSeq       uint32
+	seqDecided        bool
+	seqEnabled        atomic.Bool
+	stripedActive     atomic.Bool
+	activeLane        atomic.Pointer[laneConn]
+	burstCells        int
+	localFinAttempted bool
+	localFinSent      bool
+	writeClosed       bool
+	writeDead         time.Time
+	writeTimer        *time.Timer
 
 	// True 0-RTT CellOpen.InitialData piggybacking (first Write within 3ms coalesces with CellOpen!)
 	openMu          sync.Mutex
@@ -566,6 +569,10 @@ func (s *Stream) abort(err error) {
 	}
 	s.remoteEOF = true
 	s.stopReorderTimerLocked()
+	if s.readTimer != nil {
+		s.readTimer.Stop()
+		s.readTimer = nil
+	}
 	s.readBuf.Reset()
 	s.reorderBuf = nil
 	s.reorderBytes = 0
@@ -574,31 +581,16 @@ func (s *Stream) abort(err error) {
 
 	s.writeMu.Lock()
 	s.writeClosed = true
+	if s.writeTimer != nil {
+		s.writeTimer.Stop()
+		s.writeTimer = nil
+	}
 	s.writeCond.Broadcast()
 	s.writeMu.Unlock()
 }
 
 func (s *Stream) Read(p []byte) (int, error) {
 	s.readMu.Lock()
-	var timer *time.Timer
-	if !s.readDead.IsZero() {
-		d := time.Until(s.readDead)
-		if d <= 0 {
-			s.readMu.Unlock()
-			return 0, osTimeoutErr{}
-		}
-		timer = time.AfterFunc(d, func() {
-			s.readMu.Lock()
-			s.readCond.Broadcast()
-			s.readMu.Unlock()
-		})
-	}
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
-
 	for s.readBuf.Len() == 0 {
 		if s.resetErr != nil {
 			err := s.resetErr
@@ -609,7 +601,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 			s.readMu.Unlock()
 			return 0, io.EOF
 		}
-		if !s.readDead.IsZero() && time.Now().After(s.readDead) {
+		if !s.readDead.IsZero() && !time.Now().Before(s.readDead) {
 			s.readMu.Unlock()
 			return 0, osTimeoutErr{}
 		}
@@ -699,31 +691,12 @@ func (s *Stream) Write(p []byte) (int, error) {
 		}
 		// Wait for send window credit
 		s.writeMu.Lock()
-		var timer *time.Timer
-		if !s.writeDead.IsZero() {
-			d := time.Until(s.writeDead)
-			if d <= 0 {
-				s.writeMu.Unlock()
-				return written, osTimeoutErr{}
-			}
-			timer = time.AfterFunc(d, func() {
-				s.writeMu.Lock()
-				s.writeCond.Broadcast()
-				s.writeMu.Unlock()
-			})
-		}
 		for s.sendWindow <= 0 && !s.writeClosed {
-			if !s.writeDead.IsZero() && time.Now().After(s.writeDead) {
-				if timer != nil {
-					timer.Stop()
-				}
+			if !s.writeDead.IsZero() && !time.Now().Before(s.writeDead) {
 				s.writeMu.Unlock()
 				return written, osTimeoutErr{}
 			}
 			s.writeCond.Wait()
-		}
-		if timer != nil {
-			timer.Stop()
 		}
 		if s.writeClosed {
 			s.writeMu.Unlock()
@@ -810,14 +783,20 @@ func (s *Stream) Write(p []byte) (int, error) {
 }
 
 func (s *Stream) CloseWrite() error {
-	_, _ = s.flushOpen(nil)
+	if _, err := s.flushOpen(nil); err != nil {
+		return err
+	}
 	s.writeMu.Lock()
-	if s.localFinSent || s.writeClosed {
+	if s.localFinAttempted || s.writeClosed {
 		s.writeMu.Unlock()
 		return nil
 	}
-	s.localFinSent = true
+	s.localFinAttempted = true
 	s.writeClosed = true
+	if s.writeTimer != nil {
+		s.writeTimer.Stop()
+		s.writeTimer = nil
+	}
 	useSeq := s.seqEnabled.Load()
 	var finSeq uint32
 	if useSeq {
@@ -827,14 +806,21 @@ func (s *Stream) CloseWrite() error {
 	s.writeCond.Broadcast()
 	s.writeMu.Unlock()
 
+	var err error
 	if useSeq {
 		var seqB [4]byte
 		binary.BigEndian.PutUint32(seqB[:], finSeq)
-		_ = s.sess.sendOnStreamLane(s, 2, Cell{Type: CellData, Flags: FlagFIN | FlagSeq, StreamID: s.id, Payload: seqB[:]}, 0)
-		return nil
+		err = s.sess.sendOnStreamLane(s, 2, Cell{Type: CellData, Flags: FlagFIN | FlagSeq, StreamID: s.id, Payload: seqB[:]}, 0)
+	} else {
+		// Enqueue FIN on P2 so it ALWAYS drains strictly after all queued P1/P2 CellData of this stream!
+		err = s.sess.sendOnStreamLane(s, 2, Cell{Type: CellData, Flags: FlagFIN, StreamID: s.id}, 0)
 	}
-	// Enqueue FIN on P2 so it ALWAYS drains strictly after all queued P1/P2 CellData of this stream!
-	_ = s.sess.sendOnStreamLane(s, 2, Cell{Type: CellData, Flags: FlagFIN, StreamID: s.id}, 0)
+	if err != nil {
+		return err
+	}
+	s.writeMu.Lock()
+	s.localFinSent = true
+	s.writeMu.Unlock()
 	return nil
 }
 
@@ -853,6 +839,10 @@ func (s *Stream) Close() error {
 		s.writeMu.Lock()
 		finAlready := s.localFinSent
 		s.writeClosed = true
+		if s.writeTimer != nil {
+			s.writeTimer.Stop()
+			s.writeTimer = nil
+		}
 		s.writeCond.Broadcast()
 		s.writeMu.Unlock()
 
@@ -862,6 +852,10 @@ func (s *Stream) Close() error {
 			s.resetErr = net.ErrClosed
 		}
 		s.stopReorderTimerLocked()
+		if s.readTimer != nil {
+			s.readTimer.Stop()
+			s.readTimer = nil
+		}
 		s.readBuf.Reset()
 		s.reorderBuf = nil
 		s.reorderBytes = 0
@@ -891,6 +885,19 @@ func (s *Stream) SetDeadline(t time.Time) error {
 func (s *Stream) SetReadDeadline(t time.Time) error {
 	s.readMu.Lock()
 	s.readDead = t
+	if s.readTimer != nil {
+		s.readTimer.Stop()
+		s.readTimer = nil
+	}
+	if !t.IsZero() && !s.remoteEOF && s.resetErr == nil {
+		if d := time.Until(t); d > 0 {
+			s.readTimer = time.AfterFunc(d, func() {
+				s.readMu.Lock()
+				s.readCond.Broadcast()
+				s.readMu.Unlock()
+			})
+		}
+	}
 	s.readCond.Broadcast()
 	s.readMu.Unlock()
 	return nil
@@ -899,6 +906,19 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 func (s *Stream) SetWriteDeadline(t time.Time) error {
 	s.writeMu.Lock()
 	s.writeDead = t
+	if s.writeTimer != nil {
+		s.writeTimer.Stop()
+		s.writeTimer = nil
+	}
+	if !t.IsZero() && !s.writeClosed && !s.closed.Load() {
+		if d := time.Until(t); d > 0 {
+			s.writeTimer = time.AfterFunc(d, func() {
+				s.writeMu.Lock()
+				s.writeCond.Broadcast()
+				s.writeMu.Unlock()
+			})
+		}
+	}
 	s.writeCond.Broadcast()
 	s.writeMu.Unlock()
 	return nil
@@ -3066,10 +3086,6 @@ func (sv *Server) handleRawLane(lane RawLane, remoteAddr string) {
 		_ = lane.Close()
 		return
 	}
-	if err := lane.WriteFrame(resp); err != nil {
-		_ = lane.Close()
-		return
-	}
 
 	sess := NewSession(dp.SessionID, false, keys, remoteAddr, 0)
 	if dp.Tuning.Present {
@@ -3095,12 +3111,29 @@ func (sv *Server) handleRawLane(lane RawLane, remoteAddr string) {
 		},
 	)
 
+	// Publish session BEFORE sending handshake ACK so immediate sibling ModeAttachLane calls never race!
 	sv.mu.Lock()
-	if old := sv.sessions[dp.SessionID]; old != nil {
-		go old.Close()
-	}
+	old := sv.sessions[dp.SessionID]
 	sv.sessions[dp.SessionID] = sess
 	sv.mu.Unlock()
+
+	if err := lane.WriteFrame(resp); err != nil {
+		sv.mu.Lock()
+		if cur, ok := sv.sessions[dp.SessionID]; ok && cur == sess {
+			if old != nil {
+				sv.sessions[dp.SessionID] = old
+			} else {
+				delete(sv.sessions, dp.SessionID)
+			}
+		}
+		sv.mu.Unlock()
+		_ = sess.Close()
+		_ = lane.Close()
+		return
+	}
+	if old != nil {
+		go old.Close()
+	}
 
 	done := make(chan struct{})
 	if err := sess.AddLane(dp.LaneID, lane, func() { close(done) }); err != nil {

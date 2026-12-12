@@ -197,9 +197,11 @@ type ClientSession struct {
 	laneStreams     [3]atomic.Int32
 	laneBulk        [3]atomic.Int32
 	lane2Warming    atomic.Bool
+	lastH3WarmNs    atomic.Int64
 	h2LaneStreams   [4]atomic.Int32
 	h2LaneBulk      [4]atomic.Int32
 	h2Warming       atomic.Bool
+	lastH2WarmNs    atomic.Int64
 	hybridBrain     *carrier.HybridTransportBrain
 
 	// Direct VPS QUIC state
@@ -1317,8 +1319,12 @@ func (s *ClientSession) openDirectQUICStream(ctx context.Context) (*quic.Stream,
 func (s *ClientSession) pickAdaptiveH3Lane() int {
 	warm1 := carrier.IsSharedH3LaneWarm(s.ep, s.host, s.port, MaxStreamsPerSharedConn, 1)
 	warm2 := carrier.IsSharedH3LaneWarm(s.ep, s.host, s.port, MaxStreamsPerSharedConn, 2)
-	if !warm2 && s.activeStreams.Load() >= 12 && s.lane2Warming.CompareAndSwap(false, true) {
-		carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 2)
+	nowNs := time.Now().UnixNano()
+	if !warm2 && s.activeStreams.Load() >= 12 && nowNs-s.lastH3WarmNs.Load() >= int64(5*time.Second) && s.lane2Warming.CompareAndSwap(false, true) {
+		s.lastH3WarmNs.Store(nowNs)
+		carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 2, func() {
+			s.lane2Warming.Store(false)
+		})
 	}
 	if !warm1 {
 		return 0
@@ -1350,9 +1356,18 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 	warm3 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 3)
 
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
-	if (!warm2 || !warm3) && (s.activeStreams.Load() >= 1 || h2Bulk > 0) && s.h2Warming.CompareAndSwap(false, true) {
-		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 2)
-		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3)
+	nowNs := time.Now().UnixNano()
+	if (!warm2 || !warm3) && (s.activeStreams.Load() >= 1 || h2Bulk > 0) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
+		s.lastH2WarmNs.Store(nowNs)
+		var rem atomic.Int32
+		rem.Store(2)
+		onDone := func() {
+			if rem.Add(-1) == 0 {
+				s.h2Warming.Store(false)
+			}
+		}
+		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 2, onDone)
+		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3, onDone)
 	}
 
 	cands := [4]bool{true, warm1 || !warm0, warm2, warm3}
@@ -2186,9 +2201,11 @@ func (s *ClientSession) TriggerRoaming() {
 	if s.closed.Load() {
 		return
 	}
+	s.lastH3WarmNs.Store(0)
+	s.lastH2WarmNs.Store(0)
 	if !s.directMode {
-		carrier.EvictSharedH3All()
-		carrier.EvictSharedH2All()
+		// Pool eviction is owned centrally by ClientManager.TriggerRoaming() so duplicate OS callbacks
+		// within the 500ms debounce window never evict fresh connections on the new network.
 		// Re-try H3 first on new interface (e.g. switched from UDP-blocked Wi-Fi to 5G!) with automatic H2 fallback.
 		go func() {
 			if s.closed.Load() || !s.reconnecting.CompareAndSwap(false, true) {

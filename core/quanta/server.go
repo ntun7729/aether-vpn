@@ -377,8 +377,75 @@ func (sv *Server) handleControlStream(w http.ResponseWriter, r *http.Request, fl
 		return
 	}
 
+	var sc *StreamCipher
+	var onStart func(*ServerSession)
+	installedNew := false
+	if status == HSStatusOK {
+		if req.Mode == ModeNewSession {
+			masterSecret = derivedMaster
+			pqActive = pqAct
+			sctx, scancel := context.WithCancel(context.Background())
+			sess = &ServerSession{
+				sid:             req.SessionID,
+				cipherID:        req.CipherID,
+				pqActive:        pqActive,
+				pqLevel:         req.PQLevel,
+				hasClientTuning: req.Tuning.Present,
+				createdAt:       time.Now(),
+				remoteAddr:      r.RemoteAddr,
+				ctx:             sctx,
+				cancel:          scancel,
+				masterSecret:    masterSecret,
+				curEpoch:        1,
+				epochs:          map[uint32][32]byte{1: masterSecret},
+				saltReplay:      NewReplayCache(4096, 10*time.Minute),
+				paddingMode:     "balanced",
+				morphMode:       "off",
+				windowProfile:   "auto",
+				ctrlHiCh:        make(chan ctrlMsg, 128),
+				ctrlSendCh:      make(chan ctrlMsg, 128),
+			}
+			if req.Tuning.Present {
+				if req.Tuning.PaddingMode != "" {
+					sess.paddingMode = req.Tuning.PaddingMode
+				}
+				if req.Tuning.MorphMode != "" {
+					sess.morphMode = req.Tuning.MorphMode
+				}
+				if req.Tuning.WindowProfile != "" {
+					sess.windowProfile = req.Tuning.WindowProfile
+				}
+			}
+			sess.activeProto.Store(detectQuantaProto(r))
+			sess.touch()
+
+			var cerr error
+			sc, cerr = NewStreamCipher(masterSecret, req.ClientSalt[:12], acrypto.CipherXChaCha20, true, "ctrl")
+			if cerr != nil {
+				_ = sess.Close()
+				sv.decoy(w, r)
+				return
+			}
+
+			sv.mu.Lock()
+			sv.sessions[sess.sid] = sess
+			onStart = sv.onSessStart
+			sv.mu.Unlock()
+			installedNew = true
+		} else {
+			var cerr error
+			sc, cerr = NewStreamCipher(masterSecret, req.ClientSalt[:12], acrypto.CipherXChaCha20, true, "ctrl")
+			if cerr != nil {
+				sv.decoy(w, r)
+				return
+			}
+			sess.activeProto.Store(detectQuantaProto(r))
+			sess.touch()
+		}
+	}
+
 	// CRITICAL CF TUNNEL RULE: respond with application/octet-stream (NEVER application/grpc!)
-	// and flush 4-byte CtrlPreamble + ServerHandshake immediately!
+	// and flush 4-byte CtrlPreamble + ServerHandshake immediately AFTER registering the session!
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -388,6 +455,14 @@ func (sv *Server) handleControlStream(w http.ResponseWriter, r *http.Request, fl
 	copy(initOut[0:4], CtrlPreamble)
 	copy(initOut[4:], respWire)
 	if _, werr := w.Write(initOut); werr != nil {
+		if installedNew {
+			sv.mu.Lock()
+			if cur, ok := sv.sessions[sess.sid]; ok && cur == sess {
+				delete(sv.sessions, sess.sid)
+			}
+			sv.mu.Unlock()
+			_ = sess.Close()
+		}
 		return
 	}
 	flusher.Flush()
@@ -395,60 +470,8 @@ func (sv *Server) handleControlStream(w http.ResponseWriter, r *http.Request, fl
 	if status != HSStatusOK {
 		return
 	}
-
-	if req.Mode == ModeNewSession {
-		masterSecret = derivedMaster
-		pqActive = pqAct
-		sctx, scancel := context.WithCancel(context.Background())
-		sess = &ServerSession{
-			sid:             req.SessionID,
-			cipherID:        req.CipherID,
-			pqActive:        pqActive,
-			pqLevel:         req.PQLevel,
-			hasClientTuning: req.Tuning.Present,
-			createdAt:       time.Now(),
-			remoteAddr:      r.RemoteAddr,
-			ctx:             sctx,
-			cancel:          scancel,
-			masterSecret:    masterSecret,
-			curEpoch:        1,
-			epochs:          map[uint32][32]byte{1: masterSecret},
-			saltReplay:      NewReplayCache(4096, 10*time.Minute),
-			paddingMode:     "balanced",
-			morphMode:       "off",
-			windowProfile:   "auto",
-			ctrlHiCh:        make(chan ctrlMsg, 128),
-			ctrlSendCh:      make(chan ctrlMsg, 128),
-		}
-		if req.Tuning.Present {
-			if req.Tuning.PaddingMode != "" {
-				sess.paddingMode = req.Tuning.PaddingMode
-			}
-			if req.Tuning.MorphMode != "" {
-				sess.morphMode = req.Tuning.MorphMode
-			}
-			if req.Tuning.WindowProfile != "" {
-				sess.windowProfile = req.Tuning.WindowProfile
-			}
-		}
-		sess.activeProto.Store(detectQuantaProto(r))
-		sess.touch()
-
-		sv.mu.Lock()
-		sv.sessions[sess.sid] = sess
-		onStart := sv.onSessStart
-		sv.mu.Unlock()
-		if onStart != nil {
-			onStart(sess)
-		}
-	} else {
-		sess.activeProto.Store(detectQuantaProto(r))
-		sess.touch()
-	}
-
-	sc, err := NewStreamCipher(masterSecret, req.ClientSalt[:12], acrypto.CipherXChaCha20, true, "ctrl")
-	if err != nil {
-		return
+	if onStart != nil {
+		onStart(sess)
 	}
 
 	// Replace any previous control stream goroutine cleanly on ModeResume

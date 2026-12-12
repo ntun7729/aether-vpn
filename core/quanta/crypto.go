@@ -989,6 +989,9 @@ func (sc *StreamCipher) ReadChunk(r io.Reader, scratch []byte) (payload []byte, 
 	}
 	if wireLen > 0 {
 		if _, err = io.ReadFull(r, scratch); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, 0, scratch, io.ErrUnexpectedEOF
+			}
 			return nil, 0, scratch, err
 		}
 	}

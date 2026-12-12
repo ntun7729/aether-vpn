@@ -23,6 +23,7 @@ import (
 const (
 	maxStreamsPerSharedH2 = 6
 	sharedH2IdleGrace     = 30 * time.Second
+	sharedH2PreDialTTL    = 20 * time.Second
 )
 
 type sharedH2Conn struct {
@@ -39,17 +40,24 @@ type sharedH2Conn struct {
 	idleTimer   *time.Timer
 }
 
+// isPreDialedFreshLocked reports whether s.preDialed is present and within sharedH2PreDialTTL.
+// Must be called with s.mu held.
+func (s *sharedH2Conn) isPreDialedFreshLocked(now time.Time) bool {
+	return s.preDialed != nil && now.Sub(s.preDialedAt) <= sharedH2PreDialTTL
+}
+
 func (s *sharedH2Conn) popPreDialed() net.Conn {
+	now := time.Now()
 	s.mu.Lock()
 	nc := s.preDialed
-	at := s.preDialedAt
+	fresh := s.isPreDialedFreshLocked(now)
 	s.preDialed = nil
 	s.preDialedAt = time.Time{}
 	s.mu.Unlock()
 	if nc == nil {
 		return nil
 	}
-	if time.Since(at) > 20*time.Second {
+	if !fresh {
 		_ = nc.Close()
 		return nil
 	}
@@ -278,10 +286,11 @@ func IsSharedH2LaneWarm(ep Endpoint, host, port string, isCleartext bool, maxStr
 	key := sharedH2KeyLane(ep, host, port, isCleartext, lane)
 	sharedH2Mu.Lock()
 	defer sharedH2Mu.Unlock()
+	now := time.Now()
 	for _, c := range sharedH2Conns[key] {
 		c.mu.Lock()
 		ok := !c.broken && !c.closed.Load() && c.refs < maxStreams &&
-			(len(c.activeConns) > 0 || (c.preDialed != nil && time.Since(c.preDialedAt) <= 20*time.Second))
+			(len(c.activeConns) > 0 || c.isPreDialedFreshLocked(now))
 		c.mu.Unlock()
 		if ok {
 			return true
@@ -293,27 +302,50 @@ func IsSharedH2LaneWarm(ep Endpoint, host, port string, isCleartext bool, maxStr
 // PrewarmSharedH2Lane asynchronously establishes the outer TCP+TLS (ALPN h2) connection for a numbered
 // H2 lane in the background (zero HTTP bytes sent on wire!) so adaptive Hybrid H3+H2 schedulers can shift
 // streams onto Kernel-TCP CUBIC/BBR lanes with 0ms handshake delay.
-func PrewarmSharedH2Lane(ep Endpoint, host, port string, isCleartext bool, timeout time.Duration, maxStreams int, lane int) {
+// Expired (>sharedH2PreDialTTL) pre-dialed sockets are detached and replaced cleanly; optional onDone
+// callbacks run on every completion path so callers can clear in-progress flags reliably.
+func PrewarmSharedH2Lane(ep Endpoint, host, port string, isCleartext bool, timeout time.Duration, maxStreams int, lane int, onDone ...func()) {
+	runDone := func() {
+		for _, fn := range onDone {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
 	if lane < 0 || strings.TrimSpace(host) == "" {
+		runDone()
 		return
 	}
 	if IsSharedH2LaneWarm(ep, host, port, isCleartext, maxStreams, lane) {
+		runDone()
 		return
 	}
 	go func() {
+		defer runDone()
 		lease := AcquireSharedH2Lane(ep, host, port, isCleartext, timeout, maxStreams, lane)
 		if lease == nil || lease.conn == nil {
 			return
 		}
 		c := lease.conn
+		now := time.Now()
+		var stalePre net.Conn
 		c.mu.Lock()
-		if c.closed.Load() || c.broken || len(c.activeConns) > 0 || c.preDialed != nil || c.preDialing {
+		if c.closed.Load() || c.broken || len(c.activeConns) > 0 || c.preDialing || c.isPreDialedFreshLocked(now) {
 			c.mu.Unlock()
 			lease.Release()
 			return
 		}
+		// Detach expired pre-dialed socket under lock and close outside lock before replacement!
+		if c.preDialed != nil {
+			stalePre = c.preDialed
+			c.preDialed = nil
+			c.preDialedAt = time.Time{}
+		}
 		c.preDialing = true
 		c.mu.Unlock()
+		if stalePre != nil {
+			_ = stalePre.Close()
+		}
 
 		dialTO := timeout
 		if dialTO <= 0 || dialTO > 6*time.Second {
@@ -332,19 +364,23 @@ func PrewarmSharedH2Lane(ep Endpoint, host, port string, isCleartext bool, timeo
 		}
 		dcancel()
 
+		var discard net.Conn
 		c.mu.Lock()
 		c.preDialing = false
 		if err == nil && nc != nil {
-			if c.closed.Load() || c.broken || len(c.activeConns) > 0 || c.preDialed != nil {
-				c.mu.Unlock()
-				_ = nc.Close()
+			if c.closed.Load() || c.broken || len(c.activeConns) > 0 || c.isPreDialedFreshLocked(time.Now()) {
+				discard = nc
 			} else {
+				if c.preDialed != nil {
+					discard = c.preDialed
+				}
 				c.preDialed = nc
 				c.preDialedAt = time.Now()
-				c.mu.Unlock()
 			}
-		} else {
-			c.mu.Unlock()
+		}
+		c.mu.Unlock()
+		if discard != nil {
+			_ = discard.Close()
 		}
 		lease.Release()
 	}()

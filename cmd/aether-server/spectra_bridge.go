@@ -177,7 +177,10 @@ func (s *Server) handleSpectraStream(ctx context.Context, sess *spectra.ServerSe
 			_ = st.Close()
 			return
 		}
-		_ = st.CloseWrite()
+		if err := st.CloseWrite(); err != nil {
+			_ = remote.Close()
+			_ = st.Close()
+		}
 	}()
 
 	wg.Wait()

@@ -291,48 +291,119 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 		if c.filterAAAA.Load() {
 			ips, entryTTL, hasTTL, isNX, err = queryQType(1)
 		} else {
-			// Query A and AAAA concurrently so IPv6-only domains don't wait for A failover and dual-stack gets Happy-Eyeballs!
+			// Dual-stack fast-first delivery: query A and AAAA concurrently; deliver the first usable
+			// address family within a 25ms Happy-Eyeballs merge window while letting a slow sibling
+			// family finish asynchronously and merge into the cache (preserving generation checks!).
 			type qRes struct {
+				isV6   bool
 				ips    []net.IP
 				ttl    time.Duration
 				hasTTL bool
 				isNX   bool
 				err    error
 			}
-			v6Ch := make(chan qRes, 1)
+			ch := make(chan qRes, 2)
+			go func() {
+				v4ips, v4ttl, v4HasTTL, v4NX, v4err := queryQType(1)
+				ch <- qRes{false, v4ips, v4ttl, v4HasTTL, v4NX, v4err}
+			}()
 			go func() {
 				v6ips, v6ttl, v6HasTTL, v6NX, v6err := queryQType(28)
-				v6Ch <- qRes{v6ips, v6ttl, v6HasTTL, v6NX, v6err}
+				ch <- qRes{true, v6ips, v6ttl, v6HasTTL, v6NX, v6err}
 			}()
-			v4ips, v4ttl, v4HasTTL, v4NX, v4err := queryQType(1)
-			v6 := <-v6Ch
-			if len(v4ips) > 0 || len(v6.ips) > 0 {
-				ips = make([]net.IP, 0, len(v4ips)+len(v6.ips))
-				ips = append(ips, v4ips...)
-				ips = append(ips, v6.ips...)
-				if v4HasTTL && v6.hasTTL {
-					entryTTL = min(v4ttl, v6.ttl)
-					hasTTL = true
-				} else if v4HasTTL {
-					entryTTL = v4ttl
-					hasTTL = true
-				} else if v6.hasTTL {
-					entryTTL = v6.ttl
-					hasTTL = true
+
+			first := <-ch
+			var second qRes
+			gotSecond := false
+			if len(first.ips) > 0 {
+				mergeTimer := time.NewTimer(25 * time.Millisecond)
+				select {
+				case second = <-ch:
+					mergeTimer.Stop()
+					gotSecond = true
+				case <-mergeTimer.C:
 				}
-				err = nil
-			} else if v4NX || v6.isNX {
-				isNX = true
-				if v4NX {
-					entryTTL, hasTTL = v4ttl, v4HasTTL
-				} else {
-					entryTTL, hasTTL = v6.ttl, v6.hasTTL
-				}
-				err = ErrNXDomain
-			} else if v4err != nil {
-				err = v4err
 			} else {
-				err = v6.err
+				second = <-ch
+				gotSecond = true
+			}
+
+			if gotSecond {
+				v4, v6 := first, second
+				if first.isV6 {
+					v4, v6 = second, first
+				}
+				if len(v4.ips) > 0 || len(v6.ips) > 0 {
+					ips = make([]net.IP, 0, len(v4.ips)+len(v6.ips))
+					ips = append(ips, v4.ips...)
+					ips = append(ips, v6.ips...)
+					if v4.hasTTL && v6.hasTTL {
+						entryTTL = min(v4.ttl, v6.ttl)
+						hasTTL = true
+					} else if v4.hasTTL {
+						entryTTL = v4.ttl
+						hasTTL = true
+					} else if v6.hasTTL {
+						entryTTL = v6.ttl
+						hasTTL = true
+					}
+					err = nil
+				} else if v4.isNX || v6.isNX {
+					isNX = true
+					if v4.isNX {
+						entryTTL, hasTTL = v4.ttl, v4.hasTTL
+					} else {
+						entryTTL, hasTTL = v6.ttl, v6.hasTTL
+					}
+					err = ErrNXDomain
+				} else if v4.err != nil {
+					err = v4.err
+				} else {
+					err = v6.err
+				}
+			} else {
+				// Deliver the fast family immediately; merge the slower sibling asynchronously into cache!
+				ips = cloneIPSlice(first.ips)
+				entryTTL, hasTTL = first.ttl, first.hasTTL
+				err = nil
+				bgCancel := cancel
+				cancel = func() {} // ownership transferred to async merger goroutine
+				go func(fastRes qRes) {
+					defer bgCancel()
+					slowRes := <-ch
+					if len(slowRes.ips) == 0 {
+						return
+					}
+					v4, v6 := fastRes, slowRes
+					if fastRes.isV6 {
+						v4, v6 = slowRes, fastRes
+					}
+					merged := make([]net.IP, 0, len(v4.ips)+len(v6.ips))
+					merged = append(merged, v4.ips...)
+					merged = append(merged, v6.ips...)
+					mTTL, mHasTTL := fastRes.ttl, fastRes.hasTTL
+					if v4.hasTTL && v6.hasTTL {
+						mTTL = min(v4.ttl, v6.ttl)
+						mHasTTL = true
+					} else if slowRes.hasTTL && !mHasTTL {
+						mTTL = slowRes.ttl
+						mHasTTL = true
+					}
+					effTTL := clampTTL(mTTL, c.ttl, minPosCacheTTL, maxPosCacheTTL, mHasTTL)
+					now := time.Now()
+					exp := now.Add(effTTL)
+					c.mu.Lock()
+					if c.gen == lookupGen {
+						c.entries[clean] = cacheEntry{
+							ips:        merged,
+							nxdomain:   false,
+							refreshAt:  now.Add((effTTL * 3) / 4),
+							expiresAt:  exp,
+							staleUntil: exp.Add(swrGraceWindow),
+						}
+					}
+					c.mu.Unlock()
+				}(first)
 			}
 		}
 	} else {

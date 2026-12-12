@@ -47,13 +47,16 @@ type Stream struct {
 	flusher     http.Flusher
 
 	// Read path (serialized by readMu)
-	readMu       sync.Mutex
-	rxScratch    []byte
-	leftover     []byte
-	eof          bool
-	readDeadline atomic.Int64 // UnixNano, 0 = none
-	readDeadCh   chan struct{}
-	reqBody      io.Reader    // server side
+	readMu                sync.Mutex
+	rxScratch             []byte
+	leftover              []byte
+	eof                   bool
+	readDeadline          atomic.Int64 // UnixNano, 0 = none
+	readDeadCh            chan struct{}
+	reqBody               io.Reader // server side
+	cancelInput           func()
+	cancelInputOnce       sync.Once
+	rcDeadlineUnsupported atomic.Bool
 
 	// Client-side 0-RTT open & response state
 	clientSess    *ClientSession
@@ -166,9 +169,31 @@ func newServerStream(
 		rw:       rw,
 		flusher:  flusher,
 	}
+	if ap, ok := reqBody.(*carrier.AsyncPipe); ok {
+		st.rcDeadlineUnsupported.Store(true)
+		st.cancelInput = func() { ap.CloseBoth() }
+	} else {
+		if rw == nil {
+			st.rcDeadlineUnsupported.Store(true)
+		}
+		st.cancelInput = func() {
+			if rw != nil {
+				_ = http.NewResponseController(rw).SetReadDeadline(time.Now().Add(-time.Second))
+			}
+			if cl, ok := reqBody.(io.Closer); ok {
+				_ = cl.Close()
+			}
+		}
+	}
 	st.opened = true
 	st.openedFlag.Store(true)
 	return st
+}
+
+func (s *Stream) abortInput() {
+	if s.cancelInput != nil {
+		s.cancelInputOnce.Do(s.cancelInput)
+	}
 }
 
 func (s *Stream) attachLane(isH3 bool, lane int) {
@@ -698,22 +723,30 @@ func (s *Stream) CloseWrite() error {
 		}
 	}
 
+	var firstErr error
 	finWire, err := s.sc.EncodeChunk(s.txBuf[:0], nil, FlagFIN, 0)
-	if err == nil {
+	if err != nil {
+		firstErr = err
+	} else {
 		s.txBuf = finWire
 		if s.isServer {
-			_, _ = s.rw.Write(finWire)
-			if s.flusher != nil {
+			if _, werr := s.rw.Write(finWire); werr != nil {
+				firstErr = werr
+			} else if s.flusher != nil {
 				s.flusher.Flush()
 			}
 		} else if s.pipe != nil {
-			_, _ = s.pipe.Write(finWire)
+			if _, werr := s.pipe.Write(finWire); werr != nil {
+				firstErr = werr
+			}
 		}
 	}
 	if !s.isServer && s.pipe != nil {
-		return s.pipe.CloseWrite()
+		if cerr := s.pipe.CloseWrite(); cerr != nil && firstErr == nil {
+			firstErr = cerr
+		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *Stream) waitClientResponse() (io.ReadCloser, error) {
@@ -852,7 +885,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 		}
 		var deadTimer *time.Timer
 		var timedOut atomic.Bool
-		if !s.isServer && dlNs > 0 {
+		if dlNs > 0 && (!s.isServer || s.rcDeadlineUnsupported.Load()) {
 			rem := time.Until(time.Unix(0, dlNs))
 			if rem <= 0 {
 				return 0, osTimeoutErr{}
@@ -860,7 +893,11 @@ func (s *Stream) Read(p []byte) (int, error) {
 			deadTimer = time.AfterFunc(rem, func() {
 				if s.readDeadline.Load() == dlNs && !s.closed.Load() {
 					timedOut.Store(true)
-					_ = s.Close()
+					if s.isServer {
+						s.abortInput()
+					} else {
+						_ = s.Close()
+					}
 				}
 			})
 		}
@@ -873,7 +910,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 			if timedOut.Load() {
 				return 0, osTimeoutErr{}
 			}
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if errors.Is(err, io.EOF) {
 				s.eof = true
 				return 0, io.EOF
 			}
@@ -908,6 +945,7 @@ func (s *Stream) Close() error {
 		s.closed.Store(true)
 		s.detachLane()
 		s.cancel()
+		s.abortInput()
 
 		if !s.isServer {
 			s.openMu.Lock()
@@ -976,9 +1014,10 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 		default:
 		}
 	}
-	if s.isServer && s.rw != nil {
+	if s.isServer && s.rw != nil && !s.rcDeadlineUnsupported.Load() {
 		err := http.NewResponseController(s.rw).SetReadDeadline(t)
 		if errors.Is(err, http.ErrNotSupported) {
+			s.rcDeadlineUnsupported.Store(true)
 			return nil
 		}
 		return err

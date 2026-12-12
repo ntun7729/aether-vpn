@@ -56,14 +56,17 @@ type Stream struct {
 	flusher     http.Flusher
 
 	// Read path
-	readMu       sync.Mutex
-	rxRaw        bool
-	rxScratch    []byte
-	leftover     []byte
-	eof          bool
-	readDeadline atomic.Int64
-	readDeadCh   chan struct{}
-	reqBody      io.Reader
+	readMu                sync.Mutex
+	rxRaw                 bool
+	rxScratch             []byte
+	leftover              []byte
+	eof                   bool
+	readDeadline          atomic.Int64
+	readDeadCh            chan struct{}
+	reqBody               io.Reader
+	cancelInput           func()
+	cancelInputOnce       sync.Once
+	rcDeadlineUnsupported atomic.Bool
 
 	// Client-side 0-RTT open state
 	clientSess    *ClientSession
@@ -221,9 +224,31 @@ func newServerHTTPStream(
 		leftover:       initialData,
 		readDeadCh:     make(chan struct{}, 1),
 	}
+	if ap, ok := reqBody.(*asyncPipe); ok {
+		st.rcDeadlineUnsupported.Store(true)
+		st.cancelInput = func() { ap.CloseBoth() }
+	} else {
+		if rw == nil {
+			st.rcDeadlineUnsupported.Store(true)
+		}
+		st.cancelInput = func() {
+			if rw != nil {
+				_ = http.NewResponseController(rw).SetReadDeadline(time.Now().Add(-time.Second))
+			}
+			if cl, ok := reqBody.(io.Closer); ok {
+				_ = cl.Close()
+			}
+		}
+	}
 	st.opened = true
 	st.openedFlag.Store(true)
 	return st
+}
+
+func (st *Stream) abortInput() {
+	if st.cancelInput != nil {
+		st.cancelInputOnce.Do(st.cancelInput)
+	}
 }
 
 func (st *Stream) ensureOpened(initialPayload []byte) (bool, error) {
@@ -707,19 +732,29 @@ func (st *Stream) CloseWrite() error {
 		return nil
 	}
 	st.writeClosed = true
+	var firstErr error
 	if !st.txRaw && st.sc != nil && (st.qStream != nil || st.isServer || st.pipe != nil) {
-		if wire, err := st.sc.EncodeChunk(st.txBuf, nil, FlagFIN, 0); err == nil {
+		wire, err := st.sc.EncodeChunk(st.txBuf, nil, FlagFIN, 0)
+		if err != nil {
+			firstErr = err
+		} else {
 			st.txBuf = wire[:0]
-			_ = st.writeFramedBytesLocked(wire, true)
+			if werr := st.writeFramedBytesLocked(wire, true); werr != nil {
+				firstErr = werr
+			}
 		}
 	}
 	if st.qStream != nil {
-		_ = st.qStream.Close()
+		if cerr := st.qStream.Close(); cerr != nil && firstErr == nil {
+			firstErr = cerr
+		}
 	} else if !st.isServer && st.pipe != nil {
-		_ = st.pipe.CloseWrite()
+		if cerr := st.pipe.CloseWrite(); cerr != nil && firstErr == nil {
+			firstErr = cerr
+		}
 	}
 	st.writeMu.Unlock()
-	return nil
+	return firstErr
 }
 
 func (st *Stream) Read(p []byte) (int, error) {
@@ -858,7 +893,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 		}
 		var deadTimer *time.Timer
 		var timedOut atomic.Bool
-		if !st.isServer && st.qStream == nil && dlNs > 0 {
+		if st.qStream == nil && dlNs > 0 && (!st.isServer || st.rcDeadlineUnsupported.Load()) {
 			rem := time.Until(time.Unix(0, dlNs))
 			if rem <= 0 {
 				return 0, osTimeoutErr{}
@@ -866,7 +901,11 @@ func (st *Stream) Read(p []byte) (int, error) {
 			deadTimer = time.AfterFunc(rem, func() {
 				if st.readDeadline.Load() == dlNs && !st.closed.Load() {
 					timedOut.Store(true)
-					_ = st.Close()
+					if st.isServer {
+						st.abortInput()
+					} else {
+						_ = st.Close()
+					}
 				}
 			})
 		}
@@ -878,7 +917,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 			if timedOut.Load() {
 				return 0, osTimeoutErr{}
 			}
-			if err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF) {
+			if errors.Is(err, io.EOF) {
 				st.eof = true
 				return 0, io.EOF
 			}
@@ -932,6 +971,7 @@ func (st *Stream) Close() error {
 		ap := st.pipe
 		st.openMu.Unlock()
 		st.cancel()
+		st.abortInput()
 		if st.qStream != nil {
 			st.qStream.CancelRead(0)
 			st.qStream.CancelWrite(0)
@@ -986,6 +1026,14 @@ func (st *Stream) SetReadDeadline(t time.Time) error {
 	}
 	if st.qStream != nil {
 		_ = st.qStream.SetReadDeadline(t)
+	} else if st.isServer && st.rw != nil && !st.rcDeadlineUnsupported.Load() {
+		if err := http.NewResponseController(st.rw).SetReadDeadline(t); err != nil {
+			if errors.Is(err, http.ErrNotSupported) {
+				st.rcDeadlineUnsupported.Store(true)
+			} else {
+				return err
+			}
+		}
 	}
 	select {
 	case st.readDeadCh <- struct{}{}:
@@ -996,6 +1044,13 @@ func (st *Stream) SetReadDeadline(t time.Time) error {
 func (st *Stream) SetWriteDeadline(t time.Time) error {
 	if st.qStream != nil {
 		return st.qStream.SetWriteDeadline(t)
+	}
+	if st.isServer && st.rw != nil {
+		err := http.NewResponseController(st.rw).SetWriteDeadline(t)
+		if errors.Is(err, http.ErrNotSupported) {
+			return nil
+		}
+		return err
 	}
 	return nil
 }

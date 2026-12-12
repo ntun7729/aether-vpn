@@ -714,7 +714,12 @@ func (m *ClientManager) TriggerRoaming() {
 	if !m.roaming.CompareAndSwap(false, true) {
 		return
 	}
+	m.lastRoamNs.Store(nowNs)
 	m.idleMode.Store(false)
+	// Single owner of pool eviction & roaming recovery: only evict AFTER admitting a debounced transition!
+	carrier.EvictSharedH3All()
+	carrier.EvictSharedH2All()
+	carrier.ClearCleanDomainCache()
 
 	m.mu.RLock()
 	s := m.sess
