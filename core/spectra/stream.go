@@ -63,6 +63,9 @@ type Stream struct {
 	eof                   bool
 	readDeadline          atomic.Int64
 	readDeadCh            chan struct{}
+	readDeadMu            sync.Mutex
+	readTimer             *time.Timer
+	readTimedOut          atomic.Bool
 	reqBody               io.Reader
 	cancelInput           func()
 	cancelInputOnce       sync.Once
@@ -718,12 +721,17 @@ func (st *Stream) CloseWrite() error {
 	}
 	if !st.isServer {
 		if !st.openedFlag.Load() {
-			_, _ = st.ensureOpened(nil)
+			if _, err := st.ensureOpened(nil); err != nil {
+				return err
+			}
 		}
 		select {
 		case <-st.initWriteDone:
 		case <-st.ctx.Done():
-			return nil
+			return net.ErrClosed
+		}
+		if st.openErr != nil {
+			return st.openErr
 		}
 	}
 	st.writeMu.Lock()
@@ -891,30 +899,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 		if dlNs > 0 && time.Now().UnixNano() >= dlNs {
 			return 0, osTimeoutErr{}
 		}
-		var deadTimer *time.Timer
-		var timedOut atomic.Bool
-		if st.qStream == nil && dlNs > 0 && (!st.isServer || st.rcDeadlineUnsupported.Load()) {
-			rem := time.Until(time.Unix(0, dlNs))
-			if rem <= 0 {
-				return 0, osTimeoutErr{}
-			}
-			deadTimer = time.AfterFunc(rem, func() {
-				if st.readDeadline.Load() == dlNs && !st.closed.Load() {
-					timedOut.Store(true)
-					if st.isServer {
-						st.abortInput()
-					} else {
-						_ = st.Close()
-					}
-				}
-			})
-		}
 		flags, payload, err := st.sc.ReadChunk(reader, st.rxScratch)
-		if deadTimer != nil {
-			deadTimer.Stop()
-		}
 		if err != nil {
-			if timedOut.Load() {
+			if st.readTimedOut.Load() {
 				return 0, osTimeoutErr{}
 			}
 			if errors.Is(err, io.EOF) {
@@ -962,6 +949,12 @@ func (st *Stream) Read(p []byte) (int, error) {
 func (st *Stream) Close() error {
 	st.closeOnce.Do(func() {
 		st.closed.Store(true)
+		st.readDeadMu.Lock()
+		if st.readTimer != nil {
+			st.readTimer.Stop()
+			st.readTimer = nil
+		}
+		st.readDeadMu.Unlock()
 		st.detachLane()
 		st.openMu.Lock()
 		if st.openTimer != nil {
@@ -1019,11 +1012,12 @@ func (st *Stream) SetDeadline(t time.Time) error {
 	return st.SetWriteDeadline(t)
 }
 func (st *Stream) SetReadDeadline(t time.Time) error {
-	if t.IsZero() {
-		st.readDeadline.Store(0)
-	} else {
-		st.readDeadline.Store(t.UnixNano())
+	var dlNs int64
+	if !t.IsZero() {
+		dlNs = t.UnixNano()
 	}
+	st.readDeadline.Store(dlNs)
+	st.readTimedOut.Store(false)
 	if st.qStream != nil {
 		_ = st.qStream.SetReadDeadline(t)
 	} else if st.isServer && st.rw != nil && !st.rcDeadlineUnsupported.Load() {
@@ -1033,6 +1027,35 @@ func (st *Stream) SetReadDeadline(t time.Time) error {
 			} else {
 				return err
 			}
+		}
+	}
+	// Stream-owned resettable fallback timer so deadlines set/extended/cleared mid-Read work dynamically!
+	if st.qStream == nil && (!st.isServer || st.rcDeadlineUnsupported.Load()) {
+		st.readDeadMu.Lock()
+		if st.readTimer != nil {
+			st.readTimer.Stop()
+			st.readTimer = nil
+		}
+		if dlNs > 0 && !st.closed.Load() {
+			fire := func() {
+				if st.readDeadline.Load() == dlNs && !st.closed.Load() {
+					st.readTimedOut.Store(true)
+					if st.isServer {
+						st.abortInput()
+					} else {
+						_ = st.Close()
+					}
+				}
+			}
+			if rem := time.Until(t); rem <= 0 {
+				st.readDeadMu.Unlock()
+				fire()
+			} else {
+				st.readTimer = time.AfterFunc(rem, fire)
+				st.readDeadMu.Unlock()
+			}
+		} else {
+			st.readDeadMu.Unlock()
 		}
 	}
 	select {

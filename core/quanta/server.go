@@ -711,16 +711,62 @@ type qSplitKey struct {
 }
 
 type qSplitPair struct {
+	mu        sync.Mutex
 	ulPipe    *carrier.AsyncPipe
 	createdAt time.Time
+	closed    bool
+	timer     *time.Timer
+	cancelUL  func()
+}
+
+func (p *qSplitPair) stopTimer() {
+	p.mu.Lock()
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *qSplitPair) setUploadCancel(fn func()) {
+	p.mu.Lock()
+	alreadyClosed := p.closed
+	if !alreadyClosed {
+		p.cancelUL = fn
+	}
+	p.mu.Unlock()
+	if alreadyClosed && fn != nil {
+		fn()
+	}
+}
+
+func (p *qSplitPair) teardown() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	cancelUL := p.cancelUL
+	p.cancelUL = nil
+	p.mu.Unlock()
+	p.ulPipe.CloseBoth()
+	if cancelUL != nil {
+		cancelUL()
+	}
 }
 
 func (sv *Server) getOrCreateSplitPair(sid [16]byte, salt [12]byte) *qSplitPair {
 	key := qSplitKey{sid: sid, salt: salt}
 	sv.splitMu.Lock()
-	defer sv.splitMu.Unlock()
 	if existing, ok := sv.splitPairs[key]; ok {
 		delete(sv.splitPairs, key)
+		sv.splitMu.Unlock()
+		existing.stopTimer()
 		return existing
 	}
 	pair := &qSplitPair{
@@ -728,7 +774,8 @@ func (sv *Server) getOrCreateSplitPair(sid [16]byte, salt [12]byte) *qSplitPair 
 		createdAt: time.Now(),
 	}
 	sv.splitPairs[key] = pair
-	time.AfterFunc(12*time.Second, func() {
+	pair.mu.Lock()
+	pair.timer = time.AfterFunc(12*time.Second, func() {
 		sv.splitMu.Lock()
 		cur, ok := sv.splitPairs[key]
 		if ok && cur == pair {
@@ -736,9 +783,11 @@ func (sv *Server) getOrCreateSplitPair(sid [16]byte, salt [12]byte) *qSplitPair 
 		}
 		sv.splitMu.Unlock()
 		if ok && cur == pair {
-			pair.ulPipe.CloseBoth()
+			pair.teardown()
 		}
 	})
+	pair.mu.Unlock()
+	sv.splitMu.Unlock()
 	return pair
 }
 
@@ -792,6 +841,13 @@ func (sv *Server) handleSplitDataUL(w http.ResponseWriter, r *http.Request, flus
 	flusher.Flush()
 
 	pair := sv.getOrCreateSplitPair(sid, salt)
+	pair.setUploadCancel(func() {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(-time.Second))
+		_ = r.Body.Close()
+	})
+	defer func() {
+		pair.setUploadCancel(nil)
+	}()
 	buf := make([]byte, 64*1024)
 	for {
 		n, rerr := r.Body.Read(buf)
@@ -833,7 +889,7 @@ func (sv *Server) handleSplitDataDL(w http.ResponseWriter, r *http.Request, flus
 	flusher.Flush()
 
 	pair := sv.getOrCreateSplitPair(sid, salt)
-	defer pair.ulPipe.CloseBoth()
+	defer pair.teardown()
 
 	tr := "quanta-h3"
 	if v, ok := matchedSess.activeProto.Load().(string); ok && v != "" {
@@ -872,6 +928,7 @@ func (sv *Server) handleSplitDataDL(w http.ResponseWriter, r *http.Request, flus
 			matchedSess.activeStreams.Add(-1)
 		},
 	)
+	st.cancelInput = pair.teardown
 	defer st.Close()
 
 	if sv.onStream != nil {

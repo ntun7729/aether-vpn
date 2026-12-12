@@ -227,10 +227,16 @@ func (s *Server) sendValidatedQuantaUDP(sess *quanta.ServerSession, flowID uint3
 	if s.quantaUDP == nil {
 		s.quantaUDP = make(map[[16]byte]map[uint32]*udpRelay, 32)
 	}
+	if s.quantaUDPWatched == nil {
+		s.quantaUDPWatched = make(map[[16]byte]struct{}, 32)
+	}
 	flows := s.quantaUDP[sid]
 	if flows == nil {
 		flows = make(map[uint32]*udpRelay, 16)
 		s.quantaUDP[sid] = flows
+	}
+	if _, watched := s.quantaUDPWatched[sid]; !watched {
+		s.quantaUDPWatched[sid] = struct{}{}
 		go func(id [16]byte, sctx context.Context) {
 			<-sctx.Done()
 			s.closeQuantaSessionUDP(id)
@@ -312,6 +318,7 @@ func (s *Server) closeQuantaSessionUDP(sid [16]byte) {
 	s.quantaUDPMu.Lock()
 	flows := s.quantaUDP[sid]
 	delete(s.quantaUDP, sid)
+	delete(s.quantaUDPWatched, sid)
 	s.quantaUDPMu.Unlock()
 	for _, r := range flows {
 		r.cancel()

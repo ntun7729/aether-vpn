@@ -117,11 +117,16 @@ type mobileConfig struct {
 	Endpoints         []carrier.Endpoint `json:"endpoints"`
 }
 
+type pendingDNSQuery struct {
+	query []byte
+	gen   uint64
+}
+
 type udpFlowEntry struct {
 	conn           *gonet.UDPConn
 	isDNS          bool
 	isFakeIP       bool
-	pendingQueries map[uint16][]byte // keyed by 16-bit DNS TxID (prevents pipelined DNS cache poisoning!)
+	pendingQueries map[uint16]pendingDNSQuery // keyed by 16-bit DNS TxID + cache gen (prevents stale post-flush repopulation!)
 	// Full-Cone NAT fields (RFC 4787 Endpoint-Independent Mapping):
 	// Multiple destinations sent from the same client (srcIP, srcPort) share ONE flowID!
 	natKey    string
@@ -159,8 +164,10 @@ type vpnInstance struct {
 	adblockAllow  []string
 	routingCfg    routing.Config
 	tunDNSQueries atomic.Uint64
-	autoSync      atomic.Bool
-	syncMu        sync.RWMutex
+	autoSync             atomic.Bool
+	liveSyncMu           sync.Mutex
+	lastAppliedUpdatedAt int64
+	syncMu               sync.RWMutex
 	syncJSON      string
 	syncSeq       atomic.Int64
 
@@ -357,8 +364,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			if isAck {
 				inst.notifySyncAck(ackMsg.SyncAckSeq)
 			}
+			accepted := true
 			if inst.autoSync.Load() {
-				inst.applyLiveSyncPayload(mgrPtr.Load(), payload)
+				accepted = inst.applyLiveSyncPayload(mgrPtr.Load(), payload)
+			}
+			if !accepted && !isAck {
+				return
 			}
 			inst.syncMu.Lock()
 			inst.syncJSON = string(payload)
@@ -374,6 +385,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	}, func(flowID uint32, addr proto.Address, payload []byte) {
 		var conn *gonet.UDPConn
 		var matchedQuery []byte
+		var matchedGen uint64
 		var fallbackClientIP string
 		var fallbackClientPort uint16
 		var isFullCone bool
@@ -385,8 +397,9 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				conn = entry.conn
 				if len(payload) >= 12 && entry.pendingQueries != nil {
 					txID := binary.BigEndian.Uint16(payload[0:2])
-					if q, found := entry.pendingQueries[txID]; found {
-						matchedQuery = q
+					if pq, found := entry.pendingQueries[txID]; found {
+						matchedQuery = pq.query
+						matchedGen = pq.gen
 						delete(entry.pendingQueries, txID)
 					}
 				}
@@ -416,7 +429,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 
 		if conn != nil {
 			if len(matchedQuery) > 0 {
-				inst.dnsCache.Put(matchedQuery, payload)
+				inst.dnsCache.PutIfGen(matchedGen, matchedQuery, payload)
 			}
 			_, _ = conn.Write(payload)
 			return
@@ -901,7 +914,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				isFakeIP: isFakeUDP,
 			}
 			if isDNS {
-				entry.pendingQueries = make(map[uint16][]byte, 4)
+				entry.pendingQueries = make(map[uint16]pendingDNSQuery, 4)
 			}
 			inst.udpMu.Lock()
 			inst.udpFlows[flowID] = entry
@@ -1044,11 +1057,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 					if len(pkt) >= 12 {
 						txID := binary.BigEndian.Uint16(pkt[0:2])
 						qCopy := append([]byte(nil), pkt...)
+						qGen := inst.dnsCache.Gen()
 						inst.udpMu.Lock()
 						if len(entry.pendingQueries) >= 16 {
 							clear(entry.pendingQueries)
 						}
-						entry.pendingQueries[txID] = qCopy
+						entry.pendingQueries[txID] = pendingDNSQuery{query: qCopy, gen: qGen}
 						inst.udpMu.Unlock()
 					}
 				}
@@ -1352,6 +1366,8 @@ func GetStatsJSON() string {
 		PeakMbps          float64   `json:"peak_mbps"`
 		DownHistory       []float64 `json:"down_history"`
 		UpHistory         []float64 `json:"up_history"`
+		UDPRcvBuf         int       `json:"udp_rcv_buf,omitempty"`
+		UDPSndBuf         int       `json:"udp_snd_buf,omitempty"`
 	}
 	instMu.Lock()
 	inst := active
@@ -1378,6 +1394,7 @@ func GetStatsJSON() string {
 	copy(uHist, inst.upHist[:])
 	inst.rateMu.RUnlock()
 
+	udpRcvBuf, udpSndBuf := carrier.EffectiveUDPSocketBuffers()
 	b, _ := json.Marshal(mobileStats{
 		Stats:             st,
 		FakeIPActive:      inst.fakeIPEnabled.Load(),
@@ -1392,6 +1409,8 @@ func GetStatsJSON() string {
 		PeakMbps:          peak,
 		DownHistory:       dHist,
 		UpHistory:         uHist,
+		UDPRcvBuf:         udpRcvBuf,
+		UDPSndBuf:         udpSndBuf,
 	})
 	return string(b)
 }
@@ -1588,7 +1607,7 @@ func PushConfigJSON(configJSON string) error {
 		}
 		if p.FilterAAAA != nil {
 			inst.filterAAAA.Store(*p.FilterAAAA)
-			inst.dnsCache.Flush()
+			inst.flushDNSCache()
 		}
 		if p.FakeIP != nil {
 			inst.fakeIPEnabled.Store(*p.FakeIP)
@@ -1597,7 +1616,7 @@ func PushConfigJSON(configJSON string) error {
 			inst.blockDoT.Store(*p.BlockDoT)
 		}
 		if p.DNSPreset != "" || p.CustomDNS != "" {
-			inst.dnsCache.Flush()
+			inst.flushDNSCache()
 		}
 		_, hasAdbBlk := rawKeys["adblock_block"]
 		_, hasAdbAlw := rawKeys["adblock_allow"]
@@ -1618,7 +1637,7 @@ func PushConfigJSON(configJSON string) error {
 				inst.blocker.Store(nil)
 			}
 			inst.rulesMu.Unlock()
-			inst.dnsCache.Flush()
+			inst.flushDNSCache()
 		}
 		_, hasDD := rawKeys["direct_domains"]
 		_, hasPD := rawKeys["proxy_domains"]
@@ -1649,7 +1668,7 @@ func PushConfigJSON(configJSON string) error {
 			inst.hasCIDRRules.Store(len(inst.routingCfg.DirectCIDRs) > 0 || len(inst.routingCfg.ProxyCIDRs) > 0 || len(inst.routingCfg.BlockCIDRs) > 0)
 			inst.router.Store(routing.New(inst.routingCfg))
 			inst.rulesMu.Unlock()
-			inst.dnsCache.Flush()
+			inst.flushDNSCache()
 		}
 		if p.ConnRotateSec != nil {
 			inst.mgr.SetConnRotateSec(*p.ConnRotateSec)
@@ -1725,8 +1744,22 @@ func PushConfigJSON(configJSON string) error {
 	return nil
 }
 
-func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload []byte) {
+func (inst *vpnInstance) flushDNSCache() {
+	if inst.dnsCache != nil {
+		inst.dnsCache.Flush()
+	}
+	inst.udpMu.Lock()
+	for _, entry := range inst.udpFlows {
+		if entry != nil && entry.isDNS && entry.pendingQueries != nil {
+			clear(entry.pendingQueries)
+		}
+	}
+	inst.udpMu.Unlock()
+}
+
+func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload []byte) bool {
 	var p struct {
+		UpdatedAt         int64    `json:"updated_at"`
 		PaddingMode       string   `json:"padding_mode"`
 		WindowProfile     string   `json:"window_profile"`
 		StripedMode       string   `json:"striped_mode"`
@@ -1753,7 +1786,17 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 		GamingMode        *bool    `json:"gaming_mode"`
 	}
 	if json.Unmarshal(payload, &p) != nil {
-		return
+		return false
+	}
+	// Serialize live configuration application and reject strictly older server revisions
+	// so Go runtime state always agrees with Kotlin ConfigStore.kt!
+	inst.liveSyncMu.Lock()
+	defer inst.liveSyncMu.Unlock()
+	if p.UpdatedAt > 0 && p.UpdatedAt < inst.lastAppliedUpdatedAt {
+		return false
+	}
+	if p.UpdatedAt > inst.lastAppliedUpdatedAt {
+		inst.lastAppliedUpdatedAt = p.UpdatedAt
 	}
 	var rawKeys map[string]json.RawMessage
 	_ = json.Unmarshal(payload, &rawKeys)
@@ -1762,7 +1805,7 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 	}
 	if p.FilterAAAA != nil {
 		inst.filterAAAA.Store(*p.FilterAAAA)
-		inst.dnsCache.Flush()
+		inst.flushDNSCache()
 	}
 	if p.FakeIP != nil {
 		inst.fakeIPEnabled.Store(*p.FakeIP)
@@ -1789,10 +1832,10 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 			inst.blocker.Store(nil)
 		}
 		inst.rulesMu.Unlock()
-		inst.dnsCache.Flush()
+		inst.flushDNSCache()
 	}
 	if p.DNSPreset != "" || p.CustomDNS != "" {
-		inst.dnsCache.Flush()
+		inst.flushDNSCache()
 	}
 	if m != nil {
 		inst.cfgSnapMu.Lock()
@@ -1849,6 +1892,7 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 			inst.applyGamingModeLive(*p.GamingMode)
 		}
 	}
+	return true
 }
 
 // PullConfigSync requests the latest runtime configuration from the connected server

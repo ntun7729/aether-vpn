@@ -1576,6 +1576,8 @@ type VortexServerCarrier struct {
 	dlMask   *acrypto.WireMask
 	w        http.ResponseWriter
 	flusher  http.Flusher
+	wMu      sync.Mutex
+	wDetached bool
 	ctx      context.Context
 
 	highCh     chan []byte
@@ -1644,10 +1646,16 @@ func (c *VortexServerCarrier) StartDownlink() {
 }
 
 func (c *VortexServerCarrier) WaitWriter() {
-	if !c.started.Load() {
-		return
+	if c.started.Load() {
+		<-c.writerDone
 	}
-	<-c.writerDone
+	// Permanently detach the HTTP response writer before the handler returns so Close()
+	// can never race with http2.(*responseWriter).handlerDone() or dereference a released writer!
+	c.wMu.Lock()
+	c.wDetached = true
+	c.w = nil
+	c.flusher = nil
+	c.wMu.Unlock()
 }
 
 func (c *VortexServerCarrier) downlinkLoop() {
@@ -1869,10 +1877,12 @@ func (c *VortexServerCarrier) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		close(c.closeCh)
-		if c.w != nil {
+		c.wMu.Lock()
+		if !c.wDetached && c.w != nil {
 			rc := http.NewResponseController(c.w)
 			_ = rc.SetWriteDeadline(time.Now().Add(-time.Second))
 		}
+		c.wMu.Unlock()
 	})
 	return nil
 }

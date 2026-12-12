@@ -155,7 +155,10 @@ func (s *Server) handlePhantomStream(ctx context.Context, sess *phantom.Session,
 			_ = st.Close()
 			return
 		}
-		_ = st.CloseWrite()
+		if err := st.CloseWrite(); err != nil {
+			_ = remote.Close()
+			_ = st.Close()
+		}
 	}()
 
 	wg.Wait()
@@ -237,10 +240,16 @@ func (s *Server) sendValidatedPhantomUDP(sess *phantom.Session, flowID uint32, h
 	if s.phantomUDP == nil {
 		s.phantomUDP = make(map[[16]byte]map[uint32]*udpRelay, 32)
 	}
+	if s.phantomUDPWatched == nil {
+		s.phantomUDPWatched = make(map[[16]byte]struct{}, 32)
+	}
 	flows := s.phantomUDP[sid]
 	if flows == nil {
 		flows = make(map[uint32]*udpRelay, 16)
 		s.phantomUDP[sid] = flows
+	}
+	if _, watched := s.phantomUDPWatched[sid]; !watched {
+		s.phantomUDPWatched[sid] = struct{}{}
 		go func(id [16]byte, sctx context.Context) {
 			<-sctx.Done()
 			s.closePhantomSessionUDP(id)
@@ -322,6 +331,7 @@ func (s *Server) closePhantomSessionUDP(sid [16]byte) {
 	s.phantomUDPMu.Lock()
 	flows := s.phantomUDP[sid]
 	delete(s.phantomUDP, sid)
+	delete(s.phantomUDPWatched, sid)
 	s.phantomUDPMu.Unlock()
 	for _, r := range flows {
 		r.cancel()

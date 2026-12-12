@@ -624,18 +624,64 @@ type splitPairKey struct {
 }
 
 type splitPendingPair struct {
+	mu        sync.Mutex
 	ulPipe    *asyncPipe
 	createdAt time.Time
 	paired    bool
+	closed    bool
+	timer     *time.Timer
+	cancelUL  func()
+}
+
+func (p *splitPendingPair) stopTimer() {
+	p.mu.Lock()
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *splitPendingPair) setUploadCancel(fn func()) {
+	p.mu.Lock()
+	alreadyClosed := p.closed
+	if !alreadyClosed {
+		p.cancelUL = fn
+	}
+	p.mu.Unlock()
+	if alreadyClosed && fn != nil {
+		fn()
+	}
+}
+
+func (p *splitPendingPair) teardown() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	cancelUL := p.cancelUL
+	p.cancelUL = nil
+	p.mu.Unlock()
+	p.ulPipe.CloseBoth()
+	if cancelUL != nil {
+		cancelUL()
+	}
 }
 
 func (sv *Server) getOrCreateSplitPair(sid [16]byte, salt [12]byte) *splitPendingPair {
 	key := splitPairKey{sid: sid, salt: salt}
 	sv.splitMu.Lock()
-	defer sv.splitMu.Unlock()
 	if existing, ok := sv.splitPairs[key]; ok {
 		existing.paired = true
 		delete(sv.splitPairs, key)
+		sv.splitMu.Unlock()
+		existing.stopTimer()
 		return existing
 	}
 	pair := &splitPendingPair{
@@ -643,8 +689,9 @@ func (sv *Server) getOrCreateSplitPair(sid [16]byte, salt [12]byte) *splitPendin
 		createdAt: time.Now(),
 	}
 	sv.splitPairs[key] = pair
-	// Sweeps any orphaned unpaired leg after 12s so abandoned half-legs never leak memory.
-	time.AfterFunc(12*time.Second, func() {
+	// Sweeps any orphaned unpaired leg after 12s and interrupts its upload HTTP body reader!
+	pair.mu.Lock()
+	pair.timer = time.AfterFunc(12*time.Second, func() {
 		sv.splitMu.Lock()
 		cur, stillThere := sv.splitPairs[key]
 		if stillThere && cur == pair {
@@ -652,9 +699,11 @@ func (sv *Server) getOrCreateSplitPair(sid [16]byte, salt [12]byte) *splitPendin
 		}
 		sv.splitMu.Unlock()
 		if stillThere && cur == pair {
-			pair.ulPipe.CloseBoth()
+			pair.teardown()
 		}
 	})
+	pair.mu.Unlock()
+	sv.splitMu.Unlock()
 	return pair
 }
 
@@ -681,6 +730,13 @@ func (sv *Server) handleHTTPSplitUL(w http.ResponseWriter, r *http.Request, flus
 	flusher.Flush()
 
 	pair := sv.getOrCreateSplitPair(openReq.SessionID, openReq.StreamSalt)
+	pair.setUploadCancel(func() {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(-time.Second))
+		_ = r.Body.Close()
+	})
+	defer func() {
+		pair.setUploadCancel(nil)
+	}()
 	buf := make([]byte, 64*1024)
 	for {
 		n, rerr := r.Body.Read(buf)
@@ -724,7 +780,7 @@ func (sv *Server) handleHTTPSplitDL(w http.ResponseWriter, r *http.Request, flus
 	flusher.Flush()
 
 	pair := sv.getOrCreateSplitPair(openReq.SessionID, openReq.StreamSalt)
-	defer pair.ulPipe.CloseBoth()
+	defer pair.teardown()
 
 	tr, _ := sess.activeProto.Load().(string)
 	rec := &connRecEntry{
@@ -763,6 +819,7 @@ func (sv *Server) handleHTTPSplitDL(w http.ResponseWriter, r *http.Request, flus
 			rec.status.Store(1)
 		},
 	)
+	st.cancelInput = pair.teardown
 	if sv.onStream != nil {
 		sv.onStream(st.ctx, sess, st, openReq.Addr)
 	}

@@ -7,9 +7,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/aether-vpn/aether/core/carrier"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
 )
 
@@ -142,5 +144,66 @@ func TestAuditF09CloseWritePropagatesError(t *testing.T) {
 	st := newServerHTTPStream(context.Background(), bytes.NewReader(nil), rw, rw, Address{}, srvSC, false, false, nil, nil, nil, nil, nil)
 	if err := st.CloseWrite(); !errors.Is(err, want) {
 		t.Fatalf("expected CloseWrite error %v, got %v", want, err)
+	}
+}
+
+// R02: Concurrent UpdateResolveIP and lane selection / URL generation must be race-free.
+func TestAuditR02ConcurrentUpdateResolveIPAndLanePick(t *testing.T) {
+	s := &ClientSession{
+		ep:          carrier.Endpoint{Name: "cf", URL: "https://edge.example/ws/sync", ResolveIP: "1.1.1.1"},
+		baseURL:     "https://edge.example/ws/sync",
+		host:        "edge.example",
+		port:        "443",
+		dialTimeout: time.Second,
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if i%2 == 0 {
+				s.UpdateResolveIP("104.16.1.1")
+			} else {
+				s.UpdateResolveIP("104.16.1.2")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = s.pickAdaptiveH2Lane()
+			_ = s.pickAdaptiveH3Lane()
+			_ = s.nextEdgeURL()
+		}
+	}()
+	wg.Wait()
+}
+
+// R07: Assigning SetReadDeadline AFTER Read() has already blocked on an unsupported reader must unblock!
+func TestAuditR07DynamicServerReadDeadlineAfterBlock(t *testing.T) {
+	_, srvSC := newTestServerCipherPair(t)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+
+	st := newServerHTTPStream(context.Background(), pr, &failingRW{}, &failingRW{}, Address{Host: "example.com", Port: 443}, srvSC, false, false, nil, nil, nil, nil, nil)
+	defer st.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		var buf [64]byte
+		_, err := st.Read(buf[:])
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	_ = st.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+
+	select {
+	case err := <-done:
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expected timeout error, got %v", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("Spectra server Read missed dynamic SetReadDeadline assigned after blocking")
 	}
 }

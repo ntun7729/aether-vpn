@@ -20,11 +20,21 @@ func TestAuditF03EvictInvalidatesPendingH3Waiter(t *testing.T) {
 	oldErr := errors.New("stale-network-dial-error")
 
 	sharedH3Mu.Lock()
-	oldWaiter := &sharedH3Waiter{done: make(chan struct{}), epoch: sharedH3Epoch.Load()}
+	oldWaiter := &sharedH3Waiter{done: make(chan struct{}), evictCh: make(chan struct{}), epoch: sharedH3Epoch.Load()}
 	sharedH3Dialing[key] = oldWaiter
 	sharedH3Mu.Unlock()
 
-	// Evict before oldWaiter finishes -> oldWaiter must be removed from sharedH3Dialing!
+	// R06: Existing caller ALREADY blocked waiting on oldWaiter must wake up immediately on eviction!
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	woke := make(chan error, 1)
+	go func() {
+		_, err := AcquireSharedH3Lane(ctx, ep, "f03.invalid", "443", 50*time.Millisecond, 6, 0)
+		woke <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// Evict while caller is blocked and oldWaiter NEVER finishes!
 	EvictSharedH3All()
 
 	sharedH3Mu.Lock()
@@ -34,15 +44,17 @@ func TestAuditF03EvictInvalidatesPendingH3Waiter(t *testing.T) {
 		t.Fatal("EvictSharedH3All left stale waiter in sharedH3Dialing")
 	}
 
-	// Simulate old dial finishing with oldErr; caller on new epoch must NOT see oldErr.
+	// Simulate old dial finishing later with oldErr; caller must NOT receive oldErr.
 	oldWaiter.err = oldErr
 	close(oldWaiter.done)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	_, err := AcquireSharedH3Lane(ctx, ep, "f03.invalid", "443", 50*time.Millisecond, 6, 0)
-	if errors.Is(err, oldErr) {
-		t.Fatalf("post-eviction AcquireSharedH3Lane inherited stale waiter error: %v", err)
+	select {
+	case err := <-woke:
+		if errors.Is(err, oldErr) {
+			t.Fatalf("post-eviction AcquireSharedH3Lane inherited stale waiter error: %v", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("existing H3 waiter remained blocked after EvictSharedH3All()")
 	}
 }
 

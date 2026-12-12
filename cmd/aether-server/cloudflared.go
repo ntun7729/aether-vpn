@@ -118,6 +118,7 @@ type CloudflaredStatus struct {
 	StorageBackend  string   `json:"storage_backend"` // "cf_kv" | "disk" | "none"
 	DiscoveredHosts []string `json:"discovered_hosts,omitempty"`
 	LastError       string   `json:"last_error,omitempty"`
+	PersistError    string   `json:"persist_error,omitempty"`
 }
 
 type encryptedTunnelFile struct {
@@ -130,10 +131,11 @@ type encryptedTunnelFile struct {
 // CloudflaredManager supervises an embedded cloudflared sidecar with live Dashboard reload,
 // supporting either CF_TUNNEL_TOKEN env var or an encrypted-at-rest Dashboard override.
 type CloudflaredManager struct {
-	mu            sync.Mutex
-	psk           []byte
-	store         *StateStore
-	debugLogs     bool
+	mu                sync.Mutex
+	persistMu         sync.Mutex
+	psk               []byte
+	store             *StateStore
+	debugLogs         bool
 	binPath           string
 	ensureLocalH2     func()
 	onHostsDiscovered func([]string)
@@ -144,12 +146,13 @@ type CloudflaredManager struct {
 	dashboardProto  string
 	discoveredHosts []string
 
-	cancelRun context.CancelFunc
-	runGen    uint64
-	running   bool
-	startedAt int64
-	restarts  int
-	lastError string
+	cancelRun    context.CancelFunc
+	runGen       uint64
+	running      bool
+	startedAt    int64
+	restarts     int
+	lastError    string
+	persistError string
 }
 
 func normalizeCFProto(raw string) string {
@@ -269,17 +272,23 @@ func (m *CloudflaredManager) loadEncryptedOverride() {
 	}
 }
 
-func (m *CloudflaredManager) saveEncryptedOverrideLocked() {
+type preparedTunnelSave struct {
+	doPersist bool
+	isDelete  bool
+	raw       []byte
+	err       error
+}
+
+func (m *CloudflaredManager) prepareEncryptedOverrideLocked() preparedTunnelSave {
 	if m.store == nil || !m.store.Persisted() {
-		return
+		return preparedTunnelSave{}
 	}
 	if m.dashboardToken == "" && m.dashboardProto == "" {
-		_ = m.store.Delete("tunnel")
-		return
+		return preparedTunnelSave{doPersist: true, isDelete: true}
 	}
 	ct, err := encryptTunnelToken(m.psk, m.dashboardToken)
 	if err != nil {
-		return
+		return preparedTunnelSave{doPersist: true, err: err}
 	}
 	tf := encryptedTunnelFile{
 		Version:    1,
@@ -289,9 +298,39 @@ func (m *CloudflaredManager) saveEncryptedOverrideLocked() {
 	}
 	raw, err := json.MarshalIndent(tf, "", "  ")
 	if err != nil {
-		return
+		return preparedTunnelSave{doPersist: true, err: err}
 	}
-	_ = m.store.Save("tunnel", raw)
+	return preparedTunnelSave{doPersist: true, raw: raw}
+}
+
+func (m *CloudflaredManager) commitTunnelSave(p preparedTunnelSave) error {
+	if !p.doPersist {
+		return nil
+	}
+	if p.err != nil {
+		m.mu.Lock()
+		m.persistError = p.err.Error()
+		m.mu.Unlock()
+		return p.err
+	}
+	// Serialize KV/disk I/O outside m.mu so Status() never blocks on slow remote storage writes!
+	m.persistMu.Lock()
+	var err error
+	if p.isDelete {
+		err = m.store.Delete("tunnel")
+	} else {
+		err = m.store.Save("tunnel", p.raw)
+	}
+	m.persistMu.Unlock()
+
+	m.mu.Lock()
+	if err != nil {
+		m.persistError = err.Error()
+	} else {
+		m.persistError = ""
+	}
+	m.mu.Unlock()
+	return err
 }
 
 func (m *CloudflaredManager) activeTokenAndProtoLocked() (token, proto, source string) {
@@ -318,11 +357,10 @@ func (m *CloudflaredManager) StartIfConfigured() {
 	}
 }
 
-// Apply updates the dashboard tunnel token/protocol override and live-restarts cloudflared.
-// Passing clearOverride=true deletes the dashboard override and reverts to CF_TUNNEL_TOKEN env (if any).
-func (m *CloudflaredManager) Apply(newToken, newProto string, clearOverride bool) CloudflaredStatus {
+// Apply updates the dashboard tunnel token/protocol override, live-restarts cloudflared,
+// and persists the override outside m.mu (returning any storage persistence error explicitly).
+func (m *CloudflaredManager) Apply(newToken, newProto string, clearOverride bool) (CloudflaredStatus, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if clearOverride {
 		m.dashboardToken = ""
 		m.dashboardProto = ""
@@ -334,13 +372,16 @@ func (m *CloudflaredManager) Apply(newToken, newProto string, clearOverride bool
 			m.dashboardProto = normalizeCFProto(p)
 		}
 	}
-	m.saveEncryptedOverrideLocked()
+	prep := m.prepareEncryptedOverrideLocked()
 	m.stopLocked()
 	tok, proto, _ := m.activeTokenAndProtoLocked()
 	if tok != "" {
 		m.startLocked(tok, proto)
 	}
-	return m.statusLocked()
+	m.mu.Unlock()
+
+	persistErr := m.commitTunnelSave(prep)
+	return m.Status(), persistErr
 }
 
 // Restart restarts the currently active cloudflared connector (if configured).
@@ -399,6 +440,7 @@ func (m *CloudflaredManager) statusLocked() CloudflaredStatus {
 		StorageBackend:  m.store.Backend(),
 		DiscoveredHosts: hosts,
 		LastError:       m.lastError,
+		PersistError:    m.persistError,
 	}
 }
 

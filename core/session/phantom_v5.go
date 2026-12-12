@@ -142,13 +142,17 @@ func (s *Session) v5MaintenanceLoop() {
 			}
 		case now := <-rtoTick.C:
 			if s.retransRing != nil && s.retransRing.HasPending() {
-				rto := s.retransRing.RTO()
-				if timedOut := s.retransRing.CollectTimedOut(now, rto); len(timedOut) > 0 {
-					if s.retransInFlight.CompareAndSwap(false, true) {
+				// Acquire worker admission BEFORE CollectTimedOut so retry counters & sentAt never
+				// advance for a batch that would be dropped while a previous worker is still in flight!
+				if s.retransInFlight.CompareAndSwap(false, true) {
+					rto := s.retransRing.RTO()
+					if timedOut := s.retransRing.CollectTimedOut(now, rto); len(timedOut) > 0 {
 						go func(entries []*sentReliableEntry) {
 							defer s.retransInFlight.Store(false)
 							s.retransmitEntries(entries)
 						}(timedOut)
+					} else {
+						s.retransInFlight.Store(false)
 					}
 				}
 			}
@@ -463,36 +467,23 @@ func (s *Session) handleV5Payload(src carrier.Conn, flags byte, plain []byte, wi
 
 func (s *Session) dispatchV5Inner(src carrier.Conn, flags byte, inner []byte, wireLen int) error {
 	payload := inner
-	if flags&acrypto.V5FlagReliable != 0 {
+	isReliable := flags&acrypto.V5FlagReliable != 0
+	var relSeq uint64
+	if isReliable {
 		if len(inner) < 8 {
 			return proto.ErrTruncatedFrame
 		}
-		relSeq := binary.BigEndian.Uint64(inner[0:8])
+		relSeq = binary.BigEndian.Uint64(inner[0:8])
 		payload = inner[8:]
-		if s.rxReliable != nil {
-			isDup, ackNow := s.rxReliable.MarkReceived(relSeq, wireLen)
-			if ackNow {
-				if ackPayload, ok := s.rxReliable.BuildSACK(isDup); ok {
-					go func(p []byte) {
-						target := s.pickHealthyCarrier()
-						if target == nil || target.IsClosed() {
-							target = src
-						}
-						if target != nil {
-							_ = s.sendOnCarrierV5Raw(target, 0, &proto.Frame{
-								Type:    proto.FrameSessionAck,
-								Payload: p,
-							}, 0, true, false)
-						}
-					}(ackPayload)
-				}
+		if s.rxReliable != nil && s.rxReliable.ShouldSkipBeforeDispatch(relSeq) {
+			if _, ackNow := s.rxReliable.MarkReceived(relSeq, wireLen); ackNow {
+				s.sendReliableSACKAsync(src, true)
 			}
-			if isDup {
-				return nil // Already delivered cleanly via SACK / FEC
-			}
+			return nil // Already delivered or beyond rx tracking window
 		}
 	}
 
+	accepted := true
 	if flags&acrypto.V5FlagBundled != 0 {
 		frames, err := proto.DecodeBundle(payload)
 		if err != nil {
@@ -503,17 +494,48 @@ func (s *Session) dispatchV5Inner(src carrier.Conn, flags byte, inner []byte, wi
 			if ferr != nil {
 				continue
 			}
-			s.handleFrame(src, &fr)
+			if !s.handleFrame(src, &fr) {
+				accepted = false
+			}
 		}
-		return nil
+	} else {
+		fr, err := proto.DecodeFrameZeroCopy(payload)
+		if err != nil {
+			return err
+		}
+		accepted = s.handleFrame(src, &fr)
 	}
 
-	fr, err := proto.DecodeFrameZeroCopy(payload)
-	if err != nil {
-		return err
+	// Only record reliable receipt after every contained frame was either delivered or safely
+	// retained in pendingEarlyStreams; if backpressure rejected an early unknown-stream frame,
+	// leave relSeq unacknowledged so the sender replays it once FrameStreamOpen registers.
+	if isReliable && accepted && s.rxReliable != nil {
+		isDup, ackNow := s.rxReliable.MarkReceived(relSeq, wireLen)
+		if ackNow {
+			s.sendReliableSACKAsync(src, isDup)
+		}
 	}
-	s.handleFrame(src, &fr)
 	return nil
+}
+
+func (s *Session) sendReliableSACKAsync(src carrier.Conn, force bool) {
+	if s.rxReliable == nil {
+		return
+	}
+	if ackPayload, ok := s.rxReliable.BuildSACK(force); ok {
+		go func(p []byte) {
+			target := s.pickHealthyCarrier()
+			if target == nil || target.IsClosed() {
+				target = src
+			}
+			if target != nil {
+				_ = s.sendOnCarrierV5Raw(target, 0, &proto.Frame{
+					Type:    proto.FrameSessionAck,
+					Payload: p,
+				}, 0, true, false)
+			}
+		}(ackPayload)
+	}
 }
 
 // replayDeadCarrierFrames immediately replays every unacked reliable frame that was in flight on

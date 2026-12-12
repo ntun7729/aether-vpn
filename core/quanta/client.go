@@ -479,18 +479,34 @@ func ProbeEndpoint(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConf
 	return rttMs, mode, err
 }
 
+func (s *ClientSession) currentEndpoint() carrier.Endpoint {
+	s.knobMu.RLock()
+	ep := s.ep
+	s.knobMu.RUnlock()
+	return ep
+}
+
+func (s *ClientSession) currentSplitEndpoints() (ul, dl carrier.Endpoint) {
+	s.knobMu.RLock()
+	ul, dl = s.ulEp, s.dlEp
+	s.knobMu.RUnlock()
+	return ul, dl
+}
+
 func (s *ClientSession) ctrlURL() string {
+	ep := s.currentEndpoint()
 	u := s.baseURL
-	if s.ep.TOTPEnabled {
-		u = carrier.RefreshTOTPURL(u, s.ep, "/q")
+	if ep.TOTPEnabled {
+		u = carrier.RefreshTOTPURL(u, ep, "/q")
 	}
 	return u + "?m=ctrl"
 }
 
 func (s *ClientSession) dataURL() string {
+	ep := s.currentEndpoint()
 	u := s.baseURL
-	if s.ep.TOTPEnabled {
-		u = carrier.RefreshTOTPURL(u, s.ep, "/q")
+	if ep.TOTPEnabled {
+		u = carrier.RefreshTOTPURL(u, ep, "/q")
 	}
 	return u + "?m=s"
 }
@@ -509,15 +525,16 @@ func (s *ClientSession) dialControl(
 	var h2Lease *carrier.SharedH2Lease
 
 	// Phase 1: Establish underlying shared QUIC / H2 transport using FULL dialTimeout (ECH + cold QUIC friendly!)
+	ep := s.currentEndpoint()
 	if useH3 {
 		dctx, dcancel := context.WithTimeout(ctx, dialTO)
-		h3Lease, err = carrier.AcquireSharedH3WithLimit(dctx, s.ep, s.host, s.port, dialTO, MaxStreamsPerSharedConn)
+		h3Lease, err = carrier.AcquireSharedH3WithLimit(dctx, ep, s.host, s.port, dialTO, MaxStreamsPerSharedConn)
 		dcancel()
 		if err != nil {
 			return nil, masterSecret, false, false, err
 		}
 	} else {
-		h2Lease = carrier.AcquireSharedH2WithLimit(s.ep, s.host, s.port, s.isCleartext, dialTO, MaxStreamsPerSharedConn)
+		h2Lease = carrier.AcquireSharedH2WithLimit(ep, s.host, s.port, s.isCleartext, dialTO, MaxStreamsPerSharedConn)
 	}
 
 	cleanupLease := func() {
@@ -550,8 +567,8 @@ func (s *ClientSession) dialControl(
 		cleanupLease()
 		return nil, masterSecret, false, false, rerr
 	}
-	carrier.ApplyStealthHeaders(req.Header, s.ep)
-	carrier.ApplyHostHeader(req, s.ep)
+	carrier.ApplyStealthHeaders(req.Header, ep)
+	carrier.ApplyHostHeader(req, ep)
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("TE", "trailers")
 	req.Header.Set("Cache-Control", "no-store, no-transform")
@@ -750,12 +767,13 @@ func (s *ClientSession) dialControl(
 }
 
 func (s *ClientSession) pickAdaptiveH3Lane() int {
-	warm1 := carrier.IsSharedH3LaneWarm(s.ep, s.host, s.port, MaxStreamsPerSharedConn, 1)
-	warm2 := carrier.IsSharedH3LaneWarm(s.ep, s.host, s.port, MaxStreamsPerSharedConn, 2)
+	ep := s.currentEndpoint()
+	warm1 := carrier.IsSharedH3LaneWarm(ep, s.host, s.port, MaxStreamsPerSharedConn, 1)
+	warm2 := carrier.IsSharedH3LaneWarm(ep, s.host, s.port, MaxStreamsPerSharedConn, 2)
 	nowNs := time.Now().UnixNano()
 	if !warm2 && s.activeStreams.Load() >= 12 && nowNs-s.lastH3WarmNs.Load() >= int64(5*time.Second) && s.lane2Warming.CompareAndSwap(false, true) {
 		s.lastH3WarmNs.Store(nowNs)
-		carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 2, func() {
+		carrier.PrewarmSharedH3Lane(ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 2, func() {
 			s.lane2Warming.Store(false)
 		})
 	}
@@ -783,10 +801,11 @@ func (s *ClientSession) pickAdaptiveH3Lane() int {
 }
 
 func (s *ClientSession) pickAdaptiveH2Lane() int {
-	warm0 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0)
-	warm1 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1)
-	warm2 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 2)
-	warm3 := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 3)
+	ep := s.currentEndpoint()
+	warm0 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0)
+	warm1 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1)
+	warm2 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 2)
+	warm3 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 3)
 
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
 	nowNs := time.Now().UnixNano()
@@ -799,8 +818,8 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 				s.h2Warming.Store(false)
 			}
 		}
-		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 2, onDone)
-		carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3, onDone)
+		carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 2, onDone)
+		carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3, onDone)
 	}
 
 	if !warm0 && !warm1 {
@@ -823,34 +842,36 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 }
 
 func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.Endpoint, *carrier.SharedH3Lease, *carrier.SharedH2Lease, bool, int, error) {
+	ep := s.currentEndpoint()
 	if s.closed.Load() {
-		return "", s.ep, nil, nil, false, -1, ErrSessionClosed
+		return "", ep, nil, nil, false, -1, ErrSessionClosed
 	}
 	reqURL := s.dataURL()
 	h3Bulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
-	h2Warm := carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0) ||
-		carrier.IsSharedH2LaneWarm(s.ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1)
-	if s.hybridBrain.PickTransport(s.ep.ALPNMode, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk) {
+	h2Warm := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0) ||
+		carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1)
+	if s.hybridBrain.PickTransport(ep.ALPNMode, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk) {
 		lane := s.pickAdaptiveH3Lane()
-		lease, err := carrier.AcquireSharedH3Lane(ctx, s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
+		lease, err := carrier.AcquireSharedH3Lane(ctx, ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		if err == nil {
-			return reqURL, s.ep, lease, nil, true, lane, nil
+			return reqURL, ep, lease, nil, true, lane, nil
 		}
 		s.hybridBrain.RecordError(true)
 	}
 	h2Lane := s.pickAdaptiveH2Lane()
-	h2Lease := carrier.AcquireSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
-	return reqURL, s.ep, nil, h2Lease, false, h2Lane, nil
+	h2Lease := carrier.AcquireSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
+	return reqURL, ep, nil, h2Lease, false, h2Lane, nil
 }
 
 func (s *ClientSession) acquireSplitLease(ctx context.Context, isUL bool) (string, carrier.Endpoint, *carrier.SharedH3Lease, *carrier.SharedH2Lease, error) {
-	ep := s.dlEp
+	ulEp, dlEp := s.currentSplitEndpoints()
+	ep := dlEp
 	base := s.dlBaseURL
 	host, port, isClear := s.dlHost, s.dlPort, s.dlCleartext
 	modeQ := "sd"
 	if isUL {
-		ep = s.ulEp
+		ep = ulEp
 		base = s.ulBaseURL
 		host, port, isClear = s.ulHost, s.ulPort, s.ulCleartext
 		modeQ = "su"
@@ -1277,7 +1298,7 @@ func (s *ClientSession) TriggerRoaming() {
 	go func() {
 		s.reconnectControl(false)
 		if !s.closed.Load() && !s.splitDomain && s.useH3.Load() {
-			carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+			carrier.PrewarmSharedH3Lane(s.currentEndpoint(), s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
 		}
 	}()
 }
@@ -1352,7 +1373,7 @@ func (s *ClientSession) ActiveTransport() string {
 }
 
 func (s *ClientSession) ECHInfo() (bool, string) {
-	acc, pub, _ := carrier.ActiveECHInfo(carrier.EffectiveSNI(s.ep, s.host))
+	acc, pub, _ := carrier.ActiveECHInfo(carrier.EffectiveSNI(s.currentEndpoint(), s.host))
 	return acc, pub
 }
 
@@ -1368,7 +1389,7 @@ func (s *ClientSession) Stats(failovers uint64) EngineStats {
 	wp := s.windowProfile
 	s.knobMu.RUnlock()
 	return EngineStats{
-		Endpoint:      s.ep.Name,
+		Endpoint:      s.currentEndpoint().Name,
 		Transport:     s.ActiveTransport(),
 		Cipher:        CipherName(s.cipherID),
 		PQActive:      s.pqActive,

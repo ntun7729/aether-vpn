@@ -2693,6 +2693,9 @@ type Server struct {
 
 	archivedTx atomic.Uint64
 	archivedRx atomic.Uint64
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	gcDone     chan struct{}
 }
 
 func NewServer(
@@ -2714,6 +2717,8 @@ func NewServer(
 		sessionTTL: sessionTTL,
 		sessions:   make(map[[16]byte]*Session, 64),
 		h3Lanes:    make(map[string]*h3ServerLane, 128),
+		stopCh:     make(chan struct{}),
+		gcDone:     make(chan struct{}),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  256 * 1024,
 			WriteBufferSize: 256 * 1024,
@@ -2726,9 +2731,15 @@ func NewServer(
 }
 
 func (sv *Server) gcLoop() {
+	defer close(sv.gcDone)
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
+	for {
+		select {
+		case <-sv.stopCh:
+			return
+		case <-ticker.C:
+		}
 		ttl := 90 * time.Second
 		if sv.sessionTTL != nil {
 			if t := sv.sessionTTL(); t > 0 {
@@ -2750,8 +2761,16 @@ func (sv *Server) gcLoop() {
 	}
 }
 
-// CloseAll cleanly terminates every active PHANTOM session and H3 lane on server shutdown.
+// CloseAll cleanly terminates every active PHANTOM session, H3 lane, and the GC loop on server shutdown.
 func (sv *Server) CloseAll() {
+	sv.stopOnce.Do(func() {
+		if sv.stopCh != nil {
+			close(sv.stopCh)
+		}
+	})
+	if sv.gcDone != nil {
+		<-sv.gcDone
+	}
 	sv.mu.Lock()
 	sessions := make([]*Session, 0, len(sv.sessions))
 	for sid, sess := range sv.sessions {

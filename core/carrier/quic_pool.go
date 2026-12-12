@@ -183,10 +183,11 @@ func (l *SharedH3Lease) Release() {
 }
 
 type sharedH3Waiter struct {
-	done  chan struct{}
-	epoch uint64
-	conn  *sharedH3Conn
-	err   error
+	done    chan struct{}
+	evictCh chan struct{}
+	epoch   uint64
+	conn    *sharedH3Conn
+	err     error
 }
 
 var (
@@ -245,7 +246,12 @@ func EvictSharedH3All() {
 		all = append(all, list...)
 		delete(sharedH3Conns, k)
 	}
-	clear(sharedH3Dialing)
+	for k, w := range sharedH3Dialing {
+		if w != nil && w.evictCh != nil {
+			close(w.evictCh)
+		}
+		delete(sharedH3Dialing, k)
+	}
 	sharedH3Mu.Unlock()
 	for _, c := range all {
 		c.closeNow()
@@ -371,6 +377,8 @@ func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, ti
 		if w := sharedH3Dialing[key]; w != nil && w.epoch == curEpoch {
 			sharedH3Mu.Unlock()
 			select {
+			case <-w.evictCh:
+				continue
 			case <-w.done:
 				if w.epoch != sharedH3Epoch.Load() {
 					continue
@@ -387,7 +395,7 @@ func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, ti
 		// 3. Become the singleflight dialer with a detached bounded context so a single short-timeout
 		// caller cancelling never aborts the shared QUIC handshake for other concurrent callers.
 		dialEpoch := curEpoch
-		w := &sharedH3Waiter{done: make(chan struct{}), epoch: dialEpoch}
+		w := &sharedH3Waiter{done: make(chan struct{}), evictCh: make(chan struct{}), epoch: dialEpoch}
 		sharedH3Dialing[key] = w
 		sharedH3Mu.Unlock()
 
@@ -434,6 +442,8 @@ func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, ti
 		}(ep, sfTimeout, dialEpoch, w)
 
 		select {
+		case <-w.evictCh:
+			continue
 		case <-w.done:
 			if w.epoch != sharedH3Epoch.Load() {
 				continue

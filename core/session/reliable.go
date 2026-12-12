@@ -540,6 +540,23 @@ func newReliableRxState() *reliableRxState {
 	}
 }
 
+// ShouldSkipBeforeDispatch reports whether relSeq is either already received (duplicate)
+// or beyond the 2048-packet receive tracking horizon, without mutating receive accounting.
+func (rx *reliableRxState) ShouldSkipBeforeDispatch(relSeq uint64) bool {
+	if relSeq == 0 {
+		return false
+	}
+	rx.mu.Lock()
+	defer rx.mu.Unlock()
+	if relSeq <= rx.cumAck {
+		return true
+	}
+	if _, dup := rx.outOfOrder[relSeq]; dup {
+		return true
+	}
+	return relSeq-rx.cumAck > 2048
+}
+
 // MarkReceived records relSeq and returns (isDuplicate, shouldSendAckNow).
 func (rx *reliableRxState) MarkReceived(relSeq uint64, wireBytes int) (isDup bool, sendAckNow bool) {
 	if relSeq == 0 {
@@ -587,9 +604,11 @@ func (rx *reliableRxState) MarkReceived(relSeq uint64, wireBytes int) (isDup boo
 	} else if relSeq-rx.cumAck <= 2048 {
 		rx.outOfOrder[relSeq] = struct{}{}
 	} else {
-		// Far jump (>2048 ahead): advance cumAck floor safely so map stays bounded
-		rx.cumAck = relSeq
-		clear(rx.outOfOrder)
+		// Beyond the 2048-packet receive tracking horizon: NEVER advance cumAck across a gap!
+		// Drop without acknowledging so the sender keeps both the missing gap (cumAck+1) and this
+		// far-ahead frame in retransmitRing, and immediately nudge a SACK reporting the real cumAck.
+		rx.hasUnacked.Store(true)
+		return true, now.Sub(rx.lastAckAt) >= SACKAckMaxDelay || rx.unackedCount == 0
 	}
 
 	rx.unackedCount++

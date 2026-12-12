@@ -298,7 +298,8 @@ type Session struct {
 	streamMu         sync.RWMutex
 	streams          map[uint32]*Stream
 	activeStreams    atomic.Int32
-	closedStreamSet  map[uint32]struct{}
+	closedStreamSet     map[uint32]struct{}
+	pendingEarlyStreams map[uint32]*pendingEarlyStream
 	closedStreamRing [256]uint32
 	closedStreamPos  int
 	nextStreamID     atomic.Uint32
@@ -1250,6 +1251,7 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 	delete(s.carrierRateAt, cid)
 	delete(s.carrierRxRateBps, cid)
 	delete(s.carrierPacer, cid)
+	delete(s.carrierOutlierStreak, cid)
 	if ch, ok := s.carrierPongWait[cid]; ok {
 		delete(s.carrierPongWait, cid)
 		close(ch)
@@ -2285,7 +2287,7 @@ func (s *Session) markCarrierRx(cid uint64) {
 	}
 }
 
-func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
+func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) bool {
 	switch f.Type {
 	case proto.FrameUDPPacket:
 		if s.onUDP != nil && !s.isDuplicateUDP(f.Seq) {
@@ -2321,22 +2323,22 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 
 	case proto.FrameStreamOpen:
 		if !s.IsServer || s.onStreamOpen == nil {
-			return
+			return true
 		}
 		addr, _, err := proto.DecodeAddress(f.Payload)
 		if err != nil {
 			sid := f.StreamID
 			go func() { _ = s.sendOnCarrier(src, &proto.Frame{Type: proto.FrameStreamRst, StreamID: sid}, 0, true) }()
-			return
+			return true
 		}
 		st, created, rejected := s.registerStreamChecked(f.StreamID, src, f.Seq == 1)
 		if rejected {
 			sid := f.StreamID
 			go func() { _ = s.sendOnCarrier(src, &proto.Frame{Type: proto.FrameStreamRst, StreamID: sid}, 0, true) }()
-			return
+			return true
 		}
 		if !created {
-			return // Benign duplicate FrameStreamOpen from P10 redundant express lane
+			return true // Benign duplicate FrameStreamOpen from P10 redundant express lane
 		}
 		switch f.Seq {
 		case 1:
@@ -2373,7 +2375,7 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 			_, recentlyClosed := s.closedStreamSet[f.StreamID]
 			s.streamMu.RUnlock()
 			if !recentlyClosed && f.Seq <= 4 && s.IsServer {
-				return
+				return s.bufferEarlyStreamFrame(f.StreamID, f.Seq, f.Payload, false)
 			}
 			// Stream was already closed locally (e.g. user left browser mid-speedtest/download!):
 			// immediately send a rate-limited Express FrameStreamRst asynchronously off readLoop!
@@ -2405,6 +2407,13 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 	case proto.FrameStreamFin:
 		if st := s.getStream(f.StreamID); st != nil {
 			st.deliverEOF(f.Seq)
+		} else if f.StreamID != 0 && f.Seq <= 5 && s.IsServer {
+			s.streamMu.RLock()
+			_, recentlyClosed := s.closedStreamSet[f.StreamID]
+			s.streamMu.RUnlock()
+			if !recentlyClosed {
+				return s.bufferEarlyStreamFrame(f.StreamID, f.Seq, nil, true)
+			}
 		}
 
 	case proto.FrameStreamRst:
@@ -2479,6 +2488,7 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) {
 			s.pathBrain.SetPreferredDLCarriers(ids)
 		}
 	}
+	return true
 }
 
 // SendChaff sends a randomized-size encrypted decoy frame to flatten packet-timing/size histograms.
@@ -2738,12 +2748,101 @@ func (s *Session) OpenStreamWithEarlyData(ctx context.Context, host string, port
 // ConfirmStreamOpen is a no-op in Aether 0-RTT mode.
 func (s *Session) ConfirmStreamOpen(st *Stream) {}
 
+type pendingEarlyFrame struct {
+	seq     uint64
+	payload []byte
+	isFin   bool
+}
+
+type pendingEarlyStream struct {
+	createdAt  time.Time
+	totalBytes int
+	frames     []pendingEarlyFrame
+}
+
+func (s *Session) bufferEarlyStreamFrame(id uint32, seq uint64, payload []byte, isFin bool) bool {
+	const (
+		maxPendingStreams = 64
+		maxFramesPerSt   = 5
+		maxBytesPerSt    = 64 * 1024
+		pendingTTL       = 5 * time.Second
+	)
+	now := time.Now()
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	// Re-check under streamMu in case stream was registered concurrently!
+	if st, exists := s.streams[id]; exists {
+		s.streamMu.Unlock()
+		if isFin {
+			st.deliverEOF(seq)
+		} else {
+			st.deliverData(seq, payload)
+		}
+		s.streamMu.Lock()
+		return true
+	}
+	if _, closed := s.closedStreamSet[id]; closed {
+		return true
+	}
+	if s.pendingEarlyStreams == nil {
+		s.pendingEarlyStreams = make(map[uint32]*pendingEarlyStream, 8)
+	}
+	// Prune expired pending entries
+	for k, pe := range s.pendingEarlyStreams {
+		if now.Sub(pe.createdAt) > pendingTTL {
+			delete(s.pendingEarlyStreams, k)
+		}
+	}
+	pe, ok := s.pendingEarlyStreams[id]
+	if !ok {
+		if len(s.pendingEarlyStreams) >= maxPendingStreams {
+			return false
+		}
+		pe = &pendingEarlyStream{createdAt: now}
+		s.pendingEarlyStreams[id] = pe
+	}
+	for _, existing := range pe.frames {
+		if existing.seq == seq && existing.isFin == isFin {
+			return true
+		}
+	}
+	if len(pe.frames) >= maxFramesPerSt || pe.totalBytes+len(payload) > maxBytesPerSt {
+		return false
+	}
+	var cp []byte
+	if len(payload) > 0 {
+		cp = make([]byte, len(payload))
+		copy(cp, payload)
+		pe.totalBytes += len(cp)
+	}
+	pe.frames = append(pe.frames, pendingEarlyFrame{seq: seq, payload: cp, isFin: isFin})
+	return true
+}
+
+func drainPendingEarlyFrames(st *Stream, pe *pendingEarlyStream) {
+	if st == nil || pe == nil {
+		return
+	}
+	for _, fr := range pe.frames {
+		if fr.isFin {
+			st.deliverEOF(fr.seq)
+		} else {
+			st.deliverData(fr.seq, fr.payload)
+		}
+	}
+}
+
 func (s *Session) registerStream(id uint32, pinned carrier.Conn, striped bool) *Stream {
 	st := newStream(s, id, pinned, striped)
 	s.streamMu.Lock()
 	s.streams[id] = st
 	s.activeStreams.Store(int32(len(s.streams)))
+	pe := s.pendingEarlyStreams[id]
+	if pe != nil {
+		delete(s.pendingEarlyStreams, id)
+	}
 	s.streamMu.Unlock()
+	drainPendingEarlyFrames(st, pe)
 	return st
 }
 
@@ -2770,7 +2869,12 @@ func (s *Session) registerStreamChecked(id uint32, pinned carrier.Conn, striped 
 	st = newStream(s, id, pinned, striped)
 	s.streams[id] = st
 	s.activeStreams.Store(int32(len(s.streams)))
+	pe := s.pendingEarlyStreams[id]
+	if pe != nil {
+		delete(s.pendingEarlyStreams, id)
+	}
 	s.streamMu.Unlock()
+	drainPendingEarlyFrames(st, pe)
 	return st, true, false
 }
 

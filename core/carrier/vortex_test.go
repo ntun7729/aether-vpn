@@ -32,6 +32,10 @@ func startVortexTestServer(t *testing.T, psk []byte, bufferPostUntilEOF bool) (*
 			mu.Lock()
 			carriers[vid] = vc
 			mu.Unlock()
+			defer func() {
+				_ = vc.Close()
+				vc.WaitWriter()
+			}()
 			w.Header().Set("Content-Type", "application/octet-stream")
 			if vc.WireMasked() {
 				w.Header().Set("X-Wire-Mask", "1")
@@ -53,6 +57,10 @@ func startVortexTestServer(t *testing.T, psk []byte, bufferPostUntilEOF bool) (*
 			mu.Lock()
 			carriers[vid] = vc
 			mu.Unlock()
+			defer func() {
+				_ = vc.Close()
+				vc.WaitWriter()
+			}()
 			w.Header().Set("Content-Type", "application/octet-stream")
 			if vc.WireMasked() {
 				w.Header().Set("X-Wire-Mask", "1")

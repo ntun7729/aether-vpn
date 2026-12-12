@@ -654,17 +654,28 @@ func (s *Server) handleAPITunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var st CloudflaredStatus
+	var persistErr error
 	switch strings.ToLower(strings.TrimSpace(body.Action)) {
 	case "restart":
 		st = s.cfMgr.Restart()
 	case "stop":
 		st = s.cfMgr.Stop()
 	case "clear":
-		st = s.cfMgr.Apply("", "", true)
+		st, persistErr = s.cfMgr.Apply("", "", true)
 	default:
-		st = s.cfMgr.Apply(body.Token, body.Protocol, false)
+		st, persistErr = s.cfMgr.Apply(body.Token, body.Protocol, false)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cf_tunnel": st})
+	if persistErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":        false,
+			"applied":   true,
+			"persisted": false,
+			"error":     persistErr.Error(),
+			"cf_tunnel": st,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied": true, "persisted": st.Persisted, "cf_tunnel": st})
 }
 
 func (s *Server) handleAPIKick(w http.ResponseWriter, r *http.Request) {

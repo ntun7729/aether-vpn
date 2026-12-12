@@ -312,8 +312,10 @@ type Server struct {
 	statePath         string
 	stateMu           sync.Mutex
 	loadingState      atomic.Bool
-	store             *StateStore
-	cfMgr             *CloudflaredManager
+	store               *StateStore
+	cfMgr               *CloudflaredManager
+	lastSavedUpdatedAt  int64
+	lastPersistErr      string
 
 	// Smooth 3-second rolling throughput meter (eliminates Envoy burst & browser poll jitter!)
 	rateMu      sync.RWMutex
@@ -347,15 +349,18 @@ type Server struct {
 
 	mu           sync.Mutex
 	sessions     map[[16]byte]*serverSession
-	phantomSrv   *phantom.Server
-	phantomUDPMu sync.Mutex
-	phantomUDP   map[[16]byte]map[uint32]*udpRelay
-	quantaSrv    *quanta.Server
-	quantaUDPMu  sync.Mutex
-	quantaUDP    map[[16]byte]map[uint32]*udpRelay
-	spectraSrv   *spectra.Server
-	spectraUDPMu sync.Mutex
-	spectraUDP   map[[16]byte]map[uint32]*udpRelay
+	phantomSrv        *phantom.Server
+	phantomUDPMu      sync.Mutex
+	phantomUDP        map[[16]byte]map[uint32]*udpRelay
+	phantomUDPWatched map[[16]byte]struct{}
+	quantaSrv         *quanta.Server
+	quantaUDPMu       sync.Mutex
+	quantaUDP         map[[16]byte]map[uint32]*udpRelay
+	quantaUDPWatched  map[[16]byte]struct{}
+	spectraSrv        *spectra.Server
+	spectraUDPMu      sync.Mutex
+	spectraUDP        map[[16]byte]map[uint32]*udpRelay
+	spectraUDPWatched map[[16]byte]struct{}
 }
 
 func buildDecoyProxy(decoyURL string, guard *netguard.Guard) (*httputil.ReverseProxy, error) {
@@ -626,17 +631,29 @@ func (s *Server) loadPersistedConfig() {
 	s.loadingState.Store(false)
 }
 
-func (s *Server) savePersistedConfig(cfg SyncConfig) {
+func (s *Server) savePersistedConfig(_ SyncConfig) {
 	if s.store == nil || !s.store.Persisted() {
 		return
 	}
-	raw, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return
-	}
+	// Serialize persistence under stateMu and ALWAYS persist the latest monotonic SyncConfig snapshot
+	// so an older goroutine can never overwrite a newer configuration revision!
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	_ = s.store.Save("config", raw)
+	latest := s.getSyncConfig()
+	if latest.UpdatedAt > 0 && latest.UpdatedAt <= s.lastSavedUpdatedAt && s.lastPersistErr == "" {
+		return
+	}
+	raw, err := json.MarshalIndent(latest, "", "  ")
+	if err != nil {
+		s.lastPersistErr = err.Error()
+		return
+	}
+	if err := s.store.Save("config", raw); err != nil {
+		s.lastPersistErr = err.Error()
+		return
+	}
+	s.lastSavedUpdatedAt = latest.UpdatedAt
+	s.lastPersistErr = ""
 }
 
 func (s *Server) closeServerSession(ss *serverSession) {
@@ -2257,7 +2274,10 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 			_ = st.Close()
 			return
 		}
-		_ = st.CloseWrite()
+		if err := st.CloseWrite(); err != nil {
+			_ = remote.Close()
+			_ = st.Close()
+		}
 	}()
 
 	wg.Wait()

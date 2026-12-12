@@ -258,10 +258,16 @@ func (s *Server) sendValidatedSpectraUDP(sess *spectra.ServerSession, flowID uin
 	if s.spectraUDP == nil {
 		s.spectraUDP = make(map[[16]byte]map[uint32]*udpRelay, 32)
 	}
+	if s.spectraUDPWatched == nil {
+		s.spectraUDPWatched = make(map[[16]byte]struct{}, 32)
+	}
 	flows := s.spectraUDP[sid]
 	if flows == nil {
 		flows = make(map[uint32]*udpRelay, 16)
 		s.spectraUDP[sid] = flows
+	}
+	if _, watched := s.spectraUDPWatched[sid]; !watched {
+		s.spectraUDPWatched[sid] = struct{}{}
 		go func(id [16]byte, sctx context.Context) {
 			<-sctx.Done()
 			s.closeSpectraSessionUDP(id)
@@ -343,6 +349,7 @@ func (s *Server) closeSpectraSessionUDP(sid [16]byte) {
 	s.spectraUDPMu.Lock()
 	flows := s.spectraUDP[sid]
 	delete(s.spectraUDP, sid)
+	delete(s.spectraUDPWatched, sid)
 	s.spectraUDPMu.Unlock()
 	for _, r := range flows {
 		r.cancel()

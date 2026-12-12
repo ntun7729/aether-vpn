@@ -2257,8 +2257,7 @@ func (m *ClientManager) watchdogLoop() {
 						if curQS != nil {
 							curQS.UpdateResolveIP(bestIP)
 						}
-						carrier.EvictSharedH3All()
-						carrier.EvictSharedH2All()
+						// Eviction and recovery are admitted centrally by TriggerRoaming() after its debounce gate.
 						m.TriggerRoaming()
 					}()
 				}

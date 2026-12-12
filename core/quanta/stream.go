@@ -53,6 +53,9 @@ type Stream struct {
 	eof                   bool
 	readDeadline          atomic.Int64 // UnixNano, 0 = none
 	readDeadCh            chan struct{}
+	readDeadMu            sync.Mutex
+	readTimer             *time.Timer
+	readTimedOut          atomic.Bool
 	reqBody               io.Reader // server side
 	cancelInput           func()
 	cancelInputOnce       sync.Once
@@ -883,31 +886,10 @@ func (s *Stream) Read(p []byte) (int, error) {
 		if dlNs > 0 && time.Now().UnixNano() >= dlNs {
 			return 0, osTimeoutErr{}
 		}
-		var deadTimer *time.Timer
-		var timedOut atomic.Bool
-		if dlNs > 0 && (!s.isServer || s.rcDeadlineUnsupported.Load()) {
-			rem := time.Until(time.Unix(0, dlNs))
-			if rem <= 0 {
-				return 0, osTimeoutErr{}
-			}
-			deadTimer = time.AfterFunc(rem, func() {
-				if s.readDeadline.Load() == dlNs && !s.closed.Load() {
-					timedOut.Store(true)
-					if s.isServer {
-						s.abortInput()
-					} else {
-						_ = s.Close()
-					}
-				}
-			})
-		}
 		payload, flags, newScratch, err := s.sc.ReadChunk(reader, s.rxScratch)
-		if deadTimer != nil {
-			deadTimer.Stop()
-		}
 		s.rxScratch = newScratch
 		if err != nil {
-			if timedOut.Load() {
+			if s.readTimedOut.Load() {
 				return 0, osTimeoutErr{}
 			}
 			if errors.Is(err, io.EOF) {
@@ -943,6 +925,12 @@ func (s *Stream) Read(p []byte) (int, error) {
 func (s *Stream) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.readDeadMu.Lock()
+		if s.readTimer != nil {
+			s.readTimer.Stop()
+			s.readTimer = nil
+		}
+		s.readDeadMu.Unlock()
 		s.detachLane()
 		s.cancel()
 		s.abortInput()
@@ -1003,11 +991,12 @@ func (s *Stream) SetDeadline(t time.Time) error {
 }
 
 func (s *Stream) SetReadDeadline(t time.Time) error {
-	if t.IsZero() {
-		s.readDeadline.Store(0)
-	} else {
-		s.readDeadline.Store(t.UnixNano())
+	var dlNs int64
+	if !t.IsZero() {
+		dlNs = t.UnixNano()
 	}
+	s.readDeadline.Store(dlNs)
+	s.readTimedOut.Store(false)
 	if s.readDeadCh != nil {
 		select {
 		case s.readDeadCh <- struct{}{}:
@@ -1016,11 +1005,41 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 	}
 	if s.isServer && s.rw != nil && !s.rcDeadlineUnsupported.Load() {
 		err := http.NewResponseController(s.rw).SetReadDeadline(t)
-		if errors.Is(err, http.ErrNotSupported) {
-			s.rcDeadlineUnsupported.Store(true)
-			return nil
+		if err != nil {
+			if errors.Is(err, http.ErrNotSupported) {
+				s.rcDeadlineUnsupported.Store(true)
+			} else {
+				return err
+			}
 		}
-		return err
+	}
+	if !s.isServer || s.rcDeadlineUnsupported.Load() {
+		s.readDeadMu.Lock()
+		if s.readTimer != nil {
+			s.readTimer.Stop()
+			s.readTimer = nil
+		}
+		if dlNs > 0 && !s.closed.Load() {
+			fire := func() {
+				if s.readDeadline.Load() == dlNs && !s.closed.Load() {
+					s.readTimedOut.Store(true)
+					if s.isServer {
+						s.abortInput()
+					} else {
+						_ = s.Close()
+					}
+				}
+			}
+			if rem := time.Until(t); rem <= 0 {
+				s.readDeadMu.Unlock()
+				fire()
+			} else {
+				s.readTimer = time.AfterFunc(rem, fire)
+				s.readDeadMu.Unlock()
+			}
+		} else {
+			s.readDeadMu.Unlock()
+		}
 	}
 	return nil
 }

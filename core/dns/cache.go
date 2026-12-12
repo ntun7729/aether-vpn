@@ -27,6 +27,7 @@ const (
 var ErrNXDomain = errors.New("dns: non-existent domain (NXDOMAIN)")
 
 type cacheEntry struct {
+	ver        uint64
 	ips        []net.IP
 	nxdomain   bool
 	refreshAt  time.Time
@@ -35,6 +36,7 @@ type cacheEntry struct {
 }
 
 type lookupFlight struct {
+	gen  uint64
 	done chan struct{}
 	ips  []net.IP
 	err  error
@@ -47,8 +49,9 @@ type Cache struct {
 	entries    map[string]cacheEntry
 	ttl        time.Duration
 	lastGC     time.Time
-	gen        uint64
-	upstreams  []string
+	gen          uint64
+	entryVer     atomic.Uint64
+	upstreams    []string
 	resolver   *net.Resolver
 	rrIdx      atomic.Uint32
 	filterAAAA atomic.Bool
@@ -127,6 +130,10 @@ func (c *Cache) SetUpstreams(addrs []string) {
 	c.gen++
 	c.entries = make(map[string]cacheEntry, 256)
 	c.mu.Unlock()
+	c.flightMu.Lock()
+	clear(c.flights)
+	clear(c.swrFailUntil)
+	c.flightMu.Unlock()
 	// Evict retired pooled DoT/DoQ connections so switching upstreams never leaks FDs/goroutines.
 	pruneRetiredEncryptedPools(cleaned)
 }
@@ -162,7 +169,7 @@ func cloneIPSlice(in []net.IP) []net.IP {
 
 func (c *Cache) maybeTriggerSWR(clean string, res *net.Resolver, upstreams []string, lookupGen uint64, now time.Time) {
 	c.flightMu.Lock()
-	if _, active := c.flights[clean]; active {
+	if cur, active := c.flights[clean]; active && cur.gen == lookupGen {
 		c.flightMu.Unlock()
 		return
 	}
@@ -178,7 +185,7 @@ func (c *Cache) maybeTriggerSWR(clean string, res *net.Resolver, upstreams []str
 		}
 	}
 	// Reserve singleflight slot before spawning goroutine so hot domains spawn at most 1 refresh!
-	fl := &lookupFlight{done: make(chan struct{})}
+	fl := &lookupFlight{gen: lookupGen, done: make(chan struct{})}
 	c.flights[clean] = fl
 	c.flightMu.Unlock()
 	go c.runFlight(fl, clean, res, upstreams, lookupGen, true)
@@ -228,8 +235,8 @@ func (c *Cache) resolveAndStore(ctx context.Context, clean string, res *net.Reso
 	// Singleflight: coalesce concurrent lookups for the same domain (both leader & followers honor ctx.Done!)
 	c.flightMu.Lock()
 	fl, ok := c.flights[clean]
-	if !ok {
-		fl = &lookupFlight{done: make(chan struct{})}
+	if !ok || fl.gen != lookupGen {
+		fl = &lookupFlight{gen: lookupGen, done: make(chan struct{})}
 		c.flights[clean] = fl
 		c.flightMu.Unlock()
 		go c.runFlight(fl, clean, res, upstreams, lookupGen, false)
@@ -256,6 +263,7 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 	var entryTTL time.Duration
 	hasTTL := false
 	isNX := false
+	alreadyCached := false
 
 	if len(upstreams) > 0 && clean != "localhost" {
 		start := int((c.rrIdx.Add(1) - 1) % uint32(len(upstreams)))
@@ -362,13 +370,19 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 					err = v6.err
 				}
 			} else {
-				// Deliver the fast family immediately; merge the slower sibling asynchronously into cache!
+				// Publish the fast-first cache entry SYNCHRONOUSLY with a unique entry version
+				// BEFORE launching the background merger so the original lookup can never overwrite
+				// a merged dual-stack entry!
 				ips = cloneIPSlice(first.ips)
 				entryTTL, hasTTL = first.ttl, first.hasTTL
 				err = nil
+				fastVer := c.entryVer.Add(1)
+				c.storeCacheEntry(clean, lookupGen, fastVer, ips, false, entryTTL, hasTTL)
+				alreadyCached = true
+
 				bgCancel := cancel
 				cancel = func() {} // ownership transferred to async merger goroutine
-				go func(fastRes qRes) {
+				go func(fastRes qRes, expectedVer uint64) {
 					defer bgCancel()
 					slowRes := <-ch
 					if len(slowRes.ips) == 0 {
@@ -393,8 +407,9 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 					now := time.Now()
 					exp := now.Add(effTTL)
 					c.mu.Lock()
-					if c.gen == lookupGen {
+					if cur, ok := c.entries[clean]; ok && c.gen == lookupGen && cur.ver == expectedVer {
 						c.entries[clean] = cacheEntry{
+							ver:        c.entryVer.Add(1),
 							ips:        merged,
 							nxdomain:   false,
 							refreshAt:  now.Add((effTTL * 3) / 4),
@@ -403,7 +418,7 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 						}
 					}
 					c.mu.Unlock()
-				}(first)
+				}(first, fastVer)
 			}
 		}
 	} else {
@@ -428,49 +443,12 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 	}
 	cancel()
 
-	if (err == nil && len(ips) > 0) || isNX {
-		now := time.Now()
-		var effTTL time.Duration
-		if isNX {
-			effTTL = clampTTL(entryTTL, 30*time.Second, minNegCacheTTL, maxNegCacheTTL, hasTTL)
-		} else {
-			effTTL = clampTTL(entryTTL, c.ttl, minPosCacheTTL, maxPosCacheTTL, hasTTL)
-		}
-		c.mu.Lock()
-		if c.gen == lookupGen {
-			if len(c.entries) >= maxCacheEntries || (len(c.entries) >= 4096 && now.Sub(c.lastGC) >= 5*time.Second) {
-				for k, v := range c.entries {
-					if now.After(v.staleUntil) {
-						delete(c.entries, k)
-					}
-				}
-				c.lastGC = now
-			}
-			if len(c.entries) >= maxCacheEntries {
-				evict := maxCacheEntries / 8
-				for k := range c.entries {
-					delete(c.entries, k)
-					evict--
-					if evict <= 0 {
-						break
-					}
-				}
-			}
-			exp := now.Add(effTTL)
-			c.entries[clean] = cacheEntry{
-				ips:        ips,
-				nxdomain:   isNX,
-				refreshAt:  now.Add((effTTL * 3) / 4),
-				expiresAt:  exp,
-				staleUntil: exp.Add(swrGraceWindow),
-			}
-		}
-		c.mu.Unlock()
+	if !alreadyCached && ((err == nil && len(ips) > 0) || isNX) {
+		c.storeCacheEntry(clean, lookupGen, c.entryVer.Add(1), ips, isNX, entryTTL, hasTTL)
 	}
 
 	fl.ips = ips
 	fl.err = err
-	close(fl.done)
 
 	c.flightMu.Lock()
 	if c.flights[clean] == fl {
@@ -482,6 +460,49 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 		delete(c.swrFailUntil, clean)
 	}
 	c.flightMu.Unlock()
+
+	close(fl.done)
+}
+
+func (c *Cache) storeCacheEntry(clean string, lookupGen, ver uint64, ips []net.IP, isNX bool, entryTTL time.Duration, hasTTL bool) {
+	now := time.Now()
+	var effTTL time.Duration
+	if isNX {
+		effTTL = clampTTL(entryTTL, 30*time.Second, minNegCacheTTL, maxNegCacheTTL, hasTTL)
+	} else {
+		effTTL = clampTTL(entryTTL, c.ttl, minPosCacheTTL, maxPosCacheTTL, hasTTL)
+	}
+	c.mu.Lock()
+	if c.gen == lookupGen {
+		if len(c.entries) >= maxCacheEntries || (len(c.entries) >= 4096 && now.Sub(c.lastGC) >= 5*time.Second) {
+			for k, v := range c.entries {
+				if now.After(v.staleUntil) {
+					delete(c.entries, k)
+				}
+			}
+			c.lastGC = now
+		}
+		if len(c.entries) >= maxCacheEntries {
+			evict := maxCacheEntries / 8
+			for k := range c.entries {
+				delete(c.entries, k)
+				evict--
+				if evict <= 0 {
+					break
+				}
+			}
+		}
+		exp := now.Add(effTTL)
+		c.entries[clean] = cacheEntry{
+			ver:        ver,
+			ips:        ips,
+			nxdomain:   isNX,
+			refreshAt:  now.Add((effTTL * 3) / 4),
+			expiresAt:  exp,
+			staleUntil: exp.Add(swrGraceWindow),
+		}
+	}
+	c.mu.Unlock()
 }
 
 type udpDNSEntry struct {

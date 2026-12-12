@@ -3,6 +3,7 @@ package phantom
 import (
 	"errors"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -79,5 +80,18 @@ func TestAuditF09PhantomCloseWriteFailureNotHidden(t *testing.T) {
 	st.writeMu.Unlock()
 	if sent {
 		t.Fatal("localFinSent must remain false when FIN delivery fails")
+	}
+}
+
+// R16: Closing PHANTOM servers must stop and join their GC loops with zero surviving goroutines.
+func TestAuditR16PhantomServerCloseStopsGCLoop(t *testing.T) {
+	base := runtime.NumGoroutine()
+	for i := 0; i < 3; i++ {
+		sv := NewServer([]byte("test-psk-1234567890"), nil, nil, nil, nil, nil)
+		sv.CloseAll()
+	}
+	time.Sleep(20 * time.Millisecond)
+	if after := runtime.NumGoroutine(); after > base+1 {
+		t.Fatalf("expected PHANTOM server GC loops to exit on CloseAll: before=%d after=%d", base, after)
 	}
 }
