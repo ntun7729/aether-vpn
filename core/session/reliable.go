@@ -323,8 +323,10 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 	// Pass 2: RACK-style fast-retransmit ONLY when a packet SENT LATER on the EXACT SAME (CARRIER, LANE)
 	// was already acknowledged AND e exceeded reorderWin AND was skipped >= 3 SACKs (zero Express-vs-Bulk or
 	// cross-goroutine relSeq ordering false storms!).
+	// Skips entries already reserved by another recovery worker and reserves selected candidates without
+	// advancing retries/sentAt until an actual wire write succeeds (R05).
 	for seq, e := range r.entries {
-		if e.carrierID == 0 || e.retries >= MaxRetransmitTries {
+		if e.carrierID == 0 || e.reserved || e.retries >= MaxRetransmitTries {
 			continue
 		}
 		lk := carrierLaneKey{carrierID: e.carrierID, lane: e.lane}
@@ -333,10 +335,7 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 			e.sackSkips++
 			if e.sackSkips >= 3 {
 				e.sackSkips = 0
-				e.retries++
-				e.sentAt = now
-				r.recordLossSampleLocked(1)
-				r.retransmits.Add(1)
+				e.reserved = true
 				cp := *e
 				fastRetrans = append(fastRetrans, &cp)
 				if len(fastRetrans) >= MaxRetransmitsPerTick {
@@ -362,7 +361,7 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 		}
 		for seq := cumAck + 1; seq <= cumAck+4 && len(fastRetrans) < MaxRetransmitsPerTick; seq++ {
 			e, exists := r.entries[seq]
-			if !exists || e.carrierID == 0 || e.retries > 0 {
+			if !exists || e.carrierID == 0 || e.reserved || e.retries > 0 {
 				continue
 			}
 			if now.Sub(e.sentAt) < crossWin {
@@ -380,10 +379,7 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 				continue
 			}
 			e.sackSkips = 0
-			e.retries++
-			e.sentAt = now
-			r.recordLossSampleLocked(1)
-			r.retransmits.Add(1)
+			e.reserved = true
 			cp := *e
 			fastRetrans = append(fastRetrans, &cp)
 		}

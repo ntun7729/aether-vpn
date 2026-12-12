@@ -563,7 +563,7 @@ func (s *Session) replayDeadCarrierFrames(deadCarrierID uint64, intentional bool
 }
 
 func (s *Session) retransmitEntries(entries []*sentReliableEntry) {
-	s.retransmitEntriesInternal(entries, false, true)
+	s.retransmitEntriesInternal(entries, true, true)
 }
 
 func (s *Session) retransmitEntriesReserved(entries []*sentReliableEntry, recordLoss bool) {

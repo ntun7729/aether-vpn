@@ -298,9 +298,10 @@ type Session struct {
 	streamMu            sync.RWMutex
 	streams             map[uint32]*Stream
 	activeStreams       atomic.Int32
-	closedStreamSet     map[uint32]struct{}
-	expiredEarlyStreams map[uint32]struct{}
-	pendingEarlyStreams map[uint32]*pendingEarlyStream
+	closedStreamSet      map[uint32]struct{}
+	expiredEarlyStreams  map[uint32]struct{}
+	earlyTombstoneClosed bool
+	pendingEarlyStreams  map[uint32]*pendingEarlyStream
 	pendingEarlyTTL     time.Duration // 0 => default 5s
 	closedStreamRing    [256]uint32
 	closedStreamPos     int
@@ -1232,11 +1233,21 @@ func (s *Session) ActiveCarriers() int {
 func (s *Session) removeCarrier(c carrier.Conn) {
 	cid := c.CarrierID()
 	s.carrierMu.Lock()
+	found := false
 	for i, existing := range s.carriers {
-		if existing.CarrierID() == cid {
+		if existing == c {
 			s.carriers = append(s.carriers[:i], s.carriers[i+1:]...)
+			found = true
 			break
 		}
+	}
+	if !found {
+		// Idempotent: only the single caller that actually detaches c from s.carriers may
+		// run map teardown, failover replay, or stream resets (prevents readLoop exit from
+		// re-triggering dead-carrier replay after a write error already detached c).
+		s.carrierMu.Unlock()
+		_ = c.Close()
+		return
 	}
 	_, retired := s.retiredCarriers[cid]
 	delete(s.rotatingCarriers, cid)
@@ -2427,7 +2438,7 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) bool {
 		if s.retransRing != nil {
 			if cumAck, sackLo, sackHi, rxBps, ok := decodeSACKPayload(f.Payload); ok {
 				if fastRetrans := s.retransRing.ProcessSACK(cumAck, sackLo, sackHi, rxBps); len(fastRetrans) > 0 {
-					go s.retransmitEntries(fastRetrans)
+					go s.retransmitEntriesReserved(fastRetrans, true)
 				}
 			}
 		}
@@ -2798,6 +2809,7 @@ func (s *Session) markStreamClosedLocked(id uint32, fromPendingExpiry bool) (ove
 		}
 		if _, exists := s.expiredEarlyStreams[id]; !exists {
 			if len(s.expiredEarlyStreams) >= maxExpiredEarlyTombstones {
+				s.earlyTombstoneClosed = true
 				return true
 			}
 			s.expiredEarlyStreams[id] = struct{}{}
@@ -2854,15 +2866,20 @@ func (s *Session) bufferEarlyStreamFrame(src carrier.Conn, id uint32, seq uint64
 	}
 	// Shared expiry pruning: explicitly tombstone + reset expired pending streams (R04b).
 	expiredIDs, overflowClose := s.pruneExpiredPendingLocked(now)
+	if overflowClose || s.earlyTombstoneClosed {
+		s.streamMu.Unlock()
+		for _, k := range expiredIDs {
+			s.sendRateLimitedUnknownRst(src, k)
+		}
+		go func() { _ = s.Close() }()
+		return false, true
+	}
 	_, closed := s.closedStreamSet[id]
 	_, expired := s.expiredEarlyStreams[id]
 	if closed || expired {
 		s.streamMu.Unlock()
 		for _, k := range expiredIDs {
 			s.sendRateLimitedUnknownRst(src, k)
-		}
-		if overflowClose {
-			go func() { _ = s.Close() }()
 		}
 		return true, true
 	}
@@ -2966,15 +2983,22 @@ func (s *Session) registerStreamChecked(id uint32, pinned carrier.Conn, striped 
 	}
 	// Shared expiry check: enforce pending TTL even when OPEN is the very next event (R04b).
 	expiredIDs, overflowClose := s.pruneExpiredPendingLocked(now)
-	if _, expired := s.expiredEarlyStreams[id]; expired {
+	if overflowClose || s.earlyTombstoneClosed {
 		s.streamMu.Unlock()
 		for _, k := range expiredIDs {
 			if k != id {
 				s.sendRateLimitedUnknownRst(pinned, k)
 			}
 		}
-		if overflowClose {
-			go func() { _ = s.Close() }()
+		go func() { _ = s.Close() }()
+		return nil, false, true
+	}
+	if _, expired := s.expiredEarlyStreams[id]; expired {
+		s.streamMu.Unlock()
+		for _, k := range expiredIDs {
+			if k != id {
+				s.sendRateLimitedUnknownRst(pinned, k)
+			}
 		}
 		return nil, false, true
 	}

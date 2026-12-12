@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aether-vpn/aether/core/carrier"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
 	"github.com/aether-vpn/aether/core/proto"
 )
@@ -364,7 +365,10 @@ func TestAuditR05FailedWriteOnOnlyCarrierPreservesEntryUntilRecovery(t *testing.
 
 	c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
 	c102 := &failingWritePipeCarrier{pipeCarrier: c102Raw}
-	client.AttachCarrier(c102, nil)
+	detached := make(chan struct{})
+	client.AttachCarrier(c102, func(_ carrier.Conn, _ error) {
+		close(detached)
+	})
 	server.AttachCarrier(s102, nil)
 
 	client.retransRing.Track(1, []byte("x"), false, 102)
@@ -374,6 +378,11 @@ func TestAuditR05FailedWriteOnOnlyCarrierPreservesEntryUntilRecovery(t *testing.
 	}
 
 	client.retransmitEntriesReserved(batch, true)
+	select {
+	case <-detached:
+	case <-time.After(2 * time.Second):
+		t.Fatal("carrier 102 did not finish detaching")
+	}
 
 	client.retransRing.mu.Lock()
 	e := client.retransRing.entries[1]
@@ -410,6 +419,180 @@ func TestAuditR05FailedWriteOnOnlyCarrierPreservesEntryUntilRecovery(t *testing.
 			e2.reserved, e2.retries, e2.carrierID)
 	}
 	client.retransRing.mu.Unlock()
+}
+
+type countingWritePipeCarrier struct {
+	*pipeCarrier
+	writes atomic.Int32
+}
+
+func (c *countingWritePipeCarrier) WritePacketPriority(pkt []byte, high bool) error {
+	if err := c.pipeCarrier.WritePacketPriority(pkt, high); err != nil {
+		return err
+	}
+	c.writes.Add(1)
+	return nil
+}
+
+// R05: Immediate reattach after sole-carrier write failure without synthetic double-timeout
+// must produce exactly 1 wire write and 1 retry commit even without waiting for detach.
+func TestAuditR05ImmediateReattachCommitsOnceWithoutDoubleSend(t *testing.T) {
+	client, server := makeV5Sessions(t, nil)
+	defer client.Close()
+	defer server.Close()
+
+	c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+	c102 := &failingWritePipeCarrier{pipeCarrier: c102Raw}
+	client.AttachCarrier(c102, nil)
+	server.AttachCarrier(s102, nil)
+
+	client.retransRing.Track(1, []byte("x"), false, 102)
+	batch := client.retransRing.ReserveTimedOut(time.Now().Add(10*time.Second), 2*time.Second)
+	if len(batch) != 1 {
+		t.Fatalf("expected 1 reserved entry, got %d", len(batch))
+	}
+	client.retransmitEntriesReserved(batch, true)
+
+	// Immediately attach counted carrier 103 without waiting for c102's readLoop exit!
+	c103Raw, s103 := newPipeCarrierPair(103, 203, "ws")
+	c103 := &countingWritePipeCarrier{pipeCarrier: c103Raw}
+	client.AttachCarrier(c103, nil)
+	server.AttachCarrier(s103, nil)
+
+	// Perform a single recovery attempt (no synthetic second timeout after commit).
+	if batch2 := client.retransRing.ReserveTimedOut(time.Now().Add(10*time.Second), 2*time.Second); len(batch2) > 0 {
+		client.retransmitEntriesReserved(batch2, true)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	if gotW := c103.writes.Load(); gotW != 1 {
+		t.Fatalf("expected exactly 1 write on carrier 103, got %d", gotW)
+	}
+	client.retransRing.mu.Lock()
+	e := client.retransRing.entries[1]
+	if e == nil || e.reserved || e.retries != 1 || e.carrierID != 103 {
+		client.retransRing.mu.Unlock()
+		t.Fatalf("expected single committed retry on carrier 103, got %+v", e)
+	}
+	client.retransRing.mu.Unlock()
+}
+
+// R05: SACK fast-retransmit and RTO timeout recovery MUST share exclusive reservation ownership
+// across both same-lane and cross-carrier selection orderings without deleting on write failure.
+func TestAuditR05SACKAndRTOExclusiveReservationOwnership(t *testing.T) {
+	t.Run("rto_reserves_first_sack_skips_and_ack_frees", func(t *testing.T) {
+		ring := newRetransmitRing()
+		defer ring.Close()
+
+		// 1. Same-lane: track 1..5 on carrier 101, age seq=1 by 10s, reserve via RTO
+		for seq := uint64(1); seq <= 5; seq++ {
+			ring.Track(seq, []byte("p"), false, 101)
+		}
+		ring.mu.Lock()
+		ring.entries[1].sentAt = time.Now().Add(-10 * time.Second)
+		ring.mu.Unlock()
+
+		rtoBatch := ring.ReserveTimedOut(time.Now(), 2*time.Second)
+		if len(rtoBatch) != 1 || rtoBatch[0].relSeq != 1 {
+			t.Fatalf("expected RTO to reserve seq=1, got %d", len(rtoBatch))
+		}
+		// Three SACKs acknowledging 2..5 (mask 0x1e) must NOT select already-reserved seq=1!
+		for i := 0; i < 3; i++ {
+			if fast := ring.ProcessSACK(0, 0x1e, 0, 1_000_000); len(fast) != 0 {
+				t.Fatalf("same-lane SACK iter %d selected already-reserved seq=1: %+v", i, fast)
+			}
+		}
+
+		// 2. Cross-carrier Pass 2b: track 6..9 on carrier 102 and SACK them -> must still skip reserved seq=1!
+		for seq := uint64(6); seq <= 9; seq++ {
+			ring.Track(seq, []byte("q"), false, 102)
+		}
+		if fast := ring.ProcessSACK(0, 0x1e0|0x1e, 0, 1_000_000); len(fast) != 0 {
+			t.Fatalf("cross-carrier Pass 2b SACK selected already-reserved seq=1: %+v", fast)
+		}
+
+		// 3. Genuine cumulative ACK (cumAck=1) MUST still remove the reserved entry!
+		_ = ring.ProcessSACK(1, 0, 0, 1_000_000)
+		ring.mu.Lock()
+		_, stillThere := ring.entries[1]
+		ring.mu.Unlock()
+		if stillThere {
+			t.Fatal("cumulative ACK failed to remove reserved seq=1")
+		}
+	})
+
+	t.Run("sack_reserves_first_sole_carrier_fail_preserves_entry", func(t *testing.T) {
+		client, server := makeV5Sessions(t, nil)
+		defer client.Close()
+		defer server.Close()
+
+		c101Raw, s101 := newPipeCarrierPair(101, 201, "ws")
+		c101 := &failingWritePipeCarrier{pipeCarrier: c101Raw}
+		detached := make(chan struct{})
+		client.AttachCarrier(c101, func(_ carrier.Conn, _ error) {
+			close(detached)
+		})
+		server.AttachCarrier(s101, nil)
+
+		for seq := uint64(1); seq <= 5; seq++ {
+			client.retransRing.Track(seq, []byte("x"), false, 101)
+		}
+		client.retransRing.mu.Lock()
+		client.retransRing.entries[1].sentAt = time.Now().Add(-10 * time.Second)
+		client.retransRing.mu.Unlock()
+
+		var fast []*sentReliableEntry
+		for i := 0; i < 3; i++ {
+			fast = client.retransRing.ProcessSACK(0, 0x1e, 0, 1_000_000)
+		}
+		if len(fast) != 1 || fast[0].relSeq != 1 {
+			t.Fatalf("expected SACK to reserve seq=1 on 3rd skip, got %d", len(fast))
+		}
+		// While SACK holds seq=1 reserved, RTO must skip it and retries must still be 0!
+		if rto := client.retransRing.ReserveTimedOut(time.Now(), 2*time.Second); len(rto) != 0 {
+			t.Fatalf("RTO double-selected SACK-reserved seq=1: %d", len(rto))
+		}
+		client.retransRing.mu.Lock()
+		if e := client.retransRing.entries[1]; e == nil || !e.reserved || e.retries != 0 {
+			client.retransRing.mu.Unlock()
+			t.Fatalf("expected seq=1 reserved=true retries=0 before wire write, got %+v", e)
+		}
+		client.retransRing.mu.Unlock()
+
+		// Running the SACK fast-retransmit batch on sole failing carrier 101 must release WITHOUT deleting!
+		client.retransmitEntries(fast)
+		select {
+		case <-detached:
+		case <-time.After(2 * time.Second):
+			t.Fatal("carrier 101 did not detach")
+		}
+		if client.closed.Load() {
+			t.Fatal("session unexpectedly closed after sole-carrier write error")
+		}
+		client.retransRing.mu.Lock()
+		if e := client.retransRing.entries[1]; e == nil || e.reserved || e.retries != 0 {
+			client.retransRing.mu.Unlock()
+			t.Fatalf("entry 1 lost or miscounted after failed SACK write: %+v", e)
+		}
+		client.retransRing.mu.Unlock()
+
+		// Attach healthy carrier 103 and verify clean single commit on recovery!
+		c103, s103 := newPipeCarrierPair(103, 203, "ws")
+		client.AttachCarrier(c103, nil)
+		server.AttachCarrier(s103, nil)
+
+		rtoRecover := client.retransRing.ReserveTimedOut(time.Now().Add(10*time.Second), 2*time.Second)
+		if len(rtoRecover) != 1 || rtoRecover[0].relSeq != 1 {
+			t.Fatalf("expected recovery RTO to reserve preserved seq=1, got %d", len(rtoRecover))
+		}
+		client.retransmitEntriesReserved(rtoRecover, true)
+		client.retransRing.mu.Lock()
+		if e := client.retransRing.entries[1]; e == nil || e.reserved || e.retries != 1 || e.carrierID != 103 {
+			client.retransRing.mu.Unlock()
+			t.Fatalf("expected seq=1 committed once on carrier 103, got %+v", e)
+		}
+		client.retransRing.mu.Unlock()
+	})
 }
 
 // R04b: Expired pre-OPEN tombstone MUST survive 256+ ordinary stream closes and reject delayed OPEN dispatch.
@@ -514,4 +697,75 @@ func TestAuditR04bOpenEnforcesPendingExpiryWithoutUnrelatedTraffic(t *testing.T)
 	if st7, created7, rejected7 := s.registerStreamChecked(7, nil, false); created7 || !rejected7 || st7 != nil {
 		t.Fatalf("expired stream 7 bypassed TTL when OPEN was next event: st=%v created=%v rejected=%v", st7, created7, rejected7)
 	}
+}
+
+// R04b: When expiredEarlyStreams reaches its 4096-tombstone bound, both OPEN-triggered and
+// DATA-triggered exhaustion must immediately reject admission (never invoking onStreamOpen or
+// buffering more pending bytes) and terminate the session.
+func TestAuditR04bTombstoneExhaustionRejectsOpenAndDataDuringShutdown(t *testing.T) {
+	t.Run("open_triggered_exhaustion_rejects_unrelated_open", func(t *testing.T) {
+		var opened atomic.Int32
+		_, server := makeV5Sessions(t, func(ctx context.Context, st *Stream, addr proto.Address) error {
+			opened.Add(1)
+			return nil
+		})
+		defer server.Close()
+
+		server.streamMu.Lock()
+		server.expiredEarlyStreams = make(map[uint32]struct{}, maxExpiredEarlyTombstones)
+		for i := uint32(10000); i < 10000+maxExpiredEarlyTombstones; i++ {
+			server.expiredEarlyStreams[i] = struct{}{}
+		}
+		server.pendingEarlyStreams = map[uint32]*pendingEarlyStream{
+			7: {createdAt: time.Now().Add(-6 * time.Second), frames: []pendingEarlyFrame{{seq: 1, payload: []byte("old")}}},
+		}
+		server.streamMu.Unlock()
+
+		// Dispatch valid OPEN for unrelated stream 9 -> pruning ID 7 hits tombstone overflow!
+		server.handleFrame(nil, &proto.Frame{
+			Type:     proto.FrameStreamOpen,
+			StreamID: 9,
+			Payload:  proto.EncodeAddress("example.com", 443),
+		})
+		select {
+		case <-server.ctx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("session was not closed on OPEN-triggered tombstone exhaustion")
+		}
+		time.Sleep(20 * time.Millisecond)
+		if opened.Load() != 0 {
+			t.Fatalf("unrelated OPEN for stream 9 was admitted during tombstone-exhaustion shutdown (opened=%d)", opened.Load())
+		}
+	})
+
+	t.Run("data_triggered_exhaustion_rejects_pending_bytes", func(t *testing.T) {
+		_, server := makeV5Sessions(t, nil)
+		defer server.Close()
+
+		server.streamMu.Lock()
+		server.expiredEarlyStreams = make(map[uint32]struct{}, maxExpiredEarlyTombstones)
+		for i := uint32(20000); i < 20000+maxExpiredEarlyTombstones; i++ {
+			server.expiredEarlyStreams[i] = struct{}{}
+		}
+		server.pendingEarlyStreams = map[uint32]*pendingEarlyStream{
+			7: {createdAt: time.Now().Add(-6 * time.Second), frames: []pendingEarlyFrame{{seq: 1, payload: []byte("old")}}},
+		}
+		server.streamMu.Unlock()
+
+		accepted, knownClosed := server.bufferEarlyStreamFrame(nil, 11, 1, []byte("new-early"), false)
+		if accepted || !knownClosed {
+			t.Fatalf("expected DATA-triggered exhaustion to reject admission, got accepted=%v knownClosed=%v", accepted, knownClosed)
+		}
+		select {
+		case <-server.ctx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("session was not closed on DATA-triggered tombstone exhaustion")
+		}
+		server.streamMu.RLock()
+		_, buffered11 := server.pendingEarlyStreams[11]
+		server.streamMu.RUnlock()
+		if buffered11 {
+			t.Fatal("stream 11 payload was buffered despite tombstone exhaustion shutdown")
+		}
+	})
 }
