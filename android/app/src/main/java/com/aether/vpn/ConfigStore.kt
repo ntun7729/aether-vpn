@@ -649,9 +649,12 @@ data class AetherConfig(
         return try {
             val j = JSONObject(rawJson)
             val srvUpdated = j.optLong("updated_at", 0L)
-            // Monotonic guard: ignore equal OR older server broadcasts so stale pushes never roll back newer local edits!
-            if (!force && srvUpdated > 0L && configUpdatedAt > 0L && srvUpdated <= configUpdatedAt) {
-                return this to false
+            // Monotonic guard: ALWAYS reject strictly older server snapshots (even on manual pull so
+            // Android UI and Go runtime never diverge); on passive broadcasts (!force) also ignore equal timestamps.
+            if (srvUpdated > 0L && configUpdatedAt > 0L) {
+                if (srvUpdated < configUpdatedAt || (!force && srvUpdated == configUpdatedAt)) {
+                    return this to false
+                }
             }
             val nextProfile = j.optNonNullString("protocol_profile", protocolProfile).ifBlank { protocolProfile }
                 .let { if (it.equals("prism", ignoreCase = true)) "strata" else it }

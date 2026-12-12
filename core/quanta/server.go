@@ -712,6 +712,7 @@ type qSplitKey struct {
 
 type qSplitPair struct {
 	mu        sync.Mutex
+	cancelMu  sync.Mutex // serializes cancelUL registration, invocation, and detach-join on handler exit (R08)
 	ulPipe    *carrier.AsyncPipe
 	createdAt time.Time
 	closed    bool
@@ -729,15 +730,19 @@ func (p *qSplitPair) stopTimer() {
 }
 
 func (p *qSplitPair) setUploadCancel(fn func()) {
+	p.cancelMu.Lock()
 	p.mu.Lock()
 	alreadyClosed := p.closed
 	if !alreadyClosed {
 		p.cancelUL = fn
+	} else {
+		p.cancelUL = nil
 	}
 	p.mu.Unlock()
 	if alreadyClosed && fn != nil {
 		fn()
 	}
+	p.cancelMu.Unlock()
 }
 
 func (p *qSplitPair) teardown() {
@@ -751,13 +756,15 @@ func (p *qSplitPair) teardown() {
 		p.timer.Stop()
 		p.timer = nil
 	}
-	cancelUL := p.cancelUL
-	p.cancelUL = nil
 	p.mu.Unlock()
 	p.ulPipe.CloseBoth()
+	p.cancelMu.Lock()
+	cancelUL := p.cancelUL
+	p.cancelUL = nil
 	if cancelUL != nil {
 		cancelUL()
 	}
+	p.cancelMu.Unlock()
 }
 
 func (sv *Server) getOrCreateSplitPair(sid [16]byte, salt [12]byte) *qSplitPair {

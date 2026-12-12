@@ -116,6 +116,8 @@ type CloudflaredStatus struct {
 	Restarts        int      `json:"restarts"`
 	Persisted       bool     `json:"persisted"`
 	StorageBackend  string   `json:"storage_backend"` // "cf_kv" | "disk" | "none"
+	OverrideRev     uint64   `json:"override_rev,omitempty"`
+	PersistedRev    uint64   `json:"persisted_rev,omitempty"`
 	DiscoveredHosts []string `json:"discovered_hosts,omitempty"`
 	LastError       string   `json:"last_error,omitempty"`
 	PersistError    string   `json:"persist_error,omitempty"`
@@ -146,13 +148,17 @@ type CloudflaredManager struct {
 	dashboardProto  string
 	discoveredHosts []string
 
-	cancelRun    context.CancelFunc
-	runGen       uint64
-	running      bool
-	startedAt    int64
-	restarts     int
-	lastError    string
-	persistError string
+	cancelRun         context.CancelFunc
+	runGen            uint64
+	overrideRev       uint64
+	persistedRev      uint64
+	persistErrRev     uint64
+	running           bool
+	startedAt         int64
+	restarts          int
+	lastError         string
+	persistError      string
+	beforePersistHook func(rev uint64) // optional test hook invoked after releasing mu and before commitTunnelSave
 }
 
 func normalizeCFProto(raw string) string {
@@ -273,6 +279,7 @@ func (m *CloudflaredManager) loadEncryptedOverride() {
 }
 
 type preparedTunnelSave struct {
+	rev       uint64
 	doPersist bool
 	isDelete  bool
 	raw       []byte
@@ -281,14 +288,14 @@ type preparedTunnelSave struct {
 
 func (m *CloudflaredManager) prepareEncryptedOverrideLocked() preparedTunnelSave {
 	if m.store == nil || !m.store.Persisted() {
-		return preparedTunnelSave{}
+		return preparedTunnelSave{rev: m.overrideRev}
 	}
 	if m.dashboardToken == "" && m.dashboardProto == "" {
-		return preparedTunnelSave{doPersist: true, isDelete: true}
+		return preparedTunnelSave{rev: m.overrideRev, doPersist: true, isDelete: true}
 	}
 	ct, err := encryptTunnelToken(m.psk, m.dashboardToken)
 	if err != nil {
-		return preparedTunnelSave{doPersist: true, err: err}
+		return preparedTunnelSave{rev: m.overrideRev, doPersist: true, err: err}
 	}
 	tf := encryptedTunnelFile{
 		Version:    1,
@@ -298,36 +305,54 @@ func (m *CloudflaredManager) prepareEncryptedOverrideLocked() preparedTunnelSave
 	}
 	raw, err := json.MarshalIndent(tf, "", "  ")
 	if err != nil {
-		return preparedTunnelSave{doPersist: true, err: err}
+		return preparedTunnelSave{rev: m.overrideRev, doPersist: true, err: err}
 	}
-	return preparedTunnelSave{doPersist: true, raw: raw}
+	return preparedTunnelSave{rev: m.overrideRev, doPersist: true, raw: raw}
 }
 
 func (m *CloudflaredManager) commitTunnelSave(p preparedTunnelSave) error {
 	if !p.doPersist {
 		return nil
 	}
+	// Serialize KV/disk I/O outside m.mu so Status() never blocks on slow remote storage writes,
+	// while enforcing monotonic revision ordering so a delayed older Apply can NEVER overwrite
+	// a newer save/clear revision (R12/R19).
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	m.mu.Lock()
+	if p.rev < m.overrideRev {
+		// Superseded by a newer Apply() revision; skip stale write without touching storage or status.
+		m.mu.Unlock()
+		return nil
+	}
 	if p.err != nil {
-		m.mu.Lock()
 		m.persistError = p.err.Error()
+		m.persistErrRev = p.rev
 		m.mu.Unlock()
 		return p.err
 	}
-	// Serialize KV/disk I/O outside m.mu so Status() never blocks on slow remote storage writes!
-	m.persistMu.Lock()
+	m.mu.Unlock()
+
 	var err error
 	if p.isDelete {
 		err = m.store.Delete("tunnel")
 	} else {
 		err = m.store.Save("tunnel", p.raw)
 	}
-	m.persistMu.Unlock()
 
 	m.mu.Lock()
-	if err != nil {
-		m.persistError = err.Error()
-	} else {
-		m.persistError = ""
+	// Bind success/error status strictly to non-superseded revisions so an obsolete in-flight
+	// write never clobbers a newer revision's status.
+	if p.rev >= m.overrideRev {
+		if err != nil {
+			m.persistError = err.Error()
+			m.persistErrRev = p.rev
+		} else {
+			m.persistError = ""
+			m.persistedRev = p.rev
+			m.persistErrRev = p.rev
+		}
 	}
 	m.mu.Unlock()
 	return err
@@ -372,7 +397,9 @@ func (m *CloudflaredManager) Apply(newToken, newProto string, clearOverride bool
 			m.dashboardProto = normalizeCFProto(p)
 		}
 	}
+	m.overrideRev++
 	prep := m.prepareEncryptedOverrideLocked()
+	hook := m.beforePersistHook
 	m.stopLocked()
 	tok, proto, _ := m.activeTokenAndProtoLocked()
 	if tok != "" {
@@ -380,6 +407,9 @@ func (m *CloudflaredManager) Apply(newToken, newProto string, clearOverride bool
 	}
 	m.mu.Unlock()
 
+	if hook != nil {
+		hook(prep.rev)
+	}
 	persistErr := m.commitTunnelSave(prep)
 	return m.Status(), persistErr
 }
@@ -438,6 +468,8 @@ func (m *CloudflaredManager) statusLocked() CloudflaredStatus {
 		Restarts:        m.restarts,
 		Persisted:       m.store != nil && m.store.Persisted(),
 		StorageBackend:  m.store.Backend(),
+		OverrideRev:     m.overrideRev,
+		PersistedRev:    m.persistedRev,
 		DiscoveredHosts: hosts,
 		LastError:       m.lastError,
 		PersistError:    m.persistError,

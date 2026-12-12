@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,5 +171,29 @@ func TestAuditR07QuantaDynamicServerReadDeadlineAfterBlock(t *testing.T) {
 		}
 	case <-time.After(250 * time.Millisecond):
 		t.Fatal("Quanta server Read missed dynamic SetReadDeadline assigned after blocking")
+	}
+}
+
+// R08: setUploadCancel(nil) on upload handler exit MUST block until any in-flight teardown
+// cancelUL callback finishes, guaranteeing ResponseWriter is never touched after handler return.
+func TestAuditR08QuantaSplitUploadCancelJoinedBeforeHandlerReturn(t *testing.T) {
+	pair := &qSplitPair{
+		ulPipe:    carrier.NewAsyncPipe(4096),
+		createdAt: time.Now(),
+	}
+	started := make(chan struct{})
+	var finished atomic.Bool
+	pair.setUploadCancel(func() {
+		close(started)
+		time.Sleep(60 * time.Millisecond)
+		finished.Store(true)
+	})
+
+	go pair.teardown()
+	<-started
+
+	pair.setUploadCancel(nil)
+	if !finished.Load() {
+		t.Fatal("Quanta setUploadCancel(nil) returned before in-flight cancelUL finished (R08)")
 	}
 }

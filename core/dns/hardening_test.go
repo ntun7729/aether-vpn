@@ -283,3 +283,74 @@ func TestAuditF10DualStackFastFirstDelivery(t *testing.T) {
 	}
 	t.Fatal("expected slow AAAA record to merge into cache asynchronously")
 }
+
+// R10: A failed SWR refresh from an old upstream generation completing AFTER SetUpstreams
+// must NOT poison swrFailUntil for the new generation.
+func TestAuditR10RetiredRefreshCannotSetNewGenBackoff(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			q := append([]byte(nil), buf[:n]...)
+			go func(q []byte, addr net.Addr) {
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+				<-release
+				// Reply SERVFAIL (RCODE=2) so SWR refresh fails!
+				resp := append([]byte(nil), q...)
+				if len(resp) >= 4 {
+					resp[2] = 0x81
+					resp[3] = 0x82
+				}
+				_, _ = pc.WriteTo(resp, addr)
+			}(q, addr)
+		}
+	}()
+
+	srv2, stop2 := startMockUDPResolver(t, net.IPv4(203, 0, 113, 88))
+	defer stop2()
+
+	c := NewCache(60 * time.Second)
+	c.SetFilterAAAA(true)
+	c.SetUpstreams([]string{pc.LocalAddr().String()})
+
+	c.mu.RLock()
+	oldGen := c.gen
+	oldRes := c.resolver
+	oldUps := append([]string(nil), c.upstreams...)
+	c.mu.RUnlock()
+
+	// Trigger background SWR refresh on oldGen
+	c.maybeTriggerSWR("backoff.unit.test", oldRes, oldUps, oldGen, time.Now())
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("old SWR refresh never reached upstream")
+	}
+
+	// Switch upstreams -> increments generation and clears flights/backoff
+	c.SetUpstreams([]string{srv2})
+	close(release)
+	time.Sleep(80 * time.Millisecond)
+
+	c.flightMu.Lock()
+	_, poisoned := c.swrFailUntil["backoff.unit.test"]
+	c.flightMu.Unlock()
+	if poisoned {
+		t.Fatal("retired SWR refresh from old generation poisoned new generation's swrFailUntil (R10)")
+	}
+}

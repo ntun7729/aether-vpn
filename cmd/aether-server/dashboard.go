@@ -614,6 +614,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		},
 		"sessions":        sessions,
 		"storage_backend": s.store.Backend(),
+		"config_persist":  s.configPersistStatus(),
 	})
 }
 
@@ -630,12 +631,27 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	persistStatus := s.configPersistStatus()
+	persistenceState := "none"
+	if s.store != nil && s.store.Persisted() {
+		if persistStatus.LastError != "" && persistStatus.SavedUpdatedAt < updated.UpdatedAt {
+			persistenceState = "failed"
+		} else if persistStatus.SavedUpdatedAt >= updated.UpdatedAt {
+			persistenceState = "persisted"
+		} else {
+			persistenceState = "pending"
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"sync_config":  updated,
-		"upstream_dns": updated.UpstreamDNS,
-		"block_dot":    updated.BlockDoT,
-		"adblock_sni":  updated.AdblockSNI,
+		"ok":                 true,
+		"applied":            true,
+		"applied_updated_at": updated.UpdatedAt,
+		"persistence":        persistenceState,
+		"config_persist":     persistStatus,
+		"sync_config":        updated,
+		"upstream_dns":       updated.UpstreamDNS,
+		"block_dot":          updated.BlockDoT,
+		"adblock_sni":        updated.AdblockSNI,
 	})
 }
 

@@ -309,9 +309,10 @@ type Server struct {
 	fallbackURL       string
 	cfgUpdated        int64
 	cfgModified       bool
-	statePath         string
-	stateMu           sync.Mutex
-	loadingState      atomic.Bool
+	statePath           string
+	stateMu             sync.Mutex
+	persistStatusMu     sync.Mutex
+	loadingState        atomic.Bool
 	store               *StateStore
 	cfMgr               *CloudflaredManager
 	lastSavedUpdatedAt  int64
@@ -631,6 +632,39 @@ func (s *Server) loadPersistedConfig() {
 	s.loadingState.Store(false)
 }
 
+type ConfigPersistStatus struct {
+	Backend          string `json:"backend"`
+	AppliedUpdatedAt int64  `json:"applied_updated_at"`
+	SavedUpdatedAt   int64  `json:"saved_updated_at"`
+	Pending          bool   `json:"pending"`
+	LastError        string `json:"last_error,omitempty"`
+}
+
+func (s *Server) configPersistStatus() ConfigPersistStatus {
+	backend := stateBackendNone
+	persisted := false
+	if s.store != nil {
+		backend = s.store.Backend()
+		persisted = s.store.Persisted()
+	}
+	s.cfgMu.RLock()
+	applied := s.cfgUpdated
+	s.cfgMu.RUnlock()
+
+	s.persistStatusMu.Lock()
+	saved := s.lastSavedUpdatedAt
+	lastErr := s.lastPersistErr
+	s.persistStatusMu.Unlock()
+
+	return ConfigPersistStatus{
+		Backend:          backend,
+		AppliedUpdatedAt: applied,
+		SavedUpdatedAt:   saved,
+		Pending:          persisted && applied > 0 && saved < applied && lastErr == "",
+		LastError:        lastErr,
+	}
+}
+
 func (s *Server) savePersistedConfig(_ SyncConfig) {
 	if s.store == nil || !s.store.Persisted() {
 		return
@@ -640,20 +674,29 @@ func (s *Server) savePersistedConfig(_ SyncConfig) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	latest := s.getSyncConfig()
-	if latest.UpdatedAt > 0 && latest.UpdatedAt <= s.lastSavedUpdatedAt && s.lastPersistErr == "" {
+	s.persistStatusMu.Lock()
+	alreadySaved := latest.UpdatedAt > 0 && latest.UpdatedAt <= s.lastSavedUpdatedAt && s.lastPersistErr == ""
+	s.persistStatusMu.Unlock()
+	if alreadySaved {
 		return
 	}
 	raw, err := json.MarshalIndent(latest, "", "  ")
 	if err != nil {
+		s.persistStatusMu.Lock()
 		s.lastPersistErr = err.Error()
+		s.persistStatusMu.Unlock()
 		return
 	}
 	if err := s.store.Save("config", raw); err != nil {
+		s.persistStatusMu.Lock()
 		s.lastPersistErr = err.Error()
+		s.persistStatusMu.Unlock()
 		return
 	}
+	s.persistStatusMu.Lock()
 	s.lastSavedUpdatedAt = latest.UpdatedAt
 	s.lastPersistErr = ""
+	s.persistStatusMu.Unlock()
 }
 
 func (s *Server) closeServerSession(ss *serverSession) {
@@ -2260,7 +2303,10 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 			return
 		}
 		if tc, ok := remote.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+			if err := tc.CloseWrite(); err != nil {
+				_ = remote.Close()
+				_ = st.Close()
+			}
 		}
 	}()
 

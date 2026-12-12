@@ -176,3 +176,146 @@ func TestAuditR12TunnelPersistFailureReportsError(t *testing.T) {
 		t.Fatalf("expected non-empty error string, got %+v", resp)
 	}
 }
+
+// TestAuditR12TunnelSaveClearReverseCompletionOrder verifies R12/R19:
+// When Apply A pauses before persistence while newer Apply B finishes, resuming A must NEVER
+// overwrite B's persisted state in either save->clear or clear->save reverse completion order.
+func TestAuditR12TunnelSaveClearReverseCompletionOrder(t *testing.T) {
+	psk := []byte("test-psk-r12-reverse-order-2026")
+	t.Setenv("CF_TUNNEL_TOKEN", "env-token-default-999999")
+	t.Setenv("CF_TUNNEL_PROTOCOL", "quic")
+	t.Setenv("CF_KV_ACCOUNT_ID", "")
+	t.Setenv("CF_KV_NAMESPACE_ID", "")
+	t.Setenv("CF_KV_API_TOKEN", "")
+
+	// Case 1: save (rev=1) pauses before commit -> clear (rev=2) completes -> save resumes.
+	// Reloaded manager must see CLEARED state (Source == "env").
+	t.Run("save_then_clear_reversed", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "aether-config.json")
+		mgr := NewCloudflaredManager(psk, NewStateStore(psk, cfgPath), false, nil)
+		mgr.binPath = ""
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		mgr.beforePersistHook = func(rev uint64) {
+			if rev == 1 {
+				close(paused)
+				<-resume
+			}
+		}
+
+		doneA := make(chan error, 1)
+		go func() {
+			_, err := mgr.Apply("stale-dashboard-token-111", "http2", false)
+			doneA <- err
+		}()
+		<-paused
+
+		// Apply B clears the override and completes persistence while A is paused.
+		if _, err := mgr.Apply("", "", true); err != nil {
+			close(resume)
+			t.Fatalf("Apply B clear failed: %v", err)
+		}
+		close(resume)
+		if err := <-doneA; err != nil {
+			t.Fatalf("Apply A returned unexpected error: %v", err)
+		}
+
+		reloaded := NewCloudflaredManager(psk, NewStateStore(psk, cfgPath), false, nil)
+		reloaded.binPath = ""
+		if st := reloaded.Status(); st.Source != "env" {
+			t.Fatalf("stale save undid newer clear! reloaded status=%+v", st)
+		}
+	})
+
+	// Case 2: clear (rev=2) pauses before commit -> save (rev=3) completes -> clear resumes.
+	// Reloaded manager must see SAVED state (Source == "dashboard").
+	t.Run("clear_then_save_reversed", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "aether-config.json")
+		mgr := NewCloudflaredManager(psk, NewStateStore(psk, cfgPath), false, nil)
+		mgr.binPath = ""
+
+		if _, err := mgr.Apply("initial-token-000", "http2", false); err != nil {
+			t.Fatalf("initial save: %v", err)
+		}
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		mgr.beforePersistHook = func(rev uint64) {
+			if rev == 2 {
+				close(paused)
+				<-resume
+			}
+		}
+
+		doneClear := make(chan error, 1)
+		go func() {
+			_, err := mgr.Apply("", "", true)
+			doneClear <- err
+		}()
+		<-paused
+
+		if _, err := mgr.Apply("newest-dashboard-token-222", "quic", false); err != nil {
+			close(resume)
+			t.Fatalf("Apply save failed: %v", err)
+		}
+		close(resume)
+		if err := <-doneClear; err != nil {
+			t.Fatalf("Apply clear returned unexpected error: %v", err)
+		}
+
+		reloaded := NewCloudflaredManager(psk, NewStateStore(psk, cfgPath), false, nil)
+		reloaded.binPath = ""
+		if st := reloaded.Status(); st.Source != "dashboard" || st.Protocol != "quic" {
+			t.Fatalf("stale clear undid newer save! reloaded status=%+v", st)
+		}
+	})
+}
+
+// TestAuditR12GeneralConfigPersistFailureExposedInStatus verifies that /api/config reports
+// pending durability and exposes asynchronous KV write failures through configPersistStatus().
+func TestAuditR12GeneralConfigPersistFailureExposedInStatus(t *testing.T) {
+	kvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "kv write rejected", http.StatusServiceUnavailable)
+	}))
+	defer kvSrv.Close()
+
+	psk := []byte("test-psk-r12-config-status-2026")
+	t.Setenv("CF_KV_ACCOUNT_ID", "acct-cfg")
+	t.Setenv("CF_KV_NAMESPACE_ID", "ns-cfg")
+	t.Setenv("CF_KV_API_TOKEN", "tok-cfg")
+	t.Setenv("CF_KV_API_BASE", kvSrv.URL)
+
+	srv := NewServer(string(psk), "", "/ws/test", true, false, false, nil, "")
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewBufferString(`{"gaming_mode":true}`))
+	srv.handleAPIConfig(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 for applied config, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode /api/config response: %v", err)
+	}
+	if applied, _ := resp["applied"].(bool); !applied {
+		t.Fatalf("expected applied=true, got %+v", resp)
+	}
+	if pState, _ := resp["persistence"].(string); pState != "pending" && pState != "failed" {
+		t.Fatalf("expected persistence pending/failed, got %q", pState)
+	}
+
+	// Wait briefly for the async KV save goroutine to record the 503 failure in configPersistStatus().
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ps := srv.configPersistStatus()
+		if ps.LastError != "" {
+			if ps.SavedUpdatedAt >= ps.AppliedUpdatedAt {
+				t.Fatalf("expected saved_updated_at < applied_updated_at on failed save, got %+v", ps)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected configPersistStatus().LastError to report KV 503 failure, got %+v", srv.configPersistStatus())
+}

@@ -295,16 +295,18 @@ type Session struct {
 	rekeyIntervalMin atomic.Int64 // 0=default 10m, -1=off, >0=minutes
 
 	// Streams
-	streamMu         sync.RWMutex
-	streams          map[uint32]*Stream
-	activeStreams    atomic.Int32
+	streamMu            sync.RWMutex
+	streams             map[uint32]*Stream
+	activeStreams       atomic.Int32
 	closedStreamSet     map[uint32]struct{}
+	expiredEarlyStreams map[uint32]struct{}
 	pendingEarlyStreams map[uint32]*pendingEarlyStream
-	closedStreamRing [256]uint32
-	closedStreamPos  int
-	nextStreamID     atomic.Uint32
-	lastUnknownRstMu sync.Mutex
-	lastUnknownRst   map[uint32]int64
+	pendingEarlyTTL     time.Duration // 0 => default 5s
+	closedStreamRing    [256]uint32
+	closedStreamPos     int
+	nextStreamID        atomic.Uint32
+	lastUnknownRstMu    sync.Mutex
+	lastUnknownRst      map[uint32]int64
 
 	// Telemetry
 	txBytes         atomic.Uint64
@@ -2369,51 +2371,29 @@ func (s *Session) handleFrame(src carrier.Conn, f *proto.Frame) bool {
 		if st := s.getStream(f.StreamID); st != nil {
 			st.deliverData(f.Seq, f.Payload)
 		} else if f.StreamID != 0 {
-			// Guard against early striped frames slightly racing FrameStreamOpen across carriers:
-			// only immediate-RST if the stream is already known-closed OR seq > 4!
-			s.streamMu.RLock()
-			_, recentlyClosed := s.closedStreamSet[f.StreamID]
-			s.streamMu.RUnlock()
-			if !recentlyClosed && f.Seq <= 4 && s.IsServer {
-				return s.bufferEarlyStreamFrame(f.StreamID, f.Seq, f.Payload, false)
+			if s.IsServer {
+				// Apply one unified bounded pre-OPEN admission policy for all stream sequences.
+				// Never send FrameStreamRst for an unopened stream; only reset streams known-closed
+				// or tombstoned by pending-buffer expiry.
+				accepted, knownClosed := s.bufferEarlyStreamFrame(src, f.StreamID, f.Seq, f.Payload, false)
+				if !knownClosed {
+					return accepted
+				}
 			}
-			// Stream was already closed locally (e.g. user left browser mid-speedtest/download!):
+			// Stream was already closed locally (or tombstoned on expiry):
 			// immediately send a rate-limited Express FrameStreamRst asynchronously off readLoop!
-			now := time.Now().UnixNano()
-			shouldRst := false
-			s.lastUnknownRstMu.Lock()
-			if s.lastUnknownRst == nil {
-				s.lastUnknownRst = make(map[uint32]int64, 32)
-			}
-			if len(s.lastUnknownRst) > 256 {
-				clear(s.lastUnknownRst)
-			}
-			if prev := s.lastUnknownRst[f.StreamID]; now-prev >= int64(250*time.Millisecond) {
-				s.lastUnknownRst[f.StreamID] = now
-				shouldRst = true
-			}
-			s.lastUnknownRstMu.Unlock()
-			if shouldRst {
-				sid := f.StreamID
-				go func() {
-					_ = s.sendOnCarrier(src, &proto.Frame{
-						Type:     proto.FrameStreamRst,
-						StreamID: sid,
-					}, 0, true)
-				}()
-			}
+			s.sendRateLimitedUnknownRst(src, f.StreamID)
 		}
 
 	case proto.FrameStreamFin:
 		if st := s.getStream(f.StreamID); st != nil {
 			st.deliverEOF(f.Seq)
-		} else if f.StreamID != 0 && f.Seq <= 5 && s.IsServer {
-			s.streamMu.RLock()
-			_, recentlyClosed := s.closedStreamSet[f.StreamID]
-			s.streamMu.RUnlock()
-			if !recentlyClosed {
-				return s.bufferEarlyStreamFrame(f.StreamID, f.Seq, nil, true)
+		} else if f.StreamID != 0 && s.IsServer {
+			accepted, knownClosed := s.bufferEarlyStreamFrame(src, f.StreamID, f.Seq, nil, true)
+			if !knownClosed {
+				return accepted
 			}
+			s.sendRateLimitedUnknownRst(src, f.StreamID)
 		}
 
 	case proto.FrameStreamRst:
@@ -2760,16 +2740,77 @@ type pendingEarlyStream struct {
 	frames     []pendingEarlyFrame
 }
 
-func (s *Session) bufferEarlyStreamFrame(id uint32, seq uint64, payload []byte, isFin bool) bool {
+func (s *Session) sendRateLimitedUnknownRst(src carrier.Conn, streamID uint32) {
+	now := time.Now().UnixNano()
+	shouldRst := false
+	s.lastUnknownRstMu.Lock()
+	if s.lastUnknownRst == nil {
+		s.lastUnknownRst = make(map[uint32]int64, 32)
+	}
+	if len(s.lastUnknownRst) > 256 {
+		clear(s.lastUnknownRst)
+	}
+	if prev := s.lastUnknownRst[streamID]; now-prev >= int64(250*time.Millisecond) {
+		s.lastUnknownRst[streamID] = now
+		shouldRst = true
+	}
+	s.lastUnknownRstMu.Unlock()
+	if shouldRst {
+		go func() {
+			target := src
+			if target == nil || target.IsClosed() {
+				target = s.pickHealthyCarrier()
+			}
+			if target != nil {
+				_ = s.sendOnCarrier(target, &proto.Frame{
+					Type:     proto.FrameStreamRst,
+					StreamID: streamID,
+				}, 0, true)
+			}
+		}()
+	}
+}
+
+func (s *Session) markStreamClosedLocked(id uint32, fromPendingExpiry bool) {
+	if id == 0 {
+		return
+	}
+	if s.closedStreamSet == nil {
+		s.closedStreamSet = make(map[uint32]struct{}, len(s.closedStreamRing))
+	}
+	if _, exists := s.closedStreamSet[id]; !exists {
+		old := s.closedStreamRing[s.closedStreamPos]
+		if old != 0 {
+			delete(s.closedStreamSet, old)
+			delete(s.expiredEarlyStreams, old)
+		}
+		s.closedStreamRing[s.closedStreamPos] = id
+		s.closedStreamPos = (s.closedStreamPos + 1) % len(s.closedStreamRing)
+		s.closedStreamSet[id] = struct{}{}
+	}
+	if fromPendingExpiry {
+		if s.expiredEarlyStreams == nil {
+			s.expiredEarlyStreams = make(map[uint32]struct{}, 16)
+		}
+		s.expiredEarlyStreams[id] = struct{}{}
+	}
+}
+
+func (s *Session) bufferEarlyStreamFrame(src carrier.Conn, id uint32, seq uint64, payload []byte, isFin bool) (accepted bool, knownClosed bool) {
 	const (
 		maxPendingStreams = 64
-		maxFramesPerSt   = 5
-		maxBytesPerSt    = 64 * 1024
-		pendingTTL       = 5 * time.Second
+		maxFramesPerSt    = 64
+		maxBytesPerSt     = 512 * 1024
+		defaultPendingTTL = 5 * time.Second
 	)
+	ttl := s.pendingEarlyTTL
+	if ttl <= 0 {
+		ttl = defaultPendingTTL
+	}
 	now := time.Now()
+	var expiredIDs []uint32
+
 	s.streamMu.Lock()
-	defer s.streamMu.Unlock()
 	// Re-check under streamMu in case stream was registered concurrently!
 	if st, exists := s.streams[id]; exists {
 		s.streamMu.Unlock()
@@ -2778,36 +2819,54 @@ func (s *Session) bufferEarlyStreamFrame(id uint32, seq uint64, payload []byte, 
 		} else {
 			st.deliverData(seq, payload)
 		}
-		s.streamMu.Lock()
-		return true
+		return true, false
+	}
+	// Prune expired pending entries and explicitly tombstone + reset them so accepted
+	// reliable bytes are NEVER silently lost if a delayed OPEN arrives later (R04b).
+	for k, pe := range s.pendingEarlyStreams {
+		if now.Sub(pe.createdAt) > ttl {
+			delete(s.pendingEarlyStreams, k)
+			s.markStreamClosedLocked(k, true)
+			expiredIDs = append(expiredIDs, k)
+		}
 	}
 	if _, closed := s.closedStreamSet[id]; closed {
-		return true
+		s.streamMu.Unlock()
+		for _, k := range expiredIDs {
+			s.sendRateLimitedUnknownRst(src, k)
+		}
+		return true, true
 	}
 	if s.pendingEarlyStreams == nil {
 		s.pendingEarlyStreams = make(map[uint32]*pendingEarlyStream, 8)
 	}
-	// Prune expired pending entries
-	for k, pe := range s.pendingEarlyStreams {
-		if now.Sub(pe.createdAt) > pendingTTL {
-			delete(s.pendingEarlyStreams, k)
-		}
-	}
 	pe, ok := s.pendingEarlyStreams[id]
 	if !ok {
 		if len(s.pendingEarlyStreams) >= maxPendingStreams {
-			return false
+			s.streamMu.Unlock()
+			for _, k := range expiredIDs {
+				s.sendRateLimitedUnknownRst(src, k)
+			}
+			return false, false
 		}
 		pe = &pendingEarlyStream{createdAt: now}
 		s.pendingEarlyStreams[id] = pe
 	}
 	for _, existing := range pe.frames {
 		if existing.seq == seq && existing.isFin == isFin {
-			return true
+			s.streamMu.Unlock()
+			for _, k := range expiredIDs {
+				s.sendRateLimitedUnknownRst(src, k)
+			}
+			return true, false
 		}
 	}
 	if len(pe.frames) >= maxFramesPerSt || pe.totalBytes+len(payload) > maxBytesPerSt {
-		return false
+		s.streamMu.Unlock()
+		for _, k := range expiredIDs {
+			s.sendRateLimitedUnknownRst(src, k)
+		}
+		return false, false
 	}
 	var cp []byte
 	if len(payload) > 0 {
@@ -2816,7 +2875,12 @@ func (s *Session) bufferEarlyStreamFrame(id uint32, seq uint64, payload []byte, 
 		pe.totalBytes += len(cp)
 	}
 	pe.frames = append(pe.frames, pendingEarlyFrame{seq: seq, payload: cp, isFin: isFin})
-	return true
+	s.streamMu.Unlock()
+
+	for _, k := range expiredIDs {
+		s.sendRateLimitedUnknownRst(src, k)
+	}
+	return true, false
 }
 
 func drainPendingEarlyFrames(st *Stream, pe *pendingEarlyStream) {
@@ -2858,6 +2922,10 @@ func (s *Session) registerStreamChecked(id uint32, pinned carrier.Conn, striped 
 		s.streamMu.Unlock()
 		return existing, false, false
 	}
+	if _, expired := s.expiredEarlyStreams[id]; expired {
+		s.streamMu.Unlock()
+		return nil, false, true
+	}
 	if _, recentlyClosed := s.closedStreamSet[id]; recentlyClosed {
 		s.streamMu.Unlock()
 		return nil, false, false
@@ -2890,17 +2958,7 @@ func (s *Session) removeStream(id uint32) {
 	st := s.streams[id]
 	delete(s.streams, id)
 	s.activeStreams.Store(int32(len(s.streams)))
-	if id != 0 && s.closedStreamSet != nil {
-		if _, exists := s.closedStreamSet[id]; !exists {
-			old := s.closedStreamRing[s.closedStreamPos]
-			if old != 0 {
-				delete(s.closedStreamSet, old)
-			}
-			s.closedStreamRing[s.closedStreamPos] = id
-			s.closedStreamPos = (s.closedStreamPos + 1) % len(s.closedStreamRing)
-			s.closedStreamSet[id] = struct{}{}
-		}
-	}
+	s.markStreamClosedLocked(id, false)
 	s.streamMu.Unlock()
 	if st != nil {
 		s.recordConnClose(id, st.txBytes.Load(), st.rxBytes.Load())

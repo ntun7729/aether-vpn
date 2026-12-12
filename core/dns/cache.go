@@ -49,8 +49,9 @@ type Cache struct {
 	entries    map[string]cacheEntry
 	ttl        time.Duration
 	lastGC     time.Time
-	gen          uint64
-	entryVer     atomic.Uint64
+	gen        uint64
+	genAtomic  atomic.Uint64
+	entryVer   atomic.Uint64
 	upstreams    []string
 	resolver   *net.Resolver
 	rrIdx      atomic.Uint32
@@ -128,6 +129,7 @@ func (c *Cache) SetUpstreams(addrs []string) {
 	c.upstreams = cleaned
 	c.resolver = res
 	c.gen++
+	c.genAtomic.Store(c.gen)
 	c.entries = make(map[string]cacheEntry, 256)
 	c.mu.Unlock()
 	c.flightMu.Lock()
@@ -451,13 +453,16 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 	fl.err = err
 
 	c.flightMu.Lock()
-	if c.flights[clean] == fl {
+	wasCurrent := c.flights[clean] == fl
+	if wasCurrent {
 		delete(c.flights, clean)
 	}
-	if isSWR && err != nil && !isNX {
-		c.swrFailUntil[clean] = time.Now().Add(5 * time.Second)
-	} else {
-		delete(c.swrFailUntil, clean)
+	if wasCurrent && c.genAtomic.Load() == lookupGen {
+		if isSWR && err != nil && !isNX {
+			c.swrFailUntil[clean] = time.Now().Add(5 * time.Second)
+		} else {
+			delete(c.swrFailUntil, clean)
+		}
 	}
 	c.flightMu.Unlock()
 

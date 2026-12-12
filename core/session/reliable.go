@@ -59,6 +59,7 @@ type sentReliableEntry struct {
 	sentAt    time.Time
 	retries   int
 	sackSkips int
+	reserved  bool
 }
 
 // retransmitRing is a bounded, concurrency-safe SACK retransmission buffer.
@@ -445,6 +446,17 @@ func (r *retransmitRing) CollectForDeadCarrier(deadCarrierID uint64, intentional
 
 // CollectTimedOut returns unacked entries that exceeded rto (oldest relSeq first, and drops entries exceeding MaxRetransmitTries).
 func (r *retransmitRing) CollectTimedOut(now time.Time, rto time.Duration) []*sentReliableEntry {
+	return r.collectTimedOut(now, rto, false)
+}
+
+// ReserveTimedOut selects timed-out candidates and marks them reserved without consuming retries
+// or updating sentAt. Callers MUST finish every returned entry with either CommitRetransmit
+// (after a successful wire write) or ReleaseRetransmit (when no carrier was available or write failed).
+func (r *retransmitRing) ReserveTimedOut(now time.Time, rto time.Duration) []*sentReliableEntry {
+	return r.collectTimedOut(now, rto, true)
+}
+
+func (r *retransmitRing) collectTimedOut(now time.Time, rto time.Duration, reserveOnly bool) []*sentReliableEntry {
 	var candidates []*sentReliableEntry
 	r.mu.Lock()
 	if r.closed {
@@ -454,6 +466,9 @@ func (r *retransmitRing) CollectTimedOut(now time.Time, rto time.Duration) []*se
 	freed := false
 	maxDefer := rto * 2
 	for seq, e := range r.entries {
+		if e.reserved {
+			continue
+		}
 		age := now.Sub(e.sentAt)
 		if age < rto {
 			continue
@@ -487,10 +502,14 @@ func (r *retransmitRing) CollectTimedOut(now time.Time, rto time.Duration) []*se
 	if len(candidates) > 0 {
 		out = make([]*sentReliableEntry, 0, len(candidates))
 		for _, e := range candidates {
-			e.retries++
-			e.sentAt = now
-			r.recordLossSampleLocked(1)
-			r.retransmits.Add(1)
+			if reserveOnly {
+				e.reserved = true
+			} else {
+				e.retries++
+				e.sentAt = now
+				r.recordLossSampleLocked(1)
+				r.retransmits.Add(1)
+			}
 			cp := *e
 			out = append(out, &cp)
 		}
@@ -501,6 +520,31 @@ func (r *retransmitRing) CollectTimedOut(now time.Time, rto time.Duration) []*se
 	}
 	r.mu.Unlock()
 	return out
+}
+
+// CommitRetransmit commits retry accounting for a reserved entry after it was actually written.
+func (r *retransmitRing) CommitRetransmit(relSeq, carrierID uint64, now time.Time, recordLoss bool) {
+	r.mu.Lock()
+	if e, ok := r.entries[relSeq]; ok {
+		e.reserved = false
+		e.retries++
+		e.carrierID = carrierID
+		e.sentAt = now
+		if recordLoss {
+			r.recordLossSampleLocked(1)
+		}
+		r.retransmits.Add(1)
+	}
+	r.mu.Unlock()
+}
+
+// ReleaseRetransmit clears a pending reservation without advancing retries or sentAt when dispatch failed.
+func (r *retransmitRing) ReleaseRetransmit(relSeq uint64) {
+	r.mu.Lock()
+	if e, ok := r.entries[relSeq]; ok {
+		e.reserved = false
+	}
+	r.mu.Unlock()
 }
 
 // UpdateCarrier records the carrier ID used for a retransmitted entry.

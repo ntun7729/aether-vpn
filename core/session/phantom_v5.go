@@ -146,10 +146,10 @@ func (s *Session) v5MaintenanceLoop() {
 				// advance for a batch that would be dropped while a previous worker is still in flight!
 				if s.retransInFlight.CompareAndSwap(false, true) {
 					rto := s.retransRing.RTO()
-					if timedOut := s.retransRing.CollectTimedOut(now, rto); len(timedOut) > 0 {
+					if timedOut := s.retransRing.ReserveTimedOut(now, rto); len(timedOut) > 0 {
 						go func(entries []*sentReliableEntry) {
 							defer s.retransInFlight.Store(false)
-							s.retransmitEntries(entries)
+							s.retransmitEntriesReserved(entries, true)
 						}(timedOut)
 					} else {
 						s.retransInFlight.Store(false)
@@ -551,8 +551,25 @@ func (s *Session) replayDeadCarrierFrames(deadCarrierID uint64, intentional bool
 }
 
 func (s *Session) retransmitEntries(entries []*sentReliableEntry) {
-	for _, e := range entries {
+	s.retransmitEntriesInternal(entries, false, true)
+}
+
+func (s *Session) retransmitEntriesReserved(entries []*sentReliableEntry, recordLoss bool) {
+	s.retransmitEntriesInternal(entries, true, recordLoss)
+}
+
+func (s *Session) retransmitEntriesInternal(entries []*sentReliableEntry, reserved bool, recordLoss bool) {
+	releaseRemaining := func(from int) {
+		if !reserved || s.retransRing == nil {
+			return
+		}
+		for i := from; i < len(entries); i++ {
+			s.retransRing.ReleaseRetransmit(entries[i].relSeq)
+		}
+	}
+	for i, e := range entries {
 		if s.closed.Load() {
+			releaseRemaining(i)
 			return
 		}
 		target := s.pickBackupCarrier(e.carrierID)
@@ -560,16 +577,26 @@ func (s *Session) retransmitEntries(entries []*sentReliableEntry) {
 			target = s.pickHealthyCarrier()
 		}
 		if target == nil {
+			releaseRemaining(i)
 			return
 		}
-		s.retransRing.UpdateCarrier(e.relSeq, target.CarrierID())
+		if !reserved {
+			s.retransRing.UpdateCarrier(e.relSeq, target.CarrierID())
+		}
 		flags := acrypto.V5ClassNormal | acrypto.V5FlagReliable
 		if e.bundled {
 			flags |= acrypto.V5FlagBundled
 		}
 		// Never flood Express/Strand-A with large bulk retransmits (>4KB); only small/control frames ride Express!
 		retransHigh := len(e.rawFrame) <= carrier.HelixExpressMaxBytes
-		_ = s.sealAndWriteV5Payload(target, flags, e.relSeq, e.rawFrame, false, retransHigh, false)
+		err := s.sealAndWriteV5Payload(target, flags, e.relSeq, e.rawFrame, false, retransHigh, false)
+		if reserved && s.retransRing != nil {
+			if err == nil {
+				s.retransRing.CommitRetransmit(e.relSeq, target.CarrierID(), time.Now(), recordLoss)
+			} else {
+				s.retransRing.ReleaseRetransmit(e.relSeq)
+			}
+		}
 	}
 }
 

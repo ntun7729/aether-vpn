@@ -178,6 +178,7 @@ type vpnInstance struct {
 	syncAckMu      sync.Mutex
 	syncAckWaiters map[int64]chan struct{}
 	pullSeq        atomic.Int64
+	pullRejectSeq  atomic.Int64
 	pullMu         sync.RWMutex
 	pullJSON       string
 
@@ -361,26 +362,12 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				SyncAckSeq int64 `json:"sync_ack_seq"`
 			}
 			isAck := json.Unmarshal(payload, &ackMsg) == nil && ackMsg.SyncAckSeq > 0
+			// Separate ACK signaling from snapshot acceptance/publication so a stale ACK still
+			// wakes sync waiters without overwriting syncJSON with a rejected snapshot (R13).
 			if isAck {
 				inst.notifySyncAck(ackMsg.SyncAckSeq)
 			}
-			accepted := true
-			if inst.autoSync.Load() {
-				accepted = inst.applyLiveSyncPayload(mgrPtr.Load(), payload)
-			}
-			if !accepted && !isAck {
-				return
-			}
-			inst.syncMu.Lock()
-			inst.syncJSON = string(payload)
-			inst.syncMu.Unlock()
-			inst.syncSeq.Add(1)
-			if !isAck {
-				inst.pullMu.Lock()
-				inst.pullJSON = string(payload)
-				inst.pullMu.Unlock()
-				inst.pullSeq.Add(1)
-			}
+			inst.acceptAndPublishSyncPayload(mgrPtr.Load(), payload, inst.autoSync.Load(), isAck)
 		},
 	}, func(flowID uint32, addr proto.Address, payload []byte) {
 		var conn *gonet.UDPConn
@@ -1757,7 +1744,42 @@ func (inst *vpnInstance) flushDNSCache() {
 	inst.udpMu.Unlock()
 }
 
+func (inst *vpnInstance) acceptAndPublishSyncPayload(m *session.ClientManager, payload []byte, applyRuntime bool, isAck bool) bool {
+	if inst == nil || len(payload) == 0 {
+		return false
+	}
+	inst.liveSyncMu.Lock()
+	defer inst.liveSyncMu.Unlock()
+	if !inst.applyLiveSyncPayloadLocked(m, payload, applyRuntime) {
+		if !isAck {
+			inst.pullRejectSeq.Add(1)
+		}
+		return false
+	}
+	// Serialize snapshot publication under liveSyncMu right after revision acceptance.
+	inst.syncMu.Lock()
+	inst.syncJSON = string(payload)
+	inst.syncMu.Unlock()
+	inst.syncSeq.Add(1)
+	if !isAck {
+		inst.pullMu.Lock()
+		inst.pullJSON = string(payload)
+		inst.pullMu.Unlock()
+		inst.pullSeq.Add(1)
+	}
+	return true
+}
+
 func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload []byte) bool {
+	if inst == nil || len(payload) == 0 {
+		return false
+	}
+	inst.liveSyncMu.Lock()
+	defer inst.liveSyncMu.Unlock()
+	return inst.applyLiveSyncPayloadLocked(m, payload, true)
+}
+
+func (inst *vpnInstance) applyLiveSyncPayloadLocked(m *session.ClientManager, payload []byte, applyRuntime bool) bool {
 	var p struct {
 		UpdatedAt         int64    `json:"updated_at"`
 		PaddingMode       string   `json:"padding_mode"`
@@ -1788,15 +1810,15 @@ func (inst *vpnInstance) applyLiveSyncPayload(m *session.ClientManager, payload 
 	if json.Unmarshal(payload, &p) != nil {
 		return false
 	}
-	// Serialize live configuration application and reject strictly older server revisions
-	// so Go runtime state always agrees with Kotlin ConfigStore.kt!
-	inst.liveSyncMu.Lock()
-	defer inst.liveSyncMu.Unlock()
+	// Reject strictly older server revisions so Go runtime state always agrees with Kotlin ConfigStore.kt!
 	if p.UpdatedAt > 0 && p.UpdatedAt < inst.lastAppliedUpdatedAt {
 		return false
 	}
 	if p.UpdatedAt > inst.lastAppliedUpdatedAt {
 		inst.lastAppliedUpdatedAt = p.UpdatedAt
+	}
+	if !applyRuntime {
+		return true
 	}
 	var rawKeys map[string]json.RawMessage
 	_ = json.Unmarshal(payload, &rawKeys)
@@ -1914,6 +1936,7 @@ func PullConfigSync(timeoutMs int) (string, error) {
 		timeoutMs = 8000
 	}
 	before := inst.pullSeq.Load()
+	beforeReject := inst.pullRejectSeq.Load()
 	if err := inst.mgr.SendConfigSync([]byte(`{"pull":true}`)); err != nil {
 		return "", err
 	}
@@ -1927,9 +1950,14 @@ func PullConfigSync(timeoutMs int) (string, error) {
 			inst.pullMu.RUnlock()
 			// Only apply locally here if passive autoSync didn't already apply it in OnConfigSync!
 			if !inst.autoSync.Load() {
-				inst.applyLiveSyncPayload(inst.mgr, []byte(out))
+				if !inst.applyLiveSyncPayload(inst.mgr, []byte(out)) {
+					return "", errors.New("stale config snapshot rejected")
+				}
 			}
 			return out, nil
+		}
+		if inst.pullRejectSeq.Load() > beforeReject {
+			return "", errors.New("stale config snapshot rejected")
 		}
 		if time.Now().After(deadline) {
 			return "", errors.New("timed out waiting for server config pull")
