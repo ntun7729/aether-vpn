@@ -257,14 +257,7 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 	hasTTL := false
 	isNX := false
 
-	hasEncrypted := false
-	for _, u := range upstreams {
-		if IsEncryptedUpstream(u) {
-			hasEncrypted = true
-			break
-		}
-	}
-	if hasEncrypted {
+	if len(upstreams) > 0 && clean != "localhost" {
 		start := int((c.rrIdx.Add(1) - 1) % uint32(len(upstreams)))
 		queryQType := func(qtype uint16) ([]net.IP, time.Duration, bool, bool, error) {
 			txID := uint16(rand.Uint32())
@@ -343,14 +336,19 @@ func (c *Cache) runFlight(fl *lookupFlight, clean string, res *net.Resolver, ups
 			}
 		}
 	} else {
-		var addrs []net.IPAddr
-		addrs, err = res.LookupIPAddr(lookupCtx, clean)
-		if err == nil {
-			ips = make([]net.IP, 0, len(addrs))
-			for _, a := range addrs {
-				ips = append(ips, a.IP)
-			}
+		if c.filterAAAA.Load() {
+			ips, err = res.LookupIP(lookupCtx, "ip4", clean)
 		} else {
+			var addrs []net.IPAddr
+			addrs, err = res.LookupIPAddr(lookupCtx, clean)
+			if err == nil {
+				ips = make([]net.IP, 0, len(addrs))
+				for _, a := range addrs {
+					ips = append(ips, a.IP)
+				}
+			}
+		}
+		if err != nil {
 			var dnsErr *net.DNSError
 			if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
 				isNX = true

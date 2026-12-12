@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -143,5 +144,70 @@ func TestCacheSetUpstreamsHonorsCustomResolverAndFlushes(t *testing.T) {
 	ips2, err := c.LookupIP(ctx, "aether.unit.test")
 	if err != nil || len(ips2) == 0 || !ips2[0].Equal(net.IPv4(203, 0, 113, 99)) {
 		t.Fatalf("expected 203.0.113.99 after SetUpstreams(srv2), got ips=%v err=%v", ips2, err)
+	}
+}
+
+func TestCacheFilterAAAASkipsAAAAOnUDPUpstreamsAndUsesRealTTL(t *testing.T) {
+	var aCount, aaaaCount atomic.Int32
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			q := buf[:n]
+			qEnd, ok := questionEnd(q)
+			if !ok {
+				continue
+			}
+			qtype := binary.BigEndian.Uint16(q[qEnd-4 : qEnd-2])
+			resp := make([]byte, qEnd)
+			copy(resp, q[:qEnd])
+			resp[2] = (q[2] & 0x01) | 0x80
+			resp[3] = 0x80
+			binary.BigEndian.PutUint16(resp[4:6], 1)
+			binary.BigEndian.PutUint16(resp[8:10], 0)
+			binary.BigEndian.PutUint16(resp[10:12], 0)
+			if qtype == 1 {
+				aCount.Add(1)
+				binary.BigEndian.PutUint16(resp[6:8], 1)
+				// TTL = 600s
+				resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0x02, 0x58, 0, 4)
+				resp = append(resp, net.IPv4(198, 51, 100, 7).To4()...)
+			} else {
+				if qtype == 28 {
+					aaaaCount.Add(1)
+				}
+				binary.BigEndian.PutUint16(resp[6:8], 0)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	c := NewCache(60 * time.Second)
+	c.SetFilterAAAA(true)
+	c.SetUpstreams([]string{pc.LocalAddr().String()})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ips, err := c.LookupIP(ctx, "filter-aaaa.unit.test")
+	if err != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(198, 51, 100, 7)) {
+		t.Fatalf("unexpected LookupIP result: ips=%v err=%v", ips, err)
+	}
+	if aCount.Load() != 1 || aaaaCount.Load() != 0 {
+		t.Fatalf("expected 1 A query and 0 AAAA queries with filterAAAA=true, got A=%d AAAA=%d", aCount.Load(), aaaaCount.Load())
+	}
+	// Verify real RR TTL (600s) was honored instead of hardcoded 60s fallback
+	c.mu.RLock()
+	ent := c.entries["filter-aaaa.unit.test"]
+	c.mu.RUnlock()
+	if rem := time.Until(ent.expiresAt); rem < 500*time.Second {
+		t.Fatalf("expected real 600s RR TTL on UDP upstream, got remaining=%v", rem)
 	}
 }

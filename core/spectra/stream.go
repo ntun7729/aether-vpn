@@ -148,7 +148,7 @@ func newClientStream(
 	st.openMu.Lock()
 	st.openTimer = time.AfterFunc(5*time.Millisecond, func() {
 		if !st.closed.Load() && !st.openedFlag.Load() {
-			_ = st.ensureOpened(nil)
+			_, _ = st.ensureOpened(nil)
 		}
 	})
 	st.openMu.Unlock()
@@ -226,15 +226,15 @@ func newServerHTTPStream(
 	return st
 }
 
-func (st *Stream) ensureOpened(initialPayload []byte) error {
+func (st *Stream) ensureOpened(initialPayload []byte) (bool, error) {
 	if st.isServer || st.openedFlag.Load() {
-		return st.openErr
+		return false, st.openErr
 	}
 	st.openMu.Lock()
 	if st.opened {
 		err := st.openErr
 		st.openMu.Unlock()
-		return err
+		return false, err
 	}
 	if st.openTimer != nil {
 		st.openTimer.Stop()
@@ -247,7 +247,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 		close(st.openedCh)
 		close(st.initWriteDone)
 		st.openMu.Unlock()
-		return net.ErrClosed
+		return false, net.ErrClosed
 	}
 
 	var initEmbed []byte
@@ -273,7 +273,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 		close(st.openedCh)
 		close(st.initWriteDone)
 		st.openMu.Unlock()
-		return err
+		return false, err
 	}
 
 	// Branch 1: Direct VPS Obfuscated Raw QUIC (native 1:1 *quic.Stream)
@@ -288,7 +288,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 			close(st.openedCh)
 			close(st.initWriteDone)
 			st.openMu.Unlock()
-			return werr
+			return false, werr
 		}
 		if st.onTx != nil {
 			st.onTx(int64(len(envWire)))
@@ -298,7 +298,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 		close(st.openedCh)
 		close(st.initWriteDone)
 		st.openMu.Unlock()
-		return nil
+		return len(initEmbed) > 0, nil
 	}
 
 	// Branch 2: Split 2-Domain Edge Mode (Upload POST on UploadURL, Download POST on DownloadURL, paired by SID+Salt!)
@@ -320,7 +320,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 			close(st.openedCh)
 			close(st.initWriteDone)
 			st.openMu.Unlock()
-			return uerr
+			return false, uerr
 		}
 		dlEnvWire, derr := BuildStreamOpenEnvelope(
 			st.clientSess.psk,
@@ -339,7 +339,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 			close(st.openedCh)
 			close(st.initWriteDone)
 			st.openMu.Unlock()
-			return derr
+			return false, derr
 		}
 		ap := newAsyncPipe(256 * 1024)
 		st.pipe = ap
@@ -354,12 +354,13 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 		if _, werr := ap.Write(ulEnvWire); werr != nil {
 			close(st.initWriteDone)
 			_ = st.Close()
-			return werr
+			return false, werr
 		}
 		if st.onTx != nil {
 			st.onTx(int64(len(ulEnvWire) + len(dlEnvWire)))
 		}
 		// Write any initial payload as normal encrypted chunk onto the Upload leg!
+		consumed := false
 		if len(initialPayload) > 0 && len(initialPayload) <= MaxZeroRTTInitialData {
 			st.writeMu.Lock()
 			shaper := PaddingShaper{}
@@ -375,6 +376,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 				_, cerr = ap.Write(wire)
 				if cerr == nil {
 					st.txChunks++
+					consumed = true
 					if st.onTx != nil {
 						st.onTx(int64(len(wire)))
 					}
@@ -384,11 +386,11 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 			if cerr != nil {
 				close(st.initWriteDone)
 				_ = st.Close()
-				return cerr
+				return false, cerr
 			}
 		}
 		close(st.initWriteDone)
-		return nil
+		return consumed, nil
 	}
 
 	// Branch 3: HTTP/3, HTTP/2, or REALITY H2 full-duplex streaming POST with 256KB buffered upload pipe
@@ -404,13 +406,13 @@ func (st *Stream) ensureOpened(initialPayload []byte) error {
 	if _, werr := ap.Write(envWire); werr != nil {
 		close(st.initWriteDone)
 		_ = st.Close()
-		return werr
+		return false, werr
 	}
 	if st.onTx != nil {
 		st.onTx(int64(len(envWire)))
 	}
 	close(st.initWriteDone)
-	return nil
+	return len(initEmbed) > 0, nil
 }
 
 func (st *Stream) setHTTPResponse(resp *http.Response, err error) {
@@ -437,15 +439,20 @@ func (st *Stream) Write(p []byte) (int, error) {
 	}
 
 	// 0-RTT piggyback on client's first write if <= MaxZeroRTTInitialData (covers PQ TLS 1.3 ClientHello)!
+	// Check consumed == true so if openTimer raced and opened with nil initialPayload, we do NOT drop p!
 	if !st.isServer && !st.openedFlag.Load() {
 		if len(p) <= MaxZeroRTTInitialData {
-			if err := st.ensureOpened(p); err != nil {
+			consumed, err := st.ensureOpened(p)
+			if err != nil {
 				return 0, err
 			}
-			return len(p), nil
-		}
-		if err := st.ensureOpened(nil); err != nil {
-			return 0, err
+			if consumed {
+				return len(p), nil
+			}
+		} else {
+			if _, err := st.ensureOpened(nil); err != nil {
+				return 0, err
+			}
 		}
 	}
 	if !st.isServer {
@@ -684,8 +691,15 @@ func (st *Stream) CloseWrite() error {
 	if st.closed.Load() {
 		return nil
 	}
-	if !st.isServer && !st.openedFlag.Load() {
-		_ = st.ensureOpened(nil)
+	if !st.isServer {
+		if !st.openedFlag.Load() {
+			_, _ = st.ensureOpened(nil)
+		}
+		select {
+		case <-st.initWriteDone:
+		case <-st.ctx.Done():
+			return nil
+		}
 	}
 	st.writeMu.Lock()
 	if st.writeClosed {
