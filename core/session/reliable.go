@@ -400,6 +400,16 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 // so they can be replayed onto a surviving carrier in <1ms without waiting for RTO!
 // When intentional is true (planned rotation/scale-down), loss telemetry is NOT poisoned.
 func (r *retransmitRing) CollectForDeadCarrier(deadCarrierID uint64, intentional ...bool) []*sentReliableEntry {
+	return r.collectForDeadCarrier(deadCarrierID, false, intentional...)
+}
+
+// ReserveForDeadCarrier reserves unacked, unreserved frames from deadCarrierID without advancing
+// retries or carrierID until a surviving carrier actually writes each frame (R05).
+func (r *retransmitRing) ReserveForDeadCarrier(deadCarrierID uint64, intentional ...bool) []*sentReliableEntry {
+	return r.collectForDeadCarrier(deadCarrierID, true, intentional...)
+}
+
+func (r *retransmitRing) collectForDeadCarrier(deadCarrierID uint64, reserveOnly bool, intentional ...bool) []*sentReliableEntry {
 	isPlanned := len(intentional) > 0 && intentional[0]
 	now := time.Now()
 	var replay []*sentReliableEntry
@@ -409,14 +419,18 @@ func (r *retransmitRing) CollectForDeadCarrier(deadCarrierID uint64, intentional
 		return nil
 	}
 	for _, e := range r.entries {
-		if e.carrierID == deadCarrierID && e.retries < MaxRetransmitTries {
-			e.retries++
-			e.sentAt = now
-			e.carrierID = 0
-			if !isPlanned {
-				r.recordLossSampleLocked(1)
+		if e.carrierID == deadCarrierID && !e.reserved && e.retries < MaxRetransmitTries {
+			if reserveOnly {
+				e.reserved = true
+			} else {
+				e.retries++
+				e.sentAt = now
+				e.carrierID = 0
+				if !isPlanned {
+					r.recordLossSampleLocked(1)
+				}
+				r.retransmits.Add(1)
 			}
-			r.retransmits.Add(1)
 			cp := *e
 			replay = append(replay, &cp)
 		}

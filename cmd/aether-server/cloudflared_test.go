@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -318,4 +319,91 @@ func TestAuditR12GeneralConfigPersistFailureExposedInStatus(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("expected configPersistStatus().LastError to report KV 503 failure, got %+v", srv.configPersistStatus())
+}
+
+// TestAuditR12QueuedConfigDoesNotInheritPreviousKVError verifies R12/R19:
+// After revision A fails KV persistence, a newer queued revision B must report persistence="pending"
+// (not "failed") before its save runs, and then transition cleanly to persisted or failed on B's own result.
+func TestAuditR12QueuedConfigDoesNotInheritPreviousKVError(t *testing.T) {
+	var failKV atomic.Bool
+	failKV.Store(true)
+	kvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failKV.Load() {
+			http.Error(w, "kv write rejected", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer kvSrv.Close()
+
+	psk := []byte("test-psk-r12-queued-revision-2026")
+	t.Setenv("CF_KV_ACCOUNT_ID", "acct-q")
+	t.Setenv("CF_KV_NAMESPACE_ID", "ns-q")
+	t.Setenv("CF_KV_API_TOKEN", "tok-q")
+	t.Setenv("CF_KV_API_BASE", kvSrv.URL)
+
+	runSubcase := func(t *testing.T, succeedB bool) {
+		failKV.Store(true)
+		srv := NewServer(string(psk), "", "/ws/test", true, false, false, nil, "")
+
+		// 1. POST revision A and wait for KV 503 failure to be recorded for revision A.
+		recA := httptest.NewRecorder()
+		srv.handleAPIConfig(recA, httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewBufferString(`{"gaming_mode":true}`)))
+		if recA.Code != http.StatusOK {
+			t.Fatalf("POST A failed: %d", recA.Code)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if ps := srv.configPersistStatus(); ps.LastError != "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if ps := srv.configPersistStatus(); ps.LastError == "" {
+			t.Fatalf("expected revision A failure to be recorded, got %+v", ps)
+		}
+
+		// 2. Hold stateMu so revision B's async save is queued and cannot start yet.
+		if succeedB {
+			failKV.Store(false)
+		}
+		srv.stateMu.Lock()
+		recB := httptest.NewRecorder()
+		srv.handleAPIConfig(recB, httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewBufferString(`{"gaming_mode":false}`)))
+		var respB map[string]any
+		if err := json.Unmarshal(recB.Body.Bytes(), &respB); err != nil {
+			srv.stateMu.Unlock()
+			t.Fatalf("decode POST B: %v", err)
+		}
+		psWhileBlocked := srv.configPersistStatus()
+		srv.stateMu.Unlock()
+
+		if pState, _ := respB["persistence"].(string); pState != "pending" {
+			t.Fatalf("revision B inherited A's failure: persistence=%q want pending (body=%s)", pState, recB.Body.String())
+		}
+		if !psWhileBlocked.Pending || psWhileBlocked.LastError != "" || psWhileBlocked.PreviousError == "" {
+			t.Fatalf("expected pending=true, last_error='', previous_error!='' while B queued; got %+v", psWhileBlocked)
+		}
+
+		// 3. After releasing stateMu, verify B transitions cleanly to its own outcome.
+		deadline2 := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline2) {
+			ps := srv.configPersistStatus()
+			if succeedB {
+				if !ps.Pending && ps.SavedUpdatedAt >= ps.AppliedUpdatedAt && ps.LastError == "" && ps.PreviousError == "" {
+					return
+				}
+			} else {
+				if !ps.Pending && ps.LastError != "" && ps.LastFailedUpdatedAt >= ps.AppliedUpdatedAt {
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("revision B did not settle to expected state (succeedB=%v): %+v", succeedB, srv.configPersistStatus())
+	}
+
+	t.Run("failed_A_blocked_B_succeeds", func(t *testing.T) { runSubcase(t, true) })
+	t.Run("failed_A_blocked_B_fails", func(t *testing.T) { runSubcase(t, false) })
 }

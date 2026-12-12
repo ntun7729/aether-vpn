@@ -2,8 +2,10 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -282,4 +284,234 @@ func TestAuditR05UnsentRetransmitDoesNotConsumeRetry(t *testing.T) {
 		}
 	}
 	s.retransRing.mu.Unlock()
+}
+
+type failingWritePipeCarrier struct {
+	*pipeCarrier
+}
+
+func (f *failingWritePipeCarrier) WritePacketPriority(_ []byte, _ bool) error {
+	return io.ErrClosedPipe
+}
+func (f *failingWritePipeCarrier) WritePacket(_ []byte) error {
+	return io.ErrClosedPipe
+}
+
+// R05 (Setup 1): Healthy original carrier 101 + failing backup carrier 102.
+// Failed RTO write on 102 must preserve original carrierID=101 and retries=0 until a real write succeeds.
+func TestAuditR05FailedWriteOnBackupCarrierPreservesOriginalAndRetries(t *testing.T) {
+	client, server := makeV5Sessions(t, nil)
+	defer client.Close()
+	defer server.Close()
+
+	c101, s101 := newPipeCarrierPair(101, 201, "ws")
+	c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+	c102 := &failingWritePipeCarrier{pipeCarrier: c102Raw}
+	client.AttachCarrier(c101, nil)
+	server.AttachCarrier(s101, nil)
+	client.AttachCarrier(c102, nil)
+	server.AttachCarrier(s102, nil)
+
+	client.retransRing.Track(1, []byte("x"), false, 101)
+	batch := client.retransRing.ReserveTimedOut(time.Now().Add(10*time.Second), 2*time.Second)
+	if len(batch) != 1 {
+		t.Fatalf("expected 1 reserved entry, got %d", len(batch))
+	}
+
+	// Backup picker selects 102 (distinct from 101), which fails with ErrClosedPipe.
+	client.retransmitEntriesReserved(batch, true)
+
+	client.retransRing.mu.Lock()
+	e := client.retransRing.entries[1]
+	if e == nil {
+		client.retransRing.mu.Unlock()
+		t.Fatal("entry 1 was unexpectedly deleted on backup carrier write failure")
+	}
+	if e.reserved || e.retries != 0 || e.carrierID != 101 {
+		client.retransRing.mu.Unlock()
+		t.Fatalf("after failed write on 102: expected reserved=false retries=0 carrierID=101, got reserved=%v retries=%d carrierID=%d",
+			e.reserved, e.retries, e.carrierID)
+	}
+	client.retransRing.mu.Unlock()
+
+	// Next RTO attempt now writes onto healthy surviving carrier 101 and commits exactly once!
+	batch2 := client.retransRing.ReserveTimedOut(time.Now().Add(10*time.Second), 2*time.Second)
+	if len(batch2) != 1 {
+		t.Fatalf("expected 1 reserved entry on recovery attempt, got %d", len(batch2))
+	}
+	client.retransmitEntriesReserved(batch2, true)
+
+	client.retransRing.mu.Lock()
+	e2 := client.retransRing.entries[1]
+	if e2 == nil {
+		client.retransRing.mu.Unlock()
+		t.Fatal("entry 1 missing after healthy retransmit")
+	}
+	if e2.reserved || e2.retries != 1 || e2.carrierID != 101 {
+		client.retransRing.mu.Unlock()
+		t.Fatalf("after healthy write on 101: expected reserved=false retries=1 carrierID=101, got reserved=%v retries=%d carrierID=%d",
+			e2.reserved, e2.retries, e2.carrierID)
+	}
+	client.retransRing.mu.Unlock()
+}
+
+// R05 (Setup 2): Only failing carrier 102 attached.
+// Failed RTO write must NOT delete the unacknowledged entry; once a healthy carrier attaches, a write commits once.
+func TestAuditR05FailedWriteOnOnlyCarrierPreservesEntryUntilRecovery(t *testing.T) {
+	client, server := makeV5Sessions(t, nil)
+	defer client.Close()
+	defer server.Close()
+
+	c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+	c102 := &failingWritePipeCarrier{pipeCarrier: c102Raw}
+	client.AttachCarrier(c102, nil)
+	server.AttachCarrier(s102, nil)
+
+	client.retransRing.Track(1, []byte("x"), false, 102)
+	batch := client.retransRing.ReserveTimedOut(time.Now().Add(10*time.Second), 2*time.Second)
+	if len(batch) != 1 {
+		t.Fatalf("expected 1 reserved entry, got %d", len(batch))
+	}
+
+	client.retransmitEntriesReserved(batch, true)
+
+	client.retransRing.mu.Lock()
+	e := client.retransRing.entries[1]
+	if e == nil {
+		client.retransRing.mu.Unlock()
+		t.Fatal("entry 1 was deleted when only carrier failed write (R05)")
+	}
+	if e.reserved || e.retries != 0 {
+		client.retransRing.mu.Unlock()
+		t.Fatalf("expected reserved=false retries=0 after failed sole-carrier write, got reserved=%v retries=%d", e.reserved, e.retries)
+	}
+	client.retransRing.mu.Unlock()
+
+	// Attach a new healthy carrier 103 and verify the preserved entry commits once on healthy write.
+	c103, s103 := newPipeCarrierPair(103, 203, "ws")
+	client.AttachCarrier(c103, nil)
+	server.AttachCarrier(s103, nil)
+
+	batch2 := client.retransRing.ReserveTimedOut(time.Now().Add(10*time.Second), 2*time.Second)
+	if len(batch2) != 1 {
+		t.Fatalf("expected 1 reserved entry after attaching carrier 103, got %d", len(batch2))
+	}
+	client.retransmitEntriesReserved(batch2, true)
+
+	client.retransRing.mu.Lock()
+	e2 := client.retransRing.entries[1]
+	if e2 == nil {
+		client.retransRing.mu.Unlock()
+		t.Fatal("entry 1 missing after recovery write on 103")
+	}
+	if e2.reserved || e2.retries != 1 || e2.carrierID != 103 {
+		client.retransRing.mu.Unlock()
+		t.Fatalf("after recovery write on 103: expected reserved=false retries=1 carrierID=103, got reserved=%v retries=%d carrierID=%d",
+			e2.reserved, e2.retries, e2.carrierID)
+	}
+	client.retransRing.mu.Unlock()
+}
+
+// R04b: Expired pre-OPEN tombstone MUST survive 256+ ordinary stream closes and reject delayed OPEN dispatch.
+func TestAuditR04bExpiryTombstoneSurvives257OrdinaryClosesAndOpenDispatch(t *testing.T) {
+	var opened atomic.Int32
+	var sid [16]byte
+	s := New(sid, nil, true, func(ctx context.Context, st *Stream, addr proto.Address) error {
+		opened.Add(1)
+		return nil
+	}, nil)
+	s.pendingEarlyTTL = 2 * time.Millisecond
+	defer s.Close()
+
+	inner7 := makeReliableInner(t, 2, &proto.Frame{
+		Type:     proto.FrameStreamData,
+		StreamID: 7,
+		Seq:      1,
+		Payload:  []byte("x"),
+	})
+	if err := s.dispatchV5Inner(nil, acrypto.V5FlagReliable, inner7, len(inner7)); err != nil {
+		t.Fatalf("dispatch stream 7: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	// Trigger pruning via stream 9
+	inner9 := makeReliableInner(t, 3, &proto.Frame{
+		Type:     proto.FrameStreamData,
+		StreamID: 9,
+		Seq:      1,
+		Payload:  []byte("y"),
+	})
+	if err := s.dispatchV5Inner(nil, acrypto.V5FlagReliable, inner9, len(inner9)); err != nil {
+		t.Fatalf("dispatch stream 9: %v", err)
+	}
+
+	// Evict the entire 256-slot ordinary closedStreamRing (257 distinct ordinary closes)
+	s.streamMu.Lock()
+	for id := uint32(100); id < 100+257; id++ {
+		s.markStreamClosedLocked(id, false)
+	}
+	s.streamMu.Unlock()
+
+	// Direct registration check must still reject expired stream 7!
+	if st, created, rejected := s.registerStreamChecked(7, nil, false); created || !rejected || st != nil {
+		t.Fatalf("expired stream 7 reopened after 257 ordinary closes: st=%v created=%v rejected=%v", st, created, rejected)
+	}
+
+	// Delayed FrameStreamOpen through frame dispatch must also reject and never invoke onStreamOpen!
+	s.handleFrame(nil, &proto.Frame{
+		Type:     proto.FrameStreamOpen,
+		StreamID: 7,
+		Payload:  proto.EncodeAddress("example.com", 443),
+	})
+	time.Sleep(20 * time.Millisecond)
+	if opened.Load() != 0 {
+		t.Fatalf("delayed OPEN for expired stream 7 invoked onStreamOpen %d times", opened.Load())
+	}
+}
+
+// R04b: Registration enforces pending expiry directly even when OPEN is the very next event
+// (no unrelated early frames and no closes), while accepting non-expired pending entries.
+func TestAuditR04bOpenEnforcesPendingExpiryWithoutUnrelatedTraffic(t *testing.T) {
+	var sid [16]byte
+	s := New(sid, nil, true, nil, nil)
+	s.pendingEarlyTTL = 60 * time.Millisecond
+	defer s.Close()
+
+	// 1. Inside TTL boundary: stream 5 buffers and immediately registers -> succeeds and delivers bytes!
+	want := []byte("fresh-early")
+	inner5 := makeReliableInner(t, 1, &proto.Frame{
+		Type:     proto.FrameStreamData,
+		StreamID: 5,
+		Seq:      1,
+		Payload:  want,
+	})
+	if err := s.dispatchV5Inner(nil, acrypto.V5FlagReliable, inner5, len(inner5)); err != nil {
+		t.Fatalf("dispatch stream 5: %v", err)
+	}
+	st5, created5, rejected5 := s.registerStreamChecked(5, nil, false)
+	if !created5 || rejected5 || st5 == nil {
+		t.Fatalf("fresh pending stream 5 failed registration: created=%v rejected=%v", created5, rejected5)
+	}
+	_ = st5.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	got := make([]byte, len(want))
+	if n, err := st5.Read(got); err != nil || !bytes.Equal(got[:n], want) {
+		t.Fatalf("fresh pending stream 5 read mismatch: n=%d err=%v got=%q", n, err, got[:n])
+	}
+
+	// 2. Past TTL boundary with NO unrelated traffic: stream 7 expires and OPEN must be rejected!
+	s.pendingEarlyTTL = 5 * time.Millisecond
+	inner7 := makeReliableInner(t, 2, &proto.Frame{
+		Type:     proto.FrameStreamData,
+		StreamID: 7,
+		Seq:      1,
+		Payload:  []byte("expired-early"),
+	})
+	if err := s.dispatchV5Inner(nil, acrypto.V5FlagReliable, inner7, len(inner7)); err != nil {
+		t.Fatalf("dispatch stream 7: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	if st7, created7, rejected7 := s.registerStreamChecked(7, nil, false); created7 || !rejected7 || st7 != nil {
+		t.Fatalf("expired stream 7 bypassed TTL when OPEN was next event: st=%v created=%v rejected=%v", st7, created7, rejected7)
+	}
 }

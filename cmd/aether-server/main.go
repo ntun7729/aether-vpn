@@ -316,6 +316,7 @@ type Server struct {
 	store               *StateStore
 	cfMgr               *CloudflaredManager
 	lastSavedUpdatedAt  int64
+	lastFailedUpdatedAt int64
 	lastPersistErr      string
 
 	// Smooth 3-second rolling throughput meter (eliminates Envoy burst & browser poll jitter!)
@@ -633,11 +634,13 @@ func (s *Server) loadPersistedConfig() {
 }
 
 type ConfigPersistStatus struct {
-	Backend          string `json:"backend"`
-	AppliedUpdatedAt int64  `json:"applied_updated_at"`
-	SavedUpdatedAt   int64  `json:"saved_updated_at"`
-	Pending          bool   `json:"pending"`
-	LastError        string `json:"last_error,omitempty"`
+	Backend             string `json:"backend"`
+	AppliedUpdatedAt    int64  `json:"applied_updated_at"`
+	SavedUpdatedAt      int64  `json:"saved_updated_at"`
+	LastFailedUpdatedAt int64  `json:"last_failed_updated_at,omitempty"`
+	Pending             bool   `json:"pending"`
+	LastError           string `json:"last_error,omitempty"`
+	PreviousError       string `json:"previous_error,omitempty"`
 }
 
 func (s *Server) configPersistStatus() ConfigPersistStatus {
@@ -653,15 +656,26 @@ func (s *Server) configPersistStatus() ConfigPersistStatus {
 
 	s.persistStatusMu.Lock()
 	saved := s.lastSavedUpdatedAt
-	lastErr := s.lastPersistErr
+	failedAt := s.lastFailedUpdatedAt
+	rawErr := s.lastPersistErr
 	s.persistStatusMu.Unlock()
 
+	currentFailed := rawErr != "" && failedAt > 0 && failedAt >= applied && saved < applied
+	var curErr, prevErr string
+	if currentFailed {
+		curErr = rawErr
+	} else if rawErr != "" && failedAt > 0 && failedAt < applied {
+		prevErr = rawErr
+	}
+
 	return ConfigPersistStatus{
-		Backend:          backend,
-		AppliedUpdatedAt: applied,
-		SavedUpdatedAt:   saved,
-		Pending:          persisted && applied > 0 && saved < applied && lastErr == "",
-		LastError:        lastErr,
+		Backend:             backend,
+		AppliedUpdatedAt:    applied,
+		SavedUpdatedAt:      saved,
+		LastFailedUpdatedAt: failedAt,
+		Pending:             persisted && applied > 0 && saved < applied && !currentFailed,
+		LastError:           curErr,
+		PreviousError:       prevErr,
 	}
 }
 
@@ -675,7 +689,7 @@ func (s *Server) savePersistedConfig(_ SyncConfig) {
 	defer s.stateMu.Unlock()
 	latest := s.getSyncConfig()
 	s.persistStatusMu.Lock()
-	alreadySaved := latest.UpdatedAt > 0 && latest.UpdatedAt <= s.lastSavedUpdatedAt && s.lastPersistErr == ""
+	alreadySaved := latest.UpdatedAt > 0 && latest.UpdatedAt <= s.lastSavedUpdatedAt && s.lastFailedUpdatedAt < latest.UpdatedAt
 	s.persistStatusMu.Unlock()
 	if alreadySaved {
 		return
@@ -683,18 +697,21 @@ func (s *Server) savePersistedConfig(_ SyncConfig) {
 	raw, err := json.MarshalIndent(latest, "", "  ")
 	if err != nil {
 		s.persistStatusMu.Lock()
+		s.lastFailedUpdatedAt = latest.UpdatedAt
 		s.lastPersistErr = err.Error()
 		s.persistStatusMu.Unlock()
 		return
 	}
 	if err := s.store.Save("config", raw); err != nil {
 		s.persistStatusMu.Lock()
+		s.lastFailedUpdatedAt = latest.UpdatedAt
 		s.lastPersistErr = err.Error()
 		s.persistStatusMu.Unlock()
 		return
 	}
 	s.persistStatusMu.Lock()
 	s.lastSavedUpdatedAt = latest.UpdatedAt
+	s.lastFailedUpdatedAt = 0
 	s.lastPersistErr = ""
 	s.persistStatusMu.Unlock()
 }

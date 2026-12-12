@@ -323,6 +323,10 @@ func (s *Session) sendOnCarrierV5Raw(c carrier.Conn, relSeq uint64, f *proto.Fra
 // sealAndWriteV5Payload builds the v5 plaintext envelope ([optional 8B relSeq][optional 10B FEC hdr][payload]),
 // optionally emits cross-carrier XOR-FEC parity, seals with Header Protection, and writes to carrier.
 func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint64, body []byte, isUDP, highPriority, allowFEC bool) error {
+	return s.sealAndWriteV5PayloadCore(c, flags, relSeq, body, isUDP, highPriority, allowFEC, false)
+}
+
+func (s *Session) sealAndWriteV5PayloadCore(c carrier.Conn, flags byte, relSeq uint64, body []byte, isUDP, highPriority, allowFEC, reservedRetrans bool) error {
 	if c == nil || c.IsClosed() {
 		return ErrNoCarriers
 	}
@@ -414,6 +418,11 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 	if writeErr != nil {
 		carrier.ReleaseFrameBuf(wire)
 		s.removeCarrier(c)
+		if reservedRetrans {
+			// Reserved retransmissions MUST surface the actual write error without deleting the
+			// unacknowledged entry or pretending another carrier already wrote it (R05).
+			return writeErr
+		}
 		// If tracked in retransmitRing, removeCarrier already triggers instant fast-replay on surviving carrier!
 		if flags&acrypto.V5FlagReliable != 0 && s.ActiveCarriers() > 0 {
 			return nil
@@ -544,9 +553,12 @@ func (s *Session) replayDeadCarrierFrames(deadCarrierID uint64, intentional bool
 	if s.retransRing == nil || s.closed.Load() {
 		return
 	}
-	entries := s.retransRing.CollectForDeadCarrier(deadCarrierID, intentional)
+	if s.pickHealthyCarrier() == nil {
+		return
+	}
+	entries := s.retransRing.ReserveForDeadCarrier(deadCarrierID, intentional)
 	if len(entries) > 0 {
-		go s.retransmitEntries(entries)
+		go s.retransmitEntriesReserved(entries, !intentional)
 	}
 }
 
@@ -589,7 +601,7 @@ func (s *Session) retransmitEntriesInternal(entries []*sentReliableEntry, reserv
 		}
 		// Never flood Express/Strand-A with large bulk retransmits (>4KB); only small/control frames ride Express!
 		retransHigh := len(e.rawFrame) <= carrier.HelixExpressMaxBytes
-		err := s.sealAndWriteV5Payload(target, flags, e.relSeq, e.rawFrame, false, retransHigh, false)
+		err := s.sealAndWriteV5PayloadCore(target, flags, e.relSeq, e.rawFrame, false, retransHigh, false, reserved)
 		if reserved && s.retransRing != nil {
 			if err == nil {
 				s.retransRing.CommitRetransmit(e.relSeq, target.CarrierID(), time.Now(), recordLoss)

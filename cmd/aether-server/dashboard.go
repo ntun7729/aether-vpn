@@ -634,10 +634,10 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 	persistStatus := s.configPersistStatus()
 	persistenceState := "none"
 	if s.store != nil && s.store.Persisted() {
-		if persistStatus.LastError != "" && persistStatus.SavedUpdatedAt < updated.UpdatedAt {
-			persistenceState = "failed"
-		} else if persistStatus.SavedUpdatedAt >= updated.UpdatedAt {
+		if persistStatus.SavedUpdatedAt >= updated.UpdatedAt {
 			persistenceState = "persisted"
+		} else if persistStatus.LastFailedUpdatedAt >= updated.UpdatedAt && persistStatus.LastError != "" {
+			persistenceState = "failed"
 		} else {
 			persistenceState = "pending"
 		}
