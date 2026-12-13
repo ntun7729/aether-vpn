@@ -354,3 +354,102 @@ func TestEdgeH2StreamsPriorityUDPAndDecoy(t *testing.T) {
 		t.Fatal("timed out waiting for Edge priority UDP reply")
 	}
 }
+
+func TestDirectQUICConcurrentReadBeforeOpenCompletes(t *testing.T) {
+	psk := []byte("spectra-direct-quic-read-race-psk-01234")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	srv := NewServer(
+		psk,
+		nil,
+		func(sctx context.Context, sess *ServerSession, st *Stream, addr Address) {
+			defer st.Close()
+			if addr.Host == "server-speaks-first.local" {
+				_, _ = st.Write([]byte("HELLO-FROM-SERVER-FIRST"))
+				_ = st.CloseWrite()
+				return
+			}
+			_, _ = io.Copy(st, st)
+			_ = st.CloseWrite()
+		},
+		nil,
+		nil,
+		nil,
+	)
+	defer srv.Close()
+
+	qAddr, err := srv.StartDirectQUIC(ctx, "127.0.0.1:0", "www.microsoft.com")
+	if err != nil {
+		t.Fatalf("StartDirectQUIC: %v", err)
+	}
+	_, portStr, _ := net.SplitHostPort(qAddr.String())
+	portNum, _ := strconv.Atoi(portStr)
+
+	ep := carrier.Endpoint{
+		Name:           "direct-quic-race",
+		URL:            "https://127.0.0.1:" + portStr,
+		Transport:      "spectra",
+		SpectraMode:    "direct",
+		DirectPort:     portNum,
+		DirectZeroCopy: true,
+		RealitySNI:     "www.microsoft.com",
+	}
+	cs, err := DialSession(ctx, ep, HandshakeConfig{
+		PSK:            psk,
+		CipherID:       acrypto.CipherXChaCha20,
+		PQLevel:        "768",
+		DirectMode:     true,
+		DirectZeroCopy: true,
+		DatagramCap:    true,
+	}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession Direct QUIC: %v", err)
+	}
+	defer cs.Close()
+
+	// Subcase 1: Server-speaks-first (Read called before openTimer triggers ensureOpened).
+	st1, err := cs.OpenStream(ctx, "server-speaks-first.local", 22)
+	if err != nil {
+		t.Fatalf("OpenStream server-first: %v", err)
+	}
+	defer st1.Close()
+	_ = st1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got1, err := io.ReadAll(st1)
+	if err != nil || string(got1) != "HELLO-FROM-SERVER-FIRST" {
+		t.Fatalf("server-speaks-first failed: err=%v got=%q", err, string(got1))
+	}
+
+	// Subcase 2: Concurrent Read + Write (SOCKS5 / HTTP CONNECT splice pattern).
+	st2, err := cs.OpenStream(ctx, "echo.local", 443)
+	if err != nil {
+		t.Fatalf("OpenStream echo: %v", err)
+	}
+	defer st2.Close()
+	_ = st2.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	payload := bytes.Repeat([]byte("DIRECT-QUIC-SPLICE-ECHO-"), 2048) // 48 KiB
+	readDone := make(chan struct {
+		data []byte
+		err  error
+	}, 1)
+	go func() {
+		d, rerr := io.ReadAll(st2)
+		readDone <- struct {
+			data []byte
+			err  error
+		}{d, rerr}
+	}()
+	// Yield briefly so Read enters before ensureOpened runs.
+	time.Sleep(2 * time.Millisecond)
+	if _, err := st2.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := st2.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	res := <-readDone
+	if res.err != nil || !bytes.Equal(res.data, payload) {
+		t.Fatalf("concurrent echo failed: err=%v got=%d want=%d", res.err, len(res.data), len(payload))
+	}
+}

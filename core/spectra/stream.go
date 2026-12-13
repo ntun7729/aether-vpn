@@ -43,7 +43,7 @@ type Stream struct {
 	closeOnce sync.Once
 
 	// Underlying transport legs (either qStream for Direct QUIC, or HTTP pipe/response for H3/H2/REALITY)
-	qStream *quic.Stream
+	qStream atomic.Pointer[quic.Stream]
 
 	// Write path
 	writeMu     sync.Mutex
@@ -198,10 +198,10 @@ func newServerQUICStream(
 		onClose:        onClose,
 		ctx:            sctx,
 		cancel:         scancel,
-		qStream:        qs,
 		leftover:       initialData,
 		readDeadCh:     make(chan struct{}, 1),
 	}
+	st.qStream.Store(qs)
 	st.opened = true
 	st.openedFlag.Store(true)
 	return st
@@ -319,7 +319,6 @@ func (st *Stream) ensureOpened(initialPayload []byte) (bool, error) {
 
 	// Branch 1: Direct VPS Obfuscated Raw QUIC (native 1:1 *quic.Stream)
 	if qs, qerr := st.clientSess.openDirectQUICStream(st.ctx); qerr == nil && qs != nil {
-		st.qStream = qs
 		if _, werr := qs.Write(envWire); werr != nil {
 			_ = qs.Close()
 			qs.CancelRead(0)
@@ -331,6 +330,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) (bool, error) {
 			st.openMu.Unlock()
 			return false, werr
 		}
+		st.qStream.Store(qs)
 		if st.onTx != nil {
 			st.onTx(int64(len(envWire)))
 		}
@@ -699,8 +699,8 @@ func (st *Stream) abortSplitPair(err error) {
 }
 
 func (st *Stream) writeFramedBytesLocked(wire []byte, flush bool) error {
-	if st.qStream != nil {
-		n, err := st.qStream.Write(wire)
+	if qs := st.qStream.Load(); qs != nil {
+		n, err := qs.Write(wire)
 		if n > 0 && st.onTx != nil {
 			st.onTx(int64(n))
 		}
@@ -730,8 +730,8 @@ func (st *Stream) writeFramedBytesLocked(wire []byte, flush bool) error {
 }
 
 func (st *Stream) writeRawLocked(p []byte) (int, error) {
-	if st.qStream != nil {
-		n, err := st.qStream.Write(p)
+	if qs := st.qStream.Load(); qs != nil {
+		n, err := qs.Write(p)
 		if n > 0 && st.onTx != nil {
 			st.onTx(int64(n))
 		}
@@ -781,7 +781,8 @@ func (st *Stream) CloseWrite() error {
 	}
 	st.writeClosed = true
 	var firstErr error
-	if !st.txRaw && st.sc != nil && (st.qStream != nil || st.isServer || st.pipe != nil) {
+	qs := st.qStream.Load()
+	if !st.txRaw && st.sc != nil && (qs != nil || st.isServer || st.pipe != nil) {
 		wire, err := st.sc.EncodeChunk(st.txBuf, nil, FlagFIN, 0)
 		if err != nil {
 			firstErr = err
@@ -792,8 +793,8 @@ func (st *Stream) CloseWrite() error {
 			}
 		}
 	}
-	if st.qStream != nil {
-		if cerr := st.qStream.Close(); cerr != nil && firstErr == nil {
+	if qs != nil {
+		if cerr := qs.Close(); cerr != nil && firstErr == nil {
 			firstErr = cerr
 		}
 	} else if !st.isServer && st.pipe != nil {
@@ -828,32 +829,39 @@ func (st *Stream) Read(p []byte) (int, error) {
 	}
 
 	var reader io.Reader
-	if st.qStream != nil {
-		reader = st.qStream
+	if !st.isServer && !st.openedFlag.Load() {
+		// Give local Write() (e.g. Chrome's TLS ClientHello arriving 0.2-3ms after SYN-ACK on Android TUN)
+		// a brief window to open with 0-RTT piggybacking; openTimer triggers automatically at 5ms for
+		// server-speaks-first protocols (SSH/SMTP) if Write() hasn't arrived!
+		select {
+		case <-st.openedCh:
+		case <-st.ctx.Done():
+			return 0, net.ErrClosed
+		}
+		st.openMu.Lock()
+		oerr := st.openErr
+		st.openMu.Unlock()
+		if oerr != nil {
+			return 0, oerr
+		}
+	}
+	if qs := st.qStream.Load(); qs != nil {
+		// Stop any pre-open fallback timer once the native QUIC stream handles read deadlines directly.
+		st.readDeadMu.Lock()
+		if st.readTimer != nil {
+			st.readTimer.Stop()
+			st.readTimer = nil
+		}
+		st.readDeadMu.Unlock()
+		reader = qs
 		if dl := st.readDeadline.Load(); dl > 0 {
-			_ = st.qStream.SetReadDeadline(time.Unix(0, dl))
+			_ = qs.SetReadDeadline(time.Unix(0, dl))
 		} else {
-			_ = st.qStream.SetReadDeadline(time.Time{})
+			_ = qs.SetReadDeadline(time.Time{})
 		}
 	} else if st.isServer {
 		reader = st.reqBody
 	} else {
-		// Give local Write() (e.g. Chrome's TLS ClientHello arriving 0.2-3ms after SYN-ACK on Android TUN)
-		// a brief window to open with 0-RTT piggybacking; openTimer triggers automatically at 12ms for
-		// server-speaks-first protocols (SSH/SMTP) if Write() hasn't arrived!
-		if !st.openedFlag.Load() {
-			select {
-			case <-st.openedCh:
-			case <-st.ctx.Done():
-				return 0, net.ErrClosed
-			}
-			st.openMu.Lock()
-			oerr := st.openErr
-			st.openMu.Unlock()
-			if oerr != nil {
-				return 0, oerr
-			}
-		}
 		// Wait for HTTP response headers with a 12s stall watchdog (server ALWAYS flushes 200 OK + ready frame
 		// immediately upon receiving the opening envelope). Evicts dead QUIC/H2 connections instead of hanging!
 		hdrWatch := time.NewTimer(12 * time.Second)
@@ -1033,10 +1041,17 @@ func (st *Stream) Close() error {
 		st.openMu.Unlock()
 		st.cancel()
 		st.abortInput()
-		if st.qStream != nil {
-			st.qStream.CancelRead(0)
-			st.qStream.CancelWrite(0)
-			_ = st.qStream.Close()
+		st.writeMu.Lock()
+		wasWriteClosed := st.writeClosed
+		st.writeMu.Unlock()
+		if qs := st.qStream.Load(); qs != nil {
+			if !st.cleanEOF.Load() {
+				qs.CancelRead(0)
+			}
+			if !wasWriteClosed {
+				qs.CancelWrite(0)
+			}
+			_ = qs.Close()
 		}
 		if ap != nil {
 			ap.CloseBoth()
@@ -1099,8 +1114,15 @@ func (st *Stream) SetReadDeadline(t time.Time) error {
 	}
 	st.readDeadline.Store(dlNs)
 	st.readTimedOut.Store(false)
-	if st.qStream != nil {
-		_ = st.qStream.SetReadDeadline(t)
+	qs := st.qStream.Load()
+	if qs != nil {
+		_ = qs.SetReadDeadline(t)
+		st.readDeadMu.Lock()
+		if st.readTimer != nil {
+			st.readTimer.Stop()
+			st.readTimer = nil
+		}
+		st.readDeadMu.Unlock()
 	} else if st.isServer && st.rw != nil && !st.rcDeadlineUnsupported.Load() {
 		if err := http.NewResponseController(st.rw).SetReadDeadline(t); err != nil {
 			if errors.Is(err, http.ErrNotSupported) {
@@ -1111,7 +1133,7 @@ func (st *Stream) SetReadDeadline(t time.Time) error {
 		}
 	}
 	// Stream-owned resettable fallback timer so deadlines set/extended/cleared mid-Read work dynamically!
-	if st.qStream == nil && (!st.isServer || st.rcDeadlineUnsupported.Load()) {
+	if qs == nil && (!st.isServer || st.rcDeadlineUnsupported.Load()) {
 		st.readDeadMu.Lock()
 		if st.readTimer != nil {
 			st.readTimer.Stop()
@@ -1146,8 +1168,8 @@ func (st *Stream) SetReadDeadline(t time.Time) error {
 	return nil
 }
 func (st *Stream) SetWriteDeadline(t time.Time) error {
-	if st.qStream != nil {
-		return st.qStream.SetWriteDeadline(t)
+	if qs := st.qStream.Load(); qs != nil {
+		return qs.SetWriteDeadline(t)
 	}
 	if st.isServer && st.rw != nil {
 		err := http.NewResponseController(st.rw).SetWriteDeadline(t)
