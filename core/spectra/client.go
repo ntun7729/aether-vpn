@@ -1689,15 +1689,24 @@ func (s *ClientSession) acquireSplitTransport(st *Stream, ep carrier.Endpoint, h
 // launchSplitDownloadStream opens the Download leg on DownloadURL (tiny fixed open envelope body,
 // streaming all remote->client encrypted chunks back in resp.Body).
 func (s *ClientSession) launchSplitDownloadStream(st *Stream, dlEnvWire []byte) {
+	dialGen := st.netGen
 	_, dlEp := s.currentSplitEndpoints()
 	rt, h3Lease, h2Lease, err := s.acquireSplitTransport(st, dlEp, s.dlHost, s.dlPort, s.dlCleartext, false)
 	if err != nil {
+		if s.netGen.Load() == dialGen && st.splitErrRecorded.CompareAndSwap(false, true) {
+			s.edgeMetrics.recordSplitError(s.useH3.Load())
+		}
 		st.abortSplitPair(err)
 		return
 	}
+	usedH3 := h3Lease != nil
+	s.edgeMetrics.recordSplitOpen(usedH3)
 	reqURL := s.nextEdgeURLFor(s.dlBaseURL, dlEp)
 	req, err := http.NewRequestWithContext(st.ctx, http.MethodPost, reqURL, bytes.NewReader(dlEnvWire))
 	if err != nil {
+		if s.netGen.Load() == dialGen && st.splitErrRecorded.CompareAndSwap(false, true) {
+			s.edgeMetrics.recordSplitError(usedH3)
+		}
 		st.abortSplitPair(err)
 		return
 	}
@@ -1709,9 +1718,15 @@ func (s *ClientSession) launchSplitDownloadStream(st *Stream, dlEnvWire []byte) 
 	req.Header.Set("Cache-Control", "no-store, no-transform")
 	req.ContentLength = int64(len(dlEnvWire))
 
+	tRT := time.Now()
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		if !st.closed.Load() && st.ctx.Err() == nil {
+			if s.netGen.Load() == dialGen && st.splitErrRecorded.CompareAndSwap(false, true) {
+				s.edgeMetrics.recordSplitError(usedH3)
+			} else if s.netGen.Load() != dialGen {
+				s.edgeMetrics.recordStaleGenDrop()
+			}
 			if h3Lease != nil {
 				h3Lease.MarkBroken()
 			}
@@ -1723,9 +1738,23 @@ func (s *ClientSession) launchSplitDownloadStream(st *Stream, dlEnvWire []byte) 
 		return
 	}
 	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		if s.netGen.Load() == dialGen && st.splitErrRecorded.CompareAndSwap(false, true) {
+			s.edgeMetrics.recordSplitError(usedH3)
+		} else if s.netGen.Load() != dialGen {
+			s.edgeMetrics.recordStaleGenDrop()
+		}
 		_ = resp.Body.Close()
 		st.abortSplitPair(ErrAuthFailed)
 		return
+	}
+	hdrDur := time.Since(tRT)
+	if startNs := st.openStartNs.Load(); startNs > 0 {
+		hdrDur = time.Since(time.Unix(0, startNs))
+	}
+	if s.netGen.Load() == dialGen {
+		s.edgeMetrics.recordSplitRespHeaders(dialGen, hdrDur)
+	} else {
+		s.edgeMetrics.recordStaleGenDrop()
 	}
 	st.setHTTPResponse(resp, nil)
 }
@@ -1733,16 +1762,24 @@ func (s *ClientSession) launchSplitDownloadStream(st *Stream, dlEnvWire []byte) 
 // launchSplitUploadStream opens the Upload leg on UploadURL (streaming all client->remote encrypted
 // chunks up in req.Body; server returns 200 OK ready chunk and closes cleanly when upload hits FIN).
 func (s *ClientSession) launchSplitUploadStream(st *Stream, body *asyncPipe) {
+	dialGen := st.netGen
 	ulEp, _ := s.currentSplitEndpoints()
 	rt, h3Lease, h2Lease, err := s.acquireSplitTransport(st, ulEp, s.ulHost, s.ulPort, s.ulCleartext, true)
 	if err != nil {
+		if s.netGen.Load() == dialGen && st.splitErrRecorded.CompareAndSwap(false, true) {
+			s.edgeMetrics.recordSplitError(s.useH3.Load())
+		}
 		body.CloseBoth()
 		st.abortSplitPair(err)
 		return
 	}
+	usedH3 := h3Lease != nil
 	reqURL := s.nextEdgeURLFor(s.ulBaseURL, ulEp)
 	req, err := http.NewRequestWithContext(st.ctx, http.MethodPost, reqURL, body)
 	if err != nil {
+		if s.netGen.Load() == dialGen && st.splitErrRecorded.CompareAndSwap(false, true) {
+			s.edgeMetrics.recordSplitError(usedH3)
+		}
 		body.CloseBoth()
 		st.abortSplitPair(err)
 		return
@@ -1758,6 +1795,11 @@ func (s *ClientSession) launchSplitUploadStream(st *Stream, body *asyncPipe) {
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		if !st.closed.Load() && st.ctx.Err() == nil {
+			if s.netGen.Load() == dialGen && st.splitErrRecorded.CompareAndSwap(false, true) {
+				s.edgeMetrics.recordSplitError(usedH3)
+			} else if s.netGen.Load() != dialGen {
+				s.edgeMetrics.recordStaleGenDrop()
+			}
 			if h3Lease != nil {
 				h3Lease.MarkBroken()
 			}
@@ -1770,6 +1812,11 @@ func (s *ClientSession) launchSplitUploadStream(st *Stream, body *asyncPipe) {
 		return
 	}
 	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		if s.netGen.Load() == dialGen && st.splitErrRecorded.CompareAndSwap(false, true) {
+			s.edgeMetrics.recordSplitError(usedH3)
+		} else if s.netGen.Load() != dialGen {
+			s.edgeMetrics.recordStaleGenDrop()
+		}
 		_ = resp.Body.Close()
 		body.CloseBoth()
 		st.abortSplitPair(ErrAuthFailed)

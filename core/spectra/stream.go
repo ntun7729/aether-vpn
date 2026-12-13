@@ -94,8 +94,11 @@ type Stream struct {
 	laneBulk             bool
 	laneClosed           bool
 	netGen               uint64
+	isSplit              bool
 	openStartNs          atomic.Int64
 	firstPayloadRecorded atomic.Bool
+	splitErrRecorded     atomic.Bool
+	splitAbortRecorded   atomic.Bool
 	cleanEOF             atomic.Bool
 	openFailed           atomic.Bool
 	sampleBytes          int64
@@ -381,6 +384,8 @@ func (st *Stream) ensureOpened(initialPayload []byte) (bool, error) {
 		}
 		ap := newAsyncPipe(256 * 1024)
 		st.pipe = ap
+		st.isSplit = true
+		st.openStartNs.Store(time.Now().UnixNano())
 		st.opened = true
 		st.openedFlag.Store(true)
 		close(st.openedCh)
@@ -676,7 +681,7 @@ func (st *Stream) detachLane() {
 
 // abortSplitPair tears down both legs of a split 2-domain stream atomically when either leg fails.
 func (st *Stream) abortSplitPair(err error) {
-	if st.clientSess != nil && !st.closed.Load() {
+	if st.clientSess != nil && !st.closed.Load() && st.splitAbortRecorded.CompareAndSwap(false, true) {
 		st.clientSess.edgeMetrics.recordSplitPairAbort()
 	}
 	if err == nil {
@@ -919,7 +924,12 @@ func (st *Stream) Read(p []byte) (int, error) {
 		if n > 0 {
 			if !st.isServer && st.clientSess != nil && st.firstPayloadRecorded.CompareAndSwap(false, true) {
 				if startNs := st.openStartNs.Load(); startNs > 0 {
-					st.clientSess.edgeMetrics.recordFirstPayload(st.netGen, time.Since(time.Unix(0, startNs)))
+					dur := time.Since(time.Unix(0, startNs))
+					if st.isSplit {
+						st.clientSess.edgeMetrics.recordSplitFirstPayload(st.netGen, dur)
+					} else {
+						st.clientSess.edgeMetrics.recordFirstPayload(st.netGen, dur)
+					}
 				}
 			}
 			if st.onRx != nil {
@@ -958,7 +968,12 @@ func (st *Stream) Read(p []byte) (int, error) {
 		if len(payload) > 0 {
 			if !st.isServer && st.clientSess != nil && st.firstPayloadRecorded.CompareAndSwap(false, true) {
 				if startNs := st.openStartNs.Load(); startNs > 0 {
-					st.clientSess.edgeMetrics.recordFirstPayload(st.netGen, time.Since(time.Unix(0, startNs)))
+					dur := time.Since(time.Unix(0, startNs))
+					if st.isSplit {
+						st.clientSess.edgeMetrics.recordSplitFirstPayload(st.netGen, dur)
+					} else {
+						st.clientSess.edgeMetrics.recordFirstPayload(st.netGen, dur)
+					}
 				}
 			}
 			st.trackStreamIO(int64(len(payload)))

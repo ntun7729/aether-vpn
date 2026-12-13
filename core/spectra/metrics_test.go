@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -265,4 +267,194 @@ func (a *atomicBoolInt) Load() bool {
 	b := a.v
 	a.mu.Unlock()
 	return b
+}
+
+// Round 9: Concurrent generation resets and sample writes must never yield a snapshot whose
+// WindowGeneration disagrees with the duration samples inside its rolling windows.
+func TestEdgeMetricsSnapshotNeverMixesGenerations(t *testing.T) {
+	var m EdgeMetrics
+	var done atomic.Bool
+	var mismatch atomic.Value
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !done.Load() {
+			snap := m.Snapshot(m.activeWindow().gen, [3]int32{}, [3]int32{}, [4]int32{}, [4]int32{})
+			if snap.DataFirstPayloadUs.WindowSamples > 0 {
+				want := int64(snap.WindowGeneration)
+				if snap.DataFirstPayloadUs.LastUs != want || snap.DataFirstPayloadUs.MaxUs != want {
+					mismatch.CompareAndSwap(nil, [3]int64{want, snap.DataFirstPayloadUs.LastUs, snap.DataFirstPayloadUs.MaxUs})
+					return
+				}
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	for g := uint64(1); g < 3000; g++ {
+		if mismatch.Load() != nil {
+			break
+		}
+		m.ResetForGeneration(g)
+		m.recordFirstPayload(g, time.Duration(g)*time.Microsecond)
+		runtime.Gosched()
+	}
+	done.Store(true)
+	wg.Wait()
+
+	if v := mismatch.Load(); v != nil {
+		arr := v.([3]int64)
+		t.Fatalf("mixed-generation snapshot detected: WindowGeneration=%d but LastUs=%d MaxUs=%d", arr[0], arr[1], arr[2])
+	}
+}
+
+// Round 9: Split 2-domain streams must record distinct split header/payload/error/abort timings
+// cleanly without leaving split benchmarks empty or double-counting paired rejections.
+func TestEdgeMetricsSplitModeInstrumentationAndErrors(t *testing.T) {
+	psk := make([]byte, 32)
+	for i := range psk {
+		psk[i] = byte(0x55 + i)
+	}
+
+	var decoyDL atomic.Bool
+	sv := NewServer(
+		psk,
+		func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) },
+		func(ctx context.Context, sess *ServerSession, st *Stream, addr Address) {
+			defer st.Close()
+			if addr.Host == "split-hang.internal.example" {
+				_, _ = st.Write([]byte("yo"))
+				<-ctx.Done()
+				return
+			}
+			_, _ = io.Copy(st, st)
+			_ = st.CloseWrite()
+		},
+		nil,
+		nil,
+		nil,
+	)
+	defer sv.Close()
+
+	h2cServer := newH2CTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if decoyDL.Load() {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>decoy</html>"))
+			return
+		}
+		sv.ServeHTTP(w, r)
+	})
+	defer h2cServer.Close()
+
+	// Distinct upload ("localhost") and download ("127.0.0.1") hostnames hitting the same local server.
+	dlURL := h2cServer.URL + "/ws/sync"
+	ulURL := strings.Replace(dlURL, "127.0.0.1", "localhost", 1)
+
+	ep := carrier.Endpoint{
+		Name:        "local-split-h2c",
+		URL:         dlURL,
+		DomainMode:  "split",
+		UploadURL:   ulURL,
+		DownloadURL: dlURL,
+		PSK:         string(psk),
+		SpectraMode: "edge",
+		OuterPolicy: transportpolicy.OuterRequireH2,
+	}
+	hsCfg := HandshakeConfig{
+		PSK:      psk,
+		CipherID: acrypto.CipherXChaCha20,
+		PQLevel:  "768",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sess, err := DialSession(ctx, ep, hsCfg, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession split failed: %v", err)
+	}
+	defer sess.Close()
+	if !sess.splitDomain {
+		t.Fatal("expected splitDomain=true")
+	}
+
+	// 1. Clean split EOF echo.
+	stEOF, err := sess.OpenStream(ctx, "split-echo.internal.example", 443)
+	if err != nil {
+		t.Fatalf("OpenStream split EOF: %v", err)
+	}
+	if _, err := stEOF.Write([]byte("ping")); err != nil {
+		_ = stEOF.Close()
+		t.Fatalf("Write split EOF: %v", err)
+	}
+	if err := stEOF.CloseWrite(); err != nil {
+		_ = stEOF.Close()
+		t.Fatalf("CloseWrite split EOF: %v", err)
+	}
+	got, err := io.ReadAll(stEOF)
+	if err != nil || string(got) != "ping" {
+		_ = stEOF.Close()
+		t.Fatalf("ReadAll split EOF: got=%q err=%v", string(got), err)
+	}
+	_ = stEOF.Close()
+
+	snap := sess.EdgeMetrics()
+	if snap.SplitOpensH2 != 1 || snap.SplitRespHeadersUs.TotalCount != 1 || snap.SplitFirstPayloadUs.TotalCount != 1 {
+		t.Fatalf("split metrics missing on clean echo: opens=%d hdr=%+v payload=%+v",
+			snap.SplitOpensH2, snap.SplitRespHeadersUs, snap.SplitFirstPayloadUs)
+	}
+	if snap.DataRespHeadersUs.TotalCount != 0 || snap.DataFirstPayloadUs.TotalCount != 0 {
+		t.Fatalf("split stream polluted single-domain counters: hdr=%+v payload=%+v", snap.DataRespHeadersUs, snap.DataFirstPayloadUs)
+	}
+	if snap.StreamsCleanEOF != 1 || snap.StreamsAbortedWithLease != 0 {
+		t.Fatalf("split clean EOF misclassified: cleanEOF=%d aborted=%d", snap.StreamsCleanEOF, snap.StreamsAbortedWithLease)
+	}
+
+	// 2. Split abort with active leases.
+	stAbort, err := sess.OpenStream(ctx, "split-hang.internal.example", 443)
+	if err != nil {
+		t.Fatalf("OpenStream split abort: %v", err)
+	}
+	var buf [8]byte
+	if n, err := stAbort.Read(buf[:]); err != nil || string(buf[:n]) != "yo" {
+		_ = stAbort.Close()
+		t.Fatalf("expected split greeting, got n=%d err=%v", n, err)
+	}
+	_ = stAbort.Close()
+
+	snap = sess.EdgeMetrics()
+	if snap.StreamsAbortedWithLease != 1 || snap.AbortToLeaseReleaseUs.TotalCount != 1 {
+		t.Fatalf("split lease-backed abort not recorded: aborted=%d samples=%+v", snap.StreamsAbortedWithLease, snap.AbortToLeaseReleaseUs)
+	}
+
+	// 3. Split decoy rejection must be counted once as SplitErrorsH2 + StreamsOpenFailed, never as valid headers.
+	decoyDL.Store(true)
+	stDecoy, err := sess.OpenStream(ctx, "split-decoy.internal.example", 443)
+	if err != nil {
+		t.Fatalf("OpenStream split decoy: %v", err)
+	}
+	if _, rerr := stDecoy.Read(buf[:]); rerr == nil {
+		_ = stDecoy.Close()
+		t.Fatal("expected split decoy to fail Read")
+	}
+	_ = stDecoy.Close()
+	decoyDL.Store(false)
+
+	snap = sess.EdgeMetrics()
+	if snap.SplitErrorsH2 != 1 {
+		t.Fatalf("expected split decoy rejection counted once in SplitErrorsH2, got %d", snap.SplitErrorsH2)
+	}
+	if snap.SplitRespHeadersUs.TotalCount != 2 {
+		t.Fatalf("split decoy polluted valid SplitRespHeadersUs: got %d, want 2", snap.SplitRespHeadersUs.TotalCount)
+	}
+
+	// 4. Roaming resets split rolling windows cleanly.
+	sess.reconnecting.Store(true)
+	sess.TriggerRoaming()
+	snapRoam := sess.EdgeMetrics()
+	if snapRoam.WindowGeneration != 1 || snapRoam.SplitRespHeadersUs.TotalCount != 0 || snapRoam.SplitFirstPayloadUs.TotalCount != 0 {
+		t.Fatalf("roaming did not reset split rolling windows: %+v", snapRoam)
+	}
 }

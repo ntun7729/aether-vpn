@@ -23,7 +23,6 @@ type DurationSummary struct {
 
 type durationRing struct {
 	mu      sync.Mutex
-	gen     uint64
 	samples [durationRingSize]int64
 	pos     int
 	filled  int
@@ -31,29 +30,12 @@ type durationRing struct {
 	lastUs  int64
 }
 
-func (r *durationRing) resetForGeneration(gen uint64) {
-	r.mu.Lock()
-	if gen > r.gen {
-		r.gen = gen
-		r.pos = 0
-		r.filled = 0
-		r.count = 0
-		r.lastUs = 0
-	}
-	r.mu.Unlock()
-}
-
-// record appends d if sampleGen matches the ring's active generation. Returns false if dropped as stale.
-func (r *durationRing) record(sampleGen uint64, d time.Duration) bool {
+func (r *durationRing) record(d time.Duration) {
 	us := d.Microseconds()
 	if us < 1 {
 		us = 1
 	}
 	r.mu.Lock()
-	if sampleGen != r.gen {
-		r.mu.Unlock()
-		return false
-	}
 	r.samples[r.pos] = us
 	r.pos = (r.pos + 1) % durationRingSize
 	if r.filled < durationRingSize {
@@ -62,7 +44,6 @@ func (r *durationRing) record(sampleGen uint64, d time.Duration) bool {
 	r.count++
 	r.lastUs = us
 	r.mu.Unlock()
-	return true
 }
 
 func (r *durationRing) snapshot() DurationSummary {
@@ -95,10 +76,22 @@ func (r *durationRing) snapshot() DurationSummary {
 	}
 }
 
+// metricsGenWindow bundles one generation label with all its rolling duration rings so Snapshot
+// and sample recorders always observe a single consistent generation atomically.
+type metricsGenWindow struct {
+	gen               uint64
+	controlHandshake  durationRing
+	dataRespHeaders   durationRing
+	dataFirstPayload  durationRing
+	splitRespHeaders  durationRing
+	splitFirstPayload durationRing
+	abortRelease      durationRing
+}
+
 // EdgeMetrics holds passive timing and transport-decision counters for Spectra Edge sessions.
 // It never alters scheduling behavior and never records URLs, destinations, or credentials.
 type EdgeMetrics struct {
-	windowGen atomic.Uint64
+	curWindow atomic.Pointer[metricsGenWindow]
 
 	// Lifetime event counters
 	controlDialsH3          atomic.Uint64
@@ -110,39 +103,45 @@ type EdgeMetrics struct {
 	dataFallbacksToH2       atomic.Uint64
 	dataErrorsH3            atomic.Uint64
 	dataErrorsH2            atomic.Uint64
+	splitOpensH3            atomic.Uint64
+	splitOpensH2            atomic.Uint64
+	splitErrorsH3           atomic.Uint64
+	splitErrorsH2           atomic.Uint64
 	splitPairAborts         atomic.Uint64
 	staleGenDrops           atomic.Uint64
 	streamsCleanEOF         atomic.Uint64
 	streamsClosedPreOpen    atomic.Uint64
 	streamsAbortedWithLease atomic.Uint64
 	streamsOpenFailed       atomic.Uint64
-
-	// Generation-scoped rolling duration windows
-	controlHandshake durationRing
-	dataRespHeaders  durationRing
-	dataFirstPayload durationRing
-	abortRelease     durationRing
 }
 
-// ResetForGeneration advances the rolling timing windows to gen so prior-network samples never
-// contaminate post-roaming latency percentiles.
+func (m *EdgeMetrics) activeWindow() *metricsGenWindow {
+	if w := m.curWindow.Load(); w != nil {
+		return w
+	}
+	initW := &metricsGenWindow{gen: 0}
+	if m.curWindow.CompareAndSwap(nil, initW) {
+		return initW
+	}
+	return m.curWindow.Load()
+}
+
+// ResetForGeneration atomically publishes a fresh generation window object containing all
+// rolling duration rings so snapshots can never mix generations.
 func (m *EdgeMetrics) ResetForGeneration(gen uint64) {
 	if m == nil {
 		return
 	}
 	for {
-		cur := m.windowGen.Load()
-		if gen <= cur {
+		cur := m.activeWindow()
+		if gen <= cur.gen {
 			return
 		}
-		if m.windowGen.CompareAndSwap(cur, gen) {
-			break
+		next := &metricsGenWindow{gen: gen}
+		if m.curWindow.CompareAndSwap(cur, next) {
+			return
 		}
 	}
-	m.controlHandshake.resetForGeneration(gen)
-	m.dataRespHeaders.resetForGeneration(gen)
-	m.dataFirstPayload.resetForGeneration(gen)
-	m.abortRelease.resetForGeneration(gen)
 }
 
 func (m *EdgeMetrics) recordControlHandshake(gen uint64, tryH3 bool, isResume bool, d time.Duration) {
@@ -162,9 +161,12 @@ func (m *EdgeMetrics) recordControlHandshake(gen uint64, tryH3 bool, isResume bo
 			m.controlDialsH2.Add(1)
 		}
 	}
-	if !m.controlHandshake.record(gen, d) {
+	w := m.activeWindow()
+	if w.gen != gen {
 		m.staleGenDrops.Add(1)
+		return
 	}
+	w.controlHandshake.record(d)
 }
 
 func (m *EdgeMetrics) recordDataOpen(usedH3 bool) {
@@ -195,22 +197,74 @@ func (m *EdgeMetrics) recordDataError(usedH3 bool) {
 	}
 }
 
+func (m *EdgeMetrics) recordSplitOpen(usedH3 bool) {
+	if m == nil {
+		return
+	}
+	if usedH3 {
+		m.splitOpensH3.Add(1)
+	} else {
+		m.splitOpensH2.Add(1)
+	}
+}
+
+func (m *EdgeMetrics) recordSplitError(usedH3 bool) {
+	if m == nil {
+		return
+	}
+	if usedH3 {
+		m.splitErrorsH3.Add(1)
+	} else {
+		m.splitErrorsH2.Add(1)
+	}
+}
+
 func (m *EdgeMetrics) recordDataRespHeaders(gen uint64, d time.Duration) {
 	if m == nil {
 		return
 	}
-	if !m.dataRespHeaders.record(gen, d) {
+	w := m.activeWindow()
+	if w.gen != gen {
 		m.staleGenDrops.Add(1)
+		return
 	}
+	w.dataRespHeaders.record(d)
 }
 
 func (m *EdgeMetrics) recordFirstPayload(gen uint64, d time.Duration) {
 	if m == nil {
 		return
 	}
-	if !m.dataFirstPayload.record(gen, d) {
+	w := m.activeWindow()
+	if w.gen != gen {
 		m.staleGenDrops.Add(1)
+		return
 	}
+	w.dataFirstPayload.record(d)
+}
+
+func (m *EdgeMetrics) recordSplitRespHeaders(gen uint64, d time.Duration) {
+	if m == nil {
+		return
+	}
+	w := m.activeWindow()
+	if w.gen != gen {
+		m.staleGenDrops.Add(1)
+		return
+	}
+	w.splitRespHeaders.record(d)
+}
+
+func (m *EdgeMetrics) recordSplitFirstPayload(gen uint64, d time.Duration) {
+	if m == nil {
+		return
+	}
+	w := m.activeWindow()
+	if w.gen != gen {
+		m.staleGenDrops.Add(1)
+		return
+	}
+	w.splitFirstPayload.record(d)
 }
 
 func (m *EdgeMetrics) recordSplitPairAbort() {
@@ -248,13 +302,17 @@ func (m *EdgeMetrics) recordAbortLeaseRelease(gen uint64, d time.Duration) {
 		return
 	}
 	m.streamsAbortedWithLease.Add(1)
-	if !m.abortRelease.record(gen, d) {
+	w := m.activeWindow()
+	if w.gen != gen {
 		m.staleGenDrops.Add(1)
+		return
 	}
+	w.abortRelease.record(d)
 }
 
 // EdgeMetricsSnapshot is an aggregate-only telemetry snapshot for baseline measurement.
-// Event counts are session-lifetime totals; DurationSummary windows are scoped to WindowGeneration.
+// Event counts are session-lifetime totals; all DurationSummary windows come atomically
+// from the single metricsGenWindow identified by WindowGeneration.
 type EdgeMetricsSnapshot struct {
 	NetworkGeneration uint64 `json:"network_generation"`
 	WindowGeneration  uint64 `json:"window_generation"`
@@ -268,6 +326,10 @@ type EdgeMetricsSnapshot struct {
 	DataFallbacksToH2       uint64 `json:"data_fallbacks_to_h2"`
 	DataErrorsH3            uint64 `json:"data_errors_h3"`
 	DataErrorsH2            uint64 `json:"data_errors_h2"`
+	SplitOpensH3            uint64 `json:"split_opens_h3"`
+	SplitOpensH2            uint64 `json:"split_opens_h2"`
+	SplitErrorsH3           uint64 `json:"split_errors_h3"`
+	SplitErrorsH2           uint64 `json:"split_errors_h2"`
 	SplitPairAborts         uint64 `json:"split_pair_aborts"`
 	StaleGenDrops           uint64 `json:"stale_gen_drops"`
 	StreamsCleanEOF         uint64 `json:"streams_clean_eof"`
@@ -278,6 +340,8 @@ type EdgeMetricsSnapshot struct {
 	ControlHandshakeUs    DurationSummary `json:"control_handshake_us"`
 	DataRespHeadersUs     DurationSummary `json:"data_resp_headers_us"`
 	DataFirstPayloadUs    DurationSummary `json:"data_first_payload_us"`
+	SplitRespHeadersUs    DurationSummary `json:"split_resp_headers_us"`
+	SplitFirstPayloadUs   DurationSummary `json:"split_first_payload_us"`
 	AbortToLeaseReleaseUs DurationSummary `json:"abort_to_lease_release_us"`
 
 	ActiveH3LaneStreams [3]int32 `json:"active_h3_lane_streams"`
@@ -294,9 +358,10 @@ func (m *EdgeMetrics) Snapshot(
 	if m == nil {
 		return EdgeMetricsSnapshot{NetworkGeneration: netGen}
 	}
+	w := m.activeWindow()
 	return EdgeMetricsSnapshot{
 		NetworkGeneration:       netGen,
-		WindowGeneration:        m.windowGen.Load(),
+		WindowGeneration:        w.gen,
 		ControlDialsH3:          m.controlDialsH3.Load(),
 		ControlDialsH2:          m.controlDialsH2.Load(),
 		ControlResumesH3:        m.controlResumesH3.Load(),
@@ -306,16 +371,22 @@ func (m *EdgeMetrics) Snapshot(
 		DataFallbacksToH2:       m.dataFallbacksToH2.Load(),
 		DataErrorsH3:            m.dataErrorsH3.Load(),
 		DataErrorsH2:            m.dataErrorsH2.Load(),
+		SplitOpensH3:            m.splitOpensH3.Load(),
+		SplitOpensH2:            m.splitOpensH2.Load(),
+		SplitErrorsH3:           m.splitErrorsH3.Load(),
+		SplitErrorsH2:           m.splitErrorsH2.Load(),
 		SplitPairAborts:         m.splitPairAborts.Load(),
 		StaleGenDrops:           m.staleGenDrops.Load(),
 		StreamsCleanEOF:         m.streamsCleanEOF.Load(),
 		StreamsClosedPreOpen:    m.streamsClosedPreOpen.Load(),
 		StreamsAbortedWithLease: m.streamsAbortedWithLease.Load(),
 		StreamsOpenFailed:       m.streamsOpenFailed.Load(),
-		ControlHandshakeUs:      m.controlHandshake.snapshot(),
-		DataRespHeadersUs:       m.dataRespHeaders.snapshot(),
-		DataFirstPayloadUs:      m.dataFirstPayload.snapshot(),
-		AbortToLeaseReleaseUs:   m.abortRelease.snapshot(),
+		ControlHandshakeUs:      w.controlHandshake.snapshot(),
+		DataRespHeadersUs:       w.dataRespHeaders.snapshot(),
+		DataFirstPayloadUs:      w.dataFirstPayload.snapshot(),
+		SplitRespHeadersUs:      w.splitRespHeaders.snapshot(),
+		SplitFirstPayloadUs:     w.splitFirstPayload.snapshot(),
+		AbortToLeaseReleaseUs:   w.abortRelease.snapshot(),
 		ActiveH3LaneStreams:     h3Streams,
 		ActiveH3LaneBulk:        h3Bulk,
 		ActiveH2LaneStreams:     h2Streams,

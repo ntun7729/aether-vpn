@@ -128,86 +128,110 @@ func TestSpectraOuterPolicyConsistentAcrossCandidateSelection(t *testing.T) {
 }
 
 func TestSpectraSplitUploadFailureCancelsPairedDownloadLeg(t *testing.T) {
-	psk := make([]byte, 32)
-	for i := range psk {
-		psk[i] = byte(0x41 + i)
-	}
-
-	// Download leg stays open/hanging until canceled; Upload leg immediately rejects with 503.
-	var dlCanceled atomic.Bool
-	dlSrv := newH2CTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-		dlCanceled.Store(true)
-	})
-	defer dlSrv.Close()
-
-	ulSrv := newH2CTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	})
-	defer ulSrv.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	s := &ClientSession{
-		ep:          carrier.Endpoint{URL: dlSrv.URL + "/ws/sync", SpectraMode: "edge", OuterPolicy: transportpolicy.OuterRequireH2},
-		baseURL:     dlSrv.URL + "/ws/sync",
-		host:        "127.0.0.1",
-		port:        "80",
-		isCleartext: true,
-		splitDomain: true,
-		ulEp:        carrier.Endpoint{URL: ulSrv.URL + "/ws/sync", OuterPolicy: transportpolicy.OuterRequireH2},
-		ulBaseURL:   ulSrv.URL + "/ws/sync",
-		ulHost:      strings.TrimPrefix(ulSrv.URL, "http://"),
-		ulCleartext: true,
-		dlEp:        carrier.Endpoint{URL: dlSrv.URL + "/ws/sync", OuterPolicy: transportpolicy.OuterRequireH2},
-		dlBaseURL:   dlSrv.URL + "/ws/sync",
-		dlHost:      strings.TrimPrefix(dlSrv.URL, "http://"),
-		dlCleartext: true,
-		psk:         psk,
-		dialTimeout: 2 * time.Second,
-		hybridBrain: carrier.NewHybridTransportBrain(),
-		ctx:         ctx,
-		cancel:      cancel,
-	}
-	// Parse exact host/port for shared H2 pool keys.
-	_, s.ulHost, s.ulPort, s.ulCleartext, _ = parseSpectraEndpoint(s.ulEp)
-	_, s.dlHost, s.dlPort, s.dlCleartext, _ = parseSpectraEndpoint(s.dlEp)
-
-	var master [32]byte
-	for i := range master {
-		master[i] = byte(0x90 + i)
-	}
-	st, err := newClientStream(ctx, s, Address{Host: "example.com", Port: 443}, 1, master, acrypto.CipherXChaCha20, false, false, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	// Trigger split open; upload 503 MUST abort the paired download leg promptly instead of hanging.
-	readDone := make(chan error, 1)
-	go func() {
-		var buf [64]byte
-		_, rerr := st.Read(buf[:])
-		readDone <- rerr
-	}()
-
-	select {
-	case err := <-readDone:
-		if err == nil {
-			t.Fatal("expected split Read to fail when upload leg rejected")
+	runSplitCancelCase := func(t *testing.T, waitForDownloadStart bool) {
+		t.Helper()
+		psk := make([]byte, 32)
+		for i := range psk {
+			psk[i] = byte(0x41 + i)
 		}
-	case <-time.After(1 * time.Second):
-		t.Fatal("split download leg hung after upload leg failed")
+
+		dlStartedCh := make(chan struct{}, 1)
+		var dlStarted, dlCanceled atomic.Bool
+		dlSrv := newH2CTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			dlStarted.Store(true)
+			select {
+			case dlStartedCh <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			dlCanceled.Store(true)
+		})
+		defer dlSrv.Close()
+
+		ulSrv := newH2CTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if waitForDownloadStart {
+				select {
+				case <-dlStartedCh:
+				case <-time.After(1 * time.Second):
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})
+		defer ulSrv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		s := &ClientSession{
+			ep:          carrier.Endpoint{URL: dlSrv.URL + "/ws/sync", SpectraMode: "edge", OuterPolicy: transportpolicy.OuterRequireH2},
+			baseURL:     dlSrv.URL + "/ws/sync",
+			host:        "127.0.0.1",
+			port:        "80",
+			isCleartext: true,
+			splitDomain: true,
+			ulEp:        carrier.Endpoint{URL: ulSrv.URL + "/ws/sync", OuterPolicy: transportpolicy.OuterRequireH2},
+			ulBaseURL:   ulSrv.URL + "/ws/sync",
+			ulCleartext: true,
+			dlEp:        carrier.Endpoint{URL: dlSrv.URL + "/ws/sync", OuterPolicy: transportpolicy.OuterRequireH2},
+			dlBaseURL:   dlSrv.URL + "/ws/sync",
+			dlCleartext: true,
+			psk:         psk,
+			dialTimeout: 2 * time.Second,
+			hybridBrain: carrier.NewHybridTransportBrain(),
+			ctx:         ctx,
+			cancel:      cancel,
+		}
+		_, s.ulHost, s.ulPort, s.ulCleartext, _ = parseSpectraEndpoint(s.ulEp)
+		_, s.dlHost, s.dlPort, s.dlCleartext, _ = parseSpectraEndpoint(s.dlEp)
+
+		var master [32]byte
+		for i := range master {
+			master[i] = byte(0x90 + i)
+		}
+		st, err := newClientStream(ctx, s, Address{Host: "example.com", Port: 443}, 1, master, acrypto.CipherXChaCha20, false, false, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		readDone := make(chan error, 1)
+		go func() {
+			var buf [64]byte
+			_, rerr := st.Read(buf[:])
+			readDone <- rerr
+		}()
+
+		select {
+		case err := <-readDone:
+			if err == nil {
+				t.Fatal("expected split Read to fail when upload leg rejected")
+			}
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("split download leg hung after upload leg failed")
+		}
+
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) && dlStarted.Load() && !dlCanceled.Load() {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if waitForDownloadStart {
+			if !dlStarted.Load() {
+				t.Fatal("barrier expected download handler to start before upload 503")
+			}
+			if !dlCanceled.Load() {
+				t.Fatal("paired in-flight download HTTP request context was not canceled when upload leg failed")
+			}
+		} else if dlStarted.Load() && !dlCanceled.Load() {
+			t.Fatal("download handler started and leaked uncanceled after upload leg failed")
+		}
 	}
 
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) && !dlCanceled.Load() {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !dlCanceled.Load() {
-		t.Fatal("paired download HTTP request context was not canceled when upload leg failed")
-	}
+	t.Run("upload_503_cancels_inflight_download", func(t *testing.T) {
+		runSplitCancelCase(t, true)
+	})
+	t.Run("upload_503_uncoordinated_never_leaks_download", func(t *testing.T) {
+		runSplitCancelCase(t, false)
+	})
 }
 
 func TestSpectraNetworkGenerationFencingResetsBrainAndDropsStaleGen(t *testing.T) {
