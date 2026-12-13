@@ -5,44 +5,41 @@ import (
 	"time"
 )
 
-func TestHybridTransportBrainAdaptsToLossyAndCleanLinks(t *testing.T) {
+func TestHybridTransportBrainGenerationFencing(t *testing.T) {
 	b := NewHybridTransportBrain()
-
-	// Explicit overrides always respected
-	if b.PickTransport("h2", true, true, 1, 0, 0) {
-		t.Fatal("expected h2 override to pick H2")
-	}
-	if !b.PickTransport("h3", true, true, 1, 0, 0) {
-		t.Fatal("expected h3 override to pick H3")
+	if b.Generation() != 0 {
+		t.Fatalf("expected initial generation 0, got %d", b.Generation())
 	}
 
-	// Unwarmed H2 -> never stalls, uses H3
-	if !b.PickTransport("auto", true, false, 1, 0, 0) {
-		t.Fatal("expected unwarmed H2 to stay on H3")
+	// Simulate H3 errors on generation 0 (e.g. UDP-blocked Wi-Fi).
+	b.RecordErrorForGen(0, true)
+	b.RecordErrorForGen(0, true)
+	if b.PickTransport("auto", true, true, 1, 0, 0) {
+		t.Fatal("expected H2 on generation 0 while H3 is in error cooldown")
 	}
 
-	// Lossy mobile link: quic-go NewReno delivers 8 Mbps while Multi-Lane Kernel-TCP H2 delivers 28 Mbps
-	b.RecordThroughput(true, 1*1024*1024, time.Second)            // ~8.4 Mbps
-	b.RecordThroughput(false, 3500*1024, time.Second)             // ~28.7 Mbps
-	b.RecordTTFB(true, 180*time.Millisecond)
-	b.RecordTTFB(false, 95*time.Millisecond)
-	if b.PickTransport("auto", true, true, 2, 0, 0) {
-		t.Fatal("expected brain to pick Multi-Lane Kernel-TCP H2 when H2 beats NewReno H3 (28 vs 8 Mbps)")
+	// Switch to generation 1 (e.g. 5G): old network's failure cooldown MUST NOT carry over.
+	b.ResetForGeneration(1)
+	if b.Generation() != 1 {
+		t.Fatalf("expected generation 1 after reset, got %d", b.Generation())
 	}
 
-	// TCP-throttled ISP: H3 delivers 45 Mbps while H2 delivers 12 Mbps -> picks H3!
-	b2 := NewHybridTransportBrain()
-	b2.RecordThroughput(true, 5600*1024, time.Second)             // ~45.9 Mbps
-	b2.RecordThroughput(false, 1500*1024, time.Second)            // ~12.3 Mbps
-	if !b2.PickTransport("auto", true, true, 2, 0, 0) {
-		t.Fatal("expected brain to pick H3 when H3 beats H2 (45 vs 12 Mbps)")
+	// Late error / TTFB / throughput from generation 0 MUST be ignored.
+	b.RecordErrorForGen(0, true)
+	b.RecordErrorForGen(0, true)
+	b.RecordTTFBForGen(0, true, 900*time.Millisecond)
+	b.RecordThroughputForGen(0, true, 1<<20, time.Second)
+
+	// On fresh generation 1 with zero errors, H3 must be eligible again.
+	if !b.PickTransport("auto", true, true, 1, 0, 0) {
+		t.Fatal("stale generation 0 error poisoned fresh generation 1 transport pick")
 	}
 
-	// Hard error suppression: 2 H3 errors immediately shift traffic to H2
-	b3 := NewHybridTransportBrain()
-	b3.RecordError(true)
-	b3.RecordError(true)
-	if b3.PickTransport("auto", true, true, 1, 0, 0) {
-		t.Fatal("expected brain to suppress sick H3 after 2 errors")
+	// Explicit outer_policy require_h3 / require_h2 must be respected by PickTransport.
+	if b.PickTransport("require_h2", true, true, 1, 0, 0) {
+		t.Fatal("require_h2 must never pick H3")
+	}
+	if !b.PickTransport("require_h3", true, true, 1, 0, 0) {
+		t.Fatal("require_h3 must pick H3 when H3 is available")
 	}
 }

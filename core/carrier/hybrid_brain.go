@@ -15,6 +15,7 @@ import (
 type HybridTransportBrain struct {
 	mu sync.Mutex
 
+	gen        uint64
 	h3Mbps     float64
 	h2Mbps     float64
 	h3TTFBMs   float64
@@ -37,17 +38,67 @@ func NewHybridTransportBrain() *HybridTransportBrain {
 	return &HybridTransportBrain{}
 }
 
-func (b *HybridTransportBrain) UpdateControlHealth(rttMs, jitterMs int64) {
+// Generation returns the current network generation observed by this brain.
+func (b *HybridTransportBrain) Generation() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	g := b.gen
+	b.mu.Unlock()
+	return g
+}
+
+// ResetForGeneration advances the brain to a newer network generation and clears prior-network
+// failure cooldowns and samples so an old network never poisons a new Wi-Fi/cellular interface.
+func (b *HybridTransportBrain) ResetForGeneration(gen uint64) {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
-	b.ctrlRTTMs = rttMs
-	b.ctrlJitMs = jitterMs
+	if gen > b.gen {
+		b.gen = gen
+		b.h3Mbps = 0
+		b.h2Mbps = 0
+		b.h3TTFBMs = 0
+		b.h2TTFBMs = 0
+		b.h3Samples = 0
+		b.h2Samples = 0
+		b.h3Errors = 0
+		b.h2Errors = 0
+		b.h3LastAt = time.Time{}
+		b.h2LastAt = time.Time{}
+		b.h3LastErr = time.Time{}
+		b.h2LastErr = time.Time{}
+		b.ctrlRTTMs = 0
+		b.ctrlJitMs = 0
+		b.lastProbe = time.Time{}
+		b.probeCount = 0
+	}
+	b.mu.Unlock()
+}
+
+func (b *HybridTransportBrain) UpdateControlHealth(rttMs, jitterMs int64) {
+	b.UpdateControlHealthForGen(b.Generation(), rttMs, jitterMs)
+}
+
+func (b *HybridTransportBrain) UpdateControlHealthForGen(gen uint64, rttMs, jitterMs int64) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if gen == b.gen {
+		b.ctrlRTTMs = rttMs
+		b.ctrlJitMs = jitterMs
+	}
 	b.mu.Unlock()
 }
 
 func (b *HybridTransportBrain) RecordTTFB(isH3 bool, ttfb time.Duration) {
+	b.RecordTTFBForGen(b.Generation(), isH3, ttfb)
+}
+
+func (b *HybridTransportBrain) RecordTTFBForGen(gen uint64, isH3 bool, ttfb time.Duration) {
 	if b == nil || ttfb <= 0 || ttfb > 15*time.Second {
 		return
 	}
@@ -57,6 +108,10 @@ func (b *HybridTransportBrain) RecordTTFB(isH3 bool, ttfb time.Duration) {
 	}
 	now := time.Now()
 	b.mu.Lock()
+	if gen != b.gen {
+		b.mu.Unlock()
+		return
+	}
 	if isH3 {
 		if b.h3TTFBMs <= 0 {
 			b.h3TTFBMs = ms
@@ -76,6 +131,10 @@ func (b *HybridTransportBrain) RecordTTFB(isH3 bool, ttfb time.Duration) {
 }
 
 func (b *HybridTransportBrain) RecordThroughput(isH3 bool, bytes int64, elapsed time.Duration) {
+	b.RecordThroughputForGen(b.Generation(), isH3, bytes, elapsed)
+}
+
+func (b *HybridTransportBrain) RecordThroughputForGen(gen uint64, isH3 bool, bytes int64, elapsed time.Duration) {
 	if b == nil || bytes < 64*1024 || elapsed < 5*time.Millisecond {
 		return
 	}
@@ -85,6 +144,10 @@ func (b *HybridTransportBrain) RecordThroughput(isH3 bool, bytes int64, elapsed 
 	}
 	now := time.Now()
 	b.mu.Lock()
+	if gen != b.gen {
+		b.mu.Unlock()
+		return
+	}
 	if isH3 {
 		if b.h3Mbps <= 0 {
 			b.h3Mbps = mbps
@@ -112,11 +175,19 @@ func (b *HybridTransportBrain) RecordThroughput(isH3 bool, bytes int64, elapsed 
 }
 
 func (b *HybridTransportBrain) RecordError(isH3 bool) {
+	b.RecordErrorForGen(b.Generation(), isH3)
+}
+
+func (b *HybridTransportBrain) RecordErrorForGen(gen uint64, isH3 bool) {
 	if b == nil {
 		return
 	}
 	now := time.Now()
 	b.mu.Lock()
+	if gen != b.gen {
+		b.mu.Unlock()
+		return
+	}
 	if isH3 {
 		b.h3Errors++
 		b.h3LastErr = now
@@ -133,9 +204,9 @@ func (b *HybridTransportBrain) RecordError(isH3 bool) {
 func (b *HybridTransportBrain) PickTransport(alpnMode string, h3Available, h2Warm bool, activeStreams, h3Bulk, h2Bulk int32) bool {
 	alpn := strings.ToLower(strings.TrimSpace(alpnMode))
 	switch alpn {
-	case "h2", "http/1.1", "http1", "h1":
+	case "require_h2", "require-h2", "strict_h2", "h2_only", "h2", "http/1.1", "http1", "h1":
 		return false
-	case "h3", "http/3", "http3", "quic":
+	case "require_h3", "require-h3", "strict_h3", "h3_only", "h3", "http/3", "http3", "quic":
 		return h3Available
 	}
 	if !h3Available {

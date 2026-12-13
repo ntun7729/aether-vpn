@@ -93,6 +93,7 @@ type Stream struct {
 	laneIdx      int
 	laneBulk     bool
 	laneClosed   bool
+	netGen       uint64
 	sampleBytes  int64
 	sampleStart  time.Time
 	totalIO      atomic.Int64
@@ -126,6 +127,10 @@ func newClientStream(
 		return nil, err
 	}
 	sctx, scancel := context.WithCancel(parentCtx)
+	var streamGen uint64
+	if sess != nil {
+		streamGen = sess.NetworkGeneration()
+	}
 	st := &Stream{
 		isServer:       false,
 		directMode:     directMode,
@@ -147,6 +152,7 @@ func newClientStream(
 		initWriteDone:  make(chan struct{}),
 		respReady:      make(chan struct{}),
 		laneIdx:        -1,
+		netGen:         streamGen,
 	}
 	// Protect openTimer under openMu to avoid data race with Close().
 	// Allow 5ms for the app's TLS ClientHello to arrive via Write() for true 0-RTT piggybacking,
@@ -613,10 +619,11 @@ func (st *Stream) trackStreamIO(n int64) {
 			if elapsed >= 15*time.Millisecond {
 				sb := st.sampleBytes
 				isH3 := st.laneIsH3
+				gen := st.netGen
 				st.sampleBytes = 0
 				st.sampleStart = time.Now()
 				st.laneMu.Unlock()
-				st.clientSess.hybridBrain.RecordThroughput(isH3, sb, elapsed)
+				st.clientSess.hybridBrain.RecordThroughputForGen(gen, isH3, sb, elapsed)
 				return
 			}
 		}
@@ -631,6 +638,7 @@ func (st *Stream) detachLane() {
 	var finalBytes int64
 	var finalElapsed time.Duration
 	var finalH3 bool
+	var finalGen uint64
 	st.laneMu.Lock()
 	st.laneClosed = true
 	if st.laneIdx >= 0 {
@@ -638,6 +646,7 @@ func (st *Stream) detachLane() {
 			finalBytes = st.sampleBytes
 			finalElapsed = time.Since(st.sampleStart)
 			finalH3 = st.laneIsH3
+			finalGen = st.netGen
 		}
 		if st.laneIsH3 && st.laneIdx < 3 {
 			st.clientSess.laneStreams[st.laneIdx].Add(-1)
@@ -654,8 +663,24 @@ func (st *Stream) detachLane() {
 	}
 	st.laneMu.Unlock()
 	if finalBytes > 0 {
-		st.clientSess.hybridBrain.RecordThroughput(finalH3, finalBytes, finalElapsed)
+		st.clientSess.hybridBrain.RecordThroughputForGen(finalGen, finalH3, finalBytes, finalElapsed)
 	}
+}
+
+// abortSplitPair tears down both legs of a split 2-domain stream atomically when either leg fails.
+func (st *Stream) abortSplitPair(err error) {
+	if err == nil {
+		err = net.ErrClosed
+	}
+	st.cancel()
+	st.openMu.Lock()
+	ap := st.pipe
+	st.openMu.Unlock()
+	if ap != nil {
+		ap.CloseBoth()
+	}
+	st.setHTTPResponse(nil, err)
+	_ = st.Close()
 }
 
 func (st *Stream) writeFramedBytesLocked(wire []byte, flush bool) error {

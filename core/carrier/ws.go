@@ -94,6 +94,7 @@ type Endpoint struct {
 	UAProfile     string `json:"ua_profile,omitempty"`     // "auto" (match uTLS), "chrome", "firefox", "safari", "ios", "api_sdk", "random"
 	CustomReferer string `json:"custom_referer,omitempty"` // Optional custom Referer / Origin disguise header
 	ALPNMode      string `json:"alpn_mode,omitempty"`      // "auto" (default), "h3", "h2", "http/1.1"
+	OuterPolicy   string `json:"outer_policy,omitempty"`   // Optional explicit policy: "adaptive" | "prefer_h3" | "require_h3" | "require_h2"
 	CustomPath    string `json:"custom_path,omitempty"`    // Optional custom camouflage path (e.g. "/api/v2/events")
 	Priority      int    `json:"priority,omitempty"`       // Lower = preferred (0=primary, 1=fallback)
 	BindInterface string `json:"bind_interface,omitempty"` // Optional Linux interface (e.g. "eth0") to bypass local TUN

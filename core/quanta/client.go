@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aether-vpn/aether/core/carrier"
+	"github.com/aether-vpn/aether/core/transportpolicy"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
 )
 
@@ -252,23 +253,21 @@ func isDirectOriginHost(host string, isClear bool) bool {
 }
 
 func candidateTransports(ep carrier.Endpoint, host string, isClear bool) []bool {
-	if isClear {
-		return []bool{false} // H2C only
-	}
 	low := strings.ToLower(strings.TrimSpace(host))
-	alpn := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
-	if strings.HasSuffix(low, ".railway.app") || strings.HasSuffix(low, ".onrender.com") {
-		return []bool{false} // Railway/Render external TLS terminates TCP H2
+	tcpOnly := strings.HasSuffix(low, ".railway.app") || strings.HasSuffix(low, ".onrender.com")
+	plan := transportpolicy.Resolve(transportpolicy.Input{
+		ProfileTransport:  "quanta",
+		OuterPolicy:       ep.OuterPolicy,
+		LegacyALPNMode:    ep.ALPNMode,
+		URL:               ep.URL,
+		Host:              host,
+		IsCleartext:       isClear,
+		DirectTCPOnlyPaaS: tcpOnly,
+	})
+	if !plan.Valid {
+		return nil
 	}
-	switch alpn {
-	case "h2", "http/1.1", "http1", "h1":
-		return []bool{false}
-	case "h3", "http/3", "http3", "quic":
-		return []bool{true, false}
-	default:
-		// Default on HTTPS CDN/Tunnel edges: prefer H3 QUIC first, seamless H2 fallback!
-		return []bool{true, false}
-	}
+	return plan.CandidateTryH3()
 }
 
 // DialSession connects a new Aether-Quanta 1:1 Zero-Mux session (trying H3 QUIC first, then H2).
