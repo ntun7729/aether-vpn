@@ -196,6 +196,8 @@ type ClientSession struct {
 	udpMode         atomic.Value // datagram | priority-lane | control
 	pathSeq         atomic.Uint64
 	h3LaneRR        atomic.Uint64
+	h2LaneRR        atomic.Uint64
+	ulLaneRR        atomic.Uint64
 	laneStreams     [3]atomic.Int32
 	laneBulk        [3]atomic.Int32
 	lane2Warming    atomic.Bool
@@ -215,8 +217,9 @@ type ClientSession struct {
 	directUDPConn *net.UDPConn
 	directMaskPC  *MaskedPacketConn
 
-	// Direct VPS REALITY H2 state
-	realityH2 *http2.Transport
+	// Direct VPS REALITY multi-lane H2 pool (lane 0 = control/express, lanes 1..3 = bulk/web isolation)
+	realityMu sync.Mutex
+	realityH2 [4]*http2.Transport
 
 	// Per-session compact UDP datagram flow tables
 	txFlows *FlowTable
@@ -523,16 +526,26 @@ func DialSession(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig
 		return nil, err
 	}
 	s.startBackgroundLoops()
-	if !s.directMode && !s.splitDomain {
+	if !s.directMode {
 		effPlan := s.effectivePolicy()
-		if effPlan.AllowH3 && s.useH3.Load() {
-			carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
-		}
-		if effPlan.AllowH2 {
-			// Zero-byte TLS prewarm of Express (Lane 0) & Bulk (Lane 1) Kernel-TCP HTTP/2 lanes
-			// so Hybrid H3+H2 adaptation can shift off NewReno QUIC under loss with 0ms handshake delay!
-			carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 0)
-			carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+		if s.splitDomain {
+			if effPlan.AllowH2 {
+				ulEp, dlEp := s.currentSplitEndpoints()
+				carrier.PrewarmSharedH2Lane(dlEp, s.dlHost, s.dlPort, s.dlCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 0)
+				carrier.PrewarmSharedH2Lane(dlEp, s.dlHost, s.dlPort, s.dlCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+				carrier.PrewarmSharedH2Lane(ulEp, s.ulHost, s.ulPort, s.ulCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 0)
+				carrier.PrewarmSharedH2Lane(ulEp, s.ulHost, s.ulPort, s.ulCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+			}
+		} else {
+			if effPlan.AllowH3 && s.useH3.Load() {
+				carrier.PrewarmSharedH3Lane(s.ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+			}
+			if effPlan.AllowH2 {
+				// Zero-byte TLS prewarm of Express (Lane 0) & Bulk (Lane 1) Kernel-TCP HTTP/2 lanes
+				// so Hybrid H3+H2 adaptation can shift off NewReno QUIC under loss with 0ms handshake delay!
+				carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 0)
+				carrier.PrewarmSharedH2Lane(s.ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+			}
 		}
 	}
 	return s, nil
@@ -799,7 +812,9 @@ func (s *ClientSession) dialDirectReality(ctx context.Context) error {
 
 	s.directMode = true
 	s.realityActive = true
-	s.realityH2 = h2Tr
+	s.realityMu.Lock()
+	s.realityH2[0] = h2Tr
+	s.realityMu.Unlock()
 	s.sid = hsState.SessionID
 	s.pqActive = pqAct
 	s.pqLevel = hsState.PQLevel
@@ -1143,8 +1158,12 @@ func (s *ClientSession) openPriorityUDPLane(slot int) {
 	ep := s.currentEndpoint()
 	plan := s.effectivePolicy()
 	dialGen := s.netGen.Load()
-	if s.realityH2 != nil {
-		rt = s.realityH2
+	if s.realityActive {
+		rtr := s.realityLaneTransport(0)
+		if rtr == nil {
+			return
+		}
+		rt = rtr
 		reqURL = fmt.Sprintf("https://%s%s", net.JoinHostPort(s.realityCoverSNI(), s.directTargetPort()), RotatingEdgePaths[1+slot])
 	} else if plan.AllowH3 && s.useH3.Load() {
 		l, lerr := carrier.AcquireSharedH3WithLimit(s.ctx, ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn)
@@ -1391,14 +1410,61 @@ func (s *ClientSession) openDirectQUICStream(ctx context.Context) (*quic.Stream,
 //   - Single / light interactive flow with no active bulk streams -> warm Lane 0 (zero CWND competition).
 //   - Bulk video/download active -> routes new interactive/seek/comment streams onto the uncongested warm lane.
 //   - Never stalls a live request on a cold/unprewarmed QUIC handshake; warms Lane 2 asynchronously only under heavy bursts.
-func (s *ClientSession) pickAdaptiveH3Lane() int {
+func (s *ClientSession) newRealityH2Transport() *http2.Transport {
 	ep := s.currentEndpoint()
-	warm1 := carrier.IsSharedH3LaneWarm(ep, s.host, s.port, MaxStreamsPerSharedConn, 1)
-	warm2 := carrier.IsSharedH3LaneWarm(ep, s.host, s.port, MaxStreamsPerSharedConn, 2)
+	dPort := s.directTargetPort()
+	coverSNI := s.realityCoverSNI()
+	return &http2.Transport{
+		DisableCompression: true,
+		ReadIdleTimeout:    20 * time.Second,
+		PingTimeout:        6 * time.Second,
+		DialTLSContext: func(dctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return DialReality(dctx, ep, s.host, dPort, coverSNI, s.psk, []string{"h2"}, s.dialTimeout)
+		},
+	}
+}
+
+func (s *ClientSession) realityLaneTransport(lane int) *http2.Transport {
+	if lane < 0 || lane >= len(s.realityH2) {
+		lane = 0
+	}
+	s.realityMu.Lock()
+	defer s.realityMu.Unlock()
+	if s.closed.Load() {
+		return nil
+	}
+	if s.realityH2[lane] == nil {
+		s.realityH2[lane] = s.newRealityH2Transport()
+	}
+	return s.realityH2[lane]
+}
+
+func (s *ClientSession) pickRealityH2Lane() int {
+	start := int(s.h2LaneRR.Add(1) % 4)
+	bestLane := start
+	bestScore := int32(1 << 30)
+	for i := 0; i < 4; i++ {
+		l := (start + i) % 4
+		sc := s.h2LaneBulk[l].Load()*100 + s.h2LaneStreams[l].Load()
+		if sc < bestScore {
+			bestScore = sc
+			bestLane = l
+		}
+	}
+	return bestLane
+}
+
+func (s *ClientSession) pickAdaptiveH3Lane() int {
+	return s.pickAdaptiveH3LaneFor(s.currentEndpoint(), s.host, s.port)
+}
+
+func (s *ClientSession) pickAdaptiveH3LaneFor(ep carrier.Endpoint, host, port string) int {
+	warm1 := carrier.IsSharedH3LaneWarm(ep, host, port, MaxStreamsPerSharedConn, 1)
+	warm2 := carrier.IsSharedH3LaneWarm(ep, host, port, MaxStreamsPerSharedConn, 2)
 	nowNs := time.Now().UnixNano()
 	if !warm2 && s.activeStreams.Load() >= 12 && nowNs-s.lastH3WarmNs.Load() >= int64(5*time.Second) && s.lane2Warming.CompareAndSwap(false, true) {
 		s.lastH3WarmNs.Store(nowNs)
-		carrier.PrewarmSharedH3Lane(ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 2, func() {
+		carrier.PrewarmSharedH3Lane(ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn, 2, func() {
 			s.lane2Warming.Store(false)
 		})
 	}
@@ -1426,15 +1492,19 @@ func (s *ClientSession) pickAdaptiveH3Lane() int {
 }
 
 func (s *ClientSession) pickAdaptiveH2Lane() int {
-	ep := s.currentEndpoint()
-	warm0 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0)
-	warm1 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1)
-	warm2 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 2)
-	warm3 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 3)
+	return s.pickAdaptiveH2LaneFor(s.currentEndpoint(), s.host, s.port, s.isCleartext)
+}
+
+func (s *ClientSession) pickAdaptiveH2LaneFor(ep carrier.Endpoint, host, port string, isClear bool) int {
+	warm0 := carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, 0)
+	warm1 := carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, 1)
+	warm2 := carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, 2)
+	warm3 := carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, 3)
 
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
+	active := s.activeStreams.Load()
 	nowNs := time.Now().UnixNano()
-	if (!warm2 || !warm3) && (s.activeStreams.Load() >= 1 || h2Bulk > 0) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
+	if (!warm2 || !warm3) && (active >= 1 || h2Bulk > 0) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
 		s.lastH2WarmNs.Store(nowNs)
 		var rem atomic.Int32
 		rem.Store(2)
@@ -1443,21 +1513,24 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 				s.h2Warming.Store(false)
 			}
 		}
-		carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 2, onDone)
-		carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3, onDone)
+		carrier.PrewarmSharedH2Lane(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn, 2, onDone)
+		carrier.PrewarmSharedH2Lane(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn, 3, onDone)
 	}
 
-	cands := [4]bool{true, warm1 || !warm0, warm2, warm3}
-	if !warm1 {
-		cands[1] = false
+	// Never trap a second concurrent stream or interactive probe behind an active/bulk stream on lane 0:
+	// allow lane 1 immediately once lane 0 has any active/bulk stream, and allow lanes 2..3 under bulk/multi-web load.
+	cands := [4]bool{
+		true,
+		warm1 || !warm0 || s.h2LaneStreams[0].Load() > 0 || s.h2LaneBulk[0].Load() > 0,
+		warm2 || h2Bulk > 0 || active >= 2,
+		warm3 || h2Bulk > 0 || active >= 3,
 	}
-	// If no H2 lane is warm yet, spread across lanes 0..1 cleanly without stalling everything on 1 socket.
-	if !warm0 && !warm1 {
-		return int(s.h3LaneRR.Add(1) % 2)
-	}
+	// Rotate tie-breaking start index across lanes so sequential post-seek requests avoid just-aborted TCP queues.
+	start := int(s.h2LaneRR.Add(1) % 4)
 	bestLane := 0
 	bestScore := int32(1 << 30)
-	for l := 0; l < 4; l++ {
+	for i := 0; i < 4; i++ {
+		l := (start + i) % 4
 		if !cands[l] {
 			continue
 		}
@@ -1480,8 +1553,16 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 	ep := s.currentEndpoint()
 	plan := s.effectivePolicy()
 	dialGen := s.netGen.Load()
-	if s.realityH2 != nil {
-		rt = s.realityH2
+	if s.realityActive {
+		rLane := s.pickRealityH2Lane()
+		rtr := s.realityLaneTransport(rLane)
+		if rtr == nil {
+			body.CloseBoth()
+			st.setHTTPResponse(nil, net.ErrClosed)
+			return
+		}
+		rt = rtr
+		st.attachLane(false, rLane)
 		reqURL = fmt.Sprintf("https://%s%s", net.JoinHostPort(s.realityCoverSNI(), s.directTargetPort()), RotatingEdgePaths[int(s.pathSeq.Add(1))%len(RotatingEdgePaths)])
 	} else {
 		h3Bulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
@@ -1647,7 +1728,13 @@ func (s *ClientSession) nextEdgeURLFor(base string, ep carrier.Endpoint) string 
 func (s *ClientSession) acquireSplitTransport(st *Stream, ep carrier.Endpoint, host, port string, isClear, isUL bool) (http.RoundTripper, *carrier.SharedH3Lease, *carrier.SharedH2Lease, error) {
 	plan := s.effectivePolicy()
 	if plan.AllowH3 && s.useH3.Load() && !isClear {
-		l, err := carrier.AcquireSharedH3WithLimit(st.ctx, ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn)
+		lane := 0
+		if !isUL {
+			lane = s.pickAdaptiveH3LaneFor(ep, host, port)
+		} else {
+			lane = int(s.ulLaneRR.Add(1) % 2)
+		}
+		l, err := carrier.AcquireSharedH3Lane(st.ctx, ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		if err == nil {
 			st.respMu.Lock()
 			if st.closed.Load() {
@@ -1661,6 +1748,9 @@ func (s *ClientSession) acquireSplitTransport(st *Stream, ep carrier.Endpoint, h
 				st.h3Lease = l
 			}
 			st.respMu.Unlock()
+			if !isUL {
+				st.attachLane(true, lane)
+			}
 			return l, l, nil, nil
 		}
 		if !plan.AllowsH2Fallback() {
@@ -1670,7 +1760,13 @@ func (s *ClientSession) acquireSplitTransport(st *Stream, ep carrier.Endpoint, h
 	if !plan.AllowH2 {
 		return nil, nil, nil, errors.New("spectra: split transport requires h3 under active policy")
 	}
-	h2l := carrier.AcquireSharedH2WithLimit(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn)
+	var h2Lane int
+	if !isUL {
+		h2Lane = s.pickAdaptiveH2LaneFor(ep, host, port, isClear)
+	} else {
+		h2Lane = int(s.ulLaneRR.Add(1) % 2)
+	}
+	h2l := carrier.AcquireSharedH2Lane(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
 	st.respMu.Lock()
 	if st.closed.Load() {
 		st.respMu.Unlock()
@@ -1683,6 +1779,9 @@ func (s *ClientSession) acquireSplitTransport(st *Stream, ep carrier.Endpoint, h
 		st.h2Lease = h2l
 	}
 	st.respMu.Unlock()
+	if !isUL {
+		st.attachLane(false, h2Lane)
+	}
 	return h2l, nil, h2l, nil
 }
 
@@ -2543,8 +2642,14 @@ func (s *ClientSession) Close() error {
 		if uc != nil {
 			_ = uc.Close()
 		}
-		if s.realityH2 != nil {
-			s.realityH2.CloseIdleConnections()
+		s.realityMu.Lock()
+		rtrs := s.realityH2
+		s.realityH2 = [4]*http2.Transport{}
+		s.realityMu.Unlock()
+		for _, rtr := range rtrs {
+			if rtr != nil {
+				rtr.CloseIdleConnections()
+			}
 		}
 	})
 	return nil

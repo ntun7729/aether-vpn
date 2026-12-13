@@ -264,3 +264,48 @@ func TestSpectraNetworkGenerationFencingResetsBrainAndDropsStaleGen(t *testing.T
 		t.Fatal("old network H3 error cooldown leaked across TriggerRoaming generation bump")
 	}
 }
+
+func TestSpectraMultiLaneIsolationForEdgeSplitAndReality(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s := &ClientSession{
+		ep:          carrier.Endpoint{URL: "http://127.0.0.1:1/ws/sync", SpectraMode: "edge"},
+		host:        "127.0.0.1",
+		port:        "1",
+		isCleartext: true,
+		hybridBrain: carrier.NewHybridTransportBrain(),
+		ctx:         ctx,
+		cancel:      cancel,
+	}
+	// Prevent background prewarm dials in unit test.
+	s.lastH2WarmNs.Store(time.Now().UnixNano())
+
+	// Even when lane 1 is not prewarmed yet, a second concurrent stream must NOT pile onto lane 0
+	// while lane 0 already has an active stream.
+	s.h2LaneStreams[0].Store(1)
+	s.activeStreams.Store(1)
+	if got := s.pickAdaptiveH2Lane(); got != 1 {
+		t.Fatalf("expected second stream to isolate onto lane 1 when lane 0 is active, got lane %d", got)
+	}
+
+	// When lane 0 and lane 1 both carry bulk downloads, a new interactive stream must escape to lane 2 or 3.
+	s.h2LaneBulk[0].Store(1)
+	s.h2LaneStreams[1].Store(1)
+	s.h2LaneBulk[1].Store(1)
+	s.activeStreams.Store(2)
+	if got := s.pickAdaptiveH2Lane(); got != 2 && got != 3 {
+		t.Fatalf("expected interactive stream to escape bulk lanes 0..1 to lane 2 or 3, got lane %d", got)
+	}
+
+	// Direct REALITY 4-lane pool must avoid bulk lanes and never reuse a saturated lane while clean lanes exist.
+	s.h2LaneStreams[2].Store(0)
+	s.h2LaneBulk[2].Store(0)
+	s.h2LaneStreams[3].Store(0)
+	s.h2LaneBulk[3].Store(0)
+	for i := 0; i < 8; i++ {
+		if got := s.pickRealityH2Lane(); got != 2 && got != 3 {
+			t.Fatalf("pickRealityH2Lane iter %d: expected clean lane 2 or 3, got %d", i, got)
+		}
+	}
+}

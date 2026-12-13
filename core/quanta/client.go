@@ -142,6 +142,7 @@ type ClientSession struct {
 	useH3           atomic.Bool
 	activeTransport atomic.Value // "quanta-h3" | "quanta-h2"
 	h3LaneRR        atomic.Uint64
+	h2LaneRR        atomic.Uint64
 	laneStreams     [3]atomic.Int32
 	laneBulk        [3]atomic.Int32
 	lane2Warming    atomic.Bool
@@ -856,8 +857,9 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 	warm3 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 3)
 
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
+	active := s.activeStreams.Load()
 	nowNs := time.Now().UnixNano()
-	if (!warm2 || !warm3) && (s.activeStreams.Load() >= 1 || h2Bulk > 0) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
+	if (!warm2 || !warm3) && (active >= 1 || h2Bulk > 0) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
 		s.lastH2WarmNs.Store(nowNs)
 		var rem atomic.Int32
 		rem.Store(2)
@@ -870,13 +872,17 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 		carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3, onDone)
 	}
 
-	if !warm0 && !warm1 {
-		return int(s.h3LaneRR.Add(1) % 2)
+	cands := [4]bool{
+		true,
+		warm1 || !warm0 || s.h2LaneStreams[0].Load() > 0 || s.h2LaneBulk[0].Load() > 0,
+		warm2 || h2Bulk > 0 || active >= 2,
+		warm3 || h2Bulk > 0 || active >= 3,
 	}
-	cands := [4]bool{true, warm1, warm2, warm3}
+	start := int(s.h2LaneRR.Add(1) % 4)
 	bestLane := 0
 	bestScore := int32(1 << 30)
-	for l := 0; l < 4; l++ {
+	for i := 0; i < 4; i++ {
+		l := (start + i) % 4
 		if !cands[l] {
 			continue
 		}
@@ -993,7 +999,8 @@ func (s *ClientSession) acquireSplitLease(ctx context.Context, isUL bool) (strin
 	if s.acquireH2SplitFn != nil {
 		h2l = s.acquireH2SplitFn(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn)
 	} else {
-		h2l = carrier.AcquireSharedH2WithLimit(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn)
+		splitLane := int(s.h2LaneRR.Add(1) % 2)
+		h2l = carrier.AcquireSharedH2Lane(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn, splitLane)
 	}
 	return reqURL, ep, nil, h2l, nil
 }

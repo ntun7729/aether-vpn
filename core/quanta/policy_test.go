@@ -256,3 +256,35 @@ func TestQuantaStrictH3AndCanceledContextNeverAcquireH2(t *testing.T) {
 		}
 	})
 }
+
+func TestQuantaH2LaneIsolationAvoidsActiveAndBulkLanes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s := &ClientSession{
+		ep:          carrier.Endpoint{URL: "http://127.0.0.1:1/ws/sync", Transport: "quanta"},
+		host:        "127.0.0.1",
+		port:        "1",
+		isCleartext: true,
+		hybridBrain: carrier.NewHybridTransportBrain(),
+		ctx:         ctx,
+		cancel:      cancel,
+	}
+	s.lastH2WarmNs.Store(time.Now().UnixNano())
+
+	// Second concurrent stream must isolate onto lane 1 even before lane 1 prewarm finishes.
+	s.h2LaneStreams[0].Store(1)
+	s.activeStreams.Store(1)
+	if got := s.pickAdaptiveH2Lane(); got != 1 {
+		t.Fatalf("expected second stream to isolate onto lane 1 when lane 0 is active, got lane %d", got)
+	}
+
+	// Under bulk load on lanes 0 and 1, interactive streams must escape onto clean lanes 2 or 3.
+	s.h2LaneBulk[0].Store(1)
+	s.h2LaneStreams[1].Store(1)
+	s.h2LaneBulk[1].Store(1)
+	s.activeStreams.Store(2)
+	if got := s.pickAdaptiveH2Lane(); got != 2 && got != 3 {
+		t.Fatalf("expected interactive stream to escape bulk lanes 0..1 to lane 2 or 3, got lane %d", got)
+	}
+}
