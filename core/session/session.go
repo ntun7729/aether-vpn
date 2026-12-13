@@ -261,7 +261,8 @@ type Session struct {
 	retiredCarriers  map[uint64]int                      // Refcount of intentionally retired attachments not yet detached
 	rotatingCarriers map[uint64]time.Time // 15s dedup window for CarriersNeedingRotation
 	carrierPlane     map[uint64]string    // Strata plane tag: "express" | "media" | "bulk"
-	carrierLastRx    map[uint64]int64     // UnixNano of last received packet per carrier
+	carrierLastRx    map[uint64]int64         // UnixNano of last received packet per carrier (throttled)
+	carrierLastRxAt  map[uint64]*atomic.Int64 // Unthrottled lock-free UnixNano of last received packet per carrier
 	carrierPingSent  map[uint64]int64     // UnixNano of unacknowledged Ping per carrier
 	carrierRTTNs     map[uint64]int64     // Per-carrier EWMA RTT in nanoseconds
 	carrierBaseRTTNs map[uint64]int64     // Per-carrier windowed-min propagation RTT (immune to self-induced queue bloat)
@@ -316,6 +317,7 @@ type Session struct {
 	// Streams
 	streamMu            sync.RWMutex
 	streams             map[uint32]*Stream
+	streamsIdleCh       chan struct{} // Signaled (non-blocking) when activeStreams drops to 0
 	activeStreams       atomic.Int32
 	closedStreamSet      map[uint32]struct{}
 	expiredEarlyStreams  map[uint32]struct{}
@@ -374,6 +376,7 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		rotatingCarriers: make(map[uint64]time.Time),
 		carrierPlane:     make(map[uint64]string),
 		carrierLastRx:    make(map[uint64]int64),
+		carrierLastRxAt:  make(map[uint64]*atomic.Int64),
 		carrierPingSent:  make(map[uint64]int64),
 		carrierRTTNs:     make(map[uint64]int64),
 		carrierBaseRTTNs: make(map[uint64]int64),
@@ -396,6 +399,7 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		udpDedupSet:      make(map[uint64]struct{}, 256),
 		carrierWait:      make(chan struct{}),
 		streams:          make(map[uint32]*Stream),
+		streamsIdleCh:    make(chan struct{}, 1),
 		closedStreamSet:  make(map[uint32]struct{}, 256),
 		connByID:         make(map[uint32]*ConnRecord, 80),
 		ctx:              ctx,
@@ -1067,9 +1071,12 @@ func (s *Session) ScaleDownCarriers(keepN int) {
 	go s.waitDrainAndClose(excess, 1500*time.Millisecond)
 }
 
-// waitDrainAndClose waits minDrain before closing draining carriers. For v3 sessions (which lack a
-// retransmitRing), if a draining carrier is still actively receiving peer frames under heavy load,
-// it extends briefly (up to 2.5s extra) until quiet for 250ms so in-flight peer data isn't RST-dropped.
+// waitDrainAndClose waits minDrain before closing draining carriers.
+// On v5 sessions, retransmitRing recovers any in-flight tail frame immediately at detach, so
+// carriers close promptly at minDrain. On v3 sessions (no retransmitRing and no peer drain-ack),
+// closing a carrier while v3 streams remain open drops frames the remote peer already queued on
+// that carrier; therefore graceful drain postpones physical close until active v3 streams finish
+// (or the session closes) and inbound traffic on the draining carriers settles.
 func (s *Session) waitDrainAndClose(toClose []carrier.Conn, minDrain time.Duration) {
 	if minDrain > 0 {
 		timer := time.NewTimer(minDrain)
@@ -1085,8 +1092,27 @@ func (s *Session) waitDrainAndClose(toClose []carrier.Conn, minDrain time.Durati
 		timer.Stop()
 	}
 	if !s.useV5Wire() && minDrain > 0 {
-		maxExtra := time.Now().Add(2500 * time.Millisecond)
-		for time.Now().Before(maxExtra) {
+		// Wait until active v3 streams complete (or session closes) so the remote v3 peer cannot
+		// lose return-path frames written onto these draining carriers.
+		if s.activeStreams.Load() > 0 {
+			poll := time.NewTicker(50 * time.Millisecond)
+			for s.activeStreams.Load() > 0 {
+				select {
+				case <-s.streamsIdleCh:
+				case <-poll.C:
+				case <-s.ctx.Done():
+					poll.Stop()
+					for _, c := range toClose {
+						_ = c.Close()
+					}
+					return
+				}
+			}
+			poll.Stop()
+		}
+		// Allow any trailing control/FIN frames already in flight on toClose to finish arriving.
+		quietDeadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(quietDeadline) {
 			activeRx := false
 			nowNs := time.Now().UnixNano()
 			s.carrierMu.RLock()
@@ -1094,16 +1120,18 @@ func (s *Session) waitDrainAndClose(toClose []carrier.Conn, minDrain time.Durati
 				if c.IsClosed() {
 					continue
 				}
-				if lastRx := s.carrierLastRx[c.CarrierID()]; lastRx > 0 && nowNs-lastRx < int64(250*time.Millisecond) {
-					activeRx = true
-					break
+				if ctr := s.carrierLastRxAt[c.CarrierID()]; ctr != nil {
+					if lastRx := ctr.Load(); lastRx > 0 && nowNs-lastRx < int64(150*time.Millisecond) {
+						activeRx = true
+						break
+					}
 				}
 			}
 			s.carrierMu.RUnlock()
 			if !activeRx {
 				break
 			}
-			t := time.NewTimer(100 * time.Millisecond)
+			t := time.NewTimer(50 * time.Millisecond)
 			select {
 			case <-t.C:
 			case <-s.ctx.Done():
@@ -1185,6 +1213,8 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 	}
 	txCtr := &atomic.Uint64{}
 	rxCtr := &atomic.Uint64{}
+	rxAtCtr := &atomic.Int64{}
+	rxAtCtr.Store(time.Now().UnixNano())
 	rateCtr := &atomic.Int64{}
 	rateAtCtr := &atomic.Int64{}
 	rxRateCtr := &atomic.Int64{}
@@ -1239,6 +1269,7 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 	s.carriers = append(s.carriers, c)
 	carrierCount := len(s.carriers)
 	s.carrierLastRx[cid] = time.Now().UnixNano()
+	s.carrierLastRxAt[cid] = rxAtCtr
 	s.carrierTxBytes[cid] = txCtr
 	s.carrierRxBytes[cid] = rxCtr
 	s.carrierRateBps[cid] = rateCtr
@@ -1295,17 +1326,7 @@ func (s *Session) DrainOldCarriers(minKeepID uint64, drainWait time.Duration) {
 		}
 		return
 	}
-	go func(toClose []carrier.Conn) {
-		timer := time.NewTimer(drainWait)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-s.ctx.Done():
-		}
-		for _, c := range toClose {
-			_ = c.Close()
-		}
-	}(stale)
+	go s.waitDrainAndClose(stale, drainWait)
 }
 
 // ReplaceOldCarriers closes any carriers with ID < minKeepID (used on Wi-Fi <-> 5G roaming).
@@ -1370,6 +1391,7 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 		delete(s.carrierOwner, cid)
 		delete(s.rotatingCarriers, cid)
 		delete(s.carrierLastRx, cid)
+		delete(s.carrierLastRxAt, cid)
 		delete(s.carrierPlane, cid)
 		delete(s.carrierPingSent, cid)
 		delete(s.carrierRTTNs, cid)
@@ -1914,17 +1936,7 @@ func (s *Session) RetireCarrier(cid uint64) {
 	}
 	s.carrierMu.Unlock()
 	s.repinStreams(stale, kept)
-	go func(toClose []carrier.Conn) {
-		t := time.NewTimer(1500 * time.Millisecond)
-		select {
-		case <-t.C:
-		case <-s.ctx.Done():
-			t.Stop()
-		}
-		for _, c := range toClose {
-			_ = c.Close()
-		}
-	}(stale)
+	go s.waitDrainAndClose(stale, 1500*time.Millisecond)
 }
 
 // pickStripedCarrier implements an MPTCP MinRTT / BLEST arrival-time scheduler with strict
@@ -2377,6 +2389,7 @@ func (s *Session) readLoop(c carrier.Conn, att *carrierAttachment, onDetach func
 
 	s.carrierMu.RLock()
 	rxCtr := s.carrierRxBytes[cid]
+	rxAtCtr := s.carrierLastRxAt[cid]
 	rxRateCtr := s.carrierRxRateBps[cid]
 	s.carrierMu.RUnlock()
 	var rxWinBytes uint64
@@ -2391,6 +2404,9 @@ func (s *Session) readLoop(c carrier.Conn, att *carrierAttachment, onDetach func
 		s.rxBytes.Add(uint64(len(wire)))
 		if rxCtr != nil {
 			rxCtr.Add(uint64(len(wire)))
+		}
+		if rxAtCtr != nil {
+			rxAtCtr.Store(time.Now().UnixNano())
 		}
 		if rxRateCtr != nil {
 			rxWinBytes += uint64(len(wire))
@@ -3225,9 +3241,16 @@ func (s *Session) removeStream(id uint32) {
 	s.streamMu.Lock()
 	st := s.streams[id]
 	delete(s.streams, id)
-	s.activeStreams.Store(int32(len(s.streams)))
+	remaining := len(s.streams)
+	s.activeStreams.Store(int32(remaining))
 	s.markStreamClosedLocked(id, false)
 	s.streamMu.Unlock()
+	if remaining == 0 && s.streamsIdleCh != nil {
+		select {
+		case s.streamsIdleCh <- struct{}{}:
+		default:
+		}
+	}
 	if st != nil {
 		s.recordConnClose(id, st.txBytes.Load(), st.rxBytes.Load())
 	}

@@ -299,6 +299,9 @@ func TestSmartStripingUnloadedSticksToHotCarrier(t *testing.T) {
 
 	c1, s1 := newFakeCarrierPair(3001, 4001, 0, 0)
 	c2, s2 := newFakeCarrierPair(3002, 4002, 0, 0)
+	// Suppress background 0ms loopback pings so synthetic 25ms RTT isn't overwritten with a
+	// 25ms -> 0.5ms jump that creates artificial >=4ms jitter mid-test under -race.
+	server.serverProbeOnce.Do(func() {})
 	client.AttachCarrier(c1, nil)
 	server.AttachCarrier(s1, nil)
 	client.AttachCarrier(c2, nil)

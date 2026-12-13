@@ -25,9 +25,15 @@ import (
 
 // startReplayGuardedMockServer mirrors production aether-server with carrier.ReplayGuard enabled.
 func startReplayGuardedMockServer(t *testing.T, psk string) (*httptest.Server, *carrier.ReplayGuard, func()) {
+	srv, rg, _, kill := startReplayGuardedMockServerWithErrors(t, psk)
+	return srv, rg, kill
+}
+
+func startReplayGuardedMockServerWithErrors(t *testing.T, psk string) (*httptest.Server, *carrier.ReplayGuard, *atomic.Value, func()) {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 	rg := carrier.NewReplayGuard(240 * time.Second)
+	var echoErr atomic.Value
 
 	var mu sync.Mutex
 	sessions := make(map[[16]byte]*Session)
@@ -82,8 +88,13 @@ func startReplayGuardedMockServer(t *testing.T, psk string) (*httptest.Server, *
 		sess = New(ch.SessionID, cipher, true,
 			func(ctx context.Context, st *Stream, addr proto.Address) error {
 				sess.ConfirmStreamOpen(st)
-				_, _ = io.Copy(st, st)
-				_ = st.CloseWrite()
+				_, cerr := io.Copy(st, st)
+				cwerr := st.CloseWrite()
+				if cerr != nil {
+					echoErr.CompareAndSwap(nil, cerr.Error())
+				} else if cwerr != nil {
+					echoErr.CompareAndSwap(nil, cwerr.Error())
+				}
 				return nil
 			},
 			func(flowID uint32, addr proto.Address, payload []byte) {
@@ -106,7 +117,7 @@ func startReplayGuardedMockServer(t *testing.T, psk string) (*httptest.Server, *
 		srv.CloseClientConnections()
 		srv.Close()
 	}
-	return srv, rg, killAll
+	return srv, rg, &echoErr, killAll
 }
 
 // TestP0_1_StreamCloseUnblocksBlockedWrite verifies that closing a stream while Write() is blocked
@@ -211,8 +222,33 @@ func TestP0_3_AttachCarrierOnClosedSessionCallsOnDetach(t *testing.T) {
 // TestP0_4_And_P0_8_ScaleDownAndMultiCarrierRekey tests live ScaleDownCarriers (without stream drop
 // or carrier explosion) AND live multi-carrier RotateKeys() while streaming 2 MB concurrently.
 func TestP0_4_And_P0_8_ScaleDownAndMultiCarrierRekey(t *testing.T) {
+	runScaleDownAndRekeyCase(t, true, true)
+}
+
+// TestP0_4_ScaleDownAndRekeyFactorMatrix isolates neither, rotations-only, scale-down-only, and both
+// with full server-copy, writer, rotation, and reader deadline verification.
+func TestP0_4_ScaleDownAndRekeyFactorMatrix(t *testing.T) {
+	cases := []struct {
+		name      string
+		doRotate  bool
+		doScale   bool
+	}{
+		{"neither", false, false},
+		{"rotations_only", true, false},
+		{"scaledown_only", false, true},
+		{"both", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runScaleDownAndRekeyCase(t, tc.doRotate, tc.doScale)
+		})
+	}
+}
+
+func runScaleDownAndRekeyCase(t *testing.T, doRotate, doScale bool) {
+	t.Helper()
 	psk := "scaledown-rekey-psk"
-	srv, _, kill := startReplayGuardedMockServer(t, psk)
+	srv, _, serverEchoErr, kill := startReplayGuardedMockServerWithErrors(t, psk)
 	defer kill()
 
 	mgr, err := NewClientManager(ClientConfig{
@@ -242,6 +278,7 @@ func TestP0_4_And_P0_8_ScaleDownAndMultiCarrierRekey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
+	defer st.Close()
 	payload := make([]byte, 2*1024*1024)
 	_, _ = rand.Read(payload)
 
@@ -250,19 +287,29 @@ func TestP0_4_And_P0_8_ScaleDownAndMultiCarrierRekey(t *testing.T) {
 		t.Fatalf("session: %v", err)
 	}
 
-	// Trigger live multi-carrier rekey AND carrier scale-down mid-transfer!
 	rekeyErrCh := make(chan error, 2)
 	go func() {
 		time.Sleep(25 * time.Millisecond)
-		rekeyErrCh <- sess.RotateKeys()
+		if doRotate {
+			rekeyErrCh <- sess.RotateKeys()
+		} else {
+			rekeyErrCh <- nil
+		}
 		time.Sleep(25 * time.Millisecond)
-		sess.ScaleDownCarriers(2)
+		if doScale {
+			sess.ScaleDownCarriers(2)
+		}
 		time.Sleep(25 * time.Millisecond)
-		rekeyErrCh <- sess.RotateKeys()
+		if doRotate {
+			rekeyErrCh <- sess.RotateKeys()
+		} else {
+			rekeyErrCh <- nil
+		}
 	}()
 
 	writeErrCh := make(chan error, 1)
 	go func() {
+		_ = st.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		if _, werr := st.Write(payload); werr != nil {
 			writeErrCh <- werr
 			return
@@ -272,21 +319,40 @@ func TestP0_4_And_P0_8_ScaleDownAndMultiCarrierRekey(t *testing.T) {
 
 	_ = st.SetReadDeadline(time.Now().Add(15 * time.Second))
 	echoed, err := io.ReadAll(st)
-	werr := <-writeErrCh
-	rerr1 := <-rekeyErrCh
-	rerr2 := <-rekeyErrCh
+
+	var werr, rerr1, rerr2 error
+	waitErr := func(ch <-chan error, label string) error {
+		select {
+		case e := <-ch:
+			return e
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not complete within 5s", label)
+			return nil
+		}
+	}
+	werr = waitErr(writeErrCh, "writer")
+	rerr1 = waitErr(rekeyErrCh, "rekey1")
+	rerr2 = waitErr(rekeyErrCh, "rekey2")
+	srvErr, _ := serverEchoErr.Load().(string)
+
 	if err != nil {
-		t.Fatalf("stream read during scale-down+rekey failed: readErr=%v writeErr=%v rekey1=%v rekey2=%v activeCarriers=%d gotBytes=%d",
-			err, werr, rerr1, rerr2, sess.ActiveCarriers(), len(echoed))
+		st.readMu.Lock()
+		nextSeq, finSeq, reordLen, rEOF := st.nextRecvSeq, st.finSeq, len(st.reorderBuf), st.readEOF
+		st.readMu.Unlock()
+		t.Fatalf("stream read failed (rotate=%v scale=%v): readErr=%v writeErr=%v rekey1=%v rekey2=%v srvErr=%q activeCarriers=%d gotBytes=%d nextSeq=%d finSeq=%d reorderQueued=%d readEOF=%v",
+			doRotate, doScale, err, werr, rerr1, rerr2, srvErr, sess.ActiveCarriers(), len(echoed), nextSeq, finSeq, reordLen, rEOF)
 	}
 	if werr != nil {
-		t.Fatalf("stream write/CloseWrite failed during scale-down+rekey: %v", werr)
+		t.Fatalf("stream write/CloseWrite failed: %v (srvErr=%q)", werr, srvErr)
 	}
 	if rerr1 != nil || rerr2 != nil {
-		t.Fatalf("RotateKeys failed during scale-down+rekey: r1=%v r2=%v", rerr1, rerr2)
+		t.Fatalf("RotateKeys failed: r1=%v r2=%v", rerr1, rerr2)
+	}
+	if srvErr != "" {
+		t.Fatalf("mock server echo/CloseWrite failed: %s", srvErr)
 	}
 	if !bytes.Equal(echoed, payload) {
-		t.Fatalf("data mismatch during scale-down+rekey: got %d bytes, want %d bytes", len(echoed), len(payload))
+		t.Fatalf("data mismatch: got %d bytes, want %d bytes", len(echoed), len(payload))
 	}
 }
 
