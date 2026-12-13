@@ -1063,7 +1063,7 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 		release()
 		return context.Canceled
 	}
-	s.edgeMetrics.recordControlHandshake(tryH3, mode == ModeResume, time.Since(t0))
+	s.edgeMetrics.recordControlHandshake(dialGen, tryH3, mode == ModeResume, time.Since(t0))
 
 	s.useH3.Store(tryH3)
 	if tryH3 {
@@ -1584,6 +1584,7 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 
 	s.edgeMetrics.recordDataOpen(usedH3)
 	tRT := time.Now()
+	st.openStartNs.Store(tRT.UnixNano())
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		if !st.closed.Load() && st.ctx.Err() == nil && s.netGen.Load() == dialGen {
@@ -1606,17 +1607,22 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 		return
 	}
 	rtDur := time.Since(tRT)
-	if s.netGen.Load() == dialGen {
-		s.hybridBrain.RecordTTFBForGen(dialGen, usedH3, rtDur)
-		s.edgeMetrics.recordDataFirstResp(rtDur)
-	} else {
-		s.edgeMetrics.recordStaleGenDrop()
-	}
 	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		if s.netGen.Load() == dialGen {
+			s.edgeMetrics.recordDataError(usedH3)
+		} else {
+			s.edgeMetrics.recordStaleGenDrop()
+		}
 		_ = resp.Body.Close()
 		body.CloseBoth()
 		st.setHTTPResponse(nil, ErrAuthFailed)
 		return
+	}
+	if s.netGen.Load() == dialGen {
+		s.hybridBrain.RecordTTFBForGen(dialGen, usedH3, rtDur)
+		s.edgeMetrics.recordDataRespHeaders(dialGen, rtDur)
+	} else {
+		s.edgeMetrics.recordStaleGenDrop()
 	}
 	if h3Lease != nil {
 		s.h3DataErrs.Store(0)
@@ -2316,6 +2322,7 @@ func (s *ClientSession) TriggerRoaming() {
 	}
 	newGen := s.netGen.Add(1)
 	s.hybridBrain.ResetForGeneration(newGen)
+	s.edgeMetrics.ResetForGeneration(newGen)
 	s.h3DataErrs.Store(0)
 	s.lastH3WarmNs.Store(0)
 	s.lastH2WarmNs.Store(0)

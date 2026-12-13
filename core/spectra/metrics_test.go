@@ -15,7 +15,7 @@ import (
 	"github.com/aether-vpn/aether/core/transportpolicy"
 )
 
-func TestEdgeMetricsDurationRingPercentilesAndConcurrency(t *testing.T) {
+func TestEdgeMetricsDurationRingWindowAndGenerationReset(t *testing.T) {
 	var m EdgeMetrics
 	var wg sync.WaitGroup
 	wg.Add(4)
@@ -23,37 +23,68 @@ func TestEdgeMetricsDurationRingPercentilesAndConcurrency(t *testing.T) {
 		go func(offset int) {
 			defer wg.Done()
 			for i := 1; i <= 50; i++ {
-				m.recordDataFirstResp(time.Duration(i+offset) * time.Millisecond)
-				m.recordAbortRelease(time.Duration(i) * time.Microsecond)
+				m.recordDataRespHeaders(0, time.Duration(i+offset)*time.Millisecond)
+				m.recordFirstPayload(0, time.Duration(i+offset+5)*time.Millisecond)
+				m.recordAbortLeaseRelease(0, time.Duration(i)*time.Microsecond)
 			}
 		}(g * 10)
 	}
 	wg.Wait()
 
 	snap := m.Snapshot(0, [3]int32{}, [3]int32{}, [4]int32{}, [4]int32{})
-	if snap.DataFirstRespUs.Count != 200 {
-		t.Fatalf("expected 200 samples counted, got %d", snap.DataFirstRespUs.Count)
+	if snap.WindowGeneration != 0 {
+		t.Fatalf("expected WindowGeneration=0, got %d", snap.WindowGeneration)
 	}
-	if snap.DataFirstRespUs.P50Us <= 0 || snap.DataFirstRespUs.P95Us < snap.DataFirstRespUs.P50Us || snap.DataFirstRespUs.MaxUs < snap.DataFirstRespUs.P95Us {
-		t.Fatalf("invalid percentile ordering: %+v", snap.DataFirstRespUs)
+	if snap.DataRespHeadersUs.TotalCount != 200 || snap.DataRespHeadersUs.WindowSize != durationRingSize || snap.DataRespHeadersUs.WindowSamples != durationRingSize {
+		t.Fatalf("unexpected header ring metadata: %+v", snap.DataRespHeadersUs)
 	}
-	if snap.AbortToLeaseReleaseUs.Count != 200 || snap.AbortToLeaseReleaseUs.P95Us <= 0 {
-		t.Fatalf("unexpected abort timing summary: %+v", snap.AbortToLeaseReleaseUs)
+	if snap.DataRespHeadersUs.P50Us <= 0 || snap.DataRespHeadersUs.P95Us < snap.DataRespHeadersUs.P50Us || snap.DataRespHeadersUs.MaxUs < snap.DataRespHeadersUs.P95Us {
+		t.Fatalf("invalid header percentile ordering: %+v", snap.DataRespHeadersUs)
+	}
+	if snap.DataFirstPayloadUs.TotalCount != 200 || snap.AbortToLeaseReleaseUs.TotalCount != 200 {
+		t.Fatalf("unexpected counts: payload=%+v abort=%+v", snap.DataFirstPayloadUs, snap.AbortToLeaseReleaseUs)
+	}
+
+	// Advancing network generation must clear rolling windows and reject stale gen-0 samples.
+	m.ResetForGeneration(1)
+	m.recordDataRespHeaders(0, 999*time.Millisecond)
+	m.recordFirstPayload(0, 999*time.Millisecond)
+	m.recordAbortLeaseRelease(0, 999*time.Millisecond)
+
+	snap1 := m.Snapshot(1, [3]int32{}, [3]int32{}, [4]int32{}, [4]int32{})
+	if snap1.WindowGeneration != 1 {
+		t.Fatalf("expected WindowGeneration=1, got %d", snap1.WindowGeneration)
+	}
+	if snap1.DataRespHeadersUs.TotalCount != 0 || snap1.DataRespHeadersUs.MaxUs != 0 ||
+		snap1.DataFirstPayloadUs.TotalCount != 0 || snap1.AbortToLeaseReleaseUs.TotalCount != 0 {
+		t.Fatalf("stale generation 0 leaked into generation 1 window: %+v", snap1)
+	}
+	if snap1.StaleGenDrops < 3 {
+		t.Fatalf("expected >= 3 StaleGenDrops for stale gen-0 samples, got %d", snap1.StaleGenDrops)
 	}
 }
 
-func TestEdgeMetricsPassiveRecordingLiveSession(t *testing.T) {
+func TestEdgeMetricsClassificationCleanEOFPreOpenAbortRejectionAndRoaming(t *testing.T) {
 	psk := make([]byte, 32)
 	for i := range psk {
 		psk[i] = byte(0x31 + i)
 	}
 
+	var rejectNext atomicBoolInt
 	sv := NewServer(
 		psk,
 		func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) },
 		func(ctx context.Context, sess *ServerSession, st *Stream, addr Address) {
 			defer st.Close()
+			if addr.Host == "hang.internal.example" {
+				// Send one greeting byte so headers + first payload arrive, then hold open until client aborts.
+				_, _ = st.Write([]byte("hi"))
+				<-ctx.Done()
+				return
+			}
+			// Clean echo then FIN/EOF once client calls CloseWrite.
 			_, _ = io.Copy(st, st)
+			_ = st.CloseWrite()
 		},
 		nil,
 		nil,
@@ -61,7 +92,15 @@ func TestEdgeMetricsPassiveRecordingLiveSession(t *testing.T) {
 	)
 	defer sv.Close()
 
-	h2cServer := newH2CTestServer(t, sv.ServeHTTP)
+	h2cServer := newH2CTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if rejectNext.Load() {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>decoy</html>"))
+			return
+		}
+		sv.ServeHTTP(w, r)
+	})
 	defer h2cServer.Close()
 
 	ep := carrier.Endpoint{
@@ -85,40 +124,94 @@ func TestEdgeMetricsPassiveRecordingLiveSession(t *testing.T) {
 	}
 	defer sess.Close()
 
-	// Open 3 sequential echo streams and close each to verify passive counters & abort-release timings.
-	for i := 0; i < 3; i++ {
-		st, err := sess.OpenStream(ctx, "secret.internal.example", 443)
-		if err != nil {
-			t.Fatalf("OpenStream %d failed: %v", i, err)
-		}
-		if _, err := st.Write([]byte("ping")); err != nil {
-			_ = st.Close()
-			t.Fatalf("Write %d failed: %v", i, err)
-		}
-		var buf [16]byte
-		n, err := st.Read(buf[:])
-		if err != nil || string(buf[:n]) != "ping" {
-			_ = st.Close()
-			t.Fatalf("Read %d failed: n=%d err=%v", i, n, err)
-		}
-		_ = st.Close()
+	// 1. Pre-open close (no lease acquired): MUST NOT count as lease-backed abort!
+	stPre, err := newClientStream(ctx, sess, Address{Host: "preopen.internal.example", Port: 443}, 1, sess.masterSecret, acrypto.CipherXChaCha20, false, false, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	_ = stPre.Close()
 
 	snap := sess.EdgeMetrics()
-	if snap.ControlDialsH2 < 1 || snap.ControlDialsH3 != 0 {
-		t.Fatalf("expected H2 control dial >= 1 and H3 == 0 under require_h2, got h2=%d h3=%d", snap.ControlDialsH2, snap.ControlDialsH3)
+	if snap.StreamsClosedPreOpen != 1 || snap.StreamsAbortedWithLease != 0 || snap.AbortToLeaseReleaseUs.TotalCount != 0 {
+		t.Fatalf("pre-open close misclassified: preOpen=%d abortedWithLease=%d abortSamples=%d",
+			snap.StreamsClosedPreOpen, snap.StreamsAbortedWithLease, snap.AbortToLeaseReleaseUs.TotalCount)
 	}
-	if snap.ControlHandshakeUs.Count < 1 {
-		t.Fatalf("expected >= 1 control handshake timing sample, got %+v", snap.ControlHandshakeUs)
+
+	// 2. Clean EOF stream: MUST increment StreamsCleanEOF + DataRespHeadersUs + DataFirstPayloadUs, NOT abort!
+	stEOF, err := sess.OpenStream(ctx, "secret.internal.example", 443)
+	if err != nil {
+		t.Fatalf("OpenStream EOF failed: %v", err)
 	}
-	if snap.DataOpensH2 < 3 || snap.DataOpensH3 != 0 {
-		t.Fatalf("expected >= 3 H2 data opens and 0 H3 opens, got h2=%d h3=%d", snap.DataOpensH2, snap.DataOpensH3)
+	if _, err := stEOF.Write([]byte("ping")); err != nil {
+		_ = stEOF.Close()
+		t.Fatalf("Write EOF failed: %v", err)
 	}
-	if snap.DataFirstRespUs.Count < 3 {
-		t.Fatalf("expected >= 3 data first-response samples, got %+v", snap.DataFirstRespUs)
+	if err := stEOF.CloseWrite(); err != nil {
+		_ = stEOF.Close()
+		t.Fatalf("CloseWrite failed: %v", err)
 	}
-	if snap.StreamAborts < 3 || snap.AbortToLeaseReleaseUs.Count < 3 {
-		t.Fatalf("expected >= 3 abort-to-lease-release samples, got aborts=%d summary=%+v", snap.StreamAborts, snap.AbortToLeaseReleaseUs)
+	got, err := io.ReadAll(stEOF)
+	if err != nil || string(got) != "ping" {
+		_ = stEOF.Close()
+		t.Fatalf("ReadAll EOF failed: got=%q err=%v", string(got), err)
+	}
+	_ = stEOF.Close()
+
+	snap = sess.EdgeMetrics()
+	if snap.StreamsCleanEOF != 1 || snap.StreamsAbortedWithLease != 0 || snap.AbortToLeaseReleaseUs.TotalCount != 0 {
+		t.Fatalf("clean EOF misclassified: cleanEOF=%d abortedWithLease=%d abortSamples=%d",
+			snap.StreamsCleanEOF, snap.StreamsAbortedWithLease, snap.AbortToLeaseReleaseUs.TotalCount)
+	}
+	if snap.DataRespHeadersUs.TotalCount != 1 || snap.DataFirstPayloadUs.TotalCount != 1 {
+		t.Fatalf("expected 1 header and 1 first-payload sample, got hdr=%+v payload=%+v",
+			snap.DataRespHeadersUs, snap.DataFirstPayloadUs)
+	}
+
+	// 3. Rejected decoy response: MUST increment DataErrorsH2 + StreamsOpenFailed, NOT DataRespHeadersUs!
+	rejectNext.Store(true)
+	stRej, err := sess.OpenStream(ctx, "rejected.internal.example", 443)
+	if err != nil {
+		t.Fatalf("OpenStream rejected failed: %v", err)
+	}
+	if _, err := stRej.Write([]byte("trigger")); err != nil {
+		_ = stRej.Close()
+		t.Fatalf("Write rejected failed: %v", err)
+	}
+	var tmp [16]byte
+	if _, rerr := stRej.Read(tmp[:]); rerr == nil {
+		_ = stRej.Close()
+		t.Fatal("expected decoy response to fail Read")
+	}
+	_ = stRej.Close()
+	rejectNext.Store(false)
+
+	snap = sess.EdgeMetrics()
+	if snap.DataErrorsH2 < 1 || snap.StreamsOpenFailed != 1 {
+		t.Fatalf("decoy rejection not counted as error/open-failed: errH2=%d openFailed=%d", snap.DataErrorsH2, snap.StreamsOpenFailed)
+	}
+	if snap.DataRespHeadersUs.TotalCount != 1 {
+		t.Fatalf("decoy response polluted valid DataRespHeadersUs count: got %d, want 1", snap.DataRespHeadersUs.TotalCount)
+	}
+	if snap.StreamsAbortedWithLease != 0 || snap.AbortToLeaseReleaseUs.TotalCount != 0 {
+		t.Fatalf("open-failed stream misclassified as abort: aborted=%d samples=%d", snap.StreamsAbortedWithLease, snap.AbortToLeaseReleaseUs.TotalCount)
+	}
+
+	// 4. Genuine mid-stream abort with an active lease: MUST record StreamsAbortedWithLease + AbortToLeaseReleaseUs!
+	stAbort, err := sess.OpenStream(ctx, "hang.internal.example", 443)
+	if err != nil {
+		t.Fatalf("OpenStream abort failed: %v", err)
+	}
+	var greet [8]byte
+	n, err := stAbort.Read(greet[:])
+	if err != nil || string(greet[:n]) != "hi" {
+		_ = stAbort.Close()
+		t.Fatalf("expected greeting before abort, got n=%d err=%v", n, err)
+	}
+	_ = stAbort.Close()
+
+	snap = sess.EdgeMetrics()
+	if snap.StreamsAbortedWithLease != 1 || snap.AbortToLeaseReleaseUs.TotalCount != 1 {
+		t.Fatalf("lease-backed abort not recorded: aborted=%d samples=%+v", snap.StreamsAbortedWithLease, snap.AbortToLeaseReleaseUs)
 	}
 
 	// Privacy check: serialized metrics must NEVER contain destination hosts, URLs, or payloads.
@@ -127,7 +220,49 @@ func TestEdgeMetricsPassiveRecordingLiveSession(t *testing.T) {
 		t.Fatalf("marshal EdgeMetricsSnapshot: %v", err)
 	}
 	js := string(raw)
-	if strings.Contains(js, "secret.internal.example") || strings.Contains(js, "/ws/sync") || strings.Contains(js, "ping") {
-		t.Fatalf("EdgeMetricsSnapshot leaked destination/URL/payload: %s", js)
+	for _, forbidden := range []string{"secret.internal.example", "hang.internal.example", "preopen.internal.example", "/ws/sync", "ping"} {
+		if strings.Contains(js, forbidden) {
+			t.Fatalf("EdgeMetricsSnapshot leaked %q: %s", forbidden, js)
+		}
 	}
+
+	// 5. Roaming with an in-flight stream: TriggerRoaming resets rolling window to gen 1;
+	// closing the old gen-0 stream after roaming must NOT pollute gen-1 timing samples.
+	stRoam, err := sess.OpenStream(ctx, "hang.internal.example", 443)
+	if err != nil {
+		t.Fatalf("OpenStream roam failed: %v", err)
+	}
+	if _, err := stRoam.Read(greet[:]); err != nil {
+		_ = stRoam.Close()
+		t.Fatalf("expected greeting before roam: %v", err)
+	}
+	sess.reconnecting.Store(true) // isolate generation bump without background dial race
+	sess.TriggerRoaming()
+	_ = stRoam.Close()
+
+	snapAfterRoam := sess.EdgeMetrics()
+	if snapAfterRoam.WindowGeneration != 1 {
+		t.Fatalf("expected WindowGeneration=1 after TriggerRoaming, got %d", snapAfterRoam.WindowGeneration)
+	}
+	if snapAfterRoam.AbortToLeaseReleaseUs.TotalCount != 0 || snapAfterRoam.DataRespHeadersUs.TotalCount != 0 {
+		t.Fatalf("in-flight gen-0 stream polluted gen-1 rolling window after roaming: %+v", snapAfterRoam)
+	}
+}
+
+type atomicBoolInt struct {
+	mu sync.Mutex
+	v  bool
+}
+
+func (a *atomicBoolInt) Store(b bool) {
+	a.mu.Lock()
+	a.v = b
+	a.mu.Unlock()
+}
+
+func (a *atomicBoolInt) Load() bool {
+	a.mu.Lock()
+	b := a.v
+	a.mu.Unlock()
+	return b
 }

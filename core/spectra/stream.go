@@ -88,13 +88,17 @@ type Stream struct {
 	ulH3Lease     *carrier.SharedH3Lease
 	ulH2Lease     *carrier.SharedH2Lease
 
-	laneMu       sync.Mutex
-	laneIsH3     bool
-	laneIdx      int
-	laneBulk     bool
-	laneClosed   bool
-	netGen       uint64
-	sampleBytes  int64
+	laneMu               sync.Mutex
+	laneIsH3             bool
+	laneIdx              int
+	laneBulk             bool
+	laneClosed           bool
+	netGen               uint64
+	openStartNs          atomic.Int64
+	firstPayloadRecorded atomic.Bool
+	cleanEOF             atomic.Bool
+	openFailed           atomic.Bool
+	sampleBytes          int64
 	sampleStart  time.Time
 	totalIO      atomic.Int64
 
@@ -456,6 +460,9 @@ func (st *Stream) setHTTPResponse(resp *http.Response, err error) {
 		st.respErr = err
 		closed := st.closed.Load()
 		st.respMu.Unlock()
+		if err != nil && !closed {
+			st.openFailed.Store(true)
+		}
 		close(st.respReady)
 		// Prevent HTTP/3 / HTTP/2 stream leaks if Close() raced ahead of RoundTrip() returning!
 		if closed && resp != nil && resp.Body != nil {
@@ -901,6 +908,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 		}
 		if resp == nil || resp.Body == nil {
 			st.eof = true
+			st.cleanEOF.Store(true)
 			return 0, io.EOF
 		}
 		reader = resp.Body
@@ -908,11 +916,19 @@ func (st *Stream) Read(p []byte) (int, error) {
 
 	if st.rxRaw {
 		n, err := reader.Read(p)
-		if n > 0 && st.onRx != nil {
-			st.onRx(int64(n))
+		if n > 0 {
+			if !st.isServer && st.clientSess != nil && st.firstPayloadRecorded.CompareAndSwap(false, true) {
+				if startNs := st.openStartNs.Load(); startNs > 0 {
+					st.clientSess.edgeMetrics.recordFirstPayload(st.netGen, time.Since(time.Unix(0, startNs)))
+				}
+			}
+			if st.onRx != nil {
+				st.onRx(int64(n))
+			}
 		}
 		if err == io.EOF {
 			st.eof = true
+			st.cleanEOF.Store(true)
 		}
 		return n, err
 	}
@@ -934,11 +950,17 @@ func (st *Stream) Read(p []byte) (int, error) {
 			}
 			if errors.Is(err, io.EOF) {
 				st.eof = true
+				st.cleanEOF.Store(true)
 				return 0, io.EOF
 			}
 			return 0, err
 		}
 		if len(payload) > 0 {
+			if !st.isServer && st.clientSess != nil && st.firstPayloadRecorded.CompareAndSwap(false, true) {
+				if startNs := st.openStartNs.Load(); startNs > 0 {
+					st.clientSess.edgeMetrics.recordFirstPayload(st.netGen, time.Since(time.Unix(0, startNs)))
+				}
+			}
 			st.trackStreamIO(int64(len(payload)))
 			if st.onRx != nil {
 				st.onRx(int64(len(payload)))
@@ -953,12 +975,14 @@ func (st *Stream) Read(p []byte) (int, error) {
 				}
 				if rerr == io.EOF {
 					st.eof = true
+					st.cleanEOF.Store(true)
 				}
 				return n, rerr
 			}
 		}
 		if flags&FlagFIN != 0 {
 			st.eof = true
+			st.cleanEOF.Store(true)
 			if len(payload) == 0 {
 				return 0, io.EOF
 			}
@@ -1015,6 +1039,7 @@ func (st *Stream) Close() error {
 		ulH2L := st.ulH2Lease
 		st.ulH2Lease = nil
 		st.respMu.Unlock()
+		hadLease := h3L != nil || h2L != nil || ulH3L != nil || ulH2L != nil
 		if h3L != nil {
 			h3L.Release()
 		}
@@ -1028,7 +1053,16 @@ func (st *Stream) Close() error {
 			ulH2L.Release()
 		}
 		if !st.isServer && st.clientSess != nil {
-			st.clientSess.edgeMetrics.recordAbortRelease(time.Since(tClose))
+			switch {
+			case st.cleanEOF.Load():
+				st.clientSess.edgeMetrics.recordStreamCleanEOF()
+			case st.openFailed.Load():
+				st.clientSess.edgeMetrics.recordStreamOpenFailed()
+			case !hadLease:
+				st.clientSess.edgeMetrics.recordStreamClosedPreOpen()
+			default:
+				st.clientSess.edgeMetrics.recordAbortLeaseRelease(st.netGen, time.Since(tClose))
+			}
 		}
 		if st.onClose != nil {
 			st.onClose()
