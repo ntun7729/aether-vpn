@@ -306,7 +306,7 @@ func (s *Session) sendOnCarrierV5Raw(c carrier.Conn, relSeq uint64, f *proto.Fra
 			lane = 1
 		}
 		critical := highPriority && f.Type != proto.FrameStreamData
-		if !s.retransRing.TrackWithLanePriority(relSeq, frameBytes, false, c.CarrierID(), lane, critical) {
+		if !s.retransRing.TrackWithAttachment(relSeq, frameBytes, false, c.CarrierID(), s.carrierToken(c), lane, critical) {
 			return ErrSessionClosed
 		}
 	}
@@ -548,15 +548,15 @@ func (s *Session) sendReliableSACKAsync(src carrier.Conn, force bool) {
 }
 
 // replayDeadCarrierFrames immediately replays every unacked reliable frame that was in flight on
-// deadCarrierID onto a surviving healthy carrier in <1ms (zero-drop failover!).
-func (s *Session) replayDeadCarrierFrames(deadCarrierID uint64, intentional bool) {
+// the finalized attachment onto a surviving healthy carrier in <1ms (zero-drop failover!).
+func (s *Session) replayDeadCarrierFrames(deadCarrierID, deadToken uint64, ownsCID, intentional bool) {
 	if s.retransRing == nil || s.closed.Load() {
 		return
 	}
 	if s.pickHealthyCarrier() == nil {
 		return
 	}
-	entries := s.retransRing.ReserveForDeadCarrier(deadCarrierID, intentional)
+	entries := s.retransRing.ReserveForDeadAttachment(deadCarrierID, deadToken, ownsCID, intentional)
 	if len(entries) > 0 {
 		go s.retransmitEntriesReserved(entries, !intentional)
 	}
@@ -604,7 +604,7 @@ func (s *Session) retransmitEntriesInternal(entries []*sentReliableEntry, reserv
 		err := s.sealAndWriteV5PayloadCore(target, flags, e.relSeq, e.rawFrame, false, retransHigh, false, reserved)
 		if reserved && s.retransRing != nil {
 			if err == nil {
-				s.retransRing.CommitRetransmit(e.relSeq, target.CarrierID(), time.Now(), recordLoss)
+				s.retransRing.CommitRetransmitWithToken(e.relSeq, target.CarrierID(), s.carrierToken(target), time.Now(), recordLoss)
 			} else {
 				s.retransRing.ReleaseRetransmit(e.relSeq)
 			}
@@ -625,7 +625,7 @@ func (s *Session) flushCoalescedBundle(bundle []byte, _ int) {
 	flags := acrypto.V5ClassNormal | acrypto.V5FlagBundled
 	if s.retransRing != nil {
 		relSeq = s.nextRelSeq.Add(1)
-		if !s.retransRing.TrackWithLane(relSeq, bundle, true, c.CarrierID(), 1) {
+		if !s.retransRing.TrackWithAttachment(relSeq, bundle, true, c.CarrierID(), s.carrierToken(c), 1, false) {
 			return
 		}
 		flags |= acrypto.V5FlagReliable

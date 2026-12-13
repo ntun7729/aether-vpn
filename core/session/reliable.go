@@ -51,15 +51,16 @@ type carrierLaneKey struct {
 }
 
 type sentReliableEntry struct {
-	relSeq    uint64
-	rawFrame  []byte // encoded inner proto.Frame (or FrameBundle) without the 8B relSeq prefix
-	bundled   bool
-	carrierID uint64
-	lane      uint8
-	sentAt    time.Time
-	retries   int
-	sackSkips int
-	reserved  bool
+	relSeq      uint64
+	rawFrame    []byte // encoded inner proto.Frame (or FrameBundle) without the 8B relSeq prefix
+	bundled     bool
+	carrierID   uint64
+	attachToken uint64 // immutable carrier attachment token (0 for direct unit-test Track calls)
+	lane        uint8
+	sentAt      time.Time
+	retries     int
+	sackSkips   int
+	reserved    bool
 }
 
 // retransmitRing is a bounded, concurrency-safe SACK retransmission buffer.
@@ -136,6 +137,11 @@ func (r *retransmitRing) TrackWithLane(relSeq uint64, rawFrame []byte, bundled b
 // TrackWithLanePriority inserts a reliable frame into the ring. Critical control frames (RST, WindowUpdate,
 // RatchetCommit/Init/Ack, StreamOpen) set critical=true so they bypass backpressure wait and NEVER deadlock readLoop!
 func (r *retransmitRing) TrackWithLanePriority(relSeq uint64, rawFrame []byte, bundled bool, carrierID uint64, lane uint8, critical bool) bool {
+	return r.TrackWithAttachment(relSeq, rawFrame, bundled, carrierID, 0, lane, critical)
+}
+
+// TrackWithAttachment inserts a reliable frame tagged with both carrierID and its immutable attachment token.
+func (r *retransmitRing) TrackWithAttachment(relSeq uint64, rawFrame []byte, bundled bool, carrierID, attachToken uint64, lane uint8, critical bool) bool {
 	cp := make([]byte, len(rawFrame))
 	copy(cp, rawFrame)
 
@@ -151,12 +157,13 @@ func (r *retransmitRing) TrackWithLanePriority(relSeq uint64, rawFrame []byte, b
 	}
 	now := time.Now()
 	r.entries[relSeq] = &sentReliableEntry{
-		relSeq:    relSeq,
-		rawFrame:  cp,
-		bundled:   bundled,
-		carrierID: carrierID,
-		lane:      lane,
-		sentAt:    now,
+		relSeq:      relSeq,
+		rawFrame:    cp,
+		bundled:     bundled,
+		carrierID:   carrierID,
+		attachToken: attachToken,
+		lane:        lane,
+		sentAt:      now,
 	}
 	if carrierID != 0 {
 		lk := carrierLaneKey{carrierID: carrierID, lane: lane}
@@ -396,16 +403,23 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 // so they can be replayed onto a surviving carrier in <1ms without waiting for RTO!
 // When intentional is true (planned rotation/scale-down), loss telemetry is NOT poisoned.
 func (r *retransmitRing) CollectForDeadCarrier(deadCarrierID uint64, intentional ...bool) []*sentReliableEntry {
-	return r.collectForDeadCarrier(deadCarrierID, false, intentional...)
+	return r.collectForDeadCarrier(deadCarrierID, 0, true, false, intentional...)
 }
 
 // ReserveForDeadCarrier reserves unacked, unreserved frames from deadCarrierID without advancing
 // retries or carrierID until a surviving carrier actually writes each frame (R05).
 func (r *retransmitRing) ReserveForDeadCarrier(deadCarrierID uint64, intentional ...bool) []*sentReliableEntry {
-	return r.collectForDeadCarrier(deadCarrierID, true, intentional...)
+	return r.collectForDeadCarrier(deadCarrierID, 0, true, true, intentional...)
 }
 
-func (r *retransmitRing) collectForDeadCarrier(deadCarrierID uint64, reserveOnly bool, intentional ...bool) []*sentReliableEntry {
+// ReserveForDeadAttachment reserves unacked frames belonging to a specific carrier attachment token.
+// When ownsCID is false (a replacement attachment already reused deadCarrierID), only entries tagged
+// with deadToken are reserved and per-carrier progress maps for deadCarrierID are preserved.
+func (r *retransmitRing) ReserveForDeadAttachment(deadCarrierID, deadToken uint64, ownsCID bool, intentional bool) []*sentReliableEntry {
+	return r.collectForDeadCarrier(deadCarrierID, deadToken, ownsCID, true, intentional)
+}
+
+func (r *retransmitRing) collectForDeadCarrier(deadCarrierID, deadToken uint64, ownsCID bool, reserveOnly bool, intentional ...bool) []*sentReliableEntry {
 	isPlanned := len(intentional) > 0 && intentional[0]
 	now := time.Now()
 	var replay []*sentReliableEntry
@@ -415,38 +429,51 @@ func (r *retransmitRing) collectForDeadCarrier(deadCarrierID uint64, reserveOnly
 		return nil
 	}
 	for _, e := range r.entries {
-		if e.carrierID == deadCarrierID && !e.reserved && e.retries < MaxRetransmitTries {
-			if reserveOnly {
-				e.reserved = true
-			} else {
-				e.retries++
-				e.sentAt = now
-				e.carrierID = 0
-				if !isPlanned {
-					r.recordLossSampleLocked(1)
+		if e.carrierID != deadCarrierID || e.reserved || e.retries >= MaxRetransmitTries {
+			continue
+		}
+		if deadToken != 0 {
+			if e.attachToken != 0 {
+				if e.attachToken != deadToken {
+					continue
 				}
-				r.retransmits.Add(1)
+			} else if !ownsCID {
+				continue
 			}
-			cp := *e
-			replay = append(replay, &cp)
 		}
-	}
-	for lk := range r.maxAckedByLane {
-		if lk.carrierID == deadCarrierID {
-			delete(r.maxAckedByLane, lk)
+		if reserveOnly {
+			e.reserved = true
+		} else {
+			e.retries++
+			e.sentAt = now
+			e.carrierID = 0
+			e.attachToken = 0
+			if !isPlanned {
+				r.recordLossSampleLocked(1)
+			}
+			r.retransmits.Add(1)
 		}
+		cp := *e
+		replay = append(replay, &cp)
 	}
-	for lk := range r.maxAckedSentAtByLane {
-		if lk.carrierID == deadCarrierID {
-			delete(r.maxAckedSentAtByLane, lk)
+	if ownsCID {
+		for lk := range r.maxAckedByLane {
+			if lk.carrierID == deadCarrierID {
+				delete(r.maxAckedByLane, lk)
+			}
 		}
-	}
-	for lk := range r.lastProgressByLane {
-		if lk.carrierID == deadCarrierID {
-			delete(r.lastProgressByLane, lk)
+		for lk := range r.maxAckedSentAtByLane {
+			if lk.carrierID == deadCarrierID {
+				delete(r.maxAckedSentAtByLane, lk)
+			}
 		}
+		for lk := range r.lastProgressByLane {
+			if lk.carrierID == deadCarrierID {
+				delete(r.lastProgressByLane, lk)
+			}
+		}
+		delete(r.lastProgressByCarrier, deadCarrierID)
 	}
-	delete(r.lastProgressByCarrier, deadCarrierID)
 	r.mu.Unlock()
 	if len(replay) > 1 {
 		sort.Slice(replay, func(i, j int) bool { return replay[i].relSeq < replay[j].relSeq })
@@ -534,11 +561,17 @@ func (r *retransmitRing) collectTimedOut(now time.Time, rto time.Duration, reser
 
 // CommitRetransmit commits retry accounting for a reserved entry after it was actually written.
 func (r *retransmitRing) CommitRetransmit(relSeq, carrierID uint64, now time.Time, recordLoss bool) {
+	r.CommitRetransmitWithToken(relSeq, carrierID, 0, now, recordLoss)
+}
+
+// CommitRetransmitWithToken commits retry accounting and updates the entry's attachment token.
+func (r *retransmitRing) CommitRetransmitWithToken(relSeq, carrierID, attachToken uint64, now time.Time, recordLoss bool) {
 	r.mu.Lock()
 	if e, ok := r.entries[relSeq]; ok {
 		e.reserved = false
 		e.retries++
 		e.carrierID = carrierID
+		e.attachToken = attachToken
 		e.sentAt = now
 		if recordLoss {
 			r.recordLossSampleLocked(1)

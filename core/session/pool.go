@@ -1742,7 +1742,7 @@ func (m *ClientManager) onCarrierDetach(s *Session, ep carrier.Endpoint) func(ca
 			return
 		}
 		// Never respawn intentionally retired carriers (connection rotation, roaming, or idle scale-down).
-		if s.IsCarrierRetired(c.CarrierID()) {
+		if s.IsCarrierConnRetired(c) {
 			return
 		}
 		log.Printf("[aether] carrier #%d detached from %s: %v (remaining=%d)", c.CarrierID(), ep.Name, err, s.ActiveCarriers())

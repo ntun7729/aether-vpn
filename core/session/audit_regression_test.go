@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -703,12 +706,27 @@ func TestAuditR04bOpenEnforcesPendingExpiryWithoutUnrelatedTraffic(t *testing.T)
 // DATA-triggered exhaustion must immediately reject admission (never invoking onStreamOpen or
 // buffering more pending bytes) and terminate the session.
 func TestAuditR04bTombstoneExhaustionRejectsOpenAndDataDuringShutdown(t *testing.T) {
+	baseLoops := countV5MaintenanceLoops()
+	t.Cleanup(func() {
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			runtime.GC()
+			if countV5MaintenanceLoops() <= baseLoops {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := countV5MaintenanceLoops(); got > baseLoops {
+			t.Fatalf("leaked v5MaintenanceLoop goroutines: before=%d after=%d", baseLoops, got)
+		}
+	})
 	t.Run("open_triggered_exhaustion_rejects_unrelated_open", func(t *testing.T) {
 		var opened atomic.Int32
-		_, server := makeV5Sessions(t, func(ctx context.Context, st *Stream, addr proto.Address) error {
+		client, server := makeV5Sessions(t, func(ctx context.Context, st *Stream, addr proto.Address) error {
 			opened.Add(1)
 			return nil
 		})
+		defer client.Close()
 		defer server.Close()
 
 		server.streamMu.Lock()
@@ -739,7 +757,8 @@ func TestAuditR04bTombstoneExhaustionRejectsOpenAndDataDuringShutdown(t *testing
 	})
 
 	t.Run("data_triggered_exhaustion_rejects_pending_bytes", func(t *testing.T) {
-		_, server := makeV5Sessions(t, nil)
+		client, server := makeV5Sessions(t, nil)
+		defer client.Close()
 		defer server.Close()
 
 		server.streamMu.Lock()
@@ -768,4 +787,503 @@ func TestAuditR04bTombstoneExhaustionRejectsOpenAndDataDuringShutdown(t *testing
 			t.Fatal("stream 11 payload was buffered despite tombstone exhaustion shutdown")
 		}
 	})
+}
+
+func assertNoStaleCarrierState(t *testing.T, s *Session, cid uint64) {
+	t.Helper()
+	s.carrierMu.RLock()
+	defer s.carrierMu.RUnlock()
+	if _, ok := s.carrierPacer[cid]; ok {
+		t.Fatalf("stale carrierPacer entry for carrier %d", cid)
+	}
+	if _, ok := s.carrierLastRx[cid]; ok {
+		t.Fatalf("stale carrierLastRx entry for carrier %d", cid)
+	}
+	if _, ok := s.carrierTxBytes[cid]; ok {
+		t.Fatalf("stale carrierTxBytes entry for carrier %d", cid)
+	}
+	if _, ok := s.carrierRxBytes[cid]; ok {
+		t.Fatalf("stale carrierRxBytes entry for carrier %d", cid)
+	}
+	if _, ok := s.carrierRateBps[cid]; ok {
+		t.Fatalf("stale carrierRateBps entry for carrier %d", cid)
+	}
+	if _, ok := s.carrierRateAt[cid]; ok {
+		t.Fatalf("stale carrierRateAt entry for carrier %d", cid)
+	}
+	if _, ok := s.carrierRxRateBps[cid]; ok {
+		t.Fatalf("stale carrierRxRateBps entry for carrier %d", cid)
+	}
+	if _, ok := s.carrierPongWait[cid]; ok {
+		t.Fatalf("stale carrierPongWait entry for carrier %d", cid)
+	}
+	if _, ok := s.rotatingCarriers[cid]; ok {
+		t.Fatalf("stale rotatingCarriers entry for carrier %d", cid)
+	}
+	if _, ok := s.carrierOutlierStreak[cid]; ok {
+		t.Fatalf("stale carrierOutlierStreak entry for carrier %d", cid)
+	}
+}
+
+// Round 6 Findings 1 & 2: All five planned retirement paths must clean up per-carrier maps,
+// release pong waiters, and immediately replay unacked reliable frames onto a live survivor
+// without waiting for the 2-6s RTO timer and without poisoning loss accounting.
+func TestAuditR06PlannedRetirementCleansMapsAndReplaysPromptly(t *testing.T) {
+	type retireMethod struct {
+		name           string
+		attach102First bool
+		invoke         func(s *Session, c101 carrier.Conn)
+	}
+	methods := []retireMethod{
+		{
+			name: "CloseCarrier",
+			invoke: func(s *Session, _ carrier.Conn) {
+				s.CloseCarrier(101)
+			},
+		},
+		{
+			name: "ReplaceOldCarriers",
+			invoke: func(s *Session, _ carrier.Conn) {
+				s.ReplaceOldCarriers(102)
+			},
+		},
+		{
+			name: "DrainOldCarriers_immediate",
+			invoke: func(s *Session, _ carrier.Conn) {
+				s.DrainOldCarriers(102, 0)
+			},
+		},
+		{
+			name: "DrainOldCarriers_delayed_close",
+			invoke: func(s *Session, c101 carrier.Conn) {
+				s.DrainOldCarriers(102, 1500*time.Millisecond)
+				_ = c101.Close()
+			},
+		},
+		{
+			name:           "ScaleDownCarriers",
+			attach102First: true,
+			invoke: func(s *Session, c101 carrier.Conn) {
+				s.ScaleDownCarriers(1)
+				_ = c101.Close()
+			},
+		},
+		{
+			name: "RetireCarrier",
+			invoke: func(s *Session, c101 carrier.Conn) {
+				s.RetireCarrier(101)
+				_ = c101.Close()
+			},
+		},
+	}
+
+	for _, tc := range methods {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := makeV5Sessions(t, nil)
+			defer client.Close()
+			defer server.Close()
+
+			c101, s101 := newPipeCarrierPair(101, 201, "ws")
+			c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+			c102 := &countingWritePipeCarrier{pipeCarrier: c102Raw}
+
+			detached101 := make(chan struct{})
+			var retiredAtDetach atomic.Bool
+			onDetach101 := func(c carrier.Conn, _ error) {
+				retiredAtDetach.Store(client.IsCarrierRetired(c.CarrierID()))
+				close(detached101)
+			}
+
+			if tc.attach102First {
+				client.AttachCarrier(c102, nil)
+				server.AttachCarrier(s102, nil)
+				client.AttachCarrier(c101, onDetach101)
+				server.AttachCarrier(s101, nil)
+			} else {
+				client.AttachCarrier(c101, onDetach101)
+				server.AttachCarrier(s101, nil)
+				client.AttachCarrier(c102, nil)
+				server.AttachCarrier(s102, nil)
+			}
+
+			pongCh := make(chan time.Duration, 1)
+			client.carrierMu.Lock()
+			client.carrierPongWait[101] = pongCh
+			client.carrierMu.Unlock()
+
+			client.retransRing.Track(1, []byte("tail-frame"), false, 101)
+
+			start := time.Now()
+			tc.invoke(client, c101)
+
+			select {
+			case <-detached101:
+			case <-time.After(1 * time.Second):
+				t.Fatalf("%s: carrier 101 did not detach in time", tc.name)
+			}
+
+			if !retiredAtDetach.Load() {
+				t.Fatalf("%s: IsCarrierRetired(101) was false during onDetach", tc.name)
+			}
+
+			// Pong waiter must have been released (closed) during finalization.
+			select {
+			case _, ok := <-pongCh:
+				if ok {
+					t.Fatalf("%s: unexpected pong duration on retired carrier waiter", tc.name)
+				}
+			default:
+				t.Fatalf("%s: carrierPongWait[101] was not closed on finalization", tc.name)
+			}
+
+			// Wait up to 250ms real clock (well below 2000ms MinRTO) for immediate failover commit on 102.
+			deadline := time.Now().Add(250 * time.Millisecond)
+			committed := false
+			for time.Now().Before(deadline) {
+				client.retransRing.mu.Lock()
+				e := client.retransRing.entries[1]
+				if e != nil && !e.reserved && e.retries == 1 && e.carrierID == 102 {
+					committed = true
+				}
+				client.retransRing.mu.Unlock()
+				if committed {
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			elapsed := time.Since(start)
+			if !committed {
+				t.Fatalf("%s: silent tail frame did not replay onto 102 within %v (fell back to RTO)", tc.name, elapsed)
+			}
+
+			// Wait briefly for readLoop defer cleanup to settle, then verify zero stale map entries.
+			time.Sleep(20 * time.Millisecond)
+			assertNoStaleCarrierState(t, client, 101)
+
+			if got := c102.writes.Load(); got != 1 {
+				t.Fatalf("%s: expected exactly 1 replay write on 102, got %d", tc.name, got)
+			}
+			if lr := client.retransRing.LossRate(); lr != 0 {
+				t.Fatalf("%s: planned retirement poisoned loss rate: got %v, want 0", tc.name, lr)
+			}
+		})
+	}
+}
+
+// Round 6 Finding 1 (real-clock latency): CloseCarrier must replay well under 100ms,
+// and RetireCarrier natural 1.5s drain must wait out the drain then replay promptly on detach
+// (without falling back to the 2s+ RTO timer).
+func TestAuditR06PlannedRetirementRealClockSilentTail(t *testing.T) {
+	t.Run("CloseCarrier_under_100ms", func(t *testing.T) {
+		client, server := makeV5Sessions(t, nil)
+		defer client.Close()
+		defer server.Close()
+
+		c101, s101 := newPipeCarrierPair(101, 201, "ws")
+		c102, s102 := newPipeCarrierPair(102, 202, "ws")
+		client.AttachCarrier(c101, nil)
+		server.AttachCarrier(s101, nil)
+		client.AttachCarrier(c102, nil)
+		server.AttachCarrier(s102, nil)
+
+		client.retransRing.Track(1, []byte("silent-tail"), false, 101)
+		start := time.Now()
+		client.CloseCarrier(101)
+
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			client.retransRing.mu.Lock()
+			e := client.retransRing.entries[1]
+			done := e != nil && !e.reserved && e.retries == 1 && e.carrierID == 102
+			client.retransRing.mu.Unlock()
+			if done {
+				if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+					t.Fatalf("CloseCarrier replay took %v (want <= 100ms)", elapsed)
+				}
+				return
+			}
+			time.Sleep(1 * time.Millisecond)
+		}
+		t.Fatalf("CloseCarrier did not commit replay on 102 within 200ms (real clock)")
+	})
+
+	t.Run("RetireCarrier_natural_drain_replays_at_detach_not_RTO", func(t *testing.T) {
+		client, server := makeV5Sessions(t, nil)
+		defer client.Close()
+		defer server.Close()
+
+		c101, s101 := newPipeCarrierPair(101, 201, "ws")
+		c102, s102 := newPipeCarrierPair(102, 202, "ws")
+		detachedAt := atomic.Int64{}
+		client.AttachCarrier(c101, func(_ carrier.Conn, _ error) {
+			detachedAt.Store(time.Now().UnixNano())
+		})
+		server.AttachCarrier(s101, nil)
+		client.AttachCarrier(c102, nil)
+		server.AttachCarrier(s102, nil)
+
+		client.retransRing.Track(1, []byte("silent-tail-drain"), false, 101)
+		start := time.Now()
+		client.RetireCarrier(101)
+
+		// Poll up to 1.85s (strictly below the 2000ms MinRTO!).
+		deadline := start.Add(1850 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			client.retransRing.mu.Lock()
+			e := client.retransRing.entries[1]
+			done := e != nil && !e.reserved && e.retries == 1 && e.carrierID == 102
+			client.retransRing.mu.Unlock()
+			if done {
+				elapsed := time.Since(start)
+				if elapsed < 1400*time.Millisecond {
+					t.Fatalf("RetireCarrier replayed prematurely during drain at %v", elapsed)
+				}
+				if dNs := detachedAt.Load(); dNs > 0 {
+					afterDetach := time.Since(time.Unix(0, dNs))
+					if afterDetach > 100*time.Millisecond {
+						t.Fatalf("replay after physical detach took %v (want <= 100ms)", afterDetach)
+					}
+				}
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("RetireCarrier natural drain did not replay on 102 within 1.85s (fell back to 2s+ RTO)")
+	})
+}
+
+// Round 6: An ACK arriving during drain removes the frame before physical detach so zero
+// spurious replay writes occur when the drained carrier finally closes.
+func TestAuditR06AckDuringDrainSuppressesSpuriousReplay(t *testing.T) {
+	client, server := makeV5Sessions(t, nil)
+	defer client.Close()
+	defer server.Close()
+
+	c101, s101 := newPipeCarrierPair(101, 201, "ws")
+	c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+	c102 := &countingWritePipeCarrier{pipeCarrier: c102Raw}
+
+	detached := make(chan struct{})
+	client.AttachCarrier(c101, func(_ carrier.Conn, _ error) {
+		close(detached)
+	})
+	server.AttachCarrier(s101, nil)
+	client.AttachCarrier(c102, nil)
+	server.AttachCarrier(s102, nil)
+
+	client.retransRing.Track(1, []byte("acked-in-drain"), false, 101)
+	client.RetireCarrier(101)
+
+	// ACK arrives while carrier 101 is still draining.
+	client.retransRing.ProcessSACK(1, 0, 0, 0)
+
+	// End drain now and wait for detach.
+	_ = c101.Close()
+	select {
+	case <-detached:
+	case <-time.After(1 * time.Second):
+		t.Fatal("carrier 101 did not detach")
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	if got := c102.writes.Load(); got != 0 {
+		t.Fatalf("expected 0 replay writes after ACK during drain, got %d", got)
+	}
+	assertNoStaleCarrierState(t, client, 101)
+}
+
+// Round 6: Concurrent close callbacks must finalize once, and a stale callback or draining
+// attachment closing after a replacement attaches with the SAME numeric carrier ID must never
+// tear down the replacement's state or active scheduling membership.
+func TestAuditR06ConcurrentCloseAndSameNumericIDReplacement(t *testing.T) {
+	t.Run("concurrent_removeCarrier_finalizes_once", func(t *testing.T) {
+		client, server := makeV5Sessions(t, nil)
+		defer client.Close()
+		defer server.Close()
+
+		c101, s101 := newPipeCarrierPair(101, 201, "ws")
+		c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+		c102 := &countingWritePipeCarrier{pipeCarrier: c102Raw}
+		client.AttachCarrier(c101, nil)
+		server.AttachCarrier(s101, nil)
+		client.AttachCarrier(c102, nil)
+		server.AttachCarrier(s102, nil)
+
+		client.retransRing.Track(1, []byte("race-tail"), false, 101)
+
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() { defer wg.Done(); client.CloseCarrier(101) }()
+		go func() { defer wg.Done(); client.removeCarrier(c101) }()
+		go func() { defer wg.Done(); client.removeCarrier(c101) }()
+		go func() { defer wg.Done(); _ = c101.Close() }()
+		wg.Wait()
+
+		deadline := time.Now().Add(250 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if c102.writes.Load() >= 1 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		time.Sleep(30 * time.Millisecond)
+		if got := c102.writes.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 replay write under concurrent close, got %d", got)
+		}
+		assertNoStaleCarrierState(t, client, 101)
+	})
+
+	t.Run("same_numeric_id_replacement_protected_from_stale_teardown", func(t *testing.T) {
+		client, server := makeV5Sessions(t, nil)
+		defer client.Close()
+		defer server.Close()
+
+		c101Old, s101Old := newPipeCarrierPair(101, 201, "ws")
+		c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+		c102 := &countingWritePipeCarrier{pipeCarrier: c102Raw}
+
+		oldDetached := make(chan struct{})
+		client.AttachCarrier(c101Old, func(_ carrier.Conn, _ error) {
+			close(oldDetached)
+		})
+		server.AttachCarrier(s101Old, nil)
+		client.AttachCarrier(c102, nil)
+		server.AttachCarrier(s102, nil)
+
+		// Track a frame on c101Old (using its attachment token) BEFORE retiring, and a frame on
+		// c101New (using its own attachment token) AFTER replacement attaches.
+		oldTok := client.carrierToken(c101Old)
+		client.retransRing.TrackWithAttachment(1, []byte("old-101-frame"), false, 101, oldTok, 0, false)
+
+		// Retire old 101 (enters draining state with 1.5s timer).
+		client.RetireCarrier(101)
+
+		// Attach a NEW carrier reusing numeric ID 101 BEFORE old 101 closes.
+		c101New, s101New := newPipeCarrierPair(101, 203, "ws")
+		client.AttachCarrier(c101New, nil)
+		server.AttachCarrier(s101New, nil)
+
+		newTok := client.carrierToken(c101New)
+		client.retransRing.TrackWithAttachment(2, []byte("new-101-frame"), false, 101, newTok, 0, false)
+
+		newPongWait := make(chan time.Duration, 1)
+		client.carrierMu.Lock()
+		newPacer := client.carrierPacer[101]
+		client.carrierPongWait[101] = newPongWait
+		client.carrierMu.Unlock()
+
+		// Now physically close the old 101 and also fire a redundant stale removeCarrier(c101Old).
+		_ = c101Old.Close()
+		select {
+		case <-oldDetached:
+		case <-time.After(1 * time.Second):
+			t.Fatal("old carrier 101 did not detach")
+		}
+		client.removeCarrier(c101Old)
+
+		// Wait for old-101's frame (seq=1) to replay onto 102 while new-101's frame (seq=2) stays untouched.
+		deadline := time.Now().Add(250 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			client.retransRing.mu.Lock()
+			e1 := client.retransRing.entries[1]
+			done := e1 != nil && !e1.reserved && e1.retries == 1 && e1.carrierID == 102
+			client.retransRing.mu.Unlock()
+			if done {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		client.retransRing.mu.Lock()
+		e1 := client.retransRing.entries[1]
+		e2 := client.retransRing.entries[2]
+		if e1 == nil || e1.reserved || e1.retries != 1 || e1.carrierID != 102 {
+			client.retransRing.mu.Unlock()
+			t.Fatalf("expected old carrier 101 frame seq=1 to replay once onto 102, got %+v", e1)
+		}
+		if e2 == nil || e2.reserved || e2.retries != 0 || e2.carrierID != 101 || e2.attachToken != newTok {
+			client.retransRing.mu.Unlock()
+			t.Fatalf("stale old carrier 101 teardown interfered with replacement frame seq=2: got %+v", e2)
+		}
+		client.retransRing.mu.Unlock()
+
+		// Replacement c101New must still be active with its own intact maps and open pong waiter.
+		if client.ActiveCarriers() != 2 {
+			t.Fatalf("expected 2 active carriers (c101New + c102), got %d", client.ActiveCarriers())
+		}
+		client.carrierMu.RLock()
+		gotPacer := client.carrierPacer[101]
+		_, hasLastRx := client.carrierLastRx[101]
+		gotPongWait := client.carrierPongWait[101]
+		client.carrierMu.RUnlock()
+		if gotPacer != newPacer || !hasLastRx || gotPongWait != newPongWait {
+			t.Fatalf("stale old carrier 101 teardown clobbered replacement carrier 101 maps")
+		}
+		select {
+		case <-newPongWait:
+			t.Fatal("stale old carrier 101 closed replacement carrier 101 pong waiter")
+		default:
+		}
+		if c101New.IsClosed() {
+			t.Fatal("stale old carrier 101 closed replacement carrier 101 connection")
+		}
+	})
+}
+
+// Round 6 Finding 2: Repeated carrier rotations must leave zero accumulated map entries.
+func TestAuditR06RepeatedRotationLeavesNoRetainedMapState(t *testing.T) {
+	client, server := makeV5Sessions(t, nil)
+	defer client.Close()
+	defer server.Close()
+
+	cCur, sCur := newPipeCarrierPair(1, 1001, "ws")
+	client.AttachCarrier(cCur, nil)
+	server.AttachCarrier(sCur, nil)
+
+	for i := uint64(2); i <= 100; i++ {
+		cNext, sNext := newPipeCarrierPair(i, 1000+i, "ws")
+		prevDetached := make(chan struct{})
+		// Attach next carrier and drain all older carriers immediately.
+		client.AttachCarrier(cNext, nil)
+		server.AttachCarrier(sNext, nil)
+		client.DrainOldCarriers(i, 0)
+		// Wait until previous pipe is closed and all carrier maps shrink back to 1.
+		deadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(deadline) {
+			client.carrierMu.RLock()
+			nPacer := len(client.carrierPacer)
+			nLastRx := len(client.carrierLastRx)
+			nByConn := len(client.carrierByConn)
+			nOwner := len(client.carrierOwner)
+			nRetired := len(client.retiredCarriers)
+			client.carrierMu.RUnlock()
+			if nPacer == 1 && nLastRx == 1 && nByConn == 1 && nOwner == 1 && nRetired == 0 {
+				close(prevDetached)
+				break
+			}
+			time.Sleep(1 * time.Millisecond)
+		}
+		select {
+		case <-prevDetached:
+		default:
+			client.carrierMu.RLock()
+			nPacer := len(client.carrierPacer)
+			nLastRx := len(client.carrierLastRx)
+			nByConn := len(client.carrierByConn)
+			nOwner := len(client.carrierOwner)
+			nRetired := len(client.retiredCarriers)
+			client.carrierMu.RUnlock()
+			t.Fatalf("rotation %d leaked carrier maps: pacer=%d lastRx=%d byConn=%d owner=%d retired=%d",
+				i, nPacer, nLastRx, nByConn, nOwner, nRetired)
+		}
+	}
+}
+
+// Round 6 Finding 3: Verify TestAuditR04bTombstoneExhaustionRejectsOpenAndDataDuringShutdown
+// leaves zero leaked v5MaintenanceLoop goroutines.
+func countV5MaintenanceLoops() int {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	return strings.Count(string(buf[:n]), "(*Session).v5MaintenanceLoop")
 }

@@ -215,6 +215,22 @@ func (r *ringBuffer) reset() {
 	r.size = 0
 }
 
+type carrierAttachmentState uint8
+
+const (
+	carrierStateActive carrierAttachmentState = iota
+	carrierStateDraining
+	carrierStateFinalized
+)
+
+type carrierAttachment struct {
+	token   uint64
+	cid     uint64
+	conn    carrier.Conn
+	state   carrierAttachmentState
+	retired bool
+}
+
 // Session is an Aether v3 multiplexed encrypted tunnel spanning 1..N carriers with
 // true per-stream ordered multi-carrier striping and zero-copy AEAD framing.
 type Session struct {
@@ -239,7 +255,10 @@ type Session struct {
 	// Carrier pool
 	carrierMu        sync.RWMutex
 	carriers         []carrier.Conn
-	retiredCarriers  map[uint64]struct{}
+	nextAttachToken  uint64
+	carrierByConn    map[carrier.Conn]*carrierAttachment // Active, draining, or detaching attachments keyed by Conn identity
+	carrierOwner     map[uint64]uint64                   // cid -> token of the active/latest attachment owning per-ID maps
+	retiredCarriers  map[uint64]int                      // Refcount of intentionally retired attachments not yet detached
 	rotatingCarriers map[uint64]time.Time // 15s dedup window for CarriersNeedingRotation
 	carrierPlane     map[uint64]string    // Strata plane tag: "express" | "media" | "bulk"
 	carrierLastRx    map[uint64]int64     // UnixNano of last received packet per carrier
@@ -349,7 +368,9 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		MaxPad:           DefaultMaxPad,
 		onStreamOpen:     onOpen,
 		onUDP:            onUDP,
-		retiredCarriers:  make(map[uint64]struct{}),
+		carrierByConn:    make(map[carrier.Conn]*carrierAttachment),
+		carrierOwner:     make(map[uint64]uint64),
+		retiredCarriers:  make(map[uint64]int),
 		rotatingCarriers: make(map[uint64]time.Time),
 		carrierPlane:     make(map[uint64]string),
 		carrierLastRx:    make(map[uint64]int64),
@@ -907,13 +928,51 @@ func (s *Session) getInitialWindow() int64 {
 	return v
 }
 
-// IsCarrierRetired reports whether the given carrier ID was intentionally retired
-// (e.g. via ScaleDownCarriers, DrainOldCarriers, or ReplaceOldCarriers).
+// IsCarrierRetired reports whether the given carrier ID has an intentionally retired attachment
+// (e.g. via ScaleDownCarriers, DrainOldCarriers, ReplaceOldCarriers, CloseCarrier, or RetireCarrier).
 func (s *Session) IsCarrierRetired(id uint64) bool {
 	s.carrierMu.RLock()
-	_, ok := s.retiredCarriers[id]
+	retired := s.retiredCarriers[id] > 0
 	s.carrierMu.RUnlock()
-	return ok
+	return retired
+}
+
+// IsCarrierConnRetired reports whether this specific carrier attachment was intentionally retired.
+func (s *Session) IsCarrierConnRetired(c carrier.Conn) bool {
+	if c == nil {
+		return false
+	}
+	s.carrierMu.RLock()
+	att := s.carrierByConn[c]
+	retired := att != nil && att.retired
+	s.carrierMu.RUnlock()
+	return retired
+}
+
+func (s *Session) isConnRetiredLocked(c carrier.Conn) bool {
+	att := s.carrierByConn[c]
+	return att == nil || att.retired || att.state != carrierStateActive
+}
+
+func (s *Session) carrierToken(c carrier.Conn) uint64 {
+	if c == nil {
+		return 0
+	}
+	s.carrierMu.RLock()
+	var tok uint64
+	if att := s.carrierByConn[c]; att != nil {
+		tok = att.token
+	}
+	s.carrierMu.RUnlock()
+	return tok
+}
+
+func (s *Session) markDrainingLocked(c carrier.Conn) {
+	if att, ok := s.carrierByConn[c]; ok && att.state == carrierStateActive {
+		att.state = carrierStateDraining
+		att.retired = true
+		s.retiredCarriers[att.cid]++
+	}
 }
 
 // repinStreams moves streams pinned to any carrier in stale onto a healthy kept carrier.
@@ -921,16 +980,16 @@ func (s *Session) repinStreams(stale, kept []carrier.Conn) {
 	if len(stale) == 0 || len(kept) == 0 {
 		return
 	}
-	staleSet := make(map[uint64]struct{}, len(stale))
+	staleSet := make(map[carrier.Conn]struct{}, len(stale))
 	for _, c := range stale {
-		staleSet[c.CarrierID()] = struct{}{}
+		staleSet[c] = struct{}{}
 	}
 	s.streamMu.RLock()
 	idx := 0
 	for _, st := range s.streams {
 		st.pinMu.Lock()
 		if st.pinned != nil {
-			if _, isStale := staleSet[st.pinned.CarrierID()]; isStale {
+			if _, isStale := staleSet[st.pinned]; isStale {
 				st.pinned = kept[idx%len(kept)]
 				idx++
 			}
@@ -953,7 +1012,7 @@ func (s *Session) CarriersNeedingRotation() []uint64 {
 			continue
 		}
 		cid := c.CarrierID()
-		if _, retired := s.retiredCarriers[cid]; retired {
+		if s.isConnRetiredLocked(c) {
 			continue
 		}
 		if prev, ok := s.rotatingCarriers[cid]; ok && now.Sub(prev) < 15*time.Second {
@@ -975,7 +1034,7 @@ func (s *Session) CloseCarrier(carrierID uint64) {
 		if c.CarrierID() == carrierID {
 			target = c
 			s.carriers = append(s.carriers[:i], s.carriers[i+1:]...)
-			s.retiredCarriers[carrierID] = struct{}{}
+			s.markDrainingLocked(c)
 			break
 		}
 	}
@@ -1001,7 +1060,7 @@ func (s *Session) ScaleDownCarriers(keepN int) {
 	excess := append([]carrier.Conn(nil), s.carriers[keepN:]...)
 	s.carriers = s.carriers[:keepN]
 	for _, c := range excess {
-		s.retiredCarriers[c.CarrierID()] = struct{}{}
+		s.markDrainingLocked(c)
 	}
 	s.carrierMu.Unlock()
 	s.repinStreams(excess, kept)
@@ -1124,6 +1183,15 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 		return
 	}
 	cid := c.CarrierID()
+	s.nextAttachToken++
+	att := &carrierAttachment{
+		token: s.nextAttachToken,
+		cid:   cid,
+		conn:  c,
+		state: carrierStateActive,
+	}
+	s.carrierByConn[c] = att
+	s.carrierOwner[cid] = att.token
 	s.carriers = append(s.carriers, c)
 	carrierCount := len(s.carriers)
 	s.carrierLastRx[cid] = time.Now().UnixNano()
@@ -1144,7 +1212,7 @@ func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, erro
 	s.rekeyMu.Unlock()
 	close(waitCh)
 
-	go s.readLoop(c, onDetach)
+	go s.readLoop(c, att, onDetach)
 	if s.IsServer && carrierCount >= 1 {
 		s.serverProbeOnce.Do(func() {
 			go s.serverCarrierProbeLoop()
@@ -1169,7 +1237,7 @@ func (s *Session) DrainOldCarriers(minKeepID uint64, drainWait time.Duration) {
 	if len(kept) > 0 && len(stale) > 0 {
 		s.carriers = kept
 		for _, c := range stale {
-			s.retiredCarriers[c.CarrierID()] = struct{}{}
+			s.markDrainingLocked(c)
 		}
 	}
 	s.carrierMu.Unlock()
@@ -1211,7 +1279,7 @@ func (s *Session) ReplaceOldCarriers(minKeepID uint64) {
 	if len(kept) > 0 && len(stale) > 0 {
 		s.carriers = kept
 		for _, c := range stale {
-			s.retiredCarriers[c.CarrierID()] = struct{}{}
+			s.markDrainingLocked(c)
 		}
 	}
 	s.carrierMu.Unlock()
@@ -1231,58 +1299,65 @@ func (s *Session) ActiveCarriers() int {
 }
 
 func (s *Session) removeCarrier(c carrier.Conn) {
+	if c == nil {
+		return
+	}
 	cid := c.CarrierID()
 	s.carrierMu.Lock()
-	found := false
-	for i, existing := range s.carriers {
-		if existing == c {
-			s.carriers = append(s.carriers[:i], s.carriers[i+1:]...)
-			found = true
-			break
-		}
-	}
-	if !found {
-		// Idempotent: only the single caller that actually detaches c from s.carriers may
-		// run map teardown, failover replay, or stream resets (prevents readLoop exit from
-		// re-triggering dead-carrier replay after a write error already detached c).
+	att := s.carrierByConn[c]
+	if att == nil || att.state == carrierStateFinalized {
+		// Once-only finalizer: only the first caller (active or draining) for this exact
+		// attachment runs map teardown, failover replay, or stream resets.
 		s.carrierMu.Unlock()
 		_ = c.Close()
 		return
 	}
-	_, retired := s.retiredCarriers[cid]
-	delete(s.rotatingCarriers, cid)
-	delete(s.carrierLastRx, cid)
-	delete(s.carrierPlane, cid)
-	delete(s.carrierPingSent, cid)
-	delete(s.carrierRTTNs, cid)
-	delete(s.carrierBaseRTTNs, cid)
-	delete(s.carrierBaseRTTAt, cid)
-	delete(s.carrierJitterNs, cid)
-	delete(s.carrierTxBytes, cid)
-	delete(s.carrierRxBytes, cid)
-	delete(s.carrierRateBps, cid)
-	delete(s.carrierRateAt, cid)
-	delete(s.carrierRxRateBps, cid)
-	delete(s.carrierPacer, cid)
-	delete(s.carrierOutlierStreak, cid)
-	if ch, ok := s.carrierPongWait[cid]; ok {
-		delete(s.carrierPongWait, cid)
-		close(ch)
+	att.state = carrierStateFinalized
+	retired := att.retired
+	tok := att.token
+	for i, existing := range s.carriers {
+		if existing == c {
+			s.carriers = append(s.carriers[:i], s.carriers[i+1:]...)
+			break
+		}
+	}
+	ownsCID := s.carrierOwner[cid] == tok
+	if ownsCID {
+		delete(s.carrierOwner, cid)
+		delete(s.rotatingCarriers, cid)
+		delete(s.carrierLastRx, cid)
+		delete(s.carrierPlane, cid)
+		delete(s.carrierPingSent, cid)
+		delete(s.carrierRTTNs, cid)
+		delete(s.carrierBaseRTTNs, cid)
+		delete(s.carrierBaseRTTAt, cid)
+		delete(s.carrierJitterNs, cid)
+		delete(s.carrierTxBytes, cid)
+		delete(s.carrierRxBytes, cid)
+		delete(s.carrierRateBps, cid)
+		delete(s.carrierRateAt, cid)
+		delete(s.carrierRxRateBps, cid)
+		delete(s.carrierPacer, cid)
+		delete(s.carrierOutlierStreak, cid)
+		if ch, ok := s.carrierPongWait[cid]; ok {
+			delete(s.carrierPongWait, cid)
+			close(ch)
+		}
 	}
 	var fallback carrier.Conn
 	if len(s.carriers) > 0 {
 		fallback = s.carriers[0]
 	}
 	s.carrierMu.Unlock()
-	if s.pathBrain != nil {
+	if ownsCID && s.pathBrain != nil {
 		s.pathBrain.RemoveCarrier(cid)
 	}
 	_ = c.Close()
 
 	// PHANTOM v5 zero-drop carrier failover: immediately fast-replay any unacked reliable frames
-	// that were in flight on the dead carrier onto a surviving carrier in <1ms!
+	// that were in flight on the dead/retired attachment onto a surviving carrier in <1ms!
 	if s.useV5Wire() && fallback != nil {
-		s.replayDeadCarrierFrames(cid, retired)
+		s.replayDeadCarrierFrames(cid, tok, ownsCID, retired)
 	}
 
 	// If carrier was intentionally retired (scale-down / rotation / roaming), active streams
@@ -1298,7 +1373,7 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 	var dead []*Stream
 	for _, st := range s.streams {
 		st.pinMu.Lock()
-		isPinned := st.pinned != nil && st.pinned.CarrierID() == cid
+		isPinned := st.pinned == c
 		if isPinned {
 			if fallback != nil {
 				st.pinned = fallback
@@ -1781,7 +1856,6 @@ func (s *Session) RetireCarrier(cid uint64) {
 	for _, c := range s.carriers {
 		if c.CarrierID() == cid {
 			stale = append(stale, c)
-			s.retiredCarriers[cid] = struct{}{}
 		} else {
 			kept = append(kept, c)
 		}
@@ -1791,6 +1865,9 @@ func (s *Session) RetireCarrier(cid uint64) {
 		return
 	}
 	s.carriers = kept
+	for _, c := range stale {
+		s.markDrainingLocked(c)
+	}
 	s.carrierMu.Unlock()
 	s.repinStreams(stale, kept)
 	go func(toClose []carrier.Conn) {
@@ -1876,7 +1953,7 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 			continue
 		}
 		cid := c.CarrierID()
-		if _, retired := s.retiredCarriers[cid]; retired {
+		if s.isConnRetiredLocked(c) {
 			continue
 		}
 		br := s.carrierBaseRTTNs[cid]
@@ -1915,7 +1992,7 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 			}
 		}
 		cid := c.CarrierID()
-		if _, retired := s.retiredCarriers[cid]; retired {
+		if s.isConnRetiredLocked(c) {
 			return false
 		}
 		if baseRTTLimit > 0 {
@@ -2077,7 +2154,7 @@ func (s *Session) pickStripedCarrier(cur carrier.Conn, smart bool) carrier.Conn 
 		if c.Degraded() {
 			score += 1000000
 		}
-		if _, retired := s.retiredCarriers[cid]; retired {
+		if s.isConnRetiredLocked(c) {
 			score += 2000000
 		}
 		// After completing a contiguous burst on cur, rotate smoothly across equally fast sibling bulk carriers.
@@ -2199,7 +2276,7 @@ func (s *Session) sendOnCarrier(c carrier.Conn, f *proto.Frame, pad int, highPri
 	return nil
 }
 
-func (s *Session) readLoop(c carrier.Conn, onDetach func(carrier.Conn, error)) {
+func (s *Session) readLoop(c carrier.Conn, att *carrierAttachment, onDetach func(carrier.Conn, error)) {
 	var exitErr error
 	cid := c.CarrierID()
 	defer func() {
@@ -2208,7 +2285,16 @@ func (s *Session) readLoop(c carrier.Conn, onDetach func(carrier.Conn, error)) {
 			onDetach(c, exitErr)
 		}
 		s.carrierMu.Lock()
-		delete(s.retiredCarriers, cid)
+		if cur, ok := s.carrierByConn[c]; ok && cur == att {
+			delete(s.carrierByConn, c)
+		}
+		if att.retired {
+			if n := s.retiredCarriers[cid]; n <= 1 {
+				delete(s.retiredCarriers, cid)
+			} else {
+				s.retiredCarriers[cid] = n - 1
+			}
+		}
 		s.carrierMu.Unlock()
 	}()
 
@@ -3179,7 +3265,10 @@ func (s *Session) Close() error {
 	}
 
 	s.carrierMu.Lock()
-	carriers := s.carriers
+	carriers := make([]carrier.Conn, 0, len(s.carrierByConn))
+	for conn := range s.carrierByConn {
+		carriers = append(carriers, conn)
+	}
 	s.carriers = nil
 	s.carrierMu.Unlock()
 	for _, c := range carriers {
@@ -3334,7 +3423,7 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 			return c
 		}
 		cur := st.activeCarrier
-		if cur == nil || cur.IsClosed() || st.sess.IsCarrierRetired(cur.CarrierID()) {
+		if cur == nil || cur.IsClosed() || st.sess.IsCarrierConnRetired(cur) {
 			cur = st.getPinnedOrHealthy()
 			st.activeCarrier = cur
 			st.burstFrames = 0
@@ -3358,7 +3447,7 @@ func (st *Stream) selectCarrierForWrite(seq uint64) carrier.Conn {
 	}
 
 	cur := st.activeCarrier
-	if cur == nil || cur.IsClosed() || st.sess.IsCarrierRetired(cur.CarrierID()) {
+	if cur == nil || cur.IsClosed() || st.sess.IsCarrierConnRetired(cur) {
 		cur = st.getPinnedOrHealthy()
 		st.activeCarrier = cur
 		st.burstFrames = 0
