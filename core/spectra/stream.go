@@ -669,6 +669,9 @@ func (st *Stream) detachLane() {
 
 // abortSplitPair tears down both legs of a split 2-domain stream atomically when either leg fails.
 func (st *Stream) abortSplitPair(err error) {
+	if st.clientSess != nil && !st.closed.Load() {
+		st.clientSess.edgeMetrics.recordSplitPairAbort()
+	}
 	if err == nil {
 		err = net.ErrClosed
 	}
@@ -973,6 +976,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 
 func (st *Stream) Close() error {
 	st.closeOnce.Do(func() {
+		tClose := time.Now()
 		st.closed.Store(true)
 		st.readDeadMu.Lock()
 		if st.readTimer != nil {
@@ -1022,6 +1026,9 @@ func (st *Stream) Close() error {
 		}
 		if ulH2L != nil {
 			ulH2L.Release()
+		}
+		if !st.isServer && st.clientSess != nil {
+			st.clientSess.edgeMetrics.recordAbortRelease(time.Since(tClose))
 		}
 		if st.onClose != nil {
 			st.onClose()

@@ -205,6 +205,7 @@ type ClientSession struct {
 	h2Warming       atomic.Bool
 	lastH2WarmNs    atomic.Int64
 	netGen          atomic.Uint64
+	edgeMetrics     EdgeMetrics
 	hybridBrain     *carrier.HybridTransportBrain
 
 	// Direct VPS QUIC state
@@ -1055,12 +1056,14 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 	}
 
 	if mode == ModeResume && s.netGen.Load() != dialGen {
+		s.edgeMetrics.recordStaleGenDrop()
 		_ = resp.Body.Close()
 		pcancel()
 		_ = pw.Close()
 		release()
 		return context.Canceled
 	}
+	s.edgeMetrics.recordControlHandshake(tryH3, mode == ModeResume, time.Since(t0))
 
 	s.useH3.Store(tryH3)
 	if tryH3 {
@@ -1295,6 +1298,7 @@ func (s *ClientSession) openPriorityUDPLane(slot int) {
 		openedAt: time.Now(),
 	}
 	if s.netGen.Load() != dialGen {
+		s.edgeMetrics.recordStaleGenDrop()
 		lane.close()
 		return
 	}
@@ -1498,8 +1502,10 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 			l, err := carrier.AcquireSharedH3Lane(st.ctx, ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 			if err != nil {
 				s.hybridBrain.RecordErrorForGen(dialGen, true)
+				s.edgeMetrics.recordDataError(true)
 				// Seamless H3 -> Multi-Lane H2 data-stream fallback when permitted by policy!
 				if !st.closed.Load() && plan.AllowsH2Fallback() {
+					s.edgeMetrics.recordDataFallbackToH2()
 					if s.h3DataErrs.Add(1) >= 2 {
 						go s.rolloverEdgeToH2()
 					}
@@ -1576,11 +1582,13 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 	req.Header.Set("Cache-Control", "no-store, no-transform")
 	req.ContentLength = -1
 
+	s.edgeMetrics.recordDataOpen(usedH3)
 	tRT := time.Now()
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		if !st.closed.Load() && st.ctx.Err() == nil && s.netGen.Load() == dialGen {
 			s.hybridBrain.RecordErrorForGen(dialGen, usedH3)
+			s.edgeMetrics.recordDataError(usedH3)
 			if h3Lease != nil {
 				h3Lease.MarkBroken()
 				if plan.AllowsH2Fallback() && s.h3DataErrs.Add(1) >= 2 {
@@ -1590,13 +1598,19 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 			if h2Lease != nil {
 				h2Lease.MarkBroken()
 			}
+		} else if s.netGen.Load() != dialGen {
+			s.edgeMetrics.recordStaleGenDrop()
 		}
 		body.CloseBoth()
 		st.setHTTPResponse(nil, err)
 		return
 	}
+	rtDur := time.Since(tRT)
 	if s.netGen.Load() == dialGen {
-		s.hybridBrain.RecordTTFBForGen(dialGen, usedH3, time.Since(tRT))
+		s.hybridBrain.RecordTTFBForGen(dialGen, usedH3, rtDur)
+		s.edgeMetrics.recordDataFirstResp(rtDur)
+	} else {
+		s.edgeMetrics.recordStaleGenDrop()
 	}
 	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
 		_ = resp.Body.Close()
@@ -2387,6 +2401,24 @@ func (s *ClientSession) RecentConns() []ConnRecord {
 	}
 	s.recMu.Unlock()
 	return out
+}
+
+// EdgeMetrics returns a passive aggregate snapshot of Spectra Edge timings and lane counts.
+func (s *ClientSession) EdgeMetrics() EdgeMetricsSnapshot {
+	if s == nil {
+		return EdgeMetricsSnapshot{}
+	}
+	var h3S, h3B [3]int32
+	for i := 0; i < 3; i++ {
+		h3S[i] = s.laneStreams[i].Load()
+		h3B[i] = s.laneBulk[i].Load()
+	}
+	var h2S, h2B [4]int32
+	for i := 0; i < 4; i++ {
+		h2S[i] = s.h2LaneStreams[i].Load()
+		h2B[i] = s.h2LaneBulk[i].Load()
+	}
+	return s.edgeMetrics.Snapshot(s.netGen.Load(), h3S, h3B, h2S, h2B)
 }
 
 func (s *ClientSession) Stats(failovers uint64) EngineStats {
