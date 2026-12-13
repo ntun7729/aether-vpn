@@ -56,6 +56,7 @@ type sentReliableEntry struct {
 	bundled     bool
 	carrierID   uint64
 	attachToken uint64 // immutable carrier attachment token (0 for direct unit-test Track calls)
+	attempt     uint64 // monotonic send-attempt version (guards original-sender failover handoff)
 	lane        uint8
 	sentAt      time.Time
 	retries     int
@@ -142,6 +143,12 @@ func (r *retransmitRing) TrackWithLanePriority(relSeq uint64, rawFrame []byte, b
 
 // TrackWithAttachment inserts a reliable frame tagged with both carrierID and its immutable attachment token.
 func (r *retransmitRing) TrackWithAttachment(relSeq uint64, rawFrame []byte, bundled bool, carrierID, attachToken uint64, lane uint8, critical bool) bool {
+	_, ok := r.TrackWithAttachmentAttempt(relSeq, rawFrame, bundled, carrierID, attachToken, lane, critical)
+	return ok
+}
+
+// TrackWithAttachmentAttempt inserts a reliable frame and returns its initial send-attempt version (1).
+func (r *retransmitRing) TrackWithAttachmentAttempt(relSeq uint64, rawFrame []byte, bundled bool, carrierID, attachToken uint64, lane uint8, critical bool) (uint64, bool) {
 	cp := make([]byte, len(rawFrame))
 	copy(cp, rawFrame)
 
@@ -153,15 +160,17 @@ func (r *retransmitRing) TrackWithAttachment(relSeq uint64, rawFrame []byte, bun
 	}
 	if r.closed {
 		r.mu.Unlock()
-		return false
+		return 0, false
 	}
 	now := time.Now()
+	const initAttempt uint64 = 1
 	r.entries[relSeq] = &sentReliableEntry{
 		relSeq:      relSeq,
 		rawFrame:    cp,
 		bundled:     bundled,
 		carrierID:   carrierID,
 		attachToken: attachToken,
+		attempt:     initAttempt,
 		lane:        lane,
 		sentAt:      now,
 	}
@@ -178,7 +187,7 @@ func (r *retransmitRing) TrackWithAttachment(relSeq uint64, rawFrame []byte, bun
 	r.pendingCount.Store(int32(len(r.entries)))
 	r.totalSent.Add(1)
 	r.mu.Unlock()
-	return true
+	return initAttempt, true
 }
 
 // Remove deletes an unacked entry (used to roll back when WritePacket fails with 0 surviving carriers).
@@ -564,12 +573,13 @@ func (r *retransmitRing) CommitRetransmit(relSeq, carrierID uint64, now time.Tim
 	r.CommitRetransmitWithToken(relSeq, carrierID, 0, now, recordLoss)
 }
 
-// CommitRetransmitWithToken commits retry accounting and updates the entry's attachment token.
+// CommitRetransmitWithToken commits retry accounting and updates the entry's attachment token and attempt version.
 func (r *retransmitRing) CommitRetransmitWithToken(relSeq, carrierID, attachToken uint64, now time.Time, recordLoss bool) {
 	r.mu.Lock()
 	if e, ok := r.entries[relSeq]; ok {
 		e.reserved = false
 		e.retries++
+		e.attempt++
 		e.carrierID = carrierID
 		e.attachToken = attachToken
 		e.sentAt = now
@@ -600,18 +610,28 @@ func (r *retransmitRing) UpdateCarrier(relSeq, carrierID uint64) {
 	r.mu.Unlock()
 }
 
-// ReassignIfUnreserved moves an unreserved entry onto a live replacement carrier so
-// closed-carrier write failover never races with removeCarrier's async replay (zero double-sends).
-// Returns false if the entry is already reserved or absent (already owned by async failover or ACKed).
-func (r *retransmitRing) ReassignIfUnreserved(relSeq, carrierID, attachToken uint64) bool {
+// ClaimOriginalWriteFailover atomically reassigns an untouched, unreserved original send from its
+// dead attachment (expectedCID, expectedToken, expectedAttempt) onto (newCarrierID, newAttachToken).
+// Returns false if the entry was ACKed, is currently reserved by replay, already committed a retry,
+// or no longer belongs to that exact attachment/attempt (eliminating duplicate carrier writes).
+func (r *retransmitRing) ClaimOriginalWriteFailover(relSeq, expectedCID, expectedToken, expectedAttempt, newCarrierID, newAttachToken uint64) bool {
 	r.mu.Lock()
 	e, ok := r.entries[relSeq]
-	if !ok || e.reserved {
+	if !ok || e.reserved || e.retries > 0 || e.carrierID != expectedCID {
 		r.mu.Unlock()
 		return false
 	}
-	e.carrierID = carrierID
-	e.attachToken = attachToken
+	if expectedToken != 0 && e.attachToken != expectedToken {
+		r.mu.Unlock()
+		return false
+	}
+	if expectedAttempt != 0 && e.attempt != expectedAttempt {
+		r.mu.Unlock()
+		return false
+	}
+	e.carrierID = newCarrierID
+	e.attachToken = newAttachToken
+	e.attempt++
 	e.sentAt = time.Now()
 	r.mu.Unlock()
 	return true

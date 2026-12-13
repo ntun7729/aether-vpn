@@ -1321,13 +1321,26 @@ func TestAuditR08V5ClosedCarrierWriteFailsOverWithoutError(t *testing.T) {
 		t.Fatalf("expected reliable frame to fail over onto c102 with 1 write, got %d", got)
 	}
 
-	// Also exercise sealAndWriteV5PayloadCore directly when c101 closes AFTER TrackWithAttachment.
-	client.retransRing.TrackWithAttachment(99, []byte("tracked-payload"), false, 101, client.carrierToken(c101), 0, false)
-	if err := client.sealAndWriteV5Payload(c101, acrypto.V5ClassNormal|acrypto.V5FlagReliable, 99, []byte("tracked-payload"), false, false, false); err != nil {
-		t.Fatalf("sealAndWriteV5Payload returned error despite healthy survivor c102: %v", err)
+	// Also exercise sealAndWriteV5PayloadCore directly when a carrier closes AFTER TrackWithAttachmentAttempt.
+	c103, s103 := newPipeCarrierPair(103, 203, "ws")
+	client.AttachCarrier(c103, nil)
+	server.AttachCarrier(s103, nil)
+	tok103 := client.carrierToken(c103)
+	attempt99, ok := client.retransRing.TrackWithAttachmentAttempt(99, []byte("tracked-payload"), false, 103, tok103, 0, false)
+	if !ok {
+		t.Fatal("TrackWithAttachmentAttempt failed")
 	}
+	_ = c103.Close()
+	if err := client.sealAndWriteV5PayloadCore(c103, tok103, attempt99, acrypto.V5ClassNormal|acrypto.V5FlagReliable, 99, []byte("tracked-payload"), false, false, false, false); err != nil {
+		t.Fatalf("sealAndWriteV5PayloadCore returned error despite healthy survivor c102: %v", err)
+	}
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for time.Now().Before(deadline) && c102.writes.Load() < 2 {
+		time.Sleep(1 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
 	if got := c102.writes.Load(); got != 2 {
-		t.Fatalf("expected 2nd write on c102, got %d", got)
+		t.Fatalf("expected exactly 2 total writes on c102 (zero duplicate failover), got %d", got)
 	}
 	client.retransRing.mu.Lock()
 	e99 := client.retransRing.entries[99]
@@ -1336,4 +1349,118 @@ func TestAuditR08V5ClosedCarrierWriteFailsOverWithoutError(t *testing.T) {
 		t.Fatalf("expected tracked entry 99 to be reassigned to carrier 102, got %+v", e99)
 	}
 	client.retransRing.mu.Unlock()
+}
+
+// Round 9: Original sender paused between TrackWithAttachment and sealAndWriteV5Payload MUST NOT
+// send a duplicate frame onto carrier 102 if failover already committed, is currently reserved,
+// or the entry was already ACKed.
+func TestAuditR09V5OriginalSenderResumeNeverDuplicatesCommittedFailover(t *testing.T) {
+	t.Run("resume_after_completed_failover_writes_once", func(t *testing.T) {
+		client, server := makeV5Sessions(t, nil)
+		defer client.Close()
+		defer server.Close()
+
+		c101, s101 := newPipeCarrierPair(101, 201, "ws")
+		c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+		c102 := &countingWritePipeCarrier{pipeCarrier: c102Raw}
+		client.AttachCarrier(c101, nil)
+		server.AttachCarrier(s101, nil)
+		client.AttachCarrier(c102, nil)
+		server.AttachCarrier(s102, nil)
+
+		tok101 := client.carrierToken(c101)
+		if tok101 == 0 {
+			t.Fatal("expected nonzero attachment token for c101")
+		}
+
+		// Step 1: Track reliable seq 99 on c101's actual token, pausing before sealAndWrite.
+		client.retransRing.TrackWithAttachment(99, []byte("seq-99-payload"), false, 101, tok101, 0, false)
+
+		// Step 2: Close 101 and wait until failover commits onto 102 and clears reservation.
+		_ = c101.Close()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		committed := false
+		for time.Now().Before(deadline) {
+			client.retransRing.mu.Lock()
+			e := client.retransRing.entries[99]
+			if e != nil && e.carrierID == 102 && e.retries == 1 && !e.reserved {
+				committed = true
+			}
+			client.retransRing.mu.Unlock()
+			if committed {
+				break
+			}
+			time.Sleep(1 * time.Millisecond)
+		}
+		if !committed {
+			t.Fatal("failover did not commit seq 99 onto carrier 102")
+		}
+		if got := c102.writes.Load(); got != 1 {
+			t.Fatalf("expected 1 failover write before resume, got %d", got)
+		}
+
+		// Step 3: Original sender resumes sealAndWrite on now-closed c101 for seq 99.
+		if err := client.sealAndWriteV5Payload(c101, acrypto.V5ClassNormal|acrypto.V5FlagReliable, 99, []byte("seq-99-payload"), false, false, false); err != nil {
+			t.Fatalf("unexpected error on stale original resume: %v", err)
+		}
+		if got := c102.writes.Load(); got != 1 {
+			t.Fatalf("original sender sent duplicate write after completed failover: got %d writes on 102, want 1", got)
+		}
+	})
+
+	t.Run("resume_during_reserved_failover_writes_zero_extra", func(t *testing.T) {
+		client, server := makeV5Sessions(t, nil)
+		defer client.Close()
+		defer server.Close()
+
+		c101, s101 := newPipeCarrierPair(101, 201, "ws")
+		c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+		c102 := &countingWritePipeCarrier{pipeCarrier: c102Raw}
+		client.AttachCarrier(c101, nil)
+		server.AttachCarrier(s101, nil)
+		client.AttachCarrier(c102, nil)
+		server.AttachCarrier(s102, nil)
+
+		tok101 := client.carrierToken(c101)
+		client.retransRing.TrackWithAttachment(100, []byte("seq-100"), false, 101, tok101, 0, false)
+		res := client.retransRing.ReserveForDeadAttachment(101, tok101, true, false)
+		if len(res) != 1 {
+			t.Fatalf("expected 1 reserved entry, got %d", len(res))
+		}
+		_ = c101.Close()
+
+		if err := client.sealAndWriteV5Payload(c101, acrypto.V5ClassNormal|acrypto.V5FlagReliable, 100, []byte("seq-100"), false, false, false); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := c102.writes.Load(); got != 0 {
+			t.Fatalf("original sender wrote while entry was reserved by replay worker: got %d writes", got)
+		}
+		client.retransRing.ReleaseRetransmit(100)
+	})
+
+	t.Run("resume_after_ack_removal_writes_zero", func(t *testing.T) {
+		client, server := makeV5Sessions(t, nil)
+		defer client.Close()
+		defer server.Close()
+
+		c101, s101 := newPipeCarrierPair(101, 201, "ws")
+		c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+		c102 := &countingWritePipeCarrier{pipeCarrier: c102Raw}
+		client.AttachCarrier(c101, nil)
+		server.AttachCarrier(s101, nil)
+		client.AttachCarrier(c102, nil)
+		server.AttachCarrier(s102, nil)
+
+		tok101 := client.carrierToken(c101)
+		client.retransRing.TrackWithAttachment(101, []byte("seq-101"), false, 101, tok101, 0, false)
+		client.retransRing.ProcessSACK(101, 0, 0, 0)
+		_ = c101.Close()
+
+		if err := client.sealAndWriteV5Payload(c101, acrypto.V5ClassNormal|acrypto.V5FlagReliable, 101, []byte("seq-101"), false, false, false); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := c102.writes.Load(); got != 0 {
+			t.Fatalf("original sender wrote already-ACKed entry: got %d writes", got)
+		}
+	})
 }

@@ -309,13 +309,17 @@ func (s *Session) sendOnCarrierV5Raw(c carrier.Conn, relSeq uint64, f *proto.Fra
 	}
 	frameBytes := frameBuf[:frameLen]
 
+	origTok := s.carrierToken(c)
+	var origAttempt uint64
 	if trackReliable && relSeq > 0 {
 		lane := uint8(0)
 		if highPriority {
 			lane = 1
 		}
 		critical := highPriority && f.Type != proto.FrameStreamData
-		if !s.retransRing.TrackWithAttachment(relSeq, frameBytes, false, c.CarrierID(), s.carrierToken(c), lane, critical) {
+		var ok bool
+		origAttempt, ok = s.retransRing.TrackWithAttachmentAttempt(relSeq, frameBytes, false, c.CarrierID(), origTok, lane, critical)
+		if !ok {
 			return ErrSessionClosed
 		}
 	}
@@ -326,23 +330,27 @@ func (s *Session) sendOnCarrierV5Raw(c carrier.Conn, relSeq uint64, f *proto.Fra
 	}
 	// Only apply cross-carrier XOR-FEC to reliable stream frames (never Ping/Pong/UDP/Chaff/SACK/FECParity).
 	allowFEC := relSeq > 0 && (f.Type == proto.FrameStreamData || f.Type == proto.FrameStreamOpen || f.Type == proto.FrameStreamFin)
-	return s.sealAndWriteV5Payload(c, flags, relSeq, frameBytes, f.Type == proto.FrameUDPPacket, highPriority, allowFEC)
+	return s.sealAndWriteV5PayloadCore(c, origTok, origAttempt, flags, relSeq, frameBytes, f.Type == proto.FrameUDPPacket, highPriority, allowFEC, false)
 }
 
 // sealAndWriteV5Payload builds the v5 plaintext envelope ([optional 8B relSeq][optional 10B FEC hdr][payload]),
 // optionally emits cross-carrier XOR-FEC parity, seals with Header Protection, and writes to carrier.
 func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint64, body []byte, isUDP, highPriority, allowFEC bool) error {
-	return s.sealAndWriteV5PayloadCore(c, flags, relSeq, body, isUDP, highPriority, allowFEC, false)
+	return s.sealAndWriteV5PayloadCore(c, s.carrierToken(c), 0, flags, relSeq, body, isUDP, highPriority, allowFEC, false)
 }
 
-func (s *Session) sealAndWriteV5PayloadCore(c carrier.Conn, flags byte, relSeq uint64, body []byte, isUDP, highPriority, allowFEC, reservedRetrans bool) error {
+func (s *Session) sealAndWriteV5PayloadCore(c carrier.Conn, origTok, origAttempt uint64, flags byte, relSeq uint64, body []byte, isUDP, highPriority, allowFEC, reservedRetrans bool) error {
 	if c == nil || c.IsClosed() {
 		dead := c
 		if !reservedRetrans {
 			if repl := s.pickHealthyCarrier(); repl != nil && repl != dead {
 				if relSeq > 0 && s.retransRing != nil && flags&acrypto.V5FlagReliable != 0 {
-					if !s.retransRing.ReassignIfUnreserved(relSeq, repl.CarrierID(), s.carrierToken(repl)) {
-						// Async failover from removeCarrier already owns relSeq; avoid duplicate send.
+					var deadCID uint64
+					if dead != nil {
+						deadCID = dead.CarrierID()
+					}
+					if !s.retransRing.ClaimOriginalWriteFailover(relSeq, deadCID, origTok, origAttempt, repl.CarrierID(), s.carrierToken(repl)) {
+						// Failover already committed, is reserved, was ACKed, or moved off this attachment.
 						if dead != nil {
 							s.removeCarrier(dead)
 						}
@@ -640,7 +648,7 @@ func (s *Session) retransmitEntriesInternal(entries []*sentReliableEntry, reserv
 		}
 		// Never flood Express/Strand-A with large bulk retransmits (>4KB); only small/control frames ride Express!
 		retransHigh := len(e.rawFrame) <= carrier.HelixExpressMaxBytes
-		err := s.sealAndWriteV5PayloadCore(target, flags, e.relSeq, e.rawFrame, false, retransHigh, false, reserved)
+		err := s.sealAndWriteV5PayloadCore(target, s.carrierToken(target), 0, flags, e.relSeq, e.rawFrame, false, retransHigh, false, reserved)
 		if reserved && s.retransRing != nil {
 			if err == nil {
 				s.retransRing.CommitRetransmitWithToken(e.relSeq, target.CarrierID(), s.carrierToken(target), time.Now(), recordLoss)
@@ -661,15 +669,19 @@ func (s *Session) flushCoalescedBundle(bundle []byte, _ int) {
 		return
 	}
 	var relSeq uint64
+	origTok := s.carrierToken(c)
+	var origAttempt uint64
 	flags := acrypto.V5ClassNormal | acrypto.V5FlagBundled
 	if s.retransRing != nil {
 		relSeq = s.nextRelSeq.Add(1)
-		if !s.retransRing.TrackWithAttachment(relSeq, bundle, true, c.CarrierID(), s.carrierToken(c), 1, false) {
+		var ok bool
+		origAttempt, ok = s.retransRing.TrackWithAttachmentAttempt(relSeq, bundle, true, c.CarrierID(), origTok, 1, false)
+		if !ok {
 			return
 		}
 		flags |= acrypto.V5FlagReliable
 	}
-	_ = s.sealAndWriteV5Payload(c, flags, relSeq, bundle, false, true, true)
+	_ = s.sealAndWriteV5PayloadCore(c, origTok, origAttempt, flags, relSeq, bundle, false, true, true, false)
 }
 
 // TriggerPQRatchet executes Step 1 of the client-initiated 3-step Asymmetric PQ Double-Ratchet
