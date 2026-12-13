@@ -251,23 +251,39 @@ func TestP0_4_And_P0_8_ScaleDownAndMultiCarrierRekey(t *testing.T) {
 	}
 
 	// Trigger live multi-carrier rekey AND carrier scale-down mid-transfer!
+	rekeyErrCh := make(chan error, 2)
 	go func() {
 		time.Sleep(25 * time.Millisecond)
-		_ = sess.RotateKeys()
+		rekeyErrCh <- sess.RotateKeys()
 		time.Sleep(25 * time.Millisecond)
 		sess.ScaleDownCarriers(2)
 		time.Sleep(25 * time.Millisecond)
-		_ = sess.RotateKeys()
+		rekeyErrCh <- sess.RotateKeys()
 	}()
 
+	writeErrCh := make(chan error, 1)
 	go func() {
-		_, _ = st.Write(payload)
-		_ = st.CloseWrite()
+		if _, werr := st.Write(payload); werr != nil {
+			writeErrCh <- werr
+			return
+		}
+		writeErrCh <- st.CloseWrite()
 	}()
 
+	_ = st.SetReadDeadline(time.Now().Add(15 * time.Second))
 	echoed, err := io.ReadAll(st)
+	werr := <-writeErrCh
+	rerr1 := <-rekeyErrCh
+	rerr2 := <-rekeyErrCh
 	if err != nil {
-		t.Fatalf("stream read during scale-down+rekey failed: %v", err)
+		t.Fatalf("stream read during scale-down+rekey failed: readErr=%v writeErr=%v rekey1=%v rekey2=%v activeCarriers=%d gotBytes=%d",
+			err, werr, rerr1, rerr2, sess.ActiveCarriers(), len(echoed))
+	}
+	if werr != nil {
+		t.Fatalf("stream write/CloseWrite failed during scale-down+rekey: %v", werr)
+	}
+	if rerr1 != nil || rerr2 != nil {
+		t.Fatalf("RotateKeys failed during scale-down+rekey: r1=%v r2=%v", rerr1, rerr2)
 	}
 	if !bytes.Equal(echoed, payload) {
 		t.Fatalf("data mismatch during scale-down+rekey: got %d bytes, want %d bytes", len(echoed), len(payload))

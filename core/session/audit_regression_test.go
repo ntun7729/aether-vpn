@@ -1287,3 +1287,53 @@ func countV5MaintenanceLoops() int {
 	n := runtime.Stack(buf, true)
 	return strings.Count(string(buf[:n]), "(*Session).v5MaintenanceLoop")
 }
+
+// Round 8: Writing a reliable V5 frame onto a carrier that closed right after carrier selection
+// must seamlessly fail over to a surviving carrier without returning ErrNoCarriers to Stream.Write
+// (which previously caused server echo handlers to abort and emit spurious FrameStreamRst).
+func TestAuditR08V5ClosedCarrierWriteFailsOverWithoutError(t *testing.T) {
+	client, server := makeV5Sessions(t, nil)
+	defer client.Close()
+	defer server.Close()
+
+	c101, s101 := newPipeCarrierPair(101, 201, "ws")
+	c102Raw, s102 := newPipeCarrierPair(102, 202, "ws")
+	c102 := &countingWritePipeCarrier{pipeCarrier: c102Raw}
+	client.AttachCarrier(c101, nil)
+	server.AttachCarrier(s101, nil)
+	client.AttachCarrier(c102, nil)
+	server.AttachCarrier(s102, nil)
+
+	// Close c101 directly BEFORE calling sendOnCarrierV5(c101, ...), simulating the exact race
+	// between Stream.selectCarrierForWrite(seq) and peer/kill closing the selected carrier.
+	_ = c101.Close()
+
+	frame := &proto.Frame{
+		Type:     proto.FrameStreamData,
+		StreamID: 1,
+		Seq:      1,
+		Payload:  []byte("hello-failover"),
+	}
+	if err := client.sendOnCarrierV5(c101, frame, 0, false); err != nil {
+		t.Fatalf("sendOnCarrierV5 returned error despite healthy survivor c102: %v", err)
+	}
+	if got := c102.writes.Load(); got != 1 {
+		t.Fatalf("expected reliable frame to fail over onto c102 with 1 write, got %d", got)
+	}
+
+	// Also exercise sealAndWriteV5PayloadCore directly when c101 closes AFTER TrackWithAttachment.
+	client.retransRing.TrackWithAttachment(99, []byte("tracked-payload"), false, 101, client.carrierToken(c101), 0, false)
+	if err := client.sealAndWriteV5Payload(c101, acrypto.V5ClassNormal|acrypto.V5FlagReliable, 99, []byte("tracked-payload"), false, false, false); err != nil {
+		t.Fatalf("sealAndWriteV5Payload returned error despite healthy survivor c102: %v", err)
+	}
+	if got := c102.writes.Load(); got != 2 {
+		t.Fatalf("expected 2nd write on c102, got %d", got)
+	}
+	client.retransRing.mu.Lock()
+	e99 := client.retransRing.entries[99]
+	if e99 == nil || e99.carrierID != 102 {
+		client.retransRing.mu.Unlock()
+		t.Fatalf("expected tracked entry 99 to be reassigned to carrier 102, got %+v", e99)
+	}
+	client.retransRing.mu.Unlock()
+}

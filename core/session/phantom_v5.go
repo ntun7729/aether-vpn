@@ -278,6 +278,15 @@ func (s *Session) sendOnCarrierV5(c carrier.Conn, f *proto.Frame, pad int, highP
 }
 
 func (s *Session) sendOnCarrierV5Raw(c carrier.Conn, relSeq uint64, f *proto.Frame, pad int, highPriority, trackReliable bool) error {
+	if c == nil || c.IsClosed() {
+		if c != nil {
+			s.removeCarrier(c)
+		}
+		c = s.pickHealthyCarrier()
+		if c == nil {
+			return ErrNoCarriers
+		}
+	}
 	if pad < 0 {
 		pad = 0
 	}
@@ -328,7 +337,37 @@ func (s *Session) sealAndWriteV5Payload(c carrier.Conn, flags byte, relSeq uint6
 
 func (s *Session) sealAndWriteV5PayloadCore(c carrier.Conn, flags byte, relSeq uint64, body []byte, isUDP, highPriority, allowFEC, reservedRetrans bool) error {
 	if c == nil || c.IsClosed() {
-		return ErrNoCarriers
+		dead := c
+		if !reservedRetrans {
+			if repl := s.pickHealthyCarrier(); repl != nil && repl != dead {
+				if relSeq > 0 && s.retransRing != nil && flags&acrypto.V5FlagReliable != 0 {
+					if !s.retransRing.ReassignIfUnreserved(relSeq, repl.CarrierID(), s.carrierToken(repl)) {
+						// Async failover from removeCarrier already owns relSeq; avoid duplicate send.
+						if dead != nil {
+							s.removeCarrier(dead)
+						}
+						return nil
+					}
+				}
+				c = repl
+				if dead != nil {
+					s.removeCarrier(dead)
+				}
+			} else if dead != nil {
+				s.removeCarrier(dead)
+			}
+		} else if dead != nil {
+			s.removeCarrier(dead)
+		}
+		if c == nil || c.IsClosed() {
+			if !reservedRetrans && relSeq > 0 && s.retransRing != nil {
+				if flags&acrypto.V5FlagReliable != 0 && s.ActiveCarriers() > 0 {
+					return nil
+				}
+				s.retransRing.Remove(relSeq)
+			}
+			return ErrNoCarriers
+		}
 	}
 
 	// Build inner payload (including 8-byte relSeq prefix if V5FlagReliable is set)

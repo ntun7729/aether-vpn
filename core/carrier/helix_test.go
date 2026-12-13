@@ -5,8 +5,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,22 +62,35 @@ func TestHelixDualStrandQoSAndWireCloaking(t *testing.T) {
 		sig := r.URL.Query().Get("sig")
 
 		if HelixBulkSlotIndex(strand) >= 0 {
-			if !VerifyHelixBindMACForStrand([]byte(psk), hid, strand, sig) {
+			var gen uint64
+			if gStr := strings.TrimSpace(r.URL.Query().Get("g")); gStr != "" {
+				parsedGen, err := strconv.ParseUint(gStr, 10, 64)
+				if err != nil {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				gen = parsedGen
+			}
+			if !VerifyHelixBindMACForStrandGen([]byte(psk), hid, strand, gen, sig) {
 				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			mu.Lock()
+			hc := pairs[hid]
+			mu.Unlock()
+			if hc == nil || hc.IsClosed() {
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html>decoy</html>"))
 				return
 			}
 			ws, err := upgrader.Upgrade(w, r, nil)
 			if err != nil {
 				return
 			}
-			mu.Lock()
-			hc := pairs[hid]
-			mu.Unlock()
-			if hc == nil {
+			if err := hc.AttachServerStrandGen(strand, gen, ws); err != nil {
 				_ = ws.Close()
-				return
 			}
-			_ = hc.AttachServerStrand(strand, ws)
 			return
 		}
 
@@ -183,5 +198,102 @@ func TestOrderedInboundExpressPriority(t *testing.T) {
 	}
 	if string(first) != "express-ping" {
 		t.Fatalf("expected express-ping to jump ahead of queued bulk frames, got %q", string(first))
+	}
+}
+
+// Round 8: Explicitly test delayed primary Helix registration so Strand B retries with advancing
+// generation and attaches cleanly without rejecting valid generation-aware HMAC binds.
+func TestHelixDelayedPrimaryRegistrationRecoversOnRetry(t *testing.T) {
+	const psk = "helix-delayed-reg-psk"
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{"graphql-transport-ws"},
+		CheckOrigin:  func(*http.Request) bool { return true },
+	}
+
+	var mu sync.Mutex
+	pairs := make(map[string]*HelixCarrier)
+	var rejectedBeforeReg atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !websocket.IsWebSocketUpgrade(r) {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		hid := r.URL.Query().Get("h")
+		strand := r.URL.Query().Get("s")
+		sig := r.URL.Query().Get("sig")
+
+		if HelixBulkSlotIndex(strand) >= 0 {
+			var gen uint64
+			if gStr := strings.TrimSpace(r.URL.Query().Get("g")); gStr != "" {
+				parsedGen, err := strconv.ParseUint(gStr, 10, 64)
+				if err != nil {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				gen = parsedGen
+			}
+			if !VerifyHelixBindMACForStrandGen([]byte(psk), hid, strand, gen, sig) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			mu.Lock()
+			hc := pairs[hid]
+			mu.Unlock()
+			if hc == nil || hc.IsClosed() {
+				rejectedBeforeReg.Add(1)
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html>decoy</html>"))
+				return
+			}
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			if err := hc.AttachServerStrandGen(strand, gen, ws); err != nil {
+				_ = ws.Close()
+			}
+			return
+		}
+
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		hc, err := NewServerHelixCarrier(ws, []byte(psk), hid, Endpoint{Name: "srv-delay", Transport: "helix"})
+		if err != nil {
+			_ = ws.Close()
+			return
+		}
+		time.Sleep(120 * time.Millisecond)
+		mu.Lock()
+		pairs[hid] = hc
+		mu.Unlock()
+		<-hc.closeCh
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/sync"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := DialHelix(ctx, Endpoint{
+		Name:      "test-helix-delay",
+		URL:       wsURL,
+		Transport: "helix",
+		PSK:       psk,
+	}, 4*time.Second)
+	if err != nil {
+		t.Fatalf("DialHelix failed: %v", err)
+	}
+	defer client.Close()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && !client.HasStrandB() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !client.HasStrandB() {
+		t.Fatalf("expected Strand B to attach after delayed primary registration (earlyRejects=%d)", rejectedBeforeReg.Load())
 	}
 }

@@ -309,7 +309,7 @@ type Session struct {
 	nextUDPDedSeq atomic.Uint64
 
 	// Key rotation serialization & V5 PQ Double-Ratchet timer interval
-	rekeyMu          sync.Mutex
+	rekeyMu          sync.RWMutex
 	lastAutoRekey    atomic.Int64
 	rekeyIntervalMin atomic.Int64 // 0=default 10m, -1=off, >0=minutes
 
@@ -1064,17 +1064,61 @@ func (s *Session) ScaleDownCarriers(keepN int) {
 	}
 	s.carrierMu.Unlock()
 	s.repinStreams(excess, kept)
-	go func(toClose []carrier.Conn) {
-		timer := time.NewTimer(1500 * time.Millisecond)
-		defer timer.Stop()
+	go s.waitDrainAndClose(excess, 1500*time.Millisecond)
+}
+
+// waitDrainAndClose waits minDrain before closing draining carriers. For v3 sessions (which lack a
+// retransmitRing), if a draining carrier is still actively receiving peer frames under heavy load,
+// it extends briefly (up to 2.5s extra) until quiet for 250ms so in-flight peer data isn't RST-dropped.
+func (s *Session) waitDrainAndClose(toClose []carrier.Conn, minDrain time.Duration) {
+	if minDrain > 0 {
+		timer := time.NewTimer(minDrain)
 		select {
 		case <-timer.C:
 		case <-s.ctx.Done():
+			timer.Stop()
+			for _, c := range toClose {
+				_ = c.Close()
+			}
+			return
 		}
-		for _, c := range toClose {
-			_ = c.Close()
+		timer.Stop()
+	}
+	if !s.useV5Wire() && minDrain > 0 {
+		maxExtra := time.Now().Add(2500 * time.Millisecond)
+		for time.Now().Before(maxExtra) {
+			activeRx := false
+			nowNs := time.Now().UnixNano()
+			s.carrierMu.RLock()
+			for _, c := range toClose {
+				if c.IsClosed() {
+					continue
+				}
+				if lastRx := s.carrierLastRx[c.CarrierID()]; lastRx > 0 && nowNs-lastRx < int64(250*time.Millisecond) {
+					activeRx = true
+					break
+				}
+			}
+			s.carrierMu.RUnlock()
+			if !activeRx {
+				break
+			}
+			t := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-t.C:
+			case <-s.ctx.Done():
+				t.Stop()
+				for _, c := range toClose {
+					_ = c.Close()
+				}
+				return
+			}
+			t.Stop()
 		}
-	}(excess)
+	}
+	for _, c := range toClose {
+		_ = c.Close()
+	}
 }
 
 // SetConfigSyncHandler registers a callback invoked on incoming FrameConfigSync frames.
@@ -2220,60 +2264,93 @@ func (s *Session) sendOnCarrier(c carrier.Conn, f *proto.Frame, pad int, highPri
 	if s.useV5Wire() {
 		return s.sendOnCarrierV5(c, f, pad, highPriority)
 	}
-	if c == nil || c.IsClosed() {
-		return ErrNoCarriers
-	}
+	return s.sendOnCarrierV3(c, f, pad, highPriority, true)
+}
+
+func (s *Session) sendOnCarrierV3(c carrier.Conn, f *proto.Frame, pad int, highPriority, lockRekey bool) error {
 	if pad < 0 {
 		pad = 0
 	}
 	if pad > proto.MaxPaddingSize {
 		pad = proto.MaxPaddingSize
 	}
-
-	maxPlain := proto.HeaderSize + len(f.Payload) + pad
-	need := 8 + maxPlain + acrypto.TagSize
-	raw := carrier.AcquireFrameBuf(need)
-	buf := raw[:8+maxPlain]
-	exactPad := pad > 0 && (s.getMorphMode() != "off" || s.getMaxPad() >= 64)
-	var plainLen int
-	var err error
-	if exactPad {
-		plainLen, err = f.EncodeIntoExactPad(buf[8:], pad)
-	} else {
-		plainLen, err = f.EncodeInto(buf[8:], pad)
-	}
-	if err != nil {
-		carrier.ReleaseFrameBuf(raw)
-		return err
-	}
-	wire := s.Cipher.SealInPlace(buf[:8+plainLen], plainLen)
-	// Fast path: send small UDP datagrams over RFC 9221 QUIC unreliable datagrams when supported!
-	if f.Type == proto.FrameUDPPacket && len(wire) <= 1150 {
-		if dg, ok := c.(carrier.DatagramConn); ok && dg.SupportsDatagrams() {
-			if err := dg.WriteDatagram(wire); err == nil {
-				return nil
-			}
-			// Fall back to reliable high-priority lane if datagram send fails (e.g. PMTU)
-			raw = carrier.AcquireFrameBuf(need)
-			buf = raw[:8+maxPlain]
-			if exactPad {
-				plainLen, err = f.EncodeIntoExactPad(buf[8:], pad)
-			} else {
-				plainLen, err = f.EncodeInto(buf[8:], pad)
-			}
-			if err != nil {
-				carrier.ReleaseFrameBuf(raw)
-				return err
-			}
-			wire = s.Cipher.SealInPlace(buf[:8+plainLen], plainLen)
+	for attempt := 0; attempt < 2; attempt++ {
+		if lockRekey {
+			s.rekeyMu.RLock()
 		}
-	}
-	if err := c.WritePacketPriority(wire, highPriority); err != nil {
+		target := c
+		if lockRekey && (target == nil || target.IsClosed() || s.IsCarrierConnRetired(target)) {
+			target = s.pickHealthyCarrier()
+		}
+		if target == nil || target.IsClosed() {
+			if lockRekey {
+				s.rekeyMu.RUnlock()
+			}
+			return ErrNoCarriers
+		}
+
+		maxPlain := proto.HeaderSize + len(f.Payload) + pad
+		need := 8 + maxPlain + acrypto.TagSize
+		raw := carrier.AcquireFrameBuf(need)
+		buf := raw[:8+maxPlain]
+		exactPad := pad > 0 && (s.getMorphMode() != "off" || s.getMaxPad() >= 64)
+		var plainLen int
+		var err error
+		if exactPad {
+			plainLen, err = f.EncodeIntoExactPad(buf[8:], pad)
+		} else {
+			plainLen, err = f.EncodeInto(buf[8:], pad)
+		}
+		if err != nil {
+			carrier.ReleaseFrameBuf(raw)
+			if lockRekey {
+				s.rekeyMu.RUnlock()
+			}
+			return err
+		}
+		wire := s.Cipher.SealInPlace(buf[:8+plainLen], plainLen)
+		// Fast path: send small UDP datagrams over RFC 9221 QUIC unreliable datagrams when supported!
+		if f.Type == proto.FrameUDPPacket && len(wire) <= 1150 {
+			if dg, ok := target.(carrier.DatagramConn); ok && dg.SupportsDatagrams() {
+				if err := dg.WriteDatagram(wire); err == nil {
+					if lockRekey {
+						s.rekeyMu.RUnlock()
+					}
+					return nil
+				}
+				// Fall back to reliable high-priority lane if datagram send fails (e.g. PMTU)
+				raw = carrier.AcquireFrameBuf(need)
+				buf = raw[:8+maxPlain]
+				if exactPad {
+					plainLen, err = f.EncodeIntoExactPad(buf[8:], pad)
+				} else {
+					plainLen, err = f.EncodeInto(buf[8:], pad)
+				}
+				if err != nil {
+					carrier.ReleaseFrameBuf(raw)
+					if lockRekey {
+						s.rekeyMu.RUnlock()
+					}
+					return err
+				}
+				wire = s.Cipher.SealInPlace(buf[:8+plainLen], plainLen)
+			}
+		}
+		werr := target.WritePacketPriority(wire, highPriority)
+		if lockRekey {
+			s.rekeyMu.RUnlock()
+		}
+		if werr == nil {
+			return nil
+		}
 		carrier.ReleaseFrameBuf(wire)
-		s.removeCarrier(c)
-		return err
+		s.removeCarrier(target)
+		if !lockRekey {
+			return werr
+		}
+		c = nil // retry once on a surviving healthy carrier if available
 	}
-	return nil
+	return ErrNoCarriers
 }
 
 func (s *Session) readLoop(c carrier.Conn, att *carrierAttachment, onDetach func(carrier.Conn, error)) {
@@ -2612,7 +2689,12 @@ func (s *Session) RotateKeys() error {
 		return err
 	}
 	s.carrierMu.RLock()
-	carriers := append([]carrier.Conn(nil), s.carriers...)
+	carriers := make([]carrier.Conn, 0, len(s.carrierByConn))
+	for conn, att := range s.carrierByConn {
+		if att.state != carrierStateFinalized && !conn.IsClosed() {
+			carriers = append(carriers, conn)
+		}
+	}
 	s.carrierMu.RUnlock()
 	if len(carriers) == 0 {
 		return ErrNoCarriers
@@ -2624,7 +2706,13 @@ func (s *Session) RotateKeys() error {
 	sent := 0
 	var lastErr error
 	for _, c := range carriers {
-		if err := s.sendOnCarrier(c, frame, 0, true); err == nil {
+		var err error
+		if s.useV5Wire() {
+			err = s.sendOnCarrierV5(c, frame, 0, true)
+		} else {
+			err = s.sendOnCarrierV3(c, frame, 0, true, false)
+		}
+		if err == nil {
 			sent++
 		} else {
 			lastErr = err

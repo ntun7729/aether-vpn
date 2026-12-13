@@ -600,6 +600,23 @@ func (r *retransmitRing) UpdateCarrier(relSeq, carrierID uint64) {
 	r.mu.Unlock()
 }
 
+// ReassignIfUnreserved moves an unreserved entry onto a live replacement carrier so
+// closed-carrier write failover never races with removeCarrier's async replay (zero double-sends).
+// Returns false if the entry is already reserved or absent (already owned by async failover or ACKed).
+func (r *retransmitRing) ReassignIfUnreserved(relSeq, carrierID, attachToken uint64) bool {
+	r.mu.Lock()
+	e, ok := r.entries[relSeq]
+	if !ok || e.reserved {
+		r.mu.Unlock()
+		return false
+	}
+	e.carrierID = carrierID
+	e.attachToken = attachToken
+	e.sentAt = time.Now()
+	r.mu.Unlock()
+	return true
+}
+
 // reliableRxState tracks incoming session reliable sequence numbers, builds 128-bit SACKs,
 // deduplicates retransmitted frames across a 2048-packet horizon, and measures rx delivery rate.
 type reliableRxState struct {
