@@ -98,6 +98,7 @@ const (
 
 var (
 	ErrUnsupportedEdge = errors.New("spectra: edge does not support full-duplex direct streams")
+	ErrInvalidPolicy   = errors.New("spectra: invalid transport policy")
 	ErrAuthFailed      = errors.New("spectra: handshake authentication failed")
 	ErrReplayDetected  = errors.New("spectra: replay detected")
 	ErrUnknownSession  = errors.New("spectra: unknown session")

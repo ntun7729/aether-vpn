@@ -74,6 +74,7 @@ const (
 
 var (
 	ErrUnsupportedEdge = errors.New("quanta: edge does not support full-duplex direct streams")
+	ErrInvalidPolicy   = errors.New("quanta: invalid transport policy")
 	ErrAuthFailed      = errors.New("quanta: handshake authentication failed")
 	ErrReplayDetected  = errors.New("quanta: replay detected")
 	ErrUnknownSession  = errors.New("quanta: unknown session")

@@ -26,6 +26,7 @@ const (
 
 	WarnNodeOverridesProfile = "node_overrides_profile"
 	WarnLegacyH3Ambiguous    = "legacy_h3_ambiguous"
+	WarnUnknownOuterPolicy   = "unknown_outer_policy"
 	WarnSplitInheritedMain   = "split_inherited_main"
 	WarnSplitPairUnverified  = "split_pair_unverified"
 )
@@ -255,7 +256,7 @@ func Resolve(in Input) Plan {
 		p.AppUDP443Effective = "dns_only"
 	case "force_tcp":
 		p.AppUDP443Effective = "filter_tcp"
-	case "allow", "pass", "on":
+	case "allow", "pass", "on", "full":
 		p.AppUDP443Effective = "pass"
 	default: // "auto" or unset
 		if in.NativeDatagrams {
@@ -334,6 +335,9 @@ func Resolve(in Input) Plan {
 
 	// 5. Outer HTTP version policy (single decision for startup, data, split, resume, roaming, prewarm).
 	explicitOuter := NormalizeOuterPolicy(in.OuterPolicy)
+	if strings.TrimSpace(in.OuterPolicy) != "" && explicitOuter == "" {
+		p.Warnings = append(p.Warnings, WarnUnknownOuterPolicy)
+	}
 	if isOneToOneHTTP && explicitOuter == "" && isHTTP1Alias(in.LegacyALPNMode) {
 		p.Valid = false
 		p.ErrorCode = ErrCodeIncompatibleHTTP1

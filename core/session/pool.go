@@ -20,6 +20,7 @@ import (
 	"github.com/aether-vpn/aether/core/proto"
 	"github.com/aether-vpn/aether/core/quanta"
 	"github.com/aether-vpn/aether/core/spectra"
+	"github.com/aether-vpn/aether/core/transportpolicy"
 )
 
 var rotatePathsList = []string{
@@ -1257,7 +1258,7 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 			carrier.RecordNetworkTransportOutcome(ep.URL, "spectra", 0, false)
 			lastErr = serr
 			if normTr == "spectra" {
-				if errors.Is(serr, spectra.ErrUnsupportedEdge) {
+				if !errors.Is(serr, spectra.ErrInvalidPolicy) && errors.Is(serr, spectra.ErrUnsupportedEdge) && transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) != transportpolicy.OuterRequireH3 {
 					ep.Transport = "strata"
 					normTr = "strata"
 					m.mu.Lock()
@@ -1309,7 +1310,7 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 				return nil
 			}
 			lastErr = qerr
-			if errors.Is(qerr, quanta.ErrUnsupportedEdge) {
+			if !errors.Is(qerr, quanta.ErrInvalidPolicy) && errors.Is(qerr, quanta.ErrUnsupportedEdge) && transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) != transportpolicy.OuterRequireH3 {
 				ep.Transport = "strata"
 				normTr = "strata"
 				m.mu.Lock()
@@ -1858,7 +1859,7 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 				}
 				return nil
 			}
-			if errors.Is(serr, spectra.ErrUnsupportedEdge) {
+			if !errors.Is(serr, spectra.ErrInvalidPolicy) && errors.Is(serr, spectra.ErrUnsupportedEdge) && transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) != transportpolicy.OuterRequireH3 {
 				ep.Transport = "strata"
 				normTr = "strata"
 				m.mu.Lock()
@@ -1905,7 +1906,7 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 				}
 				return nil
 			}
-			if errors.Is(qerr, quanta.ErrUnsupportedEdge) {
+			if !errors.Is(qerr, quanta.ErrInvalidPolicy) && errors.Is(qerr, quanta.ErrUnsupportedEdge) && transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) != transportpolicy.OuterRequireH3 {
 				ep.Transport = "strata"
 				normTr = "strata"
 				m.mu.Lock()
@@ -2427,7 +2428,7 @@ func (m *ClientManager) watchdogLoop() {
 								log.Printf("[aether] primary %s recovered (SPECTRA) — switched back automatically", prim.Name)
 								return
 							}
-							if errors.Is(serr, spectra.ErrUnsupportedEdge) {
+							if !errors.Is(serr, spectra.ErrInvalidPolicy) && errors.Is(serr, spectra.ErrUnsupportedEdge) && transportpolicy.NormalizeOuterPolicy(prim.OuterPolicy) != transportpolicy.OuterRequireH3 {
 								prim.Transport = "strata"
 								normTr = "strata"
 							} else {
@@ -2470,7 +2471,7 @@ func (m *ClientManager) watchdogLoop() {
 								log.Printf("[aether] primary %s recovered (QUANTA) — switched back automatically", prim.Name)
 								return
 							}
-							if errors.Is(qerr, quanta.ErrUnsupportedEdge) {
+							if !errors.Is(qerr, quanta.ErrInvalidPolicy) && errors.Is(qerr, quanta.ErrUnsupportedEdge) && transportpolicy.NormalizeOuterPolicy(prim.OuterPolicy) != transportpolicy.OuterRequireH3 {
 								prim.Transport = "strata"
 								normTr = "strata"
 							} else {

@@ -222,6 +222,33 @@ func TestResolveAcceptanceMatrix(t *testing.T) {
 		if pNative.AppUDP443Effective != "pass" {
 			t.Fatalf("expected app UDP/443 pass with native datagrams, got %q", pNative.AppUDP443Effective)
 		}
+
+		// Android "full" quic_mode must resolve to "pass" even without native datagrams.
+		pFull := Resolve(Input{
+			ProfileTransport: "spectra",
+			SpectraMode:      "edge",
+			URL:              "https://edge.example.com/ws/sync",
+			AppUDP443Mode:    "full",
+			NativeDatagrams:  false,
+		})
+		if pFull.AppUDP443Effective != "pass" {
+			t.Fatalf("expected Android app UDP/443 mode 'full' to resolve to 'pass', got %q", pFull.AppUDP443Effective)
+		}
+	})
+
+	t.Run("unknown_nonempty_outer_policy_emits_warning", func(t *testing.T) {
+		p := Resolve(Input{
+			ProfileTransport: "spectra",
+			SpectraMode:      "edge",
+			OuterPolicy:      "bogus_policy",
+			URL:              "https://edge.example.com/ws/sync",
+		})
+		if !p.Valid {
+			t.Fatalf("expected fallback valid plan for unknown outer_policy, got %s", p.ErrorCode)
+		}
+		if !slices.Contains(p.Warnings, WarnUnknownOuterPolicy) {
+			t.Fatalf("expected warning %q for unknown outer_policy, got %v", WarnUnknownOuterPolicy, p.Warnings)
+		}
 	})
 
 	t.Run("spectra_marks_fec_and_redundant_ctrl_inactive", func(t *testing.T) {

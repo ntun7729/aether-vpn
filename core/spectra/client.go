@@ -421,7 +421,7 @@ func DialSession(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig
 	}
 	plan := resolveSpectraPlan(ep, host, isClear, 0)
 	if !plan.Valid {
-		return nil, fmt.Errorf("spectra policy invalid (%s): %s", plan.ErrorCode, plan.ErrorMessage)
+		return nil, fmt.Errorf("%w (%s): %s", ErrInvalidPolicy, plan.ErrorCode, plan.ErrorMessage)
 	}
 
 	sctx, scancel := context.WithCancel(context.Background())
@@ -1503,8 +1503,8 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 			if err != nil {
 				s.hybridBrain.RecordErrorForGen(dialGen, true)
 				s.edgeMetrics.recordDataError(true)
-				// Seamless H3 -> Multi-Lane H2 data-stream fallback when permitted by policy!
-				if !st.closed.Load() && plan.AllowsH2Fallback() {
+				// Seamless H3 -> Multi-Lane H2 data-stream fallback only when permitted by policy AND context is live!
+				if !st.closed.Load() && st.ctx.Err() == nil && plan.AllowsH2Fallback() {
 					s.edgeMetrics.recordDataFallbackToH2()
 					if s.h3DataErrs.Add(1) >= 2 {
 						go s.rolloverEdgeToH2()

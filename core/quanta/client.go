@@ -152,6 +152,13 @@ type ClientSession struct {
 	lastH2WarmNs    atomic.Int64
 	hybridBrain     *carrier.HybridTransportBrain
 
+	// Optional unit-test dialer hooks (nil in production -> calls core/carrier directly).
+	acquireH3LaneFn  func(context.Context, carrier.Endpoint, string, string, time.Duration, int, int) (*carrier.SharedH3Lease, error)
+	acquireH2LaneFn  func(carrier.Endpoint, string, string, bool, time.Duration, int, int) *carrier.SharedH2Lease
+	acquireH3SplitFn func(context.Context, carrier.Endpoint, string, string, time.Duration, int) (*carrier.SharedH3Lease, error)
+	acquireH2SplitFn func(carrier.Endpoint, string, string, bool, time.Duration, int) *carrier.SharedH2Lease
+	dialControlFn    func(context.Context, bool, byte) (*ctrlPipe, [32]byte, bool, bool, error)
+
 	epochMu      sync.RWMutex
 	masterSecret [32]byte
 	curEpoch     uint32
@@ -252,18 +259,47 @@ func isDirectOriginHost(host string, isClear bool) bool {
 		low == "localhost" || low == "127.0.0.1" || low == "::1"
 }
 
-func candidateTransports(ep carrier.Endpoint, host string, isClear bool) []bool {
+func resolveQuantaPlan(ep carrier.Endpoint, host string, isClear bool) transportpolicy.Plan {
 	low := strings.ToLower(strings.TrimSpace(host))
 	tcpOnly := strings.HasSuffix(low, ".railway.app") || strings.HasSuffix(low, ".onrender.com")
-	plan := transportpolicy.Resolve(transportpolicy.Input{
+	return transportpolicy.Resolve(transportpolicy.Input{
 		ProfileTransport:  "quanta",
 		OuterPolicy:       ep.OuterPolicy,
 		LegacyALPNMode:    ep.ALPNMode,
 		URL:               ep.URL,
 		Host:              host,
+		DomainMode:        ep.DomainMode,
+		UploadURL:         ep.UploadURL,
+		DownloadURL:       ep.DownloadURL,
 		IsCleartext:       isClear,
 		DirectTCPOnlyPaaS: tcpOnly,
 	})
+}
+
+func resolveQuantaLegPlan(parentPlan transportpolicy.Plan, legEp carrier.Endpoint, legHost string, legIsClear bool) transportpolicy.Plan {
+	low := strings.ToLower(strings.TrimSpace(legHost))
+	tcpOnly := strings.HasSuffix(low, ".railway.app") || strings.HasSuffix(low, ".onrender.com")
+	outer := legEp.OuterPolicy
+	if strings.TrimSpace(outer) == "" {
+		outer = parentPlan.OuterPolicy
+	}
+	return transportpolicy.Resolve(transportpolicy.Input{
+		ProfileTransport:  "quanta",
+		OuterPolicy:       outer,
+		LegacyALPNMode:    legEp.ALPNMode,
+		URL:               legEp.URL,
+		Host:              legHost,
+		IsCleartext:       legIsClear,
+		DirectTCPOnlyPaaS: tcpOnly,
+	})
+}
+
+func (s *ClientSession) effectivePolicy() transportpolicy.Plan {
+	return resolveQuantaPlan(s.currentEndpoint(), s.host, s.isCleartext)
+}
+
+func candidateTransports(ep carrier.Endpoint, host string, isClear bool) []bool {
+	plan := resolveQuantaPlan(ep, host, isClear)
 	if !plan.Valid {
 		return nil
 	}
@@ -315,6 +351,20 @@ func DialSession(
 			}
 		}
 	}
+
+	plan := resolveQuantaPlan(ep, host, isClear)
+	if !plan.Valid {
+		return nil, fmt.Errorf("%w (%s): %s", ErrInvalidPolicy, plan.ErrorCode, plan.ErrorMessage)
+	}
+	if splitDom {
+		if ulPlan := resolveQuantaLegPlan(plan, ulEp, ulHost, ulClear); !ulPlan.Valid {
+			return nil, fmt.Errorf("%w (upload leg %s): %s", ErrInvalidPolicy, ulPlan.ErrorCode, ulPlan.ErrorMessage)
+		}
+		if dlPlan := resolveQuantaLegPlan(plan, dlEp, dlHost, dlClear); !dlPlan.Valid {
+			return nil, fmt.Errorf("%w (download leg %s): %s", ErrInvalidPolicy, dlPlan.ErrorCode, dlPlan.ErrorMessage)
+		}
+	}
+
 	if !isClear {
 		preCtx, preCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		_ = carrier.ResolveEndpointDialAddr(preCtx, ep, host, port)
@@ -377,7 +427,7 @@ func DialSession(
 		}
 	}
 
-	candidates := candidateTransports(ep, host, isClear)
+	candidates := plan.CandidateTryH3()
 	var lastErr error
 	var sawEdgeReject bool
 	t0 := time.Now()
@@ -408,11 +458,10 @@ func DialSession(
 			go sess.ctrlWriteLoop()
 			go sess.pingAndRekeyLoop()
 			if !sess.splitDomain {
-				if tryH3 {
+				if plan.AllowH3 && tryH3 {
 					carrier.PrewarmSharedH3Lane(sess.ep, sess.host, sess.port, sess.dialTimeout, MaxStreamsPerSharedConn, 1)
 				}
-				alpn := strings.ToLower(strings.TrimSpace(sess.ep.ALPNMode))
-				if alpn != "h3" && alpn != "http/3" && alpn != "http3" && alpn != "quic" {
+				if plan.AllowH2 {
 					carrier.PrewarmSharedH2Lane(sess.ep, sess.host, sess.port, sess.isCleartext, sess.dialTimeout, MaxStreamsPerSharedConn, 0)
 					carrier.PrewarmSharedH2Lane(sess.ep, sess.host, sess.port, sess.isCleartext, sess.dialTimeout, MaxStreamsPerSharedConn, 1)
 				}
@@ -845,21 +894,60 @@ func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.E
 	if s.closed.Load() {
 		return "", ep, nil, nil, false, -1, ErrSessionClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return "", ep, nil, nil, false, -1, err
+	}
+	plan := s.effectivePolicy()
+	if !plan.Valid {
+		return "", ep, nil, nil, false, -1, fmt.Errorf("%w (%s): %s", ErrInvalidPolicy, plan.ErrorCode, plan.ErrorMessage)
+	}
 	reqURL := s.dataURL()
 	h3Bulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
-	h2Warm := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0) ||
-		carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1)
-	if s.hybridBrain.PickTransport(ep.ALPNMode, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk) {
+	h2Warm := plan.AllowH2 && (carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0) ||
+		carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1))
+	var wantH3 bool
+	switch {
+	case plan.RequireH3:
+		wantH3 = true
+	case plan.RequireH2 || !plan.AllowH3:
+		wantH3 = false
+	default:
+		wantH3 = s.hybridBrain.PickTransport(plan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk)
+	}
+	if wantH3 {
 		lane := s.pickAdaptiveH3Lane()
-		lease, err := carrier.AcquireSharedH3Lane(ctx, ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
+		var lease *carrier.SharedH3Lease
+		var err error
+		if s.acquireH3LaneFn != nil {
+			lease, err = s.acquireH3LaneFn(ctx, ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
+		} else {
+			lease, err = carrier.AcquireSharedH3Lane(ctx, ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
+		}
 		if err == nil {
 			return reqURL, ep, lease, nil, true, lane, nil
 		}
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", ep, nil, nil, false, -1, err
+		}
 		s.hybridBrain.RecordError(true)
+		if !plan.AllowsH2Fallback() {
+			return "", ep, nil, nil, false, -1, err
+		}
+	}
+	if !plan.AllowH2 {
+		return "", ep, nil, nil, false, -1, fmt.Errorf("%w: h2 forbidden under %s", ErrInvalidPolicy, plan.OuterPolicy)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", ep, nil, nil, false, -1, err
 	}
 	h2Lane := s.pickAdaptiveH2Lane()
-	h2Lease := carrier.AcquireSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
+	var h2Lease *carrier.SharedH2Lease
+	if s.acquireH2LaneFn != nil {
+		h2Lease = s.acquireH2LaneFn(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
+	} else {
+		h2Lease = carrier.AcquireSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
+	}
 	return reqURL, ep, nil, h2Lease, false, h2Lane, nil
 }
 
@@ -875,13 +963,38 @@ func (s *ClientSession) acquireSplitLease(ctx context.Context, isUL bool) (strin
 		host, port, isClear = s.ulHost, s.ulPort, s.ulCleartext
 		modeQ = "su"
 	}
+	if err := ctx.Err(); err != nil {
+		return "", ep, nil, nil, err
+	}
+	legPlan := resolveQuantaLegPlan(s.effectivePolicy(), ep, host, isClear)
+	if !legPlan.Valid {
+		return "", ep, nil, nil, fmt.Errorf("%w (%s): %s", ErrInvalidPolicy, legPlan.ErrorCode, legPlan.ErrorMessage)
+	}
 	reqURL := carrier.RefreshTOTPURL(base, ep, "/q") + "?m=" + modeQ
-	if s.useH3.Load() && !isClear {
-		if h3l, err := carrier.AcquireSharedH3WithLimit(ctx, ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn); err == nil {
+	if legPlan.AllowH3 && (legPlan.RequireH3 || s.useH3.Load()) && !isClear {
+		var h3l *carrier.SharedH3Lease
+		var err error
+		if s.acquireH3SplitFn != nil {
+			h3l, err = s.acquireH3SplitFn(ctx, ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn)
+		} else {
+			h3l, err = carrier.AcquireSharedH3WithLimit(ctx, ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn)
+		}
+		if err == nil {
 			return reqURL, ep, h3l, nil, nil
 		}
+		if ctx.Err() != nil || !legPlan.AllowsH2Fallback() {
+			return "", ep, nil, nil, err
+		}
 	}
-	h2l := carrier.AcquireSharedH2WithLimit(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn)
+	if !legPlan.AllowH2 {
+		return "", ep, nil, nil, fmt.Errorf("%w: split leg requires h3 under %s", ErrInvalidPolicy, legPlan.OuterPolicy)
+	}
+	var h2l *carrier.SharedH2Lease
+	if s.acquireH2SplitFn != nil {
+		h2l = s.acquireH2SplitFn(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn)
+	} else {
+		h2l = carrier.AcquireSharedH2WithLimit(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn)
+	}
 	return reqURL, ep, nil, h2l, nil
 }
 
@@ -1206,13 +1319,19 @@ func (s *ClientSession) reconnectControl(makeBeforeBreak bool) {
 			case <-time.After(time.Duration(attempt*300) * time.Millisecond):
 			}
 		}
+		plan := s.effectivePolicy()
+		tryH3 := plan.RequireH3 || (plan.AllowsH3Probe() && s.useH3.Load())
+		dialFn := s.dialControl
+		if s.dialControlFn != nil {
+			dialFn = s.dialControlFn
+		}
 		dctx, dcancel := context.WithTimeout(s.ctx, s.dialTimeout)
-		cp, _, _, _, err := s.dialControl(dctx, s.useH3.Load(), ModeResume)
+		cp, _, _, _, err := dialFn(dctx, tryH3, ModeResume)
 		dcancel()
-		if err != nil && s.useH3.Load() && !errors.Is(err, ErrUnknownSession) {
-			// Fallback to H2 if UDP path dropped on roaming
+		if err != nil && tryH3 && !errors.Is(err, ErrUnknownSession) && s.ctx.Err() == nil && plan.AllowsH2Fallback() {
+			// Fallback to H2 only when permitted by effective policy and context is live.
 			dctx2, dcancel2 := context.WithTimeout(s.ctx, s.dialTimeout)
-			cp, _, _, _, err = s.dialControl(dctx2, false, ModeResume)
+			cp, _, _, _, err = dialFn(dctx2, false, ModeResume)
 			dcancel2()
 			if err == nil {
 				s.useH3.Store(false)
