@@ -784,6 +784,8 @@ func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello
 type queuedPacket struct {
 	data      []byte
 	enqMonoNs int64
+	enqGen    uint64
+	qt        *QueueTelemetry
 }
 
 // Carrier wraps a WebSocket connection with an async priority writer queue (zero bufferbloat)
@@ -802,13 +804,20 @@ type Carrier struct {
 	gotFirst       atomic.Bool
 	degraded       atomic.Bool
 	closed         atomic.Bool
+	admitMu        sync.RWMutex
+	inFlightWrites sync.WaitGroup
+	writerDone     chan struct{}
 	closeOne       sync.Once
 	closeCh        chan struct{}
+	closeErr       error
 	lastReadDeadNs atomic.Int64
 }
 
 // SetQueueTelemetry attaches an optional passive QueueTelemetry observer (zero behavior change).
 func (c *Carrier) SetQueueTelemetry(qt *QueueTelemetry) {
+	if qt != nil {
+		qt.MarkStageAvailable(StageEnqueueToWriterHigh | StageEnqueueToWriterBulk)
+	}
 	c.queueTelemetry.Store(qt)
 }
 
@@ -849,15 +858,16 @@ func WrapConnWithWireMask(conn *websocket.Conn, ep Endpoint, psk []byte, maskID 
 		}
 	}
 	c := &Carrier{
-		ID:       nextCarrierID.Add(1),
-		Endpoint: ep,
-		conn:     conn,
-		sendMask: sendMask,
-		recvMask: recvMask,
-		highCh:   make(chan queuedPacket, 256),
-		bulkCh:   make(chan queuedPacket, 8),
-		pongCh:   make(chan struct{}, 1),
-		closeCh:  make(chan struct{}),
+		ID:         nextCarrierID.Add(1),
+		Endpoint:   ep,
+		conn:       conn,
+		sendMask:   sendMask,
+		recvMask:   recvMask,
+		highCh:     make(chan queuedPacket, 256),
+		bulkCh:     make(chan queuedPacket, 8),
+		pongCh:     make(chan struct{}, 1),
+		closeCh:    make(chan struct{}),
+		writerDone: make(chan struct{}),
 	}
 	conn.SetPongHandler(func(string) error {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -874,19 +884,22 @@ func WrapConnWithWireMask(conn *websocket.Conn, ep Endpoint, psk []byte, maskID 
 }
 
 func (c *Carrier) writerLoop() {
+	if c.writerDone != nil {
+		defer close(c.writerDone)
+	}
 	var lastDeadline time.Time
 	writeBin := func(item queuedPacket, high bool) bool {
 		data := item.data
 		n := len(data)
-		if qt := c.queueTelemetry.Load(); qt != nil {
+		if item.qt != nil {
 			if item.enqMonoNs > 0 {
 				age := time.Duration(MonotonicNowNs() - item.enqMonoNs)
 				if age < 0 {
 					age = 0
 				}
-				qt.RecordEnqueueToWriter(0, high, age)
+				item.qt.RecordEnqueueToWriter(item.enqGen, high, age)
 			}
-			qt.AddOutstandingBytes(-int64(n))
+			item.qt.AddOutstandingBytes(-int64(n))
 		}
 		t0 := time.Now()
 		if t0.Sub(lastDeadline) > time.Second {
@@ -906,7 +919,7 @@ func (c *Carrier) writerLoop() {
 		}
 		ReleaseFrameBuf(data)
 		if err != nil {
-			_ = c.Close()
+			c.closeNoWait()
 			return false
 		}
 		if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
@@ -1286,34 +1299,53 @@ func (c *Carrier) WritePacket(data []byte) error {
 }
 
 // WritePacketPriority enqueues a binary packet onto the high-priority or bulk async writer lane.
+// OutstandingBytes accounting policy: bytes are reserved before publishing to the lane channel
+// (so blocked producers waiting on queue capacity count as in-flight backpressure) and unwound
+// immediately if closeCh cancels admission; dequeue or shutdown reconciliation subtracts each
+// admitted packet's bytes from the exact QueueTelemetry owner stamped at admission.
 func (c *Carrier) WritePacketPriority(data []byte, high bool) error {
+	c.admitMu.RLock()
 	if c.closed.Load() {
+		c.admitMu.RUnlock()
 		return net.ErrClosed
 	}
+	c.inFlightWrites.Add(1)
+	c.admitMu.RUnlock()
+	defer c.inFlightWrites.Done()
+
 	qt := c.queueTelemetry.Load()
+	n := int64(len(data))
 	var enqNs int64
+	var enqGen uint64
 	if qt != nil {
 		enqNs = MonotonicNowNs()
+		enqGen = qt.Generation()
+		qt.AddOutstandingBytes(n)
 	}
-	item := queuedPacket{data: data, enqMonoNs: enqNs}
+	item := queuedPacket{
+		data:      data,
+		enqMonoNs: enqNs,
+		enqGen:    enqGen,
+		qt:        qt,
+	}
 	if high {
 		select {
 		case c.highCh <- item:
-			if qt != nil {
-				qt.AddOutstandingBytes(int64(len(data)))
-			}
 			return nil
 		case <-c.closeCh:
+			if qt != nil {
+				qt.AddOutstandingBytes(-n)
+			}
 			return net.ErrClosed
 		}
 	}
 	select {
 	case c.bulkCh <- item:
-		if qt != nil {
-			qt.AddOutstandingBytes(int64(len(data)))
-		}
 		return nil
 	case <-c.closeCh:
+		if qt != nil {
+			qt.AddOutstandingBytes(-n)
+		}
 		return net.ErrClosed
 	}
 }
@@ -1350,15 +1382,51 @@ func (c *Carrier) ReadPacket() ([]byte, error) {
 	}
 }
 
-// Close closes the underlying WebSocket connection and stops the writer goroutine.
-func (c *Carrier) Close() error {
-	var err error
+func (c *Carrier) reconcileAbandoned() {
+	drain := func(ch chan queuedPacket) {
+		if ch == nil {
+			return
+		}
+		for {
+			select {
+			case item := <-ch:
+				if item.qt != nil {
+					item.qt.AddOutstandingBytes(-int64(len(item.data)))
+				}
+			default:
+				return
+			}
+		}
+	}
+	drain(c.highCh)
+	drain(c.bulkCh)
+}
+
+func (c *Carrier) closeNoWait() {
 	c.closeOne.Do(func() {
+		c.admitMu.Lock()
 		c.closed.Store(true)
-		close(c.closeCh)
-		err = c.conn.Close()
+		if c.closeCh != nil {
+			close(c.closeCh)
+		}
+		c.admitMu.Unlock()
+		if c.conn != nil {
+			c.closeErr = c.conn.Close()
+		}
+		c.inFlightWrites.Wait()
+		c.reconcileAbandoned()
 	})
-	return err
+}
+
+// Close closes the underlying WebSocket connection, stops admission, waits for in-flight
+// producers and the writer goroutine, and reconciles any abandoned queued bytes exactly once.
+func (c *Carrier) Close() error {
+	c.closeNoWait()
+	if c.writerDone != nil {
+		<-c.writerDone
+	}
+	c.reconcileAbandoned()
+	return c.closeErr
 }
 
 // IsClosed returns true if the carrier has been closed.

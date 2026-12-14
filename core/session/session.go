@@ -337,8 +337,7 @@ type Session struct {
 	txBytes      atomic.Uint64
 	rxBytes      atomic.Uint64
 	queueMetrics *carrier.QueueTelemetry
-	netGen       atomic.Uint64
-	rttMs           atomic.Int64
+	rttMs        atomic.Int64
 	jitterMs        atomic.Int64
 	replays         atomic.Uint64
 	failovers       atomic.Uint64
@@ -411,6 +410,11 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		queueMetrics:     carrier.NewQueueTelemetry(),
 		ctx:              ctx,
 		cancel:           cancel,
+	}
+	if isServer {
+		s.queueMetrics.MarkStageAvailable(carrier.StageCancelToRelease)
+	} else {
+		s.queueMetrics.MarkStageAvailable(carrier.StageClientAdmission | carrier.StageFirstUsefulReply | carrier.StageCancelToRelease)
 	}
 	s.coalescer = newBundleCoalescer(s.flushCoalescedBundle)
 	s.lastAsymRatchetAt.Store(time.Now().UnixNano())
@@ -1051,7 +1055,7 @@ func (s *Session) repinStreams(stale, kept []carrier.Conn) {
 				st.pinned = kept[idx%len(kept)]
 				idx++
 				if s.queueMetrics != nil {
-					s.queueMetrics.RecordPathChange(s.netGen.Load())
+					s.queueMetrics.RecordPathChange(s.NetworkGeneration())
 				}
 			}
 		}
@@ -2395,29 +2399,36 @@ func (s *Session) sendOnCarrierV3(c carrier.Conn, f *proto.Frame, pad int, highP
 		wire := s.Cipher.SealInPlace(buf[:8+plainLen], plainLen)
 		// Fast path: send small UDP datagrams over RFC 9221 QUIC unreliable datagrams when supported!
 		if f.Type == proto.FrameUDPPacket && len(wire) <= 1150 {
-			if dg, ok := target.(carrier.DatagramConn); ok && dg.SupportsDatagrams() {
-				if err := dg.WriteDatagram(wire); err == nil {
-					if lockRekey {
-						s.rekeyMu.RUnlock()
+			if dg, ok := target.(carrier.DatagramConn); ok {
+				if dg.SupportsDatagrams() {
+					if err := dg.WriteDatagram(wire); err == nil {
+						if lockRekey {
+							s.rekeyMu.RUnlock()
+						}
+						return nil
 					}
-					return nil
-				}
-				// Fall back to reliable high-priority lane if datagram send fails (e.g. PMTU)
-				raw = carrier.AcquireFrameBuf(need)
-				buf = raw[:8+maxPlain]
-				if exactPad {
-					plainLen, err = f.EncodeIntoExactPad(buf[8:], pad)
-				} else {
-					plainLen, err = f.EncodeInto(buf[8:], pad)
-				}
-				if err != nil {
-					carrier.ReleaseFrameBuf(raw)
-					if lockRekey {
-						s.rekeyMu.RUnlock()
+					if rec, ok := target.(carrier.DatagramFallbackRecorder); ok {
+						rec.RecordDatagramFallbackSendError()
 					}
-					return err
+					// Fall back to reliable high-priority lane if datagram send fails (e.g. PMTU)
+					raw = carrier.AcquireFrameBuf(need)
+					buf = raw[:8+maxPlain]
+					if exactPad {
+						plainLen, err = f.EncodeIntoExactPad(buf[8:], pad)
+					} else {
+						plainLen, err = f.EncodeInto(buf[8:], pad)
+					}
+					if err != nil {
+						carrier.ReleaseFrameBuf(raw)
+						if lockRekey {
+							s.rekeyMu.RUnlock()
+						}
+						return err
+					}
+					wire = s.Cipher.SealInPlace(buf[:8+plainLen], plainLen)
+				} else if rec, ok := target.(carrier.DatagramFallbackRecorder); ok {
+					rec.RecordDatagramFallbackUnavailable()
 				}
-				wire = s.Cipher.SealInPlace(buf[:8+plainLen], plainLen)
 			}
 		}
 		werr := target.WritePacketPriority(wire, highPriority)
@@ -2915,6 +2926,8 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 	if s.closed.Load() {
 		return nil, ErrSessionClosed
 	}
+	admitStartNs := carrier.MonotonicNowNs()
+	admitGen := s.NetworkGeneration()
 
 	var c carrier.Conn
 	for attempt := 0; attempt < 3; attempt++ {
@@ -2974,6 +2987,13 @@ func (s *Session) OpenStream(ctx context.Context, host string, port uint16) (*St
 	if err != nil {
 		s.removeStream(id)
 		return nil, err
+	}
+	if !s.IsServer && s.queueMetrics != nil {
+		dur := time.Duration(carrier.MonotonicNowNs() - admitStartNs)
+		if dur < 0 {
+			dur = 0
+		}
+		s.queueMetrics.RecordClientAdmission(admitGen, dur)
 	}
 	if s.redundantCtrl.Load() {
 		if backup := s.pickBackupCarrier(c.CarrierID()); backup != nil {
@@ -3545,7 +3565,7 @@ func newStream(sess *Session, id uint32, pinned carrier.Conn, striped bool) *Str
 		sendWindow:   initWin,
 		recvWindow:   initWin,
 		openMonoNs:   carrier.MonotonicNowNs(),
-		streamNetGen: sess.netGen.Load(),
+		streamNetGen: sess.NetworkGeneration(),
 	}
 	if striped {
 		st.mode.Store(stripeModeStriped)
@@ -3963,7 +3983,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 	}
 	if st.rb.len() > 0 {
 		n := st.rb.read(p)
-		if n > 0 && st.openMonoNs > 0 && st.sess != nil && st.sess.queueMetrics != nil && st.firstReplyRecorded.CompareAndSwap(false, true) {
+		if n > 0 && st.openMonoNs > 0 && st.sess != nil && !st.sess.IsServer && st.sess.queueMetrics != nil && st.firstReplyRecorded.CompareAndSwap(false, true) {
 			dur := time.Duration(carrier.MonotonicNowNs() - st.openMonoNs)
 			if dur < 0 {
 				dur = 0
@@ -4327,6 +4347,38 @@ func (st *Stream) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+// NetworkGeneration returns the single authoritative network generation for this session.
+func (s *Session) NetworkGeneration() uint64 {
+	if s == nil || s.queueMetrics == nil {
+		return 0
+	}
+	return s.queueMetrics.Generation()
+}
+
+// MarkServerUpstreamTelemetryAvailable marks server-side connect and upstream-reply stages as instrumented.
+func (s *Session) MarkServerUpstreamTelemetryAvailable() {
+	if s == nil || !s.IsServer || s.queueMetrics == nil {
+		return
+	}
+	s.queueMetrics.MarkStageAvailable(carrier.StageServerConnect | carrier.StageUpstreamReply)
+}
+
+// RecordServerConnect records a server-side monotonic upstream TCP connect duration.
+func (s *Session) RecordServerConnect(d time.Duration) {
+	if s == nil || !s.IsServer || s.queueMetrics == nil {
+		return
+	}
+	s.queueMetrics.RecordServerConnect(s.NetworkGeneration(), d)
+}
+
+// RecordUpstreamReply records a server-side monotonic first-byte upstream reply duration.
+func (s *Session) RecordUpstreamReply(d time.Duration) {
+	if s == nil || !s.IsServer || s.queueMetrics == nil {
+		return
+	}
+	s.queueMetrics.RecordUpstreamReply(s.NetworkGeneration(), d)
+}
+
 // QueueMetricsSnapshot returns a privacy-safe, generation-scoped snapshot of passive queue-age and path telemetry.
 func (s *Session) QueueMetricsSnapshot() carrier.QueueTelemetrySnapshot {
 	if s == nil || s.queueMetrics == nil {
@@ -4335,17 +4387,13 @@ func (s *Session) QueueMetricsSnapshot() carrier.QueueTelemetrySnapshot {
 	return s.queueMetrics.Snapshot()
 }
 
-// BumpNetworkGeneration advances the session network generation (e.g. on roaming) and atomically
-// resets the rolling queue-age telemetry window for the new network.
+// BumpNetworkGeneration atomically advances the session network generation (e.g. on roaming) and
+// publishes a fresh rolling queue-age telemetry window for the new network.
 func (s *Session) BumpNetworkGeneration() uint64 {
-	if s == nil {
+	if s == nil || s.queueMetrics == nil {
 		return 0
 	}
-	next := s.netGen.Add(1)
-	if s.queueMetrics != nil {
-		s.queueMetrics.ResetForGeneration(next)
-	}
-	return next
+	return s.queueMetrics.AdvanceGeneration()
 }
 
 type dummyAddr string

@@ -828,6 +828,9 @@ func (m *ClientManager) TriggerRoaming() {
 			return
 		}
 		m.lastRoamNs.Store(time.Now().UnixNano())
+		// Advance network generation once per accepted roam on a surviving session so pre-roam
+		// queue/stream samples never contaminate post-roam telemetry windows.
+		s.BumpNetworkGeneration()
 		// Immediately retire old sockets bound to the previous Wi-Fi/5G IP!
 		s.ReplaceOldCarriers(firstNewID)
 		missing := targetCarriers - s.ActiveCarriers()
@@ -846,6 +849,17 @@ func (m *ClientManager) Session() (*Session, error) {
 		return nil, ErrNoCarriers
 	}
 	return s, nil
+}
+
+// SpectraEdgeMetrics returns the passive Spectra EdgeMetrics snapshot when Spectra is active.
+func (m *ClientManager) SpectraEdgeMetrics() (spectra.EdgeMetricsSnapshot, bool) {
+	m.mu.RLock()
+	ss := m.spectraSess
+	m.mu.RUnlock()
+	if ss == nil {
+		return spectra.EdgeMetricsSnapshot{}, false
+	}
+	return ss.EdgeMetrics(), true
 }
 
 // OpenStream opens a multiplexed TCP stream on the active session (Spectra, Quanta, standalone PHANTOM, or V5).

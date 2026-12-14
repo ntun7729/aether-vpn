@@ -38,3 +38,10 @@ type DatagramConn interface {
 	SupportsDatagrams() bool
 	WriteDatagram(data []byte) error
 }
+
+// DatagramFallbackRecorder is an optional telemetry hook implemented by DatagramConn carriers
+// to distinguish stream fallback due to unavailable datagram support vs a failed datagram send.
+type DatagramFallbackRecorder interface {
+	RecordDatagramFallbackUnavailable()
+	RecordDatagramFallbackSendError()
+}

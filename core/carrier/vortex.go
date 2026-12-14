@@ -100,9 +100,10 @@ type VortexCarrier struct {
 	degraded  atomic.Bool
 	closed    atomic.Bool
 	closeOnce sync.Once
-	closeCh   chan struct{}
-	runCtx    context.Context
-	runCancel context.CancelFunc
+	closeCh      chan struct{}
+	runCtx       context.Context
+	runCancel    context.CancelFunc
+	dgramMetrics H3DatagramMetrics
 }
 
 func (c *VortexCarrier) CarrierID() uint64     { return c.id }
@@ -161,15 +162,33 @@ func (c *VortexCarrier) WriteDatagram(data []byte) error {
 	qc := c.quicConn.Load()
 	if qc == nil || c.closed.Load() {
 		ReleaseFrameBuf(data)
+		c.dgramMetrics.RecordSend(net.ErrClosed)
 		return net.ErrClosed
 	}
 	n := len(data)
 	err := qc.SendDatagram(data)
 	ReleaseFrameBuf(data)
+	c.dgramMetrics.RecordSend(err)
 	if err == nil {
 		c.notifyWritten(n)
 	}
 	return err
+}
+
+func (c *VortexCarrier) RecordDatagramFallbackUnavailable() {
+	c.dgramMetrics.RecordFallbackUnavailable()
+}
+
+func (c *VortexCarrier) RecordDatagramFallbackSendError() {
+	c.dgramMetrics.RecordFallbackSendError()
+}
+
+func (c *VortexCarrier) DatagramTelemetry() H3DatagramSnapshot {
+	snap := c.dgramMetrics.Snapshot()
+	if c.SupportsDatagrams() {
+		snap.NegotiatedSupport = true
+	}
+	return snap
 }
 
 func (c *VortexCarrier) WritePacket(data []byte) error {

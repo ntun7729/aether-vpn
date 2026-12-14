@@ -50,16 +50,19 @@ type H3Carrier struct {
 	wireMaskActive bool
 	wireMaskPSK    []byte
 	downMask       *acrypto.WireMask
-	highCh         chan []byte
-	bulkCh         chan []byte
+	highCh         chan queuedPacket
+	bulkCh         chan queuedPacket
 	jobsCh         chan turboSendJob
 	expressJobsCh  chan turboSendJob
 	orderedSeq     atomic.Uint64
 	expressSeq     atomic.Uint64
 	inFlightUL     atomic.Int32
 	onWritten      atomic.Value // func(int)
+	queueTelemetry atomic.Pointer[QueueTelemetry]
 	degraded       atomic.Bool
 	closed         atomic.Bool
+	admitMu        sync.RWMutex
+	inFlightWrites sync.WaitGroup
 	closeOnce      sync.Once
 	closeCh        chan struct{}
 	runCtx         context.Context
@@ -119,12 +122,25 @@ func (c *H3Carrier) WriteDatagram(data []byte) error {
 	return err
 }
 
-// RecordDatagramFallback records an explicit fallback from QUIC datagrams to ordered stream framing.
-func (c *H3Carrier) RecordDatagramFallback() {
-	c.dgramMetrics.RecordFallbackToStream()
+// SetQueueTelemetry attaches an optional passive QueueTelemetry observer (zero behavior change).
+func (c *H3Carrier) SetQueueTelemetry(qt *QueueTelemetry) {
+	if qt != nil {
+		qt.MarkStageAvailable(StageEnqueueToWriterHigh | StageEnqueueToWriterBulk)
+	}
+	c.queueTelemetry.Store(qt)
 }
 
-// DatagramTelemetry returns negotiated vs actually delivered RFC 9221 datagram counters.
+// RecordDatagramFallbackUnavailable records a stream fallback because datagrams were not negotiated/supported.
+func (c *H3Carrier) RecordDatagramFallbackUnavailable() {
+	c.dgramMetrics.RecordFallbackUnavailable()
+}
+
+// RecordDatagramFallbackSendError records a stream fallback after a QUIC datagram send error.
+func (c *H3Carrier) RecordDatagramFallbackSendError() {
+	c.dgramMetrics.RecordFallbackSendError()
+}
+
+// DatagramTelemetry returns negotiated vs actually accepted/received RFC 9221 datagram counters.
 func (c *H3Carrier) DatagramTelemetry() H3DatagramSnapshot {
 	snap := c.dgramMetrics.Snapshot()
 	if c.SupportsDatagrams() {
@@ -518,8 +534,8 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 		wireMaskActive: wireMaskActive,
 		wireMaskPSK:    []byte(ep.PSK),
 		downMask:       downMask,
-		highCh:         make(chan []byte, 256),
-		bulkCh:         make(chan []byte, 16),
+		highCh:         make(chan queuedPacket, 256),
+		bulkCh:         make(chan queuedPacket, 16),
 		jobsCh:         make(chan turboSendJob, 8),
 		expressJobsCh:  make(chan turboSendJob, 64),
 		closeCh:        make(chan struct{}),
@@ -533,7 +549,9 @@ func dialH3Internal(ctx context.Context, ep Endpoint, timeout time.Duration, suf
 	c.trackBody(resp.Body)
 	if qc := dialedQC.Load(); qc != nil {
 		c.quicConn.Store(qc)
-		if rawDatagrams && qc.ConnectionState().SupportsDatagrams.Remote {
+		dgramNegotiated := rawDatagrams && qc.ConnectionState().SupportsDatagrams.Remote
+		c.dgramMetrics.SetNegotiated(dgramNegotiated)
+		if dgramNegotiated {
 			go c.readDatagramLoop(qc)
 		}
 	}
@@ -672,9 +690,24 @@ func (c *H3Carrier) readDatagramLoop(qc *quic.Conn) {
 			return
 		}
 		if len(dgram) > 0 {
+			c.dgramMetrics.RecordReceive()
 			c.deliverDownlinkPacket(0, dgram)
 		}
 	}
+}
+
+func recordDequeuedPacket(item queuedPacket, high bool) {
+	if item.qt == nil {
+		return
+	}
+	if item.enqMonoNs > 0 {
+		age := time.Duration(MonotonicNowNs() - item.enqMonoNs)
+		if age < 0 {
+			age = 0
+		}
+		item.qt.RecordEnqueueToWriter(item.enqGen, high, age)
+	}
+	item.qt.AddOutstandingBytes(-int64(len(item.data)))
 }
 
 func (c *H3Carrier) failDownlink(err error) {
@@ -697,16 +730,18 @@ func (c *H3Carrier) expressBatcherLoop() {
 		case <-c.closeCh:
 			releaseBuf(buf)
 			return
-		case pkt := <-c.highCh:
-			appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-			payloadBytes += len(pkt)
+		case item := <-c.highCh:
+			recordDequeuedPacket(item, true)
+			appendTurboFrameRelease(buf, FrameLen4, 0, item.data, false)
+			payloadBytes += len(item.data)
 			pktCount++
 		}
 		for buf.Len() < 128*1024 && pktCount < 32 {
 			select {
-			case pkt := <-c.highCh:
-				appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-				payloadBytes += len(pkt)
+			case item := <-c.highCh:
+				recordDequeuedPacket(item, true)
+				appendTurboFrameRelease(buf, FrameLen4, 0, item.data, false)
+				payloadBytes += len(item.data)
 				pktCount++
 			default:
 				goto sendH3Express
@@ -762,18 +797,20 @@ func (c *H3Carrier) bulkBatcherLoop() {
 		case <-c.closeCh:
 			releaseBuf(buf)
 			return
-		case pkt := <-c.bulkCh:
-			appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-			payloadBytes += len(pkt)
+		case item := <-c.bulkCh:
+			recordDequeuedPacket(item, false)
+			appendTurboFrameRelease(buf, FrameLen4, 0, item.data, false)
+			payloadBytes += len(item.data)
 			pktCount++
 		}
 
 		drainBulk := func() {
 			for buf.Len() < 256*1024 && pktCount < 64 {
 				select {
-				case pkt := <-c.bulkCh:
-					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-					payloadBytes += len(pkt)
+				case item := <-c.bulkCh:
+					recordDequeuedPacket(item, false)
+					appendTurboFrameRelease(buf, FrameLen4, 0, item.data, false)
+					payloadBytes += len(item.data)
 					pktCount++
 				default:
 					return
@@ -790,9 +827,10 @@ func (c *H3Carrier) bulkBatcherLoop() {
 				case <-c.closeCh:
 					releaseBuf(buf)
 					return
-				case pkt := <-c.bulkCh:
-					appendTurboFrameRelease(buf, FrameLen4, 0, pkt, false)
-					payloadBytes += len(pkt)
+				case item := <-c.bulkCh:
+					recordDequeuedPacket(item, false)
+					appendTurboFrameRelease(buf, FrameLen4, 0, item.data, false)
+					payloadBytes += len(item.data)
 					pktCount++
 					drainBulk()
 				case <-coalesceTimer.C:
@@ -888,21 +926,48 @@ func (c *H3Carrier) WritePacket(data []byte) error {
 }
 
 func (c *H3Carrier) WritePacketPriority(data []byte, high bool) error {
+	c.admitMu.RLock()
 	if c.closed.Load() {
+		c.admitMu.RUnlock()
 		return net.ErrClosed
+	}
+	c.inFlightWrites.Add(1)
+	c.admitMu.RUnlock()
+	defer c.inFlightWrites.Done()
+
+	qt := c.queueTelemetry.Load()
+	n := int64(len(data))
+	var enqNs int64
+	var enqGen uint64
+	if qt != nil {
+		enqNs = MonotonicNowNs()
+		enqGen = qt.Generation()
+		qt.AddOutstandingBytes(n)
+	}
+	item := queuedPacket{
+		data:      data,
+		enqMonoNs: enqNs,
+		enqGen:    enqGen,
+		qt:        qt,
 	}
 	if high {
 		select {
-		case c.highCh <- data:
+		case c.highCh <- item:
 			return nil
 		case <-c.closeCh:
+			if qt != nil {
+				qt.AddOutstandingBytes(-n)
+			}
 			return net.ErrClosed
 		}
 	}
 	select {
-	case c.bulkCh <- data:
+	case c.bulkCh <- item:
 		return nil
 	case <-c.closeCh:
+		if qt != nil {
+			qt.AddOutstandingBytes(-n)
+		}
 		return net.ErrClosed
 	}
 }
@@ -939,10 +1004,34 @@ func (c *H3Carrier) ReadPacket() ([]byte, error) {
 	return nil, io.EOF
 }
 
+func (c *H3Carrier) reconcileAbandoned() {
+	drain := func(ch chan queuedPacket) {
+		if ch == nil {
+			return
+		}
+		for {
+			select {
+			case item := <-ch:
+				if item.qt != nil {
+					item.qt.AddOutstandingBytes(-int64(len(item.data)))
+				}
+			default:
+				return
+			}
+		}
+	}
+	drain(c.highCh)
+	drain(c.bulkCh)
+}
+
 func (c *H3Carrier) Close() error {
 	c.closeOnce.Do(func() {
+		c.admitMu.Lock()
 		c.closed.Store(true)
-		close(c.closeCh)
+		if c.closeCh != nil {
+			close(c.closeCh)
+		}
+		c.admitMu.Unlock()
 		c.downMu.Lock()
 		c.downCond.Broadcast()
 		c.downMu.Unlock()
@@ -955,6 +1044,8 @@ func (c *H3Carrier) Close() error {
 				_ = rc.Close()
 			}
 		}
+		c.inFlightWrites.Wait()
+		c.reconcileAbandoned()
 	})
 	return nil
 }

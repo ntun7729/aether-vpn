@@ -2286,19 +2286,28 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 		}
 	}
 
+	ss.sess.MarkServerUpstreamTelemetryAvailable()
 	dialDur := time.Duration(dialTimeoutSec) * time.Second
 	dialCtx, cancel := context.WithTimeout(ctx, dialDur)
 	defer cancel()
 
+	tDialStart := carrier.MonotonicNowNs()
 	remote, err := s.guard.DialTCP(dialCtx, addr.Host, addr.Port, dialDur)
 	if err != nil {
 		return err
 	}
+	if dialElapsed := time.Duration(carrier.MonotonicNowNs() - tDialStart); dialElapsed >= 0 {
+		ss.sess.RecordServerConnect(dialElapsed)
+	}
+	tConnReady := carrier.MonotonicNowNs()
+	var firstReqMonoNs atomic.Int64
+	var firstRespRecorded atomic.Bool
 	stopRemoteWatch := context.AfterFunc(ctx, func() { _ = remote.Close() })
 	defer stopRemoteWatch()
 	ss.sess.ConfirmStreamOpen(st)
 
 	if len(firstChunk) > 0 {
+		firstReqMonoNs.CompareAndSwap(0, carrier.MonotonicNowNs())
 		if _, err := remote.Write(firstChunk); err != nil {
 			_ = remote.Close()
 			return err
@@ -2312,12 +2321,26 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 		defer wg.Done()
 		bufPtr := session.CopyBufPool.Get().(*[]byte)
 		defer session.CopyBufPool.Put(bufPtr)
-		_, cerr := io.CopyBuffer(remote, st, *bufPtr)
-		if cerr != nil {
-			// Client sent FrameStreamRst (e.g. left browser mid-speedtest) -> kill remote immediately!
-			_ = remote.Close()
-			_ = st.Close()
-			return
+		buf := *bufPtr
+		for {
+			nr, rerr := st.Read(buf)
+			if nr > 0 {
+				firstReqMonoNs.CompareAndSwap(0, carrier.MonotonicNowNs())
+				if _, werr := remote.Write(buf[:nr]); werr != nil {
+					_ = remote.Close()
+					_ = st.Close()
+					return
+				}
+			}
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					// Client sent FrameStreamRst (e.g. left browser mid-speedtest) -> kill remote immediately!
+					_ = remote.Close()
+					_ = st.Close()
+					return
+				}
+				break
+			}
 		}
 		if tc, ok := remote.(*net.TCPConn); ok {
 			if err := tc.CloseWrite(); err != nil {
@@ -2331,11 +2354,39 @@ func (s *Server) handleTCPStream(ctx context.Context, ss *serverSession, st *ses
 		defer wg.Done()
 		bufPtr := session.CopyBufPool.Get().(*[]byte)
 		defer session.CopyBufPool.Put(bufPtr)
-		_, cerr := io.CopyBuffer(st, remote, *bufPtr)
-		if cerr != nil {
+		buf := *bufPtr
+		// Read first chunk to capture server-monotonic upstream reply latency before steady-state copy.
+		nr, rerr := remote.Read(buf)
+		if nr > 0 {
+			if firstRespRecorded.CompareAndSwap(false, true) {
+				startNs := firstReqMonoNs.Load()
+				if startNs == 0 {
+					startNs = tConnReady
+				}
+				dur := time.Duration(carrier.MonotonicNowNs() - startNs)
+				if dur < 0 {
+					dur = 0
+				}
+				ss.sess.RecordUpstreamReply(dur)
+			}
+			if _, werr := st.Write(buf[:nr]); werr != nil {
+				_ = remote.Close()
+				_ = st.Close()
+				return
+			}
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
 			_ = remote.Close()
 			_ = st.Close()
 			return
+		}
+		if rerr == nil {
+			_, cerr := io.CopyBuffer(st, remote, buf)
+			if cerr != nil {
+				_ = remote.Close()
+				_ = st.Close()
+				return
+			}
 		}
 		if err := st.CloseWrite(); err != nil {
 			_ = remote.Close()

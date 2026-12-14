@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -589,7 +590,8 @@ type loadedBenchOpts struct {
 }
 
 type loadedBenchResult struct {
-	openMs         int64
+	openHandleMs   int64
+	firstPayloadMs int64
 	idleMs         int64
 	mbps           float64
 	elapsed        time.Duration
@@ -602,7 +604,10 @@ type loadedBenchResult struct {
 	firstProbeErr  error
 }
 
-func percentileMs(samples []int64, pct int) int64 {
+// percentileMsFloor computes the smoke-check nearest-rank floor percentile: idx = (n-1)*pct/100.
+// NOTE: With small smoke sample counts (e.g. n=5), floor p95 picks the 4th value while maxLoadedMs
+// gates the tail separately. Promotion/tuning comparisons must require >= 200 completed probes.
+func percentileMsFloor(samples []int64, pct int) int64 {
 	if len(samples) == 0 {
 		return 0
 	}
@@ -654,12 +659,12 @@ func runLoadedBenchmarkProbe(
 		opts.onAfterIdle(pingSt)
 	}
 
-	// 2. Measure OPEN separately BEFORE starting the throughput timer.
+	// 2. Measure OPEN handle creation separately BEFORE starting the throughput timer.
 	tOpen := time.Now()
 	octx, ocancel := context.WithTimeout(context.Background(), opts.transferDeadline)
 	dlSt, err := openDL(octx)
 	ocancel()
-	res.openMs = time.Since(tOpen).Milliseconds()
+	res.openHandleMs = time.Since(tOpen).Milliseconds()
 	if err != nil {
 		return res, fmt.Errorf("open download stream: %w", err)
 	}
@@ -740,10 +745,23 @@ func runLoadedBenchmarkProbe(
 		}
 	}()
 
-	// 4. Timed bulk download with strict transfer deadline.
+	// 4. Timed bulk download with strict transfer deadline (capturing real first-useful-payload time).
 	_ = dlSt.SetDeadline(time.Now().Add(opts.transferDeadline))
 	t0 := time.Now()
-	gotN, rerr := io.Copy(io.Discard, dlSt)
+	var firstBuf [32 * 1024]byte
+	firstN, firstErrRead := dlSt.Read(firstBuf[:])
+	if firstN > 0 {
+		res.firstPayloadMs = time.Since(tOpen).Milliseconds()
+	}
+	var gotN int64 = int64(firstN)
+	var rerr error = firstErrRead
+	if rerr == nil {
+		remN, copyErr := io.Copy(io.Discard, dlSt)
+		gotN += remN
+		rerr = copyErr
+	} else if errors.Is(rerr, io.EOF) {
+		rerr = nil
+	}
 	res.elapsed = time.Since(t0)
 
 	// Signal stop AND close blocked probe BEFORE joining its goroutine.
@@ -756,9 +774,9 @@ func runLoadedBenchmarkProbe(
 	res.probeErrors = probeErrs
 	res.missingReplies = missing
 	res.firstProbeErr = firstErr
-	res.p50LoadedMs = percentileMs(samples, 50)
-	res.p95LoadedMs = percentileMs(samples, 95)
-	res.maxLoadedMs = percentileMs(samples, 100)
+	res.p50LoadedMs = percentileMsFloor(samples, 50)
+	res.p95LoadedMs = percentileMsFloor(samples, 95)
+	res.maxLoadedMs = percentileMsFloor(samples, 100)
 	pmu.Unlock()
 
 	if rerr != nil || gotN != int64(opts.dlBytes) {
@@ -923,20 +941,23 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 	splitDLURL := "http://localhost:" + relayPort + "/ws/sync"
 
 	cases := []struct {
-		name      string
-		ep        carrier.Endpoint
-		cipher    string
-		carriers  int
-		minMbps   float64
-		maxPingMs int64
+		name           string
+		ep             carrier.Endpoint
+		cipher         string
+		carriers       int
+		minMbps        float64
+		maxPingMs      int64
+		wantPathSubstr string
+		wantSplitLegs  bool
 	}{
 		{
-			name:      "spectra_h2_xchacha",
-			ep:        carrier.Endpoint{Name: "sp-h2", URL: relayHTTPURL, Transport: "spectra", SpectraMode: "edge", Priority: 0},
-			cipher:    "xchacha20-poly1305",
-			carriers:  1,
-			minMbps:   8.0,
-			maxPingMs: 900,
+			name:           "spectra_h2_xchacha",
+			ep:             carrier.Endpoint{Name: "sp-h2", URL: relayHTTPURL, Transport: "spectra", SpectraMode: "edge", Priority: 0},
+			cipher:         "xchacha20-poly1305",
+			carriers:       1,
+			minMbps:        8.0,
+			maxPingMs:      900,
+			wantPathSubstr: "spectra",
 		},
 		{
 			name: "spectra_split_xchacha",
@@ -944,74 +965,84 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 				Name: "sp-split", URL: relayHTTPURL, Transport: "spectra", SpectraMode: "edge",
 				DomainMode: "split", UploadURL: relayHTTPURL, DownloadURL: splitDLURL, Priority: 0,
 			},
-			cipher:    "xchacha20-poly1305",
-			carriers:  1,
-			minMbps:   8.0,
-			maxPingMs: 900,
+			cipher:         "xchacha20-poly1305",
+			carriers:       1,
+			minMbps:        8.0,
+			maxPingMs:      900,
+			wantPathSubstr: "spectra",
+			wantSplitLegs:  true,
 		},
 		{
-			name:      "quanta_xchacha_1c",
-			ep:        carrier.Endpoint{Name: "q-1c", URL: relayHTTPURL, Transport: "quanta", Priority: 0},
-			cipher:    "xchacha20-poly1305",
-			carriers:  1,
-			minMbps:   8.0,
-			maxPingMs: 900,
+			name:           "quanta_xchacha_1c",
+			ep:             carrier.Endpoint{Name: "q-1c", URL: relayHTTPURL, Transport: "quanta", Priority: 0},
+			cipher:         "xchacha20-poly1305",
+			carriers:       1,
+			minMbps:        8.0,
+			maxPingMs:      900,
+			wantPathSubstr: "quanta",
 		},
 		{
-			name:      "strata_xchacha_4c",
-			ep:        carrier.Endpoint{Name: "st-4c", URL: relayWSURL, Transport: "strata", WireMask: true, Priority: 0},
-			cipher:    "xchacha20-poly1305",
-			carriers:  4,
-			minMbps:   8.0,
-			maxPingMs: 900,
+			name:           "strata_xchacha_4c",
+			ep:             carrier.Endpoint{Name: "st-4c", URL: relayWSURL, Transport: "strata", WireMask: true, Priority: 0},
+			cipher:         "xchacha20-poly1305",
+			carriers:       4,
+			minMbps:        8.0,
+			maxPingMs:      900,
+			wantPathSubstr: "strata",
 		},
 		{
-			name:      "phantom_xchacha_3c",
-			ep:        carrier.Endpoint{Name: "ph-3c", URL: relayWSURL, Transport: "phantom", WireMask: true, Priority: 0},
-			cipher:    "xchacha20-poly1305",
-			carriers:  3,
-			minMbps:   8.0,
-			maxPingMs: 900,
+			name:           "phantom_xchacha_3c",
+			ep:             carrier.Endpoint{Name: "ph-3c", URL: relayWSURL, Transport: "phantom", WireMask: true, Priority: 0},
+			cipher:         "xchacha20-poly1305",
+			carriers:       3,
+			minMbps:        8.0,
+			maxPingMs:      900,
+			wantPathSubstr: "phantom",
 		},
 		{
-			name:      "vortex_xchacha_2c",
-			ep:        carrier.Endpoint{Name: "vx-2c", URL: relayWSURL, Transport: "vortex", WireMask: true, Priority: 0},
-			cipher:    "xchacha20-poly1305",
-			carriers:  2,
-			minMbps:   8.0,
-			maxPingMs: 900,
+			name:           "vortex_xchacha_2c",
+			ep:             carrier.Endpoint{Name: "vx-2c", URL: relayWSURL, Transport: "vortex", WireMask: true, Priority: 0},
+			cipher:         "xchacha20-poly1305",
+			carriers:       2,
+			minMbps:        8.0,
+			maxPingMs:      900,
+			wantPathSubstr: "vortex",
 		},
 		{
-			name:      "helix_xchacha_2c",
-			ep:        carrier.Endpoint{Name: "hx-2c", URL: relayWSURL, Transport: "helix", WireMask: true, Priority: 0},
-			cipher:    "xchacha20-poly1305",
-			carriers:  2,
-			minMbps:   6.0,
-			maxPingMs: 1200,
+			name:           "helix_xchacha_2c",
+			ep:             carrier.Endpoint{Name: "hx-2c", URL: relayWSURL, Transport: "helix", WireMask: true, Priority: 0},
+			cipher:         "xchacha20-poly1305",
+			carriers:       2,
+			minMbps:        6.0,
+			maxPingMs:      1200,
+			wantPathSubstr: "helix",
 		},
 		{
-			name:      "ws_xchacha_4c",
-			ep:        carrier.Endpoint{Name: "ws-4c", URL: relayWSURL, Transport: "ws", WireMask: true, Priority: 0},
-			cipher:    "xchacha20-poly1305",
-			carriers:  4,
-			minMbps:   8.0,
-			maxPingMs: 900,
+			name:           "ws_xchacha_4c",
+			ep:             carrier.Endpoint{Name: "ws-4c", URL: relayWSURL, Transport: "ws", WireMask: true, Priority: 0},
+			cipher:         "xchacha20-poly1305",
+			carriers:       4,
+			minMbps:        8.0,
+			maxPingMs:      900,
+			wantPathSubstr: "ws",
 		},
 		{
-			name:      "h3_cleartext_fallback_2c",
-			ep:        carrier.Endpoint{Name: "h3-fb", URL: relayWSURL, Transport: "h3", WireMask: true, Priority: 0},
-			cipher:    "xchacha20-poly1305",
-			carriers:  2,
-			minMbps:   8.0,
-			maxPingMs: 900,
+			name:           "h3_cleartext_ws_fallback_2c",
+			ep:             carrier.Endpoint{Name: "h3-fb", URL: relayWSURL, Transport: "h3", WireMask: true, Priority: 0},
+			cipher:         "xchacha20-poly1305",
+			carriers:       2,
+			minMbps:        8.0,
+			maxPingMs:      900,
+			wantPathSubstr: "h3",
 		},
 		{
-			name:      "ws_none_4c",
-			ep:        carrier.Endpoint{Name: "ws-none", URL: relayWSURL, Transport: "ws", WireMask: true, Priority: 0},
-			cipher:    "none",
-			carriers:  4,
-			minMbps:   8.0,
-			maxPingMs: 900,
+			name:           "ws_none_4c",
+			ep:             carrier.Endpoint{Name: "ws-none", URL: relayWSURL, Transport: "ws", WireMask: true, Priority: 0},
+			cipher:         "none",
+			carriers:       4,
+			minMbps:        8.0,
+			maxPingMs:      900,
+			wantPathSubstr: "ws",
 		},
 	}
 
@@ -1065,9 +1096,25 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 				t.Fatalf("[%s] benchmark failed: %v (res=%+v)", tc.name, err, res)
 			}
 			st := mgr.Stats()
-			t.Logf("[%s] path=%s | %.2f Mbps in %v | open=%dms idle=%dms loaded(p50=%d p95=%d max=%d)ms (%d probes, 0 errs) | carriers=%d win=%dKB fecK=%d",
+			if tc.wantPathSubstr != "" && !strings.Contains(strings.ToLower(st.ActiveTransport), tc.wantPathSubstr) {
+				t.Fatalf("[%s] negotiated ActiveTransport=%q does not contain %q", tc.name, st.ActiveTransport, tc.wantPathSubstr)
+			}
+			if tc.wantSplitLegs {
+				em, ok := mgr.SpectraEdgeMetrics()
+				if !ok {
+					t.Fatalf("[%s] expected active Spectra EdgeMetrics for split verification", tc.name)
+				}
+				if em.SplitOpensH2+em.SplitOpensH3 < 2 || em.SplitFirstPayloadUs.TotalCount < 2 {
+					t.Fatalf("[%s] expected both split legs exercised (opens>=2, firstPayload>=2), got %+v", tc.name, em)
+				}
+			} else if strings.HasPrefix(tc.name, "spectra_h2") {
+				if em, ok := mgr.SpectraEdgeMetrics(); ok && (em.SplitOpensH2+em.SplitOpensH3) != 0 {
+					t.Fatalf("[%s] ordinary spectra_h2 unexpectedly used split opens: %+v", tc.name, em)
+				}
+			}
+			t.Logf("[%s] path=%s | %.2f Mbps in %v | open_handle=%dms first_payload=%dms idle=%dms smoke_floor(p50=%d p95=%d max=%d)ms (%d probes, 0 errs) | carriers=%d win=%dKB fecK=%d",
 				tc.name, st.ActiveTransport, res.mbps, res.elapsed.Round(time.Millisecond),
-				res.openMs, res.idleMs, res.p50LoadedMs, res.p95LoadedMs, res.maxLoadedMs, res.probeSamples,
+				res.openHandleMs, res.firstPayloadMs, res.idleMs, res.p50LoadedMs, res.p95LoadedMs, res.maxLoadedMs, res.probeSamples,
 				st.ActiveCarriers, st.WindowBDPBytes/1024, st.FECActiveK)
 			if res.mbps < tc.minMbps {
 				t.Fatalf("[%s] throughput collapsed under 16 Mbps cap: %.2f Mbps (want >= %.1f)", tc.name, res.mbps, tc.minMbps)
@@ -1076,5 +1123,103 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 				t.Fatalf("[%s] excessive loaded ping bufferbloat: max=%dms p95=%dms (limit=%dms)", tc.name, res.maxLoadedMs, res.p95LoadedMs, tc.maxPingMs)
 			}
 		})
+	}
+}
+
+// TestServerStageTelemetryInjectedDelayIsolation verifies real Server.handleTCPStream records
+// server-side ServerConnect and UpstreamReply on separate monotonic boundaries without contaminating client stages.
+func TestServerStageTelemetryInjectedDelayIsolation(t *testing.T) {
+	const psk = "r10-server-stage-telemetry-psk-0123"
+	srv := NewServer(psk, "r10-stage-admin", "/ws/sync", true, false, false, []string{"1.1.1.1:53"}, "")
+	defer srv.CloseAll()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/sync"
+
+	// Upstream TCP server that injects a 50ms delay ONLY after receiving the request before replying.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen delayed upstream: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var buf [16]byte
+				if _, rerr := io.ReadFull(conn, buf[:4]); rerr != nil {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+				_, _ = conn.Write([]byte("PONG"))
+			}(c)
+		}
+	}()
+	upHost, upPortStr, _ := net.SplitHostPort(ln.Addr().String())
+	upPort, _ := strconv.Atoi(upPortStr)
+
+	mgr, err := session.NewClientManager(session.ClientConfig{
+		PSK:       psk,
+		Carriers:  1,
+		Endpoints: []carrier.Endpoint{{Name: "ws-stage", URL: wsURL, Transport: "ws"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewClientManager: %v", err)
+	}
+	defer mgr.Close()
+
+	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := mgr.Start(sctx); err != nil {
+		scancel()
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	scancel()
+
+	st, err := mgr.OpenStream(context.Background(), upHost, uint16(upPort))
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	if _, err := st.Write([]byte("PING")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	resp := make([]byte, 4)
+	if _, err := io.ReadFull(st, resp); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	_ = st.Close()
+	if string(resp) != "PONG" {
+		t.Fatalf("resp=%q want PONG", resp)
+	}
+
+	// Inspect server-side session telemetry directly.
+	var srvSnap carrier.QueueTelemetrySnapshot
+	var found bool
+	srv.mu.Lock()
+	for _, ss := range srv.sessions {
+		if ss != nil && ss.sess != nil {
+			srvSnap = ss.sess.QueueMetricsSnapshot()
+			found = true
+			break
+		}
+	}
+	srv.mu.Unlock()
+	if !found {
+		t.Fatal("expected active server session")
+	}
+	if !srvSnap.ServerConnect.Available || !srvSnap.UpstreamReply.Available {
+		t.Fatalf("expected server upstream stages available: %+v", srvSnap)
+	}
+	if srvSnap.ClientAdmission.Available || srvSnap.FirstUsefulReply.Available || srvSnap.TUNBacklog.Available {
+		t.Fatalf("expected client/TUN stages unavailable on server session: %+v", srvSnap)
+	}
+	if srvSnap.ServerConnect.Count < 1 || srvSnap.ServerConnect.LastUs > 20_000 {
+		t.Fatalf("expected fast loopback ServerConnect (<20ms), got %+v", srvSnap.ServerConnect)
+	}
+	if srvSnap.UpstreamReply.Count < 1 || srvSnap.UpstreamReply.LastUs < 40_000 {
+		t.Fatalf("expected injected 50ms delay in UpstreamReply (>=40ms), got %+v", srvSnap.UpstreamReply)
 	}
 }

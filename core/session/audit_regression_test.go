@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"runtime"
@@ -1791,5 +1792,286 @@ func TestAuditR10V3OptionalRotationLoopbackFDAndGoroutineBounded(t *testing.T) {
 	}
 	if endG > baseGoroutines+12 {
 		t.Fatalf("goroutine leak after v3 rotation cleanup: base=%d end=%d", baseGoroutines, endG)
+	}
+}
+
+// R10: TriggerRoaming advances network generation once per accepted roam on a surviving session,
+// fences held generation-0 streams/samples into stale drops with zero gen-1 contamination,
+// and rejects duplicate debounced roams without mutating the window.
+func TestAuditR10RoamingGenerationIsolationAndDuplicateRejection(t *testing.T) {
+	const psk = "r10-roam-gen-isolation-psk-01234567"
+	srv, _, killSrv := startReplayGuardedMockServer(t, psk)
+	defer killSrv()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/sync"
+
+	ep := carrier.Endpoint{Name: "roam-ws", URL: wsURL, Transport: "ws"}
+	mgr, err := NewClientManager(ClientConfig{
+		PSK:       psk,
+		Carriers:  1,
+		Endpoints: []carrier.Endpoint{ep},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewClientManager: %v", err)
+	}
+	defer mgr.Close()
+
+	sctx, scancel := context.WithTimeout(context.Background(), 8*time.Second)
+	if err := mgr.Start(sctx); err != nil {
+		scancel()
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	scancel()
+
+	mgr.mu.RLock()
+	sess := mgr.sess
+	mgr.mu.RUnlock()
+	if sess == nil {
+		t.Fatal("expected active session")
+	}
+	if gen := sess.NetworkGeneration(); gen != 0 {
+		t.Fatalf("initial NetworkGeneration=%d want 0", gen)
+	}
+
+	// Open a stream at generation 0 and hold it unopened-for-reply across the roam transition.
+	octx, ocancel := context.WithTimeout(context.Background(), 5*time.Second)
+	stGen0, err := mgr.OpenStream(octx, "roam-hold.local", 443)
+	ocancel()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer stGen0.Close()
+	if stGen0.streamNetGen != 0 {
+		t.Fatalf("stGen0.streamNetGen=%d want 0", stGen0.streamNetGen)
+	}
+
+	// Ensure debounce window allows our first roam trigger immediately.
+	mgr.lastRoamNs.Store(0)
+	mgr.TriggerRoaming()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sess.NetworkGeneration() == 1 && !mgr.roaming.Load() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := sess.NetworkGeneration(); got != 1 {
+		t.Fatalf("post-roam NetworkGeneration=%d want 1", got)
+	}
+
+	// Deliver first payload on the held generation-0 stream AFTER generation advanced to 1:
+	// must increment StaleGenDrops by 1 and must NOT enter generation 1's FirstUsefulReply histogram.
+	beforeDrops := sess.QueueMetricsSnapshot().StaleGenDrops
+	stGen0.deliverData(1, []byte("late-gen0-reply"))
+	buf := make([]byte, 32)
+	if _, err := stGen0.Read(buf); err != nil {
+		t.Fatalf("stGen0.Read: %v", err)
+	}
+	snap1 := sess.QueueMetricsSnapshot()
+	if snap1.WindowGeneration != 1 {
+		t.Fatalf("window gen=%d want 1", snap1.WindowGeneration)
+	}
+	if snap1.StaleGenDrops != beforeDrops+1 {
+		t.Fatalf("expected exactly 1 stale drop for held gen-0 stream, got delta=%d (before=%d after=%d)",
+			snap1.StaleGenDrops-beforeDrops, beforeDrops, snap1.StaleGenDrops)
+	}
+	if snap1.FirstUsefulReply.Count != 0 {
+		t.Fatalf("held gen-0 stream contaminated gen-1 FirstUsefulReply: %+v", snap1.FirstUsefulReply)
+	}
+
+	// Record one valid gen-1 sample, then fire duplicate TriggerRoaming() inside the 500ms debounce window:
+	// rejected duplicate roam must leave generation=1 and existing gen-1 samples intact.
+	sess.queueMetrics.RecordClientAdmission(1, 3*time.Millisecond)
+	mgr.TriggerRoaming()
+	time.Sleep(80 * time.Millisecond)
+	snapAfterDup := sess.QueueMetricsSnapshot()
+	if snapAfterDup.WindowGeneration != 1 {
+		t.Fatalf("rejected duplicate roam mutated generation: %d want 1", snapAfterDup.WindowGeneration)
+	}
+	if snapAfterDup.ClientAdmission.Count != 1 {
+		t.Fatalf("rejected duplicate roam wiped gen-1 window: %+v", snapAfterDup.ClientAdmission)
+	}
+}
+
+type mockDatagramFallbackCarrier struct {
+	*pipeCarrier
+	supports    bool
+	dgramErr    error
+	dgramSends  atomic.Int64
+	streamSends atomic.Int64
+	metrics     carrier.H3DatagramMetrics
+}
+
+func (m *mockDatagramFallbackCarrier) SupportsDatagrams() bool {
+	return m.supports
+}
+
+func (m *mockDatagramFallbackCarrier) WriteDatagram(data []byte) error {
+	m.dgramSends.Add(1)
+	carrier.ReleaseFrameBuf(data)
+	m.metrics.RecordSend(m.dgramErr)
+	return m.dgramErr
+}
+
+func (m *mockDatagramFallbackCarrier) RecordDatagramFallbackUnavailable() {
+	m.metrics.RecordFallbackUnavailable()
+}
+
+func (m *mockDatagramFallbackCarrier) RecordDatagramFallbackSendError() {
+	m.metrics.RecordFallbackSendError()
+}
+
+func (m *mockDatagramFallbackCarrier) WritePacketPriority(data []byte, high bool) error {
+	m.streamSends.Add(1)
+	return m.pipeCarrier.WritePacketPriority(data, high)
+}
+
+// R10: Both V3 (sendOnCarrier) and V5 (writeV5Frame) UDP send paths must count fallback decisions
+// exactly once per packet and distinguish unavailable datagram support from send errors.
+func TestAuditR10DatagramFallbackSendPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		v5       bool
+		supports bool
+		dgramErr error
+		wantUnav uint64
+		wantErr  uint64
+		wantAtt  uint64
+	}{
+		{name: "v3_unavailable", v5: false, supports: false, wantUnav: 1, wantErr: 0, wantAtt: 0},
+		{name: "v3_send_error", v5: false, supports: true, dgramErr: errors.New("pmtu exceeded"), wantUnav: 0, wantErr: 1, wantAtt: 1},
+		{name: "v5_unavailable", v5: true, supports: false, wantUnav: 1, wantErr: 0, wantAtt: 0},
+		{name: "v5_send_error", v5: true, supports: true, dgramErr: errors.New("udp blocked"), wantUnav: 0, wantErr: 1, wantAtt: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sess, peer *Session
+			if tc.v5 {
+				sess, peer = makeV5Sessions(t, nil)
+				defer sess.Close()
+				defer peer.Close()
+			} else {
+				sess, peer = newTestSessionPair(t, nil)
+			}
+
+			c1, c2 := newPipeCarrierPair(901, 902, "h3")
+			defer c1.Close()
+			defer c2.Close()
+			mc := &mockDatagramFallbackCarrier{
+				pipeCarrier: c1,
+				supports:    tc.supports,
+				dgramErr:    tc.dgramErr,
+			}
+			mc.metrics.SetNegotiated(tc.supports)
+			sess.AttachCarrier(mc, nil)
+			peer.AttachCarrier(c2, nil)
+
+			if err := sess.SendUDP(1, "8.8.8.8", 53, []byte("dns-probe-payload")); err != nil {
+				t.Fatalf("SendUDP: %v", err)
+			}
+			if mc.streamSends.Load() < 1 {
+				t.Fatalf("expected fallback packet delivered on ordered stream lane, got streamSends=%d", mc.streamSends.Load())
+			}
+			snap := mc.metrics.Snapshot()
+			if snap.SendAttempts != tc.wantAtt {
+				t.Fatalf("SendAttempts=%d want %d (snap=%+v)", snap.SendAttempts, tc.wantAtt, snap)
+			}
+			if snap.FallbacksUnavailable != tc.wantUnav || snap.FallbacksSendError != tc.wantErr || snap.FallbacksToStream != 1 {
+				t.Fatalf("unexpected fallback counts: %+v (want unav=%d err=%d total=1)", snap, tc.wantUnav, tc.wantErr)
+			}
+		})
+	}
+}
+
+// R10: Stage availability distinguishes uninstrumented boundaries from zero samples,
+// client/server monotonic durations stay separate, and an injected delay moves only its target stage.
+func TestAuditR10StageAvailabilityAndInjectedDelayIsolation(t *testing.T) {
+	cli, srv := newTestSessionPair(t, nil)
+
+	// 1. Verify availability flags separate client vs server vs unwired TUN stages.
+	cliSnap0 := cli.QueueMetricsSnapshot()
+	if !cliSnap0.ClientAdmission.Available || !cliSnap0.FirstUsefulReply.Available || !cliSnap0.CancelToRelease.Available {
+		t.Fatalf("expected client core stages available: %+v", cliSnap0)
+	}
+	if cliSnap0.TUNBacklog.Available || cliSnap0.ServerConnect.Available || cliSnap0.UpstreamReply.Available {
+		t.Fatalf("expected server/TUN stages unavailable on non-TUN client: %+v", cliSnap0)
+	}
+	if cliSnap0.EnqueueToWriterBulk.Available {
+		t.Fatalf("expected carrier queue stage unavailable before WS/H3 carrier attaches: %+v", cliSnap0)
+	}
+
+	srvSnap0 := srv.QueueMetricsSnapshot()
+	if srvSnap0.ClientAdmission.Available || srvSnap0.FirstUsefulReply.Available || srvSnap0.TUNBacklog.Available {
+		t.Fatalf("expected client/TUN stages unavailable on server: %+v", srvSnap0)
+	}
+	if srvSnap0.ServerConnect.Available || srvSnap0.UpstreamReply.Available {
+		t.Fatalf("expected server upstream stages unavailable until server handler marks them: %+v", srvSnap0)
+	}
+	srv.MarkServerUpstreamTelemetryAvailable()
+	srvSnap1 := srv.QueueMetricsSnapshot()
+	if !srvSnap1.ServerConnect.Available || !srvSnap1.UpstreamReply.Available {
+		t.Fatalf("expected server upstream stages available after MarkServerUpstreamTelemetryAvailable: %+v", srvSnap1)
+	}
+
+	// 2. Inject a 45ms delay ONLY into ClientAdmission (delayed carrier arrival while OpenStream waits).
+	c1, c2 := newPipeCarrierPair(911, 912, "ws")
+	defer c1.Close()
+	defer c2.Close()
+	go func() {
+		time.Sleep(45 * time.Millisecond)
+		cli.AttachCarrier(c1, nil)
+	}()
+	stAdmit, err := cli.OpenStream(context.Background(), "admit.local", 443)
+	if err != nil {
+		t.Fatalf("OpenStream(delayed admission): %v", err)
+	}
+	stAdmit.deliverData(1, []byte("fast-reply"))
+	buf := make([]byte, 32)
+	_, _ = stAdmit.Read(buf)
+	_ = stAdmit.Close()
+
+	cliAdmitSnap := cli.QueueMetricsSnapshot()
+	if cliAdmitSnap.ClientAdmission.Count != 1 || cliAdmitSnap.ClientAdmission.LastUs < 35_000 {
+		t.Fatalf("expected injected 45ms ClientAdmission delay, got %+v", cliAdmitSnap.ClientAdmission)
+	}
+	if cliAdmitSnap.CancelToRelease.LastUs > 15_000 {
+		t.Fatalf("ClientAdmission delay leaked into CancelToRelease: %+v", cliAdmitSnap.CancelToRelease)
+	}
+
+	// 3. Inject a 45ms delay ONLY into FirstUsefulReply (fast OpenStream, delayed first payload).
+	cli.BumpNetworkGeneration()
+	stReply, err := cli.OpenStream(context.Background(), "reply.local", 443)
+	if err != nil {
+		t.Fatalf("OpenStream(fast admission): %v", err)
+	}
+	go func() {
+		time.Sleep(45 * time.Millisecond)
+		stReply.deliverData(1, []byte("delayed-first-byte"))
+	}()
+	if _, err := stReply.Read(buf); err != nil {
+		t.Fatalf("stReply.Read: %v", err)
+	}
+	_ = stReply.Close()
+
+	cliReplySnap := cli.QueueMetricsSnapshot()
+	if cliReplySnap.ClientAdmission.Count != 1 || cliReplySnap.ClientAdmission.LastUs > 15_000 {
+		t.Fatalf("FirstUsefulReply delay leaked into ClientAdmission: %+v", cliReplySnap.ClientAdmission)
+	}
+	if cliReplySnap.FirstUsefulReply.Count != 1 || cliReplySnap.FirstUsefulReply.LastUs < 35_000 {
+		t.Fatalf("expected injected 45ms FirstUsefulReply delay, got %+v", cliReplySnap.FirstUsefulReply)
+	}
+
+	// 4. Server-side monotonic stages stay strictly on the server tracker and isolate ServerConnect vs UpstreamReply.
+	srv.RecordServerConnect(45 * time.Millisecond)
+	srv.RecordUpstreamReply(2 * time.Millisecond)
+	srvConnectSnap := srv.QueueMetricsSnapshot()
+	if srvConnectSnap.ServerConnect.Count != 1 || srvConnectSnap.ServerConnect.LastUs < 40_000 {
+		t.Fatalf("expected ServerConnect ~45ms, got %+v", srvConnectSnap.ServerConnect)
+	}
+	if srvConnectSnap.UpstreamReply.Count != 1 || srvConnectSnap.UpstreamReply.LastUs > 10_000 {
+		t.Fatalf("ServerConnect delay leaked into UpstreamReply: %+v", srvConnectSnap.UpstreamReply)
+	}
+	// Client tracker must remain completely untouched by server recordings.
+	if cli.QueueMetricsSnapshot().ServerConnect.Count != 0 || cli.QueueMetricsSnapshot().UpstreamReply.Count != 0 {
+		t.Fatalf("server stage samples leaked into client tracker")
 	}
 }

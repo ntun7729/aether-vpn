@@ -437,17 +437,24 @@ func (s *Session) sealAndWriteV5PayloadCore(c carrier.Conn, origTok, origAttempt
 
 	// Fast path: small UDP datagrams over RFC 9221 QUIC datagrams when server explicitly opted in
 	if isUDP && len(wire) <= 1150 && fecGroup == 0 {
-		if dg, ok := c.(carrier.DatagramConn); ok && dg.SupportsDatagrams() {
-			if err := dg.WriteDatagram(wire); err == nil {
-				return nil
-			}
-			raw = carrier.AcquireFrameBuf(need)
-			buf = raw[:hdrOverhead+len(wirePlain)]
-			copy(buf[hdrOverhead:], wirePlain)
-			wire = s.Cipher.SealV5InPlace(buf, wireFlags, len(wirePlain))
-			if wire == nil {
-				carrier.ReleaseFrameBuf(raw)
-				return ErrPayloadTooLarge
+		if dg, ok := c.(carrier.DatagramConn); ok {
+			if dg.SupportsDatagrams() {
+				if err := dg.WriteDatagram(wire); err == nil {
+					return nil
+				}
+				if rec, ok := c.(carrier.DatagramFallbackRecorder); ok {
+					rec.RecordDatagramFallbackSendError()
+				}
+				raw = carrier.AcquireFrameBuf(need)
+				buf = raw[:hdrOverhead+len(wirePlain)]
+				copy(buf[hdrOverhead:], wirePlain)
+				wire = s.Cipher.SealV5InPlace(buf, wireFlags, len(wirePlain))
+				if wire == nil {
+					carrier.ReleaseFrameBuf(raw)
+					return ErrPayloadTooLarge
+				}
+			} else if rec, ok := c.(carrier.DatagramFallbackRecorder); ok {
+				rec.RecordDatagramFallbackUnavailable()
 			}
 		}
 	}
@@ -650,7 +657,7 @@ func (s *Session) retransmitEntriesInternal(entries []*sentReliableEntry, reserv
 		retransHigh := len(e.rawFrame) <= carrier.HelixExpressMaxBytes
 		err := s.sealAndWriteV5PayloadCore(target, s.carrierToken(target), 0, flags, e.relSeq, e.rawFrame, false, retransHigh, false, reserved)
 		if err == nil && s.queueMetrics != nil {
-			s.queueMetrics.RecordRetransmittedBytes(s.netGen.Load(), uint64(len(e.rawFrame)))
+			s.queueMetrics.RecordRetransmittedBytes(s.NetworkGeneration(), uint64(len(e.rawFrame)))
 		}
 		if reserved && s.retransRing != nil {
 			if err == nil {

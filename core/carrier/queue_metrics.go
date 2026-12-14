@@ -33,15 +33,31 @@ var HistogramBucketBoundsUs = [16]int64{
 	1 << 62,   // > 5 s
 }
 
+// QueueStage identifies an individual telemetry boundary so snapshots can distinguish
+// "stage instrumented with zero samples so far" from "stage not available on this path".
+type QueueStage uint32
+
+const (
+	StageEnqueueToWriterHigh QueueStage = 1 << iota
+	StageEnqueueToWriterBulk
+	StageClientAdmission
+	StageFirstUsefulReply
+	StageCancelToRelease
+	StageTUNBacklog
+	StageServerConnect
+	StageUpstreamReply
+)
+
 // HistogramSnapshot is a bounded, aggregate-only duration distribution (no PII, hosts, or payloads).
 type HistogramSnapshot struct {
-	Count   uint64     `json:"count"`
-	MinUs   int64      `json:"min_us"`
-	MaxUs   int64      `json:"max_us"`
-	LastUs  int64      `json:"last_us"`
-	P50Us   int64      `json:"p50_us"`
-	P95Us   int64      `json:"p95_us"`
-	Buckets [16]uint64 `json:"buckets"`
+	Available bool       `json:"available"`
+	Count     uint64     `json:"count"`
+	MinUs     int64      `json:"min_us"`
+	MaxUs     int64      `json:"max_us"`
+	LastUs    int64      `json:"last_us"`
+	P50Us     int64      `json:"p50_us"`
+	P95Us     int64      `json:"p95_us"`
+	Buckets   [16]uint64 `json:"buckets"`
 }
 
 // BoundedHistogram records monotonic microsecond durations in fixed O(1) memory with zero allocations.
@@ -184,6 +200,39 @@ type QueueTelemetry struct {
 	curWindow        atomic.Pointer[queueGenWindow]
 	outstandingBytes atomic.Int64
 	staleGenDrops    atomic.Uint64
+	availableStages  atomic.Uint32
+}
+
+// MarkStageAvailable records that the given stage boundary is actively instrumented on this tracker.
+func (qt *QueueTelemetry) MarkStageAvailable(stage QueueStage) {
+	if qt == nil || stage == 0 {
+		return
+	}
+	for {
+		cur := qt.availableStages.Load()
+		next := cur | uint32(stage)
+		if next == cur || qt.availableStages.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// AdvanceGeneration atomically increments the active network generation by 1 and publishes a fresh window.
+func (qt *QueueTelemetry) AdvanceGeneration() uint64 {
+	if qt == nil {
+		return 0
+	}
+	for {
+		cur := qt.activeWindow()
+		nextGen := cur.gen + 1
+		next := &queueGenWindow{gen: nextGen}
+		if curOut := qt.outstandingBytes.Load(); curOut > 0 {
+			next.peakOutstandingBytes.Store(curOut)
+		}
+		if qt.curWindow.CompareAndSwap(cur, next) {
+			return nextGen
+		}
+	}
 }
 
 // NewQueueTelemetry initializes a passive QueueTelemetry tracker at generation 0.
@@ -237,7 +286,7 @@ func (qt *QueueTelemetry) windowForGen(gen uint64) *queueGenWindow {
 		return nil
 	}
 	w := qt.activeWindow()
-	if gen != 0 && w.gen != gen {
+	if w.gen != gen {
 		qt.staleGenDrops.Add(1)
 		return nil
 	}
@@ -245,6 +294,11 @@ func (qt *QueueTelemetry) windowForGen(gen uint64) *queueGenWindow {
 }
 
 func (qt *QueueTelemetry) RecordEnqueueToWriter(gen uint64, high bool, d time.Duration) {
+	if high {
+		qt.MarkStageAvailable(StageEnqueueToWriterHigh)
+	} else {
+		qt.MarkStageAvailable(StageEnqueueToWriterBulk)
+	}
 	w := qt.windowForGen(gen)
 	if w == nil {
 		return
@@ -257,48 +311,56 @@ func (qt *QueueTelemetry) RecordEnqueueToWriter(gen uint64, high bool, d time.Du
 }
 
 func (qt *QueueTelemetry) RecordClientAdmission(gen uint64, d time.Duration) {
+	qt.MarkStageAvailable(StageClientAdmission)
 	if w := qt.windowForGen(gen); w != nil {
 		w.clientAdmission.Record(d)
 	}
 }
 
 func (qt *QueueTelemetry) RecordFirstUsefulReply(gen uint64, d time.Duration) {
+	qt.MarkStageAvailable(StageFirstUsefulReply)
 	if w := qt.windowForGen(gen); w != nil {
 		w.firstUsefulReply.Record(d)
 	}
 }
 
 func (qt *QueueTelemetry) RecordCancelToRelease(gen uint64, d time.Duration) {
+	qt.MarkStageAvailable(StageCancelToRelease)
 	if w := qt.windowForGen(gen); w != nil {
 		w.cancelToRelease.Record(d)
 	}
 }
 
 func (qt *QueueTelemetry) RecordTUNBacklog(gen uint64, d time.Duration) {
+	qt.MarkStageAvailable(StageTUNBacklog)
 	if w := qt.windowForGen(gen); w != nil {
 		w.tunBacklog.Record(d)
 	}
 }
 
 func (qt *QueueTelemetry) RecordServerConnect(gen uint64, d time.Duration) {
+	qt.MarkStageAvailable(StageServerConnect)
 	if w := qt.windowForGen(gen); w != nil {
 		w.serverConnect.Record(d)
 	}
 }
 
 func (qt *QueueTelemetry) RecordUpstreamReply(gen uint64, d time.Duration) {
+	qt.MarkStageAvailable(StageUpstreamReply)
 	if w := qt.windowForGen(gen); w != nil {
 		w.upstreamReply.Record(d)
 	}
 }
 
+// AddOutstandingBytes adjusts the exact in-flight byte total across attached carriers.
+// Callers must reserve bytes before publishing an item and subtract the exact same count
+// upon dequeue, failed admission, or carrier shutdown reconciliation.
 func (qt *QueueTelemetry) AddOutstandingBytes(delta int64) {
 	if qt == nil || delta == 0 {
 		return
 	}
 	cur := qt.outstandingBytes.Add(delta)
-	if cur < 0 {
-		qt.outstandingBytes.Store(0)
+	if cur <= 0 {
 		return
 	}
 	w := qt.activeWindow()
@@ -327,16 +389,21 @@ func (qt *QueueTelemetry) Snapshot() QueueTelemetrySnapshot {
 		return QueueTelemetrySnapshot{}
 	}
 	w := qt.activeWindow()
+	mask := QueueStage(qt.availableStages.Load())
+	withAvail := func(s HistogramSnapshot, st QueueStage) HistogramSnapshot {
+		s.Available = (mask & st) != 0
+		return s
+	}
 	return QueueTelemetrySnapshot{
 		WindowGeneration:     w.gen,
-		EnqueueToWriterHigh:  w.enqueueToWriterHigh.Snapshot(),
-		EnqueueToWriterBulk:  w.enqueueToWriterBulk.Snapshot(),
-		ClientAdmission:      w.clientAdmission.Snapshot(),
-		FirstUsefulReply:     w.firstUsefulReply.Snapshot(),
-		CancelToRelease:      w.cancelToRelease.Snapshot(),
-		TUNBacklog:           w.tunBacklog.Snapshot(),
-		ServerConnect:        w.serverConnect.Snapshot(),
-		UpstreamReply:        w.upstreamReply.Snapshot(),
+		EnqueueToWriterHigh:  withAvail(w.enqueueToWriterHigh.Snapshot(), StageEnqueueToWriterHigh),
+		EnqueueToWriterBulk:  withAvail(w.enqueueToWriterBulk.Snapshot(), StageEnqueueToWriterBulk),
+		ClientAdmission:      withAvail(w.clientAdmission.Snapshot(), StageClientAdmission),
+		FirstUsefulReply:     withAvail(w.firstUsefulReply.Snapshot(), StageFirstUsefulReply),
+		CancelToRelease:      withAvail(w.cancelToRelease.Snapshot(), StageCancelToRelease),
+		TUNBacklog:           withAvail(w.tunBacklog.Snapshot(), StageTUNBacklog),
+		ServerConnect:        withAvail(w.serverConnect.Snapshot(), StageServerConnect),
+		UpstreamReply:        withAvail(w.upstreamReply.Snapshot(), StageUpstreamReply),
 		OutstandingBytes:     qt.outstandingBytes.Load(),
 		PeakOutstandingBytes: w.peakOutstandingBytes.Load(),
 		RetransmittedBytes:   w.retransmittedBytes.Load(),
@@ -345,25 +412,30 @@ func (qt *QueueTelemetry) Snapshot() QueueTelemetrySnapshot {
 	}
 }
 
-// H3DatagramSnapshot separates negotiated RFC 9221 datagram capability from actual send/recv delivery
-// and stream fallbacks so silent proxy drops or fallback paths are directly observable.
+// H3DatagramSnapshot separates negotiated RFC 9221 datagram capability from local send acceptance,
+// peer-received datagrams, and stream fallbacks (distinguishing unavailable support vs send errors).
 type H3DatagramSnapshot struct {
-	NegotiatedSupport bool   `json:"negotiated_support"`
-	SendAttempts      uint64 `json:"send_attempts"`
-	SendDelivered     uint64 `json:"send_delivered"`
-	SendErrors        uint64 `json:"send_errors"`
-	ReceiveDelivered  uint64 `json:"receive_delivered"`
-	FallbacksToStream uint64 `json:"fallbacks_to_stream"`
+	NegotiatedSupport    bool   `json:"negotiated_support"`
+	SendAttempts         uint64 `json:"send_attempts"`
+	SendAccepted         uint64 `json:"send_accepted"`
+	SendErrors           uint64 `json:"send_errors"`
+	ReceiveDelivered     uint64 `json:"receive_delivered"`
+	FallbacksToStream    uint64 `json:"fallbacks_to_stream"`
+	FallbacksUnavailable uint64 `json:"fallbacks_unavailable"`
+	FallbacksSendError   uint64 `json:"fallbacks_send_error"`
 }
 
-// H3DatagramMetrics tracks RFC 9221 datagram negotiation vs actual delivery independently of application UDP.
+// H3DatagramMetrics tracks RFC 9221 datagram negotiation vs actual send acceptance, receive delivery,
+// and explicit stream fallback reasons independently of application UDP.
 type H3DatagramMetrics struct {
-	negotiated        atomic.Bool
-	sendAttempts      atomic.Uint64
-	sendDelivered     atomic.Uint64
-	sendErrors        atomic.Uint64
-	receiveDelivered  atomic.Uint64
-	fallbacksToStream atomic.Uint64
+	negotiated           atomic.Bool
+	sendAttempts         atomic.Uint64
+	sendAccepted         atomic.Uint64
+	sendErrors           atomic.Uint64
+	receiveDelivered     atomic.Uint64
+	fallbacksToStream    atomic.Uint64
+	fallbacksUnavailable atomic.Uint64
+	fallbacksSendError   atomic.Uint64
 }
 
 func (m *H3DatagramMetrics) SetNegotiated(ok bool) {
@@ -378,7 +450,7 @@ func (m *H3DatagramMetrics) RecordSend(err error) {
 	}
 	m.sendAttempts.Add(1)
 	if err == nil {
-		m.sendDelivered.Add(1)
+		m.sendAccepted.Add(1)
 	} else {
 		m.sendErrors.Add(1)
 	}
@@ -390,8 +462,16 @@ func (m *H3DatagramMetrics) RecordReceive() {
 	}
 }
 
-func (m *H3DatagramMetrics) RecordFallbackToStream() {
+func (m *H3DatagramMetrics) RecordFallbackUnavailable() {
 	if m != nil {
+		m.fallbacksUnavailable.Add(1)
+		m.fallbacksToStream.Add(1)
+	}
+}
+
+func (m *H3DatagramMetrics) RecordFallbackSendError() {
+	if m != nil {
+		m.fallbacksSendError.Add(1)
 		m.fallbacksToStream.Add(1)
 	}
 }
@@ -401,11 +481,13 @@ func (m *H3DatagramMetrics) Snapshot() H3DatagramSnapshot {
 		return H3DatagramSnapshot{}
 	}
 	return H3DatagramSnapshot{
-		NegotiatedSupport: m.negotiated.Load(),
-		SendAttempts:      m.sendAttempts.Load(),
-		SendDelivered:     m.sendDelivered.Load(),
-		SendErrors:        m.sendErrors.Load(),
-		ReceiveDelivered:  m.receiveDelivered.Load(),
-		FallbacksToStream: m.fallbacksToStream.Load(),
+		NegotiatedSupport:    m.negotiated.Load(),
+		SendAttempts:         m.sendAttempts.Load(),
+		SendAccepted:         m.sendAccepted.Load(),
+		SendErrors:           m.sendErrors.Load(),
+		ReceiveDelivered:     m.receiveDelivered.Load(),
+		FallbacksToStream:    m.fallbacksToStream.Load(),
+		FallbacksUnavailable: m.fallbacksUnavailable.Load(),
+		FallbacksSendError:   m.fallbacksSendError.Load(),
 	}
 }
