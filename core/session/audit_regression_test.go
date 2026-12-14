@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -1463,4 +1464,332 @@ func TestAuditR09V5OriginalSenderResumeNeverDuplicatesCommittedFailover(t *testi
 			t.Fatalf("original sender wrote already-ACKed entry: got %d writes", got)
 		}
 	})
+}
+
+func makeV3Sessions(t *testing.T, onOpen StreamOpenHandler) (*Session, *Session) {
+	t.Helper()
+	var sid [16]byte
+	copy(sid[:], []byte("v3-rot-session!!"))
+	psk := []byte("v3-rot-test-psk-0123456789abcdef")
+	cKP, err := acrypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sKP, err := acrypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCipher, err := acrypto.DeriveSessionCipher(psk, cKP.Private, sKP.Public, sid, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sCipher, err := acrypto.DeriveSessionCipher(psk, sKP.Private, cKP.Public, sid, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := New(sid, cCipher, false, nil, nil)
+	server := New(sid, sCipher, true, onOpen, nil)
+	return client, server
+}
+
+// R10: On v3 sessions with a persistent stream open, 100 optional rotation requests through the
+// automatic pool must coalesce to at most 1 outstanding drain batch, keep byte-exact transfer,
+// exempt dead-link failure recovery, and clean up promptly once idle or closed.
+func TestAuditR10V3OptionalRotationCoalescesUnderPersistentStreamAndRecoversOnDeadLink(t *testing.T) {
+	var server *Session
+	client, server := makeV3Sessions(t, func(ctx context.Context, st *Stream, addr proto.Address) error {
+		server.ConfirmStreamOpen(st)
+		_, _ = io.Copy(st, st)
+		return st.CloseWrite()
+	})
+	defer client.Close()
+	defer server.Close()
+
+	ep := carrier.Endpoint{Name: "v3-opt-rot", URL: "ws://127.0.0.1:1/ws/sync", Transport: "ws"}
+	mgr, err := NewClientManager(ClientConfig{
+		PSK:       "v3-rot-test-psk-0123456789abcdef",
+		Carriers:  1,
+		Endpoints: []carrier.Endpoint{ep},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	var nextCID atomic.Uint64
+	nextCID.Store(1)
+	var attachMu sync.Mutex
+	activeConns := make(map[uint64]carrier.Conn)
+
+	attachPair := func() uint64 {
+		cid := nextCID.Add(1)
+		cConn, sConn := newPipeCarrierPair(cid, cid+10000, "ws")
+		attachMu.Lock()
+		activeConns[cid] = cConn
+		attachMu.Unlock()
+		server.AttachCarrier(sConn, nil)
+		client.AttachCarrier(cConn, mgr.onCarrierDetach(client, ep))
+		return cid
+	}
+
+	mgr.dialExtraCarrierFn = func(s *Session, _ carrier.Endpoint) (uint64, error) {
+		return attachPair(), nil
+	}
+	mgr.mu.Lock()
+	mgr.sess = client
+	mgr.mu.Unlock()
+
+	firstCID := attachPair()
+
+	// Open a persistent stream that stays alive across all 100 optional rotation requests.
+	octx, ocancel := context.WithTimeout(context.Background(), 5*time.Second)
+	st, err := client.OpenStream(octx, "echo.local", 443)
+	ocancel()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	echoCheck := func(msg string) {
+		t.Helper()
+		b := []byte(msg)
+		if _, werr := st.Write(b); werr != nil {
+			t.Fatalf("stream write %q: %v", msg, werr)
+		}
+		got := make([]byte, len(b))
+		if _, rerr := io.ReadFull(st, got); rerr != nil {
+			t.Fatalf("stream read %q: %v", msg, rerr)
+		}
+		if !bytes.Equal(got, b) {
+			t.Fatalf("stream echo mismatch: got %q want %q", got, msg)
+		}
+	}
+	echoCheck("before-100-rotations")
+
+	// Fire 100 optional rotation requests rapidly while the persistent stream remains open.
+	for i := 0; i < 100; i++ {
+		mgr.requestOptionalRotation(optionalRotationReq{
+			kind:      optRotateSingle,
+			sess:      client,
+			ep:        ep,
+			retireCID: firstCID,
+		})
+	}
+
+	// Wait until the single allowed optional batch has attached its replacement and retired firstCID.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		active, draining, opening := client.CarrierAttachmentCounts()
+		if active == 1 && draining == 1 && opening == 0 && !client.HasActiveCarrier(firstCID) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	active, draining, opening := client.CarrierAttachmentCounts()
+	if active != 1 || draining != 1 || opening != 0 {
+		t.Fatalf("expected 1 active, 1 draining, 0 opening after 100 optional requests; got active=%d draining=%d opening=%d", active, draining, opening)
+	}
+	if started := mgr.optRotBatchesStarted.Load(); started != 1 {
+		t.Fatalf("expected at most 1 optional batch started while v3 drain outstanding, got %d (coalesced=%d)", started, mgr.optRotCoalesced.Load())
+	}
+	client.carrierMu.RLock()
+	retained := len(client.carrierByConn)
+	var liveCID uint64
+	if len(client.carriers) > 0 {
+		liveCID = client.carriers[0].CarrierID()
+	}
+	client.carrierMu.RUnlock()
+	if retained > 2 {
+		t.Fatalf("carrierByConn grew unboundedly under 100 optional rotations: got %d want <= 2", retained)
+	}
+	echoCheck("during-v3-drain-after-100-rotations")
+
+	// Failure recovery MUST be exempt while v3 drain batch is still outstanding:
+	// kill the active carrier and verify onCarrierDetach attaches a replacement immediately.
+	attachMu.Lock()
+	deadActive := activeConns[liveCID]
+	attachMu.Unlock()
+	if deadActive == nil {
+		t.Fatalf("missing active conn for cid=%d", liveCID)
+	}
+	_ = deadActive.Close()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if client.ActiveCarriers() >= 1 && !client.HasActiveCarrier(liveCID) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if client.ActiveCarriers() < 1 || client.HasActiveCarrier(liveCID) {
+		t.Fatalf("dead-link failure recovery stalled while v3 drain was outstanding (active=%d, deadCIDStillActive=%v)",
+			client.ActiveCarriers(), client.HasActiveCarrier(liveCID))
+	}
+
+	// Verify a fresh stream succeeds on the recovered link, then close the persistent stream
+	// and assert prompt cleanup of the draining carrier.
+	octx2, ocancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	st2, err := client.OpenStream(octx2, "recovered.local", 443)
+	ocancel2()
+	if err != nil {
+		t.Fatalf("OpenStream on recovered link: %v", err)
+	}
+	msg2 := []byte("recovered-after-active-link-death")
+	if _, err := st2.Write(msg2); err != nil {
+		t.Fatalf("st2 write: %v", err)
+	}
+	got2 := make([]byte, len(msg2))
+	if _, err := io.ReadFull(st2, got2); err != nil || !bytes.Equal(got2, msg2) {
+		t.Fatalf("st2 echo mismatch: err=%v got=%q", err, got2)
+	}
+	_ = st2.Close()
+	_ = st.CloseWrite()
+	_, _ = io.ReadAll(st)
+	_ = st.Close()
+
+	// Once all streams are idle, the draining v3 carrier must finalize and clear carrierByConn promptly.
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		a, d, o := client.CarrierAttachmentCounts()
+		client.carrierMu.RLock()
+		mapLen := len(client.carrierByConn)
+		client.carrierMu.RUnlock()
+		if a == 1 && d == 0 && o == 0 && mapLen == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	a, d, o := client.CarrierAttachmentCounts()
+	client.carrierMu.RLock()
+	mapLen := len(client.carrierByConn)
+	client.carrierMu.RUnlock()
+	if d != 0 || o != 0 || mapLen != a {
+		t.Fatalf("expected prompt drain cleanup on idle: active=%d draining=%d opening=%d carrierByConn=%d", a, d, o, mapLen)
+	}
+}
+
+func countProcessFDs() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return -1
+	}
+	return len(entries)
+}
+
+// R10: Real loopback WebSocket socket test verifying FD and goroutine counts stay strictly
+// bounded under 50 optional rotation requests with a persistent v3 stream, then clean up on close.
+func TestAuditR10V3OptionalRotationLoopbackFDAndGoroutineBounded(t *testing.T) {
+	const psk = "r10-v3-loopback-fd-check-psk-0123456"
+	srv, _, killSrv := startReplayGuardedMockServer(t, psk)
+	defer killSrv()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/sync"
+
+	baseFDs := countProcessFDs()
+	baseGoroutines := runtime.NumGoroutine()
+
+	ep := carrier.Endpoint{Name: "loopback-v3", URL: wsURL, Transport: "ws"}
+	mgr, err := NewClientManager(ClientConfig{
+		PSK:       psk,
+		Carriers:  1,
+		Endpoints: []carrier.Endpoint{ep},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewClientManager: %v", err)
+	}
+	sctx, scancel := context.WithTimeout(context.Background(), 8*time.Second)
+	if err := mgr.Start(sctx); err != nil {
+		scancel()
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	scancel()
+
+	mgr.mu.RLock()
+	sess := mgr.sess
+	mgr.mu.RUnlock()
+	if sess == nil {
+		t.Fatal("expected active v3 session")
+	}
+	if sess.useV5Wire() {
+		t.Fatal("expected v3 wire session from startReplayGuardedMockServer")
+	}
+
+	// Open a persistent stream over the real loopback WebSocket session.
+	octx, ocancel := context.WithTimeout(context.Background(), 5*time.Second)
+	st, err := mgr.OpenStream(octx, "loopback-persist.local", 443)
+	ocancel()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+
+	// Fire 50 optional batch rotation requests while the persistent stream stays open.
+	for i := 0; i < 50; i++ {
+		mgr.requestOptionalRotation(optionalRotationReq{
+			kind:        optRotateBatch,
+			sess:        sess,
+			ep:          ep,
+			targetCount: 1,
+			drainWait:   1500 * time.Millisecond,
+		})
+	}
+
+	// Wait until the single allowed rotation completes its Make-Before-Break attach + drain start.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		a, d, o := sess.CarrierAttachmentCounts()
+		if a == 1 && d == 1 && o == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	a, d, o := sess.CarrierAttachmentCounts()
+	if d > 1 || o != 0 {
+		t.Fatalf("unbounded v3 loopback rotation state: active=%d draining=%d opening=%d started=%d coalesced=%d",
+			a, d, o, mgr.optRotBatchesStarted.Load(), mgr.optRotCoalesced.Load())
+	}
+	if started := mgr.optRotBatchesStarted.Load(); started != 1 {
+		t.Fatalf("expected 1 optional batch started on loopback, got %d", started)
+	}
+
+	// Verify byte-exact transfer on the persistent stream across the rotated real loopback sockets.
+	payload := bytes.Repeat([]byte("LOOPBACK-V3-PERSIST-"), 1024)
+	wErrCh := make(chan error, 1)
+	go func() {
+		if _, werr := st.Write(payload); werr != nil {
+			wErrCh <- werr
+			return
+		}
+		wErrCh <- st.CloseWrite()
+	}()
+	got, rerr := io.ReadAll(st)
+	_ = st.Close()
+	if werr := <-wErrCh; werr != nil || rerr != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("loopback persistent stream mismatch: werr=%v rerr=%v got=%d want=%d", werr, rerr, len(got), len(payload))
+	}
+
+	midFDs := countProcessFDs()
+	if baseFDs > 0 && midFDs > baseFDs+24 {
+		t.Fatalf("FD growth during 50 coalesced v3 rotations exceeded bound: base=%d mid=%d", baseFDs, midFDs)
+	}
+
+	// Close manager and verify FDs and goroutines return cleanly to baseline.
+	_ = mgr.Close()
+	killSrv()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if countProcessFDs() <= baseFDs+4 && runtime.NumGoroutine() <= baseGoroutines+8 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	endFDs := countProcessFDs()
+	endG := runtime.NumGoroutine()
+	t.Logf("loopback v3 50x optional rotations: FDs base=%d mid=%d end=%d | goroutines base=%d end=%d | batches=%d coalesced=%d",
+		baseFDs, midFDs, endFDs, baseGoroutines, endG, mgr.optRotBatchesStarted.Load(), mgr.optRotCoalesced.Load())
+	if baseFDs > 0 && endFDs > baseFDs+6 {
+		t.Fatalf("FD leak after v3 rotation cleanup: base=%d end=%d", baseFDs, endFDs)
+	}
+	if endG > baseGoroutines+12 {
+		t.Fatalf("goroutine leak after v3 rotation cleanup: base=%d end=%d", baseGoroutines, endG)
+	}
 }

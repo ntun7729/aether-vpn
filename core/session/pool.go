@@ -189,6 +189,15 @@ type ClientManager struct {
 	roaming           atomic.Bool
 	recoveringPrimary atomic.Bool
 
+	// Optional carrier rotation reservation & v3 drain coalescing (failure recovery is exempt).
+	optRotMu             sync.Mutex
+	optRotInFlight       bool
+	optRotWaitingDrain   bool
+	optRotPending        *optionalRotationReq
+	optRotBatchesStarted atomic.Uint64
+	optRotCoalesced      atomic.Uint64
+	dialExtraCarrierFn   func(*Session, carrier.Endpoint) (uint64, error)
+
 	// Standalone PHANTOM & legacy v5 0-RTT ticket cache
 	ticketMu         sync.Mutex
 	cachedTicket     []byte
@@ -1639,11 +1648,26 @@ func (m *ClientManager) attachExtraCarrier(s *Session, ep carrier.Endpoint) erro
 }
 
 func (m *ClientManager) attachExtraCarrierWithID(s *Session, ep carrier.Endpoint) (uint64, error) {
+	return m.attachExtraCarrierWithIDReserved(s, ep, nil)
+}
+
+func (m *ClientManager) attachExtraCarrierWithIDReserved(s *Session, ep carrier.Endpoint, preReservedRelease func()) (uint64, error) {
 	if s.closed.Load() || m.closed.Load() {
+		if preReservedRelease != nil {
+			preReservedRelease()
+		}
 		return 0, ErrSessionClosed
 	}
+	releaseOpening := preReservedRelease
+	if releaseOpening == nil {
+		releaseOpening = s.ReserveOpeningSlot()
+	}
+	defer releaseOpening()
 	m.inFlightDials.Add(1)
 	defer m.inFlightDials.Add(-1)
+	if m.dialExtraCarrierFn != nil {
+		return m.dialExtraCarrierFn(s, ep)
+	}
 
 	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 	defer cancel()
@@ -2102,38 +2126,25 @@ func (m *ClientManager) watchdogLoop() {
 				ep := activeEp
 				if dueCarriers := s.CarriersNeedingRotation(); len(dueCarriers) > 0 {
 					for _, oldCID := range dueCarriers {
-						go func(targetSess *Session, targetEp carrier.Endpoint, retireCID uint64) {
-							newID, err := m.attachExtraCarrierWithID(targetSess, targetEp)
-							if err != nil {
-								return
-							}
-							if _, perr := targetSess.PingCarrier(newID, 1500*time.Millisecond); perr != nil {
-								targetSess.CloseCarrier(newID)
-								return
-							}
-							// Graceful 1.5s drain instead of 0ms hard cut so in-flight responses finish cleanly!
-							targetSess.RetireCarrier(retireCID)
-						}(s, ep, oldCID)
+						m.requestOptionalRotation(optionalRotationReq{
+							kind:      optRotateSingle,
+							sess:      s,
+							ep:        ep,
+							retireCID: oldCID,
+						})
 					}
 				}
 				rotSec := m.connRotateSec.Load()
 				lowTr := strings.ToLower(strings.TrimSpace(ep.Transport))
 				if rotSec > 0 && lowTr != "pulse" && lowTr != "range" && lowTr != "doh" && tickNow.Sub(lastRotateAt) >= time.Duration(rotSec)*time.Second {
 					lastRotateAt = tickNow
-					go func(targetSess *Session, targetEp carrier.Endpoint, count int) {
-						if firstNewID, err := m.attachExtraCarrierWithID(targetSess, targetEp); err == nil {
-							// Make-Before-Break: probe RTT on the replacement carrier before draining old carriers!
-							if _, perr := targetSess.PingCarrier(firstNewID, 1500*time.Millisecond); perr != nil {
-								targetSess.CloseCarrier(firstNewID)
-								return
-							}
-							targetSess.DrainOldCarriers(firstNewID, 6*time.Second)
-							missing := count - targetSess.ActiveCarriers()
-							for k := 0; k < missing; k++ {
-								go func() { _, _ = m.attachExtraCarrierWithID(targetSess, targetEp) }()
-							}
-						}
-					}(s, ep, targetCarriers)
+					m.requestOptionalRotation(optionalRotationReq{
+						kind:        optRotateBatch,
+						sess:        s,
+						ep:          ep,
+						targetCount: targetCarriers,
+						drainWait:   6 * time.Second,
+					})
 				}
 			}
 
@@ -2184,15 +2195,12 @@ func (m *ClientManager) watchdogLoop() {
 					if badCID, found := s.FindOutlierCarrier(); found {
 						lastShadowHealAt = tickNow
 						ep := activeEp
-						go func(targetS *Session, targetEp carrier.Endpoint, badID uint64) {
-							if newID, err := m.attachExtraCarrierWithID(targetS, targetEp); err == nil {
-								if _, perr := targetS.PingCarrier(newID, 1500*time.Millisecond); perr == nil {
-									targetS.RetireCarrier(badID)
-								} else {
-									targetS.CloseCarrier(newID)
-								}
-							}
-						}(s, ep, badCID)
+						m.requestOptionalRotation(optionalRotationReq{
+							kind:      optRotateSingle,
+							sess:      s,
+							ep:        ep,
+							retireCID: badCID,
+						})
 					}
 				}
 			}
@@ -2567,6 +2575,171 @@ func (m *ClientManager) watchdogLoop() {
 					}(primary, targetCarriers)
 				}
 			}
+		case <-m.ctx.Done():
+			return
+		}
+	}
+}
+
+type optionalRotationKind uint8
+
+const (
+	optRotateSingle optionalRotationKind = iota + 1
+	optRotateBatch
+)
+
+type optionalRotationReq struct {
+	kind        optionalRotationKind
+	sess        *Session
+	ep          carrier.Endpoint
+	retireCID   uint64
+	targetCount int
+	drainWait   time.Duration
+}
+
+// requestOptionalRotation reserves an optional replacement slot under m.optRotMu before dialing.
+// On v3 sessions, whenever a drain batch is already outstanding (or an optional rotation is in flight),
+// additional optional rotation requests are coalesced to the newest request and re-evaluated after
+// drain cleanup finishes. Failure recovery (onCarrierDetach / failoverFor) bypasses this gate.
+func (m *ClientManager) requestOptionalRotation(req optionalRotationReq) {
+	if m.closed.Load() || req.sess == nil || req.sess.closed.Load() {
+		return
+	}
+	isV3 := !req.sess.useV5Wire()
+
+	m.optRotMu.Lock()
+	if m.closed.Load() || req.sess.closed.Load() {
+		m.optRotMu.Unlock()
+		return
+	}
+	_, draining, _ := req.sess.CarrierAttachmentCounts()
+	if m.optRotInFlight || (isV3 && draining > 0) {
+		cp := req
+		m.optRotPending = &cp
+		m.optRotCoalesced.Add(1)
+		if isV3 && draining > 0 && !m.optRotWaitingDrain && !m.optRotInFlight {
+			m.optRotWaitingDrain = true
+			go m.waitV3DrainAndReeval(req.sess)
+		}
+		m.optRotMu.Unlock()
+		return
+	}
+	m.optRotInFlight = true
+	releaseOpening := req.sess.ReserveOpeningSlot()
+	m.optRotBatchesStarted.Add(1)
+	m.optRotMu.Unlock()
+
+	go m.runOptionalRotation(req, releaseOpening)
+}
+
+func (m *ClientManager) runOptionalRotation(req optionalRotationReq, releaseOpening func()) {
+	defer func() {
+		if releaseOpening != nil {
+			releaseOpening()
+		}
+		m.optRotMu.Lock()
+		m.optRotInFlight = false
+		pending := m.optRotPending
+		var launchNow *optionalRotationReq
+		if pending != nil {
+			if m.closed.Load() || pending.sess == nil || pending.sess.closed.Load() {
+				m.optRotPending = nil
+			} else if !pending.sess.useV5Wire() && pending.sess.DrainingCarriers() > 0 {
+				if !m.optRotWaitingDrain {
+					m.optRotWaitingDrain = true
+					go m.waitV3DrainAndReeval(pending.sess)
+				}
+			} else {
+				m.optRotPending = nil
+				launchNow = pending
+			}
+		}
+		m.optRotMu.Unlock()
+		if launchNow != nil {
+			m.requestOptionalRotation(*launchNow)
+		}
+	}()
+
+	if m.closed.Load() || req.sess == nil || req.sess.closed.Load() {
+		return
+	}
+	if req.sess.ActiveCarriers() == 0 {
+		// Preserve working path and let exempt failure recovery heal an empty pool.
+		return
+	}
+	if req.kind == optRotateSingle && !req.sess.HasActiveCarrier(req.retireCID) {
+		return
+	}
+
+	newID, err := m.attachExtraCarrierWithIDReserved(req.sess, req.ep, releaseOpening)
+	if err != nil {
+		return
+	}
+	if _, perr := req.sess.PingCarrier(newID, 1500*time.Millisecond); perr != nil {
+		req.sess.CloseCarrier(newID)
+		return
+	}
+
+	switch req.kind {
+	case optRotateSingle:
+		if req.sess.HasActiveCarrier(req.retireCID) {
+			req.sess.RetireCarrier(req.retireCID)
+		} else {
+			// Target carrier already detached while replacement was dialing; do not leak an extra carrier
+			// beyond target count if we are already above target.
+			target := m.cfg.Carriers
+			if m.idleMode.Load() {
+				target = 1
+			}
+			if target > 0 && req.sess.ActiveCarriers() > target {
+				req.sess.RetireCarrier(newID)
+			}
+		}
+	case optRotateBatch:
+		drainWait := req.drainWait
+		if drainWait <= 0 {
+			drainWait = 6 * time.Second
+		}
+		req.sess.DrainOldCarriers(newID, drainWait)
+		missing := req.targetCount - req.sess.ActiveCarriers()
+		for k := 0; k < missing; k++ {
+			if m.closed.Load() || req.sess.closed.Load() {
+				break
+			}
+			_, _ = m.attachExtraCarrierWithID(req.sess, req.ep)
+		}
+	}
+}
+
+func (m *ClientManager) waitV3DrainAndReeval(target *Session) {
+	defer func() {
+		m.optRotMu.Lock()
+		m.optRotWaitingDrain = false
+		pending := m.optRotPending
+		var launchNow *optionalRotationReq
+		if pending != nil {
+			if m.closed.Load() || pending.sess == nil || pending.sess.closed.Load() {
+				m.optRotPending = nil
+			} else if !pending.sess.useV5Wire() && pending.sess.DrainingCarriers() > 0 {
+				// Another drain batch became active concurrently; stay armed.
+				m.optRotWaitingDrain = true
+				go m.waitV3DrainAndReeval(pending.sess)
+			} else {
+				m.optRotPending = nil
+				launchNow = pending
+			}
+		}
+		m.optRotMu.Unlock()
+		if launchNow != nil {
+			m.requestOptionalRotation(*launchNow)
+		}
+	}()
+
+	for target.DrainingCarriers() > 0 {
+		select {
+		case <-target.DrainDoneCh():
+		case <-target.ctx.Done():
+			return
 		case <-m.ctx.Done():
 			return
 		}

@@ -255,6 +255,9 @@ type Session struct {
 	// Carrier pool
 	carrierMu        sync.RWMutex
 	carriers         []carrier.Conn
+	drainingCount    int
+	openingCount     atomic.Int32
+	drainDoneCh      chan struct{}
 	nextAttachToken  uint64
 	carrierByConn    map[carrier.Conn]*carrierAttachment // Active, draining, or detaching attachments keyed by Conn identity
 	carrierOwner     map[uint64]uint64                   // cid -> token of the active/latest attachment owning per-ID maps
@@ -371,6 +374,7 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		onStreamOpen:     onOpen,
 		onUDP:            onUDP,
 		carrierByConn:    make(map[carrier.Conn]*carrierAttachment),
+		drainDoneCh:      make(chan struct{}, 1),
 		carrierOwner:     make(map[uint64]uint64),
 		retiredCarriers:  make(map[uint64]int),
 		rotatingCarriers: make(map[uint64]time.Time),
@@ -975,7 +979,54 @@ func (s *Session) markDrainingLocked(c carrier.Conn) {
 	if att, ok := s.carrierByConn[c]; ok && att.state == carrierStateActive {
 		att.state = carrierStateDraining
 		att.retired = true
+		s.drainingCount++
 		s.retiredCarriers[att.cid]++
+	}
+}
+
+// CarrierAttachmentCounts returns the current (active, draining, opening) carrier attachment counts.
+func (s *Session) CarrierAttachmentCounts() (active, draining, opening int) {
+	s.carrierMu.RLock()
+	active = len(s.carriers)
+	draining = s.drainingCount
+	s.carrierMu.RUnlock()
+	opening = int(s.openingCount.Load())
+	return active, draining, opening
+}
+
+// DrainingCarriers returns the number of retired carriers currently waiting to finish draining.
+func (s *Session) DrainingCarriers() int {
+	s.carrierMu.RLock()
+	n := s.drainingCount
+	s.carrierMu.RUnlock()
+	return n
+}
+
+// HasActiveCarrier reports whether carrier cid is currently attached in the active scheduling pool.
+func (s *Session) HasActiveCarrier(cid uint64) bool {
+	s.carrierMu.RLock()
+	defer s.carrierMu.RUnlock()
+	for _, c := range s.carriers {
+		if c.CarrierID() == cid {
+			return true
+		}
+	}
+	return false
+}
+
+// DrainDoneCh returns a notification channel signaled whenever the draining carrier count reaches 0.
+func (s *Session) DrainDoneCh() <-chan struct{} {
+	return s.drainDoneCh
+}
+
+// ReserveOpeningSlot increments the in-flight opening attachment count and returns an idempotent release callback.
+func (s *Session) ReserveOpeningSlot() func() {
+	s.openingCount.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.openingCount.Add(-1)
+		})
 	}
 }
 
@@ -1377,9 +1428,21 @@ func (s *Session) removeCarrier(c carrier.Conn) {
 		_ = c.Close()
 		return
 	}
+	wasDraining := att.state == carrierStateDraining
 	att.state = carrierStateFinalized
 	retired := att.retired
 	tok := att.token
+	if wasDraining {
+		if s.drainingCount > 0 {
+			s.drainingCount--
+		}
+		if s.drainingCount == 0 && s.drainDoneCh != nil {
+			select {
+			case s.drainDoneCh <- struct{}{}:
+			default:
+			}
+		}
+	}
 	for i, existing := range s.carriers {
 		if existing == c {
 			s.carriers = append(s.carriers[:i], s.carriers[i+1:]...)
