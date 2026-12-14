@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -396,8 +398,13 @@ func TestV15FullProtocolAndSettingsCompatibilityMatrix(t *testing.T) {
 	}
 }
 
-// throttledRelay simulates a shared 16 Mbps (2.0 MB/s) Wi-Fi bottleneck with 25ms one-way (50ms RTT) latency
-// across ALL concurrent TCP connections to the upstream server — exposing bufferbloat and multi-socket contention!
+type delayedChunk struct {
+	data      []byte
+	deliverAt time.Time
+}
+
+// throttledRelay simulates a shared bandwidth bottleneck with chunk-size-independent propagation
+// delay across ALL concurrent TCP connections using a shared token bucket + timestamped delivery FIFO.
 type throttledRelay struct {
 	ln       net.Listener
 	upstream string
@@ -420,17 +427,21 @@ func startThrottledRelay(t *testing.T, upstream string, mbps float64, oneWay tim
 		t.Fatalf("listen relay: %v", err)
 	}
 	rateBps := (mbps * 1e6) / 8.0
+	burst := 32 * 1024.0
+	if mbps >= 50 {
+		burst = 96 * 1024.0
+	}
 	now := time.Now()
 	r := &throttledRelay{
 		ln:       ln,
 		upstream: upstream,
 		rateBps:  rateBps,
 		oneWay:   oneWay,
-		dlTokens: 64 * 1024,
+		dlTokens: burst,
 		dlLast:   now,
-		ulTokens: 64 * 1024,
+		ulTokens: burst,
 		ulLast:   now,
-		burstCap: 96 * 1024,
+		burstCap: burst,
 	}
 	go r.acceptLoop()
 	return r
@@ -444,51 +455,44 @@ func (r *throttledRelay) Close() {
 }
 
 func (r *throttledRelay) takeTokens(isDL bool, n int) {
-	for {
+	rem := float64(n)
+	for rem > 0 {
 		if r.closed.Load() {
 			return
 		}
 		r.mu.Lock()
 		now := time.Now()
+		var tokens *float64
+		var last *time.Time
 		if isDL {
-			dt := now.Sub(r.dlLast).Seconds()
-			r.dlLast = now
-			r.dlTokens += dt * r.rateBps
-			if r.dlTokens > r.burstCap {
-				r.dlTokens = r.burstCap
-			}
-			if r.dlTokens >= float64(n) {
-				r.dlTokens -= float64(n)
-				r.mu.Unlock()
-				return
-			}
-			need := float64(n) - r.dlTokens
-			wait := time.Duration(need / r.rateBps * float64(time.Second))
-			r.mu.Unlock()
-			if wait < time.Millisecond {
-				wait = time.Millisecond
-			}
-			time.Sleep(wait)
+			tokens, last = &r.dlTokens, &r.dlLast
 		} else {
-			dt := now.Sub(r.ulLast).Seconds()
-			r.ulLast = now
-			r.ulTokens += dt * r.rateBps
-			if r.ulTokens > r.burstCap {
-				r.ulTokens = r.burstCap
-			}
-			if r.ulTokens >= float64(n) {
-				r.ulTokens -= float64(n)
-				r.mu.Unlock()
-				return
-			}
-			need := float64(n) - r.ulTokens
-			wait := time.Duration(need / r.rateBps * float64(time.Second))
-			r.mu.Unlock()
-			if wait < time.Millisecond {
-				wait = time.Millisecond
-			}
-			time.Sleep(wait)
+			tokens, last = &r.ulTokens, &r.ulLast
 		}
+		dt := now.Sub(*last).Seconds()
+		*last = now
+		*tokens += dt * r.rateBps
+		if *tokens > r.burstCap {
+			*tokens = r.burstCap
+		}
+		if *tokens >= rem {
+			*tokens -= rem
+			r.mu.Unlock()
+			return
+		}
+		if *tokens > 0 {
+			rem -= *tokens
+			*tokens = 0
+		}
+		wait := time.Duration(rem / r.rateBps * float64(time.Second))
+		r.mu.Unlock()
+		if wait < 200*time.Microsecond {
+			wait = 200 * time.Microsecond
+		}
+		if wait > 5*time.Millisecond {
+			wait = 5 * time.Millisecond
+		}
+		time.Sleep(wait)
 	}
 }
 
@@ -515,21 +519,49 @@ func (r *throttledRelay) handle(client net.Conn) {
 	if tc, ok := up.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	// Shared rate limiter + per-direction timestamped delivery queue: propagation delay is
+	// independent of read chunk size (1 KiB and 16 KiB experience identical oneWay latency).
 	pipe := func(dst, src net.Conn, isDL bool) {
+		q := make(chan delayedChunk, 256)
+		stopWriter := make(chan struct{})
+		var wwg sync.WaitGroup
+		wwg.Add(1)
+		go func() {
+			defer wwg.Done()
+			defer close(stopWriter)
+			for ch := range q {
+				if wait := time.Until(ch.deliverAt); wait > 0 {
+					timer := time.NewTimer(wait)
+					<-timer.C
+				}
+				if _, werr := dst.Write(ch.data); werr != nil {
+					return
+				}
+			}
+			if tc, ok := dst.(*net.TCPConn); ok {
+				_ = tc.CloseWrite()
+			}
+		}()
+
 		buf := make([]byte, 16*1024)
 		for {
 			n, rerr := src.Read(buf)
 			if n > 0 {
 				r.takeTokens(isDL, n)
-				if r.oneWay > 0 {
-					// Add gentle propagation jitter on the first chunk to mimic real Wi-Fi RTT
-					time.Sleep(r.oneWay / 4)
-				}
-				if _, werr := dst.Write(buf[:n]); werr != nil {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				chunk := delayedChunk{data: cp, deliverAt: time.Now().Add(r.oneWay)}
+				select {
+				case q <- chunk:
+				case <-stopWriter:
+					close(q)
+					wwg.Wait()
 					return
 				}
 			}
 			if rerr != nil {
+				close(q)
+				wwg.Wait()
 				return
 			}
 		}
@@ -547,11 +579,324 @@ func (r *throttledRelay) handle(client net.Conn) {
 	wg.Wait()
 }
 
-// TestV15SixteenMbpsBottleneckThroughputAndBufferbloat benchmarks Strata, Vortex, PHANTOM, and WS (AEAD vs CipherNone)
-// over a simulated 16 Mbps Wi-Fi bottleneck, verifying high utilization AND low loaded ping latency.
+type loadedBenchOpts struct {
+	dlBytes          int
+	probeInterval    time.Duration
+	probeTimeout     time.Duration
+	transferDeadline time.Duration
+	minProbes        int
+	onAfterIdle      func(pingSt net.Conn) // optional fault-injection hook
+}
+
+type loadedBenchResult struct {
+	openMs         int64
+	idleMs         int64
+	mbps           float64
+	elapsed        time.Duration
+	p50LoadedMs    int64
+	p95LoadedMs    int64
+	maxLoadedMs    int64
+	probeSamples   int
+	probeErrors    int
+	missingReplies int
+	firstProbeErr  error
+}
+
+func percentileMs(samples []int64, pct int) int64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	cp := append([]int64(nil), samples...)
+	slices.Sort(cp)
+	idx := (len(cp) - 1) * pct / 100
+	return cp[idx]
+}
+
+// runLoadedBenchmarkProbe runs simultaneous latency probes during a bulk transfer with strict
+// error propagation, per-probe deadlines, minimum sample enforcement, and clean probe teardown.
+func runLoadedBenchmarkProbe(
+	pingSt net.Conn,
+	openDL func(context.Context) (net.Conn, error),
+	opts loadedBenchOpts,
+) (loadedBenchResult, error) {
+	var res loadedBenchResult
+	if opts.probeInterval <= 0 {
+		opts.probeInterval = 80 * time.Millisecond
+	}
+	if opts.probeTimeout <= 0 {
+		opts.probeTimeout = 1500 * time.Millisecond
+	}
+	if opts.transferDeadline <= 0 {
+		opts.transferDeadline = 12 * time.Second
+	}
+	if opts.minProbes <= 0 {
+		opts.minProbes = 5
+	}
+
+	// 1. Idle baseline probe (with explicit deadline).
+	pingMsg := []byte("PING-V15")
+	replyBuf := make([]byte, len(pingMsg))
+	_ = pingSt.SetDeadline(time.Now().Add(opts.probeTimeout))
+	tIdle := time.Now()
+	if _, err := pingSt.Write(pingMsg); err != nil {
+		return res, fmt.Errorf("idle ping write: %w", err)
+	}
+	if _, err := io.ReadFull(pingSt, replyBuf); err != nil {
+		return res, fmt.Errorf("idle ping read: %w", err)
+	}
+	if !bytes.Equal(replyBuf, pingMsg) {
+		return res, fmt.Errorf("idle ping mismatch: got %q want %q", replyBuf, pingMsg)
+	}
+	res.idleMs = time.Since(tIdle).Milliseconds()
+	_ = pingSt.SetDeadline(time.Time{})
+
+	if opts.onAfterIdle != nil {
+		opts.onAfterIdle(pingSt)
+	}
+
+	// 2. Measure OPEN separately BEFORE starting the throughput timer.
+	tOpen := time.Now()
+	octx, ocancel := context.WithTimeout(context.Background(), opts.transferDeadline)
+	dlSt, err := openDL(octx)
+	ocancel()
+	res.openMs = time.Since(tOpen).Milliseconds()
+	if err != nil {
+		return res, fmt.Errorf("open download stream: %w", err)
+	}
+	defer dlSt.Close()
+
+	// 3. Start strict loaded probe sampler.
+	dlDone := make(chan struct{})
+	var pmu sync.Mutex
+	var samples []int64
+	var probeErrs int
+	var missing int
+	var firstErr error
+	var pingWG sync.WaitGroup
+	pingWG.Add(1)
+	go func() {
+		defer pingWG.Done()
+		rb := make([]byte, len(pingMsg))
+		for {
+			select {
+			case <-dlDone:
+				return
+			default:
+			}
+			_ = pingSt.SetDeadline(time.Now().Add(opts.probeTimeout))
+			tp := time.Now()
+			if _, werr := pingSt.Write(pingMsg); werr != nil {
+				select {
+				case <-dlDone:
+					return
+				default:
+				}
+				pmu.Lock()
+				probeErrs++
+				missing++
+				if firstErr == nil {
+					firstErr = fmt.Errorf("loaded probe write: %w", werr)
+				}
+				pmu.Unlock()
+				return
+			}
+			if _, rerr := io.ReadFull(pingSt, rb); rerr != nil {
+				select {
+				case <-dlDone:
+					return
+				default:
+				}
+				pmu.Lock()
+				probeErrs++
+				missing++
+				if firstErr == nil {
+					firstErr = fmt.Errorf("loaded probe read: %w", rerr)
+				}
+				pmu.Unlock()
+				return
+			}
+			if !bytes.Equal(rb, pingMsg) {
+				pmu.Lock()
+				probeErrs++
+				missing++
+				if firstErr == nil {
+					firstErr = fmt.Errorf("loaded probe payload mismatch")
+				}
+				pmu.Unlock()
+				return
+			}
+			ms := time.Since(tp).Milliseconds()
+			pmu.Lock()
+			samples = append(samples, ms)
+			pmu.Unlock()
+
+			timer := time.NewTimer(opts.probeInterval)
+			select {
+			case <-dlDone:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+
+	// 4. Timed bulk download with strict transfer deadline.
+	_ = dlSt.SetDeadline(time.Now().Add(opts.transferDeadline))
+	t0 := time.Now()
+	gotN, rerr := io.Copy(io.Discard, dlSt)
+	res.elapsed = time.Since(t0)
+
+	// Signal stop AND close blocked probe BEFORE joining its goroutine.
+	close(dlDone)
+	_ = pingSt.Close()
+	pingWG.Wait()
+
+	pmu.Lock()
+	res.probeSamples = len(samples)
+	res.probeErrors = probeErrs
+	res.missingReplies = missing
+	res.firstProbeErr = firstErr
+	res.p50LoadedMs = percentileMs(samples, 50)
+	res.p95LoadedMs = percentileMs(samples, 95)
+	res.maxLoadedMs = percentileMs(samples, 100)
+	pmu.Unlock()
+
+	if rerr != nil || gotN != int64(opts.dlBytes) {
+		return res, fmt.Errorf("download incomplete: err=%v got=%d want=%d", rerr, gotN, opts.dlBytes)
+	}
+	res.mbps = float64(gotN) * 8.0 / (res.elapsed.Seconds() * 1e6)
+	if res.probeErrors > 0 || res.missingReplies > 0 {
+		return res, fmt.Errorf("loaded probe failed (errors=%d missing=%d samples=%d): %w",
+			res.probeErrors, res.missingReplies, res.probeSamples, res.firstProbeErr)
+	}
+	if res.probeSamples < opts.minProbes {
+		return res, fmt.Errorf("insufficient loaded probe samples: got %d want >= %d", res.probeSamples, opts.minProbes)
+	}
+	return res, nil
+}
+
+// TestThrottledRelayChunkSizeInvariance verifies that throttledRelay's propagation delay and
+// rate cap do not depend on write/read chunk size (1 KiB vs 16 KiB).
+func TestThrottledRelayChunkSizeInvariance(t *testing.T) {
+	echoHost, echoPort, stopEcho := startEchoTCP(t)
+	defer stopEcho()
+	const oneWay = 20 * time.Millisecond // 40ms nominal RTT
+	relay := startThrottledRelay(t, net.JoinHostPort(echoHost, strconv.Itoa(int(echoPort))), 32.0, oneWay)
+	defer relay.Close()
+
+	measure := func(chunkSize int) (idleRTT time.Duration, mbps float64) {
+		c, err := net.DialTimeout("tcp", relay.Addr(), 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial relay (%dB): %v", chunkSize, err)
+		}
+		defer c.Close()
+
+		// Idle RTT: 4 sequential single-chunk echoes.
+		req := make([]byte, chunkSize)
+		resp := make([]byte, chunkSize)
+		var rttSum time.Duration
+		for i := 0; i < 4; i++ {
+			t0 := time.Now()
+			if _, err := c.Write(req); err != nil {
+				t.Fatalf("write (%dB): %v", chunkSize, err)
+			}
+			if _, err := io.ReadFull(c, resp); err != nil {
+				t.Fatalf("read (%dB): %v", chunkSize, err)
+			}
+			rttSum += time.Since(t0)
+		}
+		idleRTT = rttSum / 4
+
+		// Sustained capacity: 1 MiB written in `chunkSize` slices.
+		const total = 1024 * 1024
+		done := make(chan error, 1)
+		t0 := time.Now()
+		go func() {
+			rem := total
+			for rem > 0 {
+				n := chunkSize
+				if n > rem {
+					n = rem
+				}
+				if _, err := c.Write(req[:n]); err != nil {
+					done <- err
+					return
+				}
+				rem -= n
+			}
+			done <- nil
+		}()
+		got, err := io.CopyN(io.Discard, c, total)
+		elapsed := time.Since(t0)
+		if werr := <-done; werr != nil || err != nil || got != total {
+			t.Fatalf("sustained (%dB) failed: werr=%v rerr=%v got=%d", chunkSize, werr, err, got)
+		}
+		mbps = float64(total) * 8.0 / (elapsed.Seconds() * 1e6)
+		return idleRTT, mbps
+	}
+
+	rtt1K, mbps1K := measure(1024)
+	rtt16K, mbps16K := measure(16 * 1024)
+	t.Logf("relay invariance: 1KiB(rtt=%v %.2f Mbps) vs 16KiB(rtt=%v %.2f Mbps)", rtt1K.Round(time.Millisecond), mbps1K, rtt16K.Round(time.Millisecond), mbps16K)
+
+	// Both must reflect ~40ms propagation RTT without chunk-count inflation.
+	for name, rtt := range map[string]time.Duration{"1KiB": rtt1K, "16KiB": rtt16K} {
+		if rtt < 30*time.Millisecond || rtt > 95*time.Millisecond {
+			t.Fatalf("%s idle RTT out of expected 40ms propagation band: %v", name, rtt)
+		}
+	}
+	// Capacity across 1 KiB vs 16 KiB must be within 25% of each other (old per-read sleep collapsed 1 KiB by >10x!).
+	if mbps1K < mbps16K*0.75 || mbps16K < mbps1K*0.75 {
+		t.Fatalf("chunk-size throughput bias detected: 1KiB=%.2f Mbps vs 16KiB=%.2f Mbps", mbps1K, mbps16K)
+	}
+}
+
+// TestLoadedProbeGateFailsOnInjectedClosedEcho verifies that closing the echo probe immediately
+// after idle measurement while keeping the bulk sink healthy causes the latency gate to FAIL.
+func TestLoadedProbeGateFailsOnInjectedClosedEcho(t *testing.T) {
+	const dlBytes = 512 * 1024
+	sinkHost, sinkPort, stopSink := startBulkSinkTCP(t, dlBytes)
+	defer stopSink()
+	echoHost, echoPort, stopEcho := startEchoTCP(t)
+	defer stopEcho()
+
+	pingConn, err := net.DialTimeout("tcp", net.JoinHostPort(echoHost, strconv.Itoa(int(echoPort))), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial echo: %v", err)
+	}
+	defer pingConn.Close()
+
+	res, err := runLoadedBenchmarkProbe(
+		pingConn,
+		func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(sinkHost, strconv.Itoa(int(sinkPort))))
+		},
+		loadedBenchOpts{
+			dlBytes:          dlBytes,
+			probeInterval:    20 * time.Millisecond,
+			probeTimeout:     500 * time.Millisecond,
+			transferDeadline: 5 * time.Second,
+			minProbes:        3,
+			onAfterIdle: func(p net.Conn) {
+				// Inject silent failure immediately after idle probe while bulk sink stays healthy.
+				_ = p.Close()
+			},
+		},
+	)
+	if err == nil {
+		t.Fatalf("expected loaded probe gate to FAIL when echo stream closed after idle; got nil err (res=%+v)", res)
+	}
+	if res.probeErrors == 0 && res.probeSamples >= 3 {
+		t.Fatalf("expected recorded probe error on closed echo, got res=%+v err=%v", res, err)
+	}
+}
+
+// TestV15SixteenMbpsBottleneckThroughputAndBufferbloat benchmarks all 8 transports (Spectra H2,
+// Spectra Split, Quanta, Strata, PHANTOM, Vortex, Helix, WS, and H3 cleartext fallback) over a
+// chunk-size-independent 16 Mbps / 40ms RTT relay with strict probe error and sample enforcement.
 func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 	const psk = "v15-16mbps-wifi-benchmark-psk-555"
-	const dlBytes = 1500 * 1024 // 1.5 MB (~0.75s-1.2s at 16 Mbps!)
+	const dlBytes = 2500 * 1024 // 2.5 MB (~1.25s at 16 Mbps -> guarantees >= 5 loaded probes even under 400ms bloat)
 
 	sinkHost, sinkPort, stopSink := startBulkSinkTCP(t, dlBytes)
 	defer stopSink()
@@ -572,20 +917,102 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 	upstreamAddr := strings.TrimPrefix(tsrv.URL, "http://")
 	relay := startThrottledRelay(t, upstreamAddr, 16.0, 20*time.Millisecond)
 	defer relay.Close()
-	relayURL := "ws://" + relay.Addr() + "/ws/sync"
+	relayWSURL := "ws://" + relay.Addr() + "/ws/sync"
+	relayHTTPURL := "http://" + relay.Addr() + "/ws/sync"
+	_, relayPort, _ := net.SplitHostPort(relay.Addr())
+	splitDLURL := "http://localhost:" + relayPort + "/ws/sync"
 
 	cases := []struct {
 		name      string
-		transport string
+		ep        carrier.Endpoint
 		cipher    string
 		carriers  int
+		minMbps   float64
+		maxPingMs int64
 	}{
-		{"quanta_xchacha_1c", "quanta", "xchacha20-poly1305", 1},
-		{"strata_xchacha_4c", "strata", "xchacha20-poly1305", 4},
-		{"vortex_xchacha_2c", "vortex", "xchacha20-poly1305", 2},
-		{"phantom_xchacha_3c", "phantom", "xchacha20-poly1305", 3},
-		{"ws_none_4c", "ws", "none", 4},
-		{"ws_xchacha_4c", "ws", "xchacha20-poly1305", 4},
+		{
+			name:      "spectra_h2_xchacha",
+			ep:        carrier.Endpoint{Name: "sp-h2", URL: relayHTTPURL, Transport: "spectra", SpectraMode: "edge", Priority: 0},
+			cipher:    "xchacha20-poly1305",
+			carriers:  1,
+			minMbps:   8.0,
+			maxPingMs: 900,
+		},
+		{
+			name: "spectra_split_xchacha",
+			ep: carrier.Endpoint{
+				Name: "sp-split", URL: relayHTTPURL, Transport: "spectra", SpectraMode: "edge",
+				DomainMode: "split", UploadURL: relayHTTPURL, DownloadURL: splitDLURL, Priority: 0,
+			},
+			cipher:    "xchacha20-poly1305",
+			carriers:  1,
+			minMbps:   8.0,
+			maxPingMs: 900,
+		},
+		{
+			name:      "quanta_xchacha_1c",
+			ep:        carrier.Endpoint{Name: "q-1c", URL: relayHTTPURL, Transport: "quanta", Priority: 0},
+			cipher:    "xchacha20-poly1305",
+			carriers:  1,
+			minMbps:   8.0,
+			maxPingMs: 900,
+		},
+		{
+			name:      "strata_xchacha_4c",
+			ep:        carrier.Endpoint{Name: "st-4c", URL: relayWSURL, Transport: "strata", WireMask: true, Priority: 0},
+			cipher:    "xchacha20-poly1305",
+			carriers:  4,
+			minMbps:   8.0,
+			maxPingMs: 900,
+		},
+		{
+			name:      "phantom_xchacha_3c",
+			ep:        carrier.Endpoint{Name: "ph-3c", URL: relayWSURL, Transport: "phantom", WireMask: true, Priority: 0},
+			cipher:    "xchacha20-poly1305",
+			carriers:  3,
+			minMbps:   8.0,
+			maxPingMs: 900,
+		},
+		{
+			name:      "vortex_xchacha_2c",
+			ep:        carrier.Endpoint{Name: "vx-2c", URL: relayWSURL, Transport: "vortex", WireMask: true, Priority: 0},
+			cipher:    "xchacha20-poly1305",
+			carriers:  2,
+			minMbps:   8.0,
+			maxPingMs: 900,
+		},
+		{
+			name:      "helix_xchacha_2c",
+			ep:        carrier.Endpoint{Name: "hx-2c", URL: relayWSURL, Transport: "helix", WireMask: true, Priority: 0},
+			cipher:    "xchacha20-poly1305",
+			carriers:  2,
+			minMbps:   6.0,
+			maxPingMs: 1200,
+		},
+		{
+			name:      "ws_xchacha_4c",
+			ep:        carrier.Endpoint{Name: "ws-4c", URL: relayWSURL, Transport: "ws", WireMask: true, Priority: 0},
+			cipher:    "xchacha20-poly1305",
+			carriers:  4,
+			minMbps:   8.0,
+			maxPingMs: 900,
+		},
+		{
+			name:      "h3_cleartext_fallback_2c",
+			ep:        carrier.Endpoint{Name: "h3-fb", URL: relayWSURL, Transport: "h3", WireMask: true, Priority: 0},
+			cipher:    "xchacha20-poly1305",
+			carriers:  2,
+			minMbps:   8.0,
+			maxPingMs: 900,
+		},
+		{
+			name:      "ws_none_4c",
+			ep:        carrier.Endpoint{Name: "ws-none", URL: relayWSURL, Transport: "ws", WireMask: true, Priority: 0},
+			cipher:    "none",
+			carriers:  4,
+			minMbps:   8.0,
+			maxPingMs: 900,
+		},
 	}
 
 	for _, tc := range cases {
@@ -599,9 +1026,7 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 				StripedMode:   "smart",
 				PaddingMode:   "balanced",
 				FECMode:       "auto",
-				Endpoints: []carrier.Endpoint{
-					{Name: tc.name, URL: relayURL, Transport: tc.transport, WireMask: true, Priority: 0},
-				},
+				Endpoints:     []carrier.Endpoint{tc.ep},
 			}, nil)
 			if err != nil {
 				t.Fatalf("NewClientManager: %v", err)
@@ -615,7 +1040,6 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 			}
 			scancel()
 
-			// Open a parallel low-latency ping stream BEFORE starting bulk download
 			pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
 			pingSt, err := mgr.OpenStream(pctx, echoHost, echoPort)
 			pcancel()
@@ -624,81 +1048,32 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 			}
 			defer pingSt.Close()
 
-			// Warm idle echo ping
-			pingMsg := []byte("PING-V15")
-			replyBuf := make([]byte, len(pingMsg))
-			tIdle := time.Now()
-			if _, err := pingSt.Write(pingMsg); err != nil {
-				t.Fatalf("idle ping write: %v", err)
-			}
-			if _, err := io.ReadFull(pingSt, replyBuf); err != nil {
-				t.Fatalf("idle ping read: %v", err)
-			}
-			idleMs := time.Since(tIdle).Milliseconds()
-
-			// Start simultaneous loaded ping sampler during sustained download
-			dlDone := make(chan struct{})
-			var maxLoadedMs atomic.Int64
-			var pingCount atomic.Int32
-			var pingWG sync.WaitGroup
-			pingWG.Add(1)
-			go func() {
-				defer pingWG.Done()
-				rb := make([]byte, len(pingMsg))
-				for {
-					select {
-					case <-dlDone:
-						return
-					default:
-					}
-					tp := time.Now()
-					if _, err := pingSt.Write(pingMsg); err != nil {
-						return
-					}
-					if _, err := io.ReadFull(pingSt, rb); err != nil {
-						return
-					}
-					ms := time.Since(tp).Milliseconds()
-					pingCount.Add(1)
-					for {
-						cur := maxLoadedMs.Load()
-						if ms <= cur || maxLoadedMs.CompareAndSwap(cur, ms) {
-							break
-						}
-					}
-					time.Sleep(100 * time.Millisecond)
-				}
-			}()
-
-			// Run sustained 1.5 MB download across the 16 Mbps simulated bottleneck
-			octx, ocancel := context.WithTimeout(context.Background(), 10*time.Second)
-			dlSt, err := mgr.OpenStream(octx, sinkHost, sinkPort)
-			ocancel()
+			res, err := runLoadedBenchmarkProbe(
+				pingSt,
+				func(ctx context.Context) (net.Conn, error) {
+					return mgr.OpenStream(ctx, sinkHost, sinkPort)
+				},
+				loadedBenchOpts{
+					dlBytes:          dlBytes,
+					probeInterval:    40 * time.Millisecond,
+					probeTimeout:     1500 * time.Millisecond,
+					transferDeadline: 12 * time.Second,
+					minProbes:        5,
+				},
+			)
 			if err != nil {
-				close(dlDone)
-				pingWG.Wait()
-				t.Fatalf("OpenStream(dl): %v", err)
+				t.Fatalf("[%s] benchmark failed: %v (res=%+v)", tc.name, err, res)
 			}
-			t0 := time.Now()
-			gotN, rerr := io.Copy(io.Discard, dlSt)
-			elapsed := time.Since(t0)
-			_ = dlSt.Close()
-			close(dlDone)
-			pingWG.Wait()
-
-			if rerr != nil || gotN != dlBytes {
-				t.Fatalf("download incomplete: err=%v got=%d want=%d", rerr, gotN, dlBytes)
-			}
-			mbps := float64(gotN) * 8.0 / (elapsed.Seconds() * 1e6)
 			st := mgr.Stats()
-			t.Logf("[%s] 16Mbps bench: %.2f Mbps in %v | idle=%dms maxLoaded=%dms (%d probes) | carriers=%d win=%dKB fecK=%d",
-				tc.name, mbps, elapsed.Round(time.Millisecond), idleMs, maxLoadedMs.Load(), pingCount.Load(),
+			t.Logf("[%s] path=%s | %.2f Mbps in %v | open=%dms idle=%dms loaded(p50=%d p95=%d max=%d)ms (%d probes, 0 errs) | carriers=%d win=%dKB fecK=%d",
+				tc.name, st.ActiveTransport, res.mbps, res.elapsed.Round(time.Millisecond),
+				res.openMs, res.idleMs, res.p50LoadedMs, res.p95LoadedMs, res.maxLoadedMs, res.probeSamples,
 				st.ActiveCarriers, st.WindowBDPBytes/1024, st.FECActiveK)
-			if mbps < 6.0 {
-				t.Fatalf("[%s] throughput collapsed under 16 Mbps cap: %.2f Mbps", tc.name, mbps)
+			if res.mbps < tc.minMbps {
+				t.Fatalf("[%s] throughput collapsed under 16 Mbps cap: %.2f Mbps (want >= %.1f)", tc.name, res.mbps, tc.minMbps)
 			}
-			if maxLoadedMs.Load() > 900 {
-				t.Fatalf("[%s] excessive loaded ping bufferbloat: %dms", tc.name, maxLoadedMs.Load())
+			if res.maxLoadedMs > tc.maxPingMs {
+				t.Fatalf("[%s] excessive loaded ping bufferbloat: max=%dms p95=%dms (limit=%dms)", tc.name, res.maxLoadedMs, res.p95LoadedMs, tc.maxPingMs)
 			}
 		})
 	}
