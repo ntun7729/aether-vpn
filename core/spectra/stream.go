@@ -543,8 +543,16 @@ func (st *Stream) Write(p []byte) (int, error) {
 	}
 	for len(p) > 0 {
 		chunk := p
-		if len(chunk) > MaxChunkPayload {
-			chunk = p[:MaxChunkPayload]
+		maxChunk := MaxChunkPayload
+		// Cap ONLY the server's very first encrypted chunk at 8 KiB and flush immediately so
+		// fresh/idle 1500B-MTU TCP connections (IW10 ≈ 14.4 KiB) deliver and AEAD-decrypt the
+		// first useful payload in RTT #1 instead of waiting a second RTT for a 32 KiB tag.
+		firstServerIW10 := st.isServer && st.txChunks == 0
+		if firstServerIW10 && maxChunk > 8192 {
+			maxChunk = 8192
+		}
+		if len(chunk) > maxChunk {
+			chunk = p[:maxChunk]
 		}
 		padLen := shaper.ComputePad(st.txChunks, len(chunk))
 		st.txChunks++
@@ -556,7 +564,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 			return written, err
 		}
 		st.txBuf = wire[:0]
-		if err := st.writeFramedBytesLocked(wire, false); err != nil {
+		if err := st.writeFramedBytesLocked(wire, firstServerIW10); err != nil {
 			return written, err
 		}
 		written += len(chunk)

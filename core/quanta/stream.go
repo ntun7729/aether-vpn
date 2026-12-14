@@ -630,6 +630,22 @@ func (s *Stream) Write(p []byte) (int, error) {
 		shaper = s.shaperFn()
 	}
 	chunks, pads := shaper.PlanChunks(p, s.txChunks)
+	// Cap ONLY the server's very first encrypted chunk at 8 KiB and flush immediately so
+	// fresh/idle 1500B-MTU TCP connections (IW10 ≈ 14.4 KiB) deliver and AEAD-decrypt the
+	// first useful payload in RTT #1 instead of waiting a second RTT for a 32 KiB tag.
+	firstServerIW10 := s.isServer && s.txChunks == 0 && len(chunks) > 0 && len(chunks[0]) > 8192
+	if firstServerIW10 {
+		first := chunks[0][:8192]
+		rest := chunks[0][8192:]
+		newChunks := make([][]byte, 0, len(chunks)+1)
+		newPads := make([]int, 0, len(pads)+1)
+		newChunks = append(newChunks, first, rest)
+		newPads = append(newPads, pads[0], 0)
+		newChunks = append(newChunks, chunks[1:]...)
+		newPads = append(newPads, pads[1:]...)
+		chunks = newChunks
+		pads = newPads
+	}
 	startIdx := 0
 
 	if !s.isServer && !s.openedFlag.Load() {
@@ -676,6 +692,9 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if s.isServer {
 			if _, werr := s.rw.Write(wire); werr != nil {
 				return writtenPayload, werr
+			}
+			if firstServerIW10 && i == 0 && s.flusher != nil {
+				s.flusher.Flush()
 			}
 		} else {
 			if _, werr := s.pipe.Write(wire); werr != nil {

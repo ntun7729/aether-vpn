@@ -2838,7 +2838,14 @@ func main() {
 		if debugLogs {
 			log.Printf("[service] v%s listening on 0.0.0.0:%s", serverVersion, port)
 		}
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		ln, lerr := listenServerTCP("0.0.0.0:" + port)
+		if lerr != nil {
+			if debugLogs {
+				log.Fatalf("server listen error: %v", lerr)
+			}
+			os.Exit(1)
+		}
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			if debugLogs {
 				log.Fatalf("server error: %v", err)
 			}

@@ -59,7 +59,7 @@ func startLocalH2Listener(handler http.Handler, h2s *http2.Server, debugLogs boo
 		s.ErrorLog = nil
 	}
 	_ = http2.ConfigureServer(s, h2s)
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenServerTCP(addr)
 	if err != nil {
 		return nil
 	}
