@@ -896,7 +896,7 @@ func TestLoadedProbeGateFailsOnInjectedClosedEcho(t *testing.T) {
 // chunk-size-independent 16 Mbps / 40ms RTT relay with strict probe error and sample enforcement.
 func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 	const psk = "v15-16mbps-wifi-benchmark-psk-555"
-	const dlBytes = 2500 * 1024 // 2.5 MB (~1.25s at 16 Mbps -> guarantees >= 5 loaded probes even under 400ms bloat)
+	const dlBytes = 3500 * 1024 // 3.5 MB (~1.8-2.2s at 16 Mbps -> fits >= 5 sequential probes even at 360ms bloat)
 
 	sinkHost, sinkPort, stopSink := startBulkSinkTCP(t, dlBytes)
 	defer stopSink()
@@ -1055,7 +1055,7 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 				},
 				loadedBenchOpts{
 					dlBytes:          dlBytes,
-					probeInterval:    40 * time.Millisecond,
+					probeInterval:    20 * time.Millisecond,
 					probeTimeout:     1500 * time.Millisecond,
 					transferDeadline: 12 * time.Second,
 					minProbes:        5,
