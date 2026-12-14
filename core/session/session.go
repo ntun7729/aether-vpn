@@ -334,8 +334,10 @@ type Session struct {
 	lastUnknownRst      map[uint32]int64
 
 	// Telemetry
-	txBytes         atomic.Uint64
-	rxBytes         atomic.Uint64
+	txBytes      atomic.Uint64
+	rxBytes      atomic.Uint64
+	queueMetrics *carrier.QueueTelemetry
+	netGen       atomic.Uint64
 	rttMs           atomic.Int64
 	jitterMs        atomic.Int64
 	replays         atomic.Uint64
@@ -406,6 +408,7 @@ func New(id [16]byte, cipher *acrypto.SessionCipher, isServer bool, onOpen Strea
 		streamsIdleCh:    make(chan struct{}, 1),
 		closedStreamSet:  make(map[uint32]struct{}, 256),
 		connByID:         make(map[uint32]*ConnRecord, 80),
+		queueMetrics:     carrier.NewQueueTelemetry(),
 		ctx:              ctx,
 		cancel:           cancel,
 	}
@@ -1047,6 +1050,9 @@ func (s *Session) repinStreams(stale, kept []carrier.Conn) {
 			if _, isStale := staleSet[st.pinned]; isStale {
 				st.pinned = kept[idx%len(kept)]
 				idx++
+				if s.queueMetrics != nil {
+					s.queueMetrics.RecordPathChange(s.netGen.Load())
+				}
 			}
 		}
 		st.pinMu.Unlock()
@@ -1236,6 +1242,9 @@ func (s *Session) SendConfigSync(payload []byte) error {
 
 // AttachCarrier binds a WebSocket or HTTP/2 carrier to this session and starts its read loop.
 func (s *Session) AttachCarrier(c carrier.Conn, onDetach func(carrier.Conn, error)) {
+	if qtConn, ok := c.(interface{ SetQueueTelemetry(*carrier.QueueTelemetry) }); ok && s.queueMetrics != nil {
+		qtConn.SetQueueTelemetry(s.queueMetrics)
+	}
 	ep := c.GetEndpoint()
 	if tr := strings.TrimSpace(ep.Transport); tr != "" {
 		s.activeTransport.Store(tr)
@@ -3516,22 +3525,27 @@ type Stream struct {
 	writeDeadline time.Time
 	writeTimer    *time.Timer
 
-	txBytes     atomic.Uint64
-	rxBytes     atomic.Uint64
-	writeClosed atomic.Bool
-	closed      atomic.Bool
+	txBytes            atomic.Uint64
+	rxBytes            atomic.Uint64
+	openMonoNs         int64
+	streamNetGen       uint64
+	firstReplyRecorded atomic.Bool
+	writeClosed        atomic.Bool
+	closed             atomic.Bool
 }
 
 func newStream(sess *Session, id uint32, pinned carrier.Conn, striped bool) *Stream {
 	initWin := sess.getInitialWindow()
 	st := &Stream{
-		ID:          id,
-		sess:        sess,
-		striped:     striped,
-		pinned:      pinned,
-		nextRecvSeq: 1,
-		sendWindow:  initWin,
-		recvWindow:  initWin,
+		ID:           id,
+		sess:         sess,
+		striped:      striped,
+		pinned:       pinned,
+		nextRecvSeq:  1,
+		sendWindow:   initWin,
+		recvWindow:   initWin,
+		openMonoNs:   carrier.MonotonicNowNs(),
+		streamNetGen: sess.netGen.Load(),
 	}
 	if striped {
 		st.mode.Store(stripeModeStriped)
@@ -3949,6 +3963,13 @@ func (st *Stream) Read(p []byte) (int, error) {
 	}
 	if st.rb.len() > 0 {
 		n := st.rb.read(p)
+		if n > 0 && st.openMonoNs > 0 && st.sess != nil && st.sess.queueMetrics != nil && st.firstReplyRecorded.CompareAndSwap(false, true) {
+			dur := time.Duration(carrier.MonotonicNowNs() - st.openMonoNs)
+			if dur < 0 {
+				dur = 0
+			}
+			st.sess.queueMetrics.RecordFirstUsefulReply(st.streamNetGen, dur)
+		}
 		st.readDrained += n
 		var credit uint32
 		// Scale WindowUpdate threshold dynamically with stream/session recvWindow (clamp [32 KB, 128 KB]
@@ -4143,6 +4164,7 @@ func (st *Stream) Close() error {
 	if st.closed.Swap(true) {
 		return nil
 	}
+	closeStartMonoNs := carrier.MonotonicNowNs()
 	st.sess.removeStream(st.ID)
 	// CRITICAL: Wake any Write() blocked on sendWindow <= 0 BEFORE acquiring writeMu.Lock()!
 	// Otherwise Write() holds writeMu while waiting on winCond, deadlocking Close() forever.
@@ -4179,6 +4201,13 @@ func (st *Stream) Close() error {
 			Type:     proto.FrameStreamRst,
 			StreamID: st.ID,
 		}, 0, true)
+		if st.sess != nil && st.sess.queueMetrics != nil {
+			dur := time.Duration(carrier.MonotonicNowNs() - closeStartMonoNs)
+			if dur < 0 {
+				dur = 0
+			}
+			st.sess.queueMetrics.RecordCancelToRelease(st.streamNetGen, dur)
+		}
 	} else if !wasWriteClosed {
 		st.writeMu.Lock()
 		st.nextSendSeq++
@@ -4296,6 +4325,27 @@ func (st *Stream) SetWriteDeadline(t time.Time) error {
 	}
 	st.winMu.Unlock()
 	return nil
+}
+
+// QueueMetricsSnapshot returns a privacy-safe, generation-scoped snapshot of passive queue-age and path telemetry.
+func (s *Session) QueueMetricsSnapshot() carrier.QueueTelemetrySnapshot {
+	if s == nil || s.queueMetrics == nil {
+		return carrier.QueueTelemetrySnapshot{}
+	}
+	return s.queueMetrics.Snapshot()
+}
+
+// BumpNetworkGeneration advances the session network generation (e.g. on roaming) and atomically
+// resets the rolling queue-age telemetry window for the new network.
+func (s *Session) BumpNetworkGeneration() uint64 {
+	if s == nil {
+		return 0
+	}
+	next := s.netGen.Add(1)
+	if s.queueMetrics != nil {
+		s.queueMetrics.ResetForGeneration(next)
+	}
+	return next
 }
 
 type dummyAddr string

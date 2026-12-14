@@ -76,6 +76,8 @@ type H3Carrier struct {
 
 	bodiesMu sync.Mutex
 	bodies   []io.ReadCloser
+
+	dgramMetrics H3DatagramMetrics
 }
 
 func (c *H3Carrier) CarrierID() uint64     { return c.id }
@@ -104,15 +106,31 @@ func (c *H3Carrier) WriteDatagram(data []byte) error {
 	qc := c.quicConn.Load()
 	if qc == nil || c.closed.Load() {
 		ReleaseFrameBuf(data)
+		c.dgramMetrics.RecordSend(net.ErrClosed)
 		return net.ErrClosed
 	}
 	err := qc.SendDatagram(data)
 	n := len(data)
 	ReleaseFrameBuf(data)
+	c.dgramMetrics.RecordSend(err)
 	if err == nil {
 		c.notifyWritten(n)
 	}
 	return err
+}
+
+// RecordDatagramFallback records an explicit fallback from QUIC datagrams to ordered stream framing.
+func (c *H3Carrier) RecordDatagramFallback() {
+	c.dgramMetrics.RecordFallbackToStream()
+}
+
+// DatagramTelemetry returns negotiated vs actually delivered RFC 9221 datagram counters.
+func (c *H3Carrier) DatagramTelemetry() H3DatagramSnapshot {
+	snap := c.dgramMetrics.Snapshot()
+	if c.SupportsDatagrams() {
+		snap.NegotiatedSupport = true
+	}
+	return snap
 }
 
 func (c *H3Carrier) SetOnWritten(fn func(int)) {

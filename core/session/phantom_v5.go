@@ -649,6 +649,9 @@ func (s *Session) retransmitEntriesInternal(entries []*sentReliableEntry, reserv
 		// Never flood Express/Strand-A with large bulk retransmits (>4KB); only small/control frames ride Express!
 		retransHigh := len(e.rawFrame) <= carrier.HelixExpressMaxBytes
 		err := s.sealAndWriteV5PayloadCore(target, s.carrierToken(target), 0, flags, e.relSeq, e.rawFrame, false, retransHigh, false, reserved)
+		if err == nil && s.queueMetrics != nil {
+			s.queueMetrics.RecordRetransmittedBytes(s.netGen.Load(), uint64(len(e.rawFrame)))
+		}
 		if reserved && s.retransRing != nil {
 			if err == nil {
 				s.retransRing.CommitRetransmitWithToken(e.relSeq, target.CarrierID(), s.carrierToken(target), time.Now(), recordLoss)

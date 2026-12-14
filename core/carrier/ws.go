@@ -781,6 +781,11 @@ func DecodeServerHello(data []byte, sessionID [16]byte, psk []byte) (ServerHello
 	return h, nil
 }
 
+type queuedPacket struct {
+	data      []byte
+	enqMonoNs int64
+}
+
 // Carrier wraps a WebSocket connection with an async priority writer queue (zero bufferbloat)
 // and a 5-second Pong timeout for fast wake-from-sleep recovery.
 type Carrier struct {
@@ -789,16 +794,22 @@ type Carrier struct {
 	conn           *websocket.Conn
 	sendMask       *acrypto.WireMask
 	recvMask       *acrypto.WireMask
-	highCh         chan []byte
-	bulkCh         chan []byte
+	highCh         chan queuedPacket
+	bulkCh         chan queuedPacket
 	pongCh         chan struct{}
 	onWritten      atomic.Value // func(int)
+	queueTelemetry atomic.Pointer[QueueTelemetry]
 	gotFirst       atomic.Bool
 	degraded       atomic.Bool
 	closed         atomic.Bool
 	closeOne       sync.Once
 	closeCh        chan struct{}
 	lastReadDeadNs atomic.Int64
+}
+
+// SetQueueTelemetry attaches an optional passive QueueTelemetry observer (zero behavior change).
+func (c *Carrier) SetQueueTelemetry(qt *QueueTelemetry) {
+	c.queueTelemetry.Store(qt)
 }
 
 var nextCarrierID atomic.Uint64
@@ -843,8 +854,8 @@ func WrapConnWithWireMask(conn *websocket.Conn, ep Endpoint, psk []byte, maskID 
 		conn:     conn,
 		sendMask: sendMask,
 		recvMask: recvMask,
-		highCh:   make(chan []byte, 256),
-		bulkCh:   make(chan []byte, 8),
+		highCh:   make(chan queuedPacket, 256),
+		bulkCh:   make(chan queuedPacket, 8),
 		pongCh:   make(chan struct{}, 1),
 		closeCh:  make(chan struct{}),
 	}
@@ -864,7 +875,19 @@ func WrapConnWithWireMask(conn *websocket.Conn, ep Endpoint, psk []byte, maskID 
 
 func (c *Carrier) writerLoop() {
 	var lastDeadline time.Time
-	writeBin := func(data []byte) bool {
+	writeBin := func(item queuedPacket, high bool) bool {
+		data := item.data
+		n := len(data)
+		if qt := c.queueTelemetry.Load(); qt != nil {
+			if item.enqMonoNs > 0 {
+				age := time.Duration(MonotonicNowNs() - item.enqMonoNs)
+				if age < 0 {
+					age = 0
+				}
+				qt.RecordEnqueueToWriter(0, high, age)
+			}
+			qt.AddOutstandingBytes(-int64(n))
+		}
 		t0 := time.Now()
 		if t0.Sub(lastDeadline) > time.Second {
 			_ = c.conn.SetWriteDeadline(t0.Add(30 * time.Second))
@@ -881,7 +904,6 @@ func (c *Carrier) writerLoop() {
 		if pooled != nil {
 			ReleaseFrameBuf(pooled)
 		}
-		n := len(data)
 		ReleaseFrameBuf(data)
 		if err != nil {
 			_ = c.Close()
@@ -899,8 +921,8 @@ func (c *Carrier) writerLoop() {
 		select {
 		case <-c.closeCh:
 			return
-		case data := <-c.highCh:
-			if !writeBin(data) {
+		case item := <-c.highCh:
+			if !writeBin(item, true) {
 				return
 			}
 			continue
@@ -910,12 +932,12 @@ func (c *Carrier) writerLoop() {
 		select {
 		case <-c.closeCh:
 			return
-		case data := <-c.highCh:
-			if !writeBin(data) {
+		case item := <-c.highCh:
+			if !writeBin(item, true) {
 				return
 			}
-		case data := <-c.bulkCh:
-			if !writeBin(data) {
+		case item := <-c.bulkCh:
+			if !writeBin(item, false) {
 				return
 			}
 		}
@@ -1268,16 +1290,28 @@ func (c *Carrier) WritePacketPriority(data []byte, high bool) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
+	qt := c.queueTelemetry.Load()
+	var enqNs int64
+	if qt != nil {
+		enqNs = MonotonicNowNs()
+	}
+	item := queuedPacket{data: data, enqMonoNs: enqNs}
 	if high {
 		select {
-		case c.highCh <- data:
+		case c.highCh <- item:
+			if qt != nil {
+				qt.AddOutstandingBytes(int64(len(data)))
+			}
 			return nil
 		case <-c.closeCh:
 			return net.ErrClosed
 		}
 	}
 	select {
-	case c.bulkCh <- data:
+	case c.bulkCh <- item:
+		if qt != nil {
+			qt.AddOutstandingBytes(int64(len(data)))
+		}
 		return nil
 	case <-c.closeCh:
 		return net.ErrClosed
