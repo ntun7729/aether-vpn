@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +17,25 @@ import (
 
 	"github.com/aether-vpn/aether/core/carrier"
 )
+
+var serverFirstChunkIW10 atomic.Bool
+
+func init() {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("AETHER_FIRST_CHUNK_IW10")))
+	if v == "1" || v == "true" || v == "yes" || v == "on" {
+		serverFirstChunkIW10.Store(true)
+	}
+}
+
+// SetServerFirstChunkIW10 toggles the opt-in 8 KiB server chunk #0 IW10 cap (disabled by default).
+func SetServerFirstChunkIW10(enabled bool) {
+	serverFirstChunkIW10.Store(enabled)
+}
+
+// ServerFirstChunkIW10Enabled reports whether the opt-in 8 KiB server chunk #0 IW10 cap is enabled.
+func ServerFirstChunkIW10Enabled() bool {
+	return serverFirstChunkIW10.Load()
+}
 
 type dummyAddr string
 
@@ -544,10 +565,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		chunk := p
 		maxChunk := MaxChunkPayload
-		// Cap ONLY the server's very first encrypted chunk at 8 KiB and flush immediately so
-		// fresh/idle 1500B-MTU TCP connections (IW10 ≈ 14.4 KiB) deliver and AEAD-decrypt the
-		// first useful payload in RTT #1 instead of waiting a second RTT for a 32 KiB tag.
-		firstServerIW10 := st.isServer && st.txChunks == 0
+		// Opt-in experiment (disabled by default): cap ONLY the server's very first encrypted chunk
+		// at 8 KiB and flush immediately so fresh/idle 1500B-MTU TCP connections (IW10 ≈ 14.4 KiB)
+		// deliver and AEAD-decrypt the first useful payload in RTT #1.
+		firstServerIW10 := st.isServer && st.txChunks == 0 && ServerFirstChunkIW10Enabled()
 		if firstServerIW10 && maxChunk > 8192 {
 			maxChunk = 8192
 		}

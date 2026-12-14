@@ -1057,6 +1057,17 @@ func (ps PaddingShaper) PadForOpen() int {
 }
 
 func (ps PaddingShaper) PlanChunks(data []byte, chunkIdx uint32) (chunks [][]byte, pads []int) {
+	return ps.PlanChunksWithFirstCap(data, chunkIdx, 0)
+}
+
+// PlanChunksWithFirstCap splits data into wire chunks and assigns padding lengths using each
+// chunk's actual outgoing index. When firstCap > 0 and chunkIdx == 0, only chunk #0 is capped
+// to firstCap bytes before padding is planned so chunk #1 and all subsequent chunks receive
+// their configured padding policy at their true outgoing indices.
+func (ps PaddingShaper) PlanChunksWithFirstCap(data []byte, chunkIdx uint32, firstCap int) (chunks [][]byte, pads []int) {
+	if len(data) == 0 {
+		return nil, nil
+	}
 	padMode := strings.ToLower(strings.TrimSpace(ps.PaddingMode))
 	morph := strings.ToLower(strings.TrimSpace(ps.MorphMode))
 	if padMode == "" {
@@ -1069,6 +1080,9 @@ func (ps PaddingShaper) PlanChunks(data []byte, chunkIdx uint32) (chunks [][]byt
 		curIdx := chunkIdx
 		for len(rem) > 0 && curIdx < openingPhaseChunks {
 			sliceLen := 110 + mathrand.IntN(201)
+			if curIdx == 0 && firstCap > 0 && sliceLen > firstCap {
+				sliceLen = firstCap
+			}
 			if sliceLen > len(rem) || curIdx == openingPhaseChunks-1 {
 				sliceLen = len(rem)
 			}
@@ -1087,13 +1101,14 @@ func (ps PaddingShaper) PlanChunks(data []byte, chunkIdx uint32) (chunks [][]byt
 		return chunks, pads
 	}
 
-	if len(data) == 0 {
-		return nil, nil
-	}
 	rem := data
 	curIdx := chunkIdx
 	for len(rem) > 0 {
-		n := min(len(rem), MaxChunkPayload)
+		limit := MaxChunkPayload
+		if curIdx == 0 && firstCap > 0 && firstCap < limit {
+			limit = firstCap
+		}
+		n := min(len(rem), limit)
 		chunks = append(chunks, rem[:n])
 		pads = append(pads, ps.padForChunk(n, curIdx, padMode, morph))
 		rem = rem[n:]

@@ -3,6 +3,7 @@ package carrier
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -16,6 +17,14 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
+
+var extraTestRootCAs atomic.Pointer[x509.CertPool]
+
+// SetExtraRootCAsForTesting installs a custom root CA pool for local loopback QUIC/HTTP3
+// integration tests while preserving full TLS certificate verification. Pass nil to clear.
+func SetExtraRootCAsForTesting(pool *x509.CertPool) {
+	extraTestRootCAs.Store(pool)
+}
 
 // ---------------------------------------------------------------------------
 // SHARED-QUIC ZERO-HoL HTTP/3 CONNECTION POOL
@@ -504,6 +513,7 @@ func dialFreshSharedH3(ctx context.Context, ep Endpoint, host, port string, time
 		NextProtos:                     []string{http3.NextProtoH3},
 		ClientSessionCache:             quicSessionCache,
 		EncryptedClientHelloConfigList: echList,
+		RootCAs:                        extraTestRootCAs.Load(),
 	}
 
 	dialOne := func(attemptCtx context.Context, targetAddr string) (*quic.Conn, error) {

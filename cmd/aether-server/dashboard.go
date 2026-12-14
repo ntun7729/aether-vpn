@@ -539,6 +539,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		"dns_cache_size":    s.udpDNSCache.Size(),
 		"dns_cache_hit_pct": hitPct,
 		"adblock_stats":     s.adblockMgr.Stats(),
+		"tcp_notsent_lowat": GetTCPLowatStatus(),
 		"cf_tunnel": func() CloudflaredStatus {
 			if s.cfMgr != nil {
 				return s.cfMgr.Status()

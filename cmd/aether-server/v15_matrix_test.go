@@ -3,11 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +24,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 
 	"github.com/aether-vpn/aether/core/carrier"
 	"github.com/aether-vpn/aether/core/session"
@@ -419,6 +428,44 @@ type throttledRelay struct {
 	ulLast   time.Time
 	burstCap float64
 	closed   atomic.Bool
+
+	dlQueuedBytes     atomic.Int64
+	dlPeakQueuedBytes atomic.Int64
+	ulQueuedBytes     atomic.Int64
+	ulPeakQueuedBytes atomic.Int64
+}
+
+type relayBacklogSnap struct {
+	DLQueuedBytes     int64
+	DLPeakQueuedBytes int64
+	ULQueuedBytes     int64
+	ULPeakQueuedBytes int64
+}
+
+func (r *throttledRelay) ResetPeaks() {
+	r.dlPeakQueuedBytes.Store(r.dlQueuedBytes.Load())
+	r.ulPeakQueuedBytes.Store(r.ulQueuedBytes.Load())
+}
+
+func (r *throttledRelay) BacklogSnapshot() relayBacklogSnap {
+	return relayBacklogSnap{
+		DLQueuedBytes:     r.dlQueuedBytes.Load(),
+		DLPeakQueuedBytes: r.dlPeakQueuedBytes.Load(),
+		ULQueuedBytes:     r.ulQueuedBytes.Load(),
+		ULPeakQueuedBytes: r.ulPeakQueuedBytes.Load(),
+	}
+}
+
+func updatePeakInt64(peak *atomic.Int64, cur int64) {
+	for {
+		old := peak.Load()
+		if cur <= old {
+			return
+		}
+		if peak.CompareAndSwap(old, cur) {
+			return
+		}
+	}
 }
 
 func startThrottledRelay(t *testing.T, upstream string, mbps float64, oneWay time.Duration) *throttledRelay {
@@ -535,7 +582,19 @@ func (r *throttledRelay) handle(client net.Conn) {
 					timer := time.NewTimer(wait)
 					<-timer.C
 				}
+				if isDL {
+					r.dlQueuedBytes.Add(-int64(len(ch.data)))
+				} else {
+					r.ulQueuedBytes.Add(-int64(len(ch.data)))
+				}
 				if _, werr := dst.Write(ch.data); werr != nil {
+					for rem := range q {
+						if isDL {
+							r.dlQueuedBytes.Add(-int64(len(rem.data)))
+						} else {
+							r.ulQueuedBytes.Add(-int64(len(rem.data)))
+						}
+					}
 					return
 				}
 			}
@@ -551,10 +610,22 @@ func (r *throttledRelay) handle(client net.Conn) {
 				r.takeTokens(isDL, n)
 				cp := make([]byte, n)
 				copy(cp, buf[:n])
+				if isDL {
+					cur := r.dlQueuedBytes.Add(int64(n))
+					updatePeakInt64(&r.dlPeakQueuedBytes, cur)
+				} else {
+					cur := r.ulQueuedBytes.Add(int64(n))
+					updatePeakInt64(&r.ulPeakQueuedBytes, cur)
+				}
 				chunk := delayedChunk{data: cp, deliverAt: time.Now().Add(r.oneWay)}
 				select {
 				case q <- chunk:
 				case <-stopWriter:
+					if isDL {
+						r.dlQueuedBytes.Add(-int64(n))
+					} else {
+						r.ulQueuedBytes.Add(-int64(n))
+					}
 					close(q)
 					wwg.Wait()
 					return
@@ -909,6 +980,48 @@ func TestLoadedProbeGateFailsOnInjectedClosedEcho(t *testing.T) {
 	}
 }
 
+type observedHTTPReq struct {
+	Host      string
+	Proto     string
+	ProtoMaj  int
+	Path      string
+	IsUpgrade bool
+}
+
+type pathObserverHandler struct {
+	next http.Handler
+	mu   sync.Mutex
+	reqs []observedHTTPReq
+}
+
+func (h *pathObserverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	isUp := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	h.mu.Lock()
+	h.reqs = append(h.reqs, observedHTTPReq{
+		Host:      strings.ToLower(strings.TrimSpace(r.Host)),
+		Proto:     r.Proto,
+		ProtoMaj:  r.ProtoMajor,
+		Path:      r.URL.Path,
+		IsUpgrade: isUp,
+	})
+	h.mu.Unlock()
+	h.next.ServeHTTP(w, r)
+}
+
+func (h *pathObserverHandler) Reset() {
+	h.mu.Lock()
+	h.reqs = nil
+	h.mu.Unlock()
+}
+
+func (h *pathObserverHandler) Snapshot() []observedHTTPReq {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cp := make([]observedHTTPReq, len(h.reqs))
+	copy(cp, h.reqs)
+	return cp
+}
+
 // TestV15SixteenMbpsBottleneckThroughputAndBufferbloat benchmarks all 8 transports (Spectra H2,
 // Spectra Split, Quanta, Strata, PHANTOM, Vortex, Helix, WS, and H3 cleartext fallback) over a
 // chunk-size-independent 16 Mbps / 40ms RTT relay with strict probe error and sample enforcement.
@@ -923,11 +1036,12 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 
 	srv := NewServer(psk, "v15-bench-admin", "/ws/sync", true, false, false, []string{"1.1.1.1:53"}, "")
 	defer srv.CloseAll()
+	obs := &pathObserverHandler{next: srv}
 
 	h2cProtocols := new(http.Protocols)
 	h2cProtocols.SetHTTP1(true)
 	h2cProtocols.SetUnencryptedHTTP2(true)
-	tsrv := httptest.NewUnstartedServer(srv)
+	tsrv := httptest.NewUnstartedServer(obs)
 	tsrv.Config.Protocols = h2cProtocols
 	tsrv.Start()
 	defer tsrv.Close()
@@ -1048,6 +1162,8 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			obs.Reset()
+			relay.ResetPeaks()
 			mgr, err := session.NewClientManager(session.ClientConfig{
 				PSK:           psk,
 				Carriers:      tc.carriers,
@@ -1107,15 +1223,69 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 				if em.SplitOpensH2+em.SplitOpensH3 < 2 || em.SplitFirstPayloadUs.TotalCount < 2 {
 					t.Fatalf("[%s] expected both split legs exercised (opens>=2, firstPayload>=2), got %+v", tc.name, em)
 				}
+				reqs := obs.Snapshot()
+				var sawUploadHost, sawDownloadHost int
+				for _, rq := range reqs {
+					if strings.HasPrefix(rq.Host, "127.0.0.1:") {
+						sawUploadHost++
+					} else if strings.HasPrefix(rq.Host, "localhost:") {
+						sawDownloadHost++
+					}
+				}
+				if sawUploadHost == 0 || sawDownloadHost == 0 {
+					t.Fatalf("[%s] server did not observe both split hosts: 127.0.0.1=%d localhost=%d (reqs=%+v)",
+						tc.name, sawUploadHost, sawDownloadHost, reqs)
+				}
 			} else if strings.HasPrefix(tc.name, "spectra_h2") {
 				if em, ok := mgr.SpectraEdgeMetrics(); ok && (em.SplitOpensH2+em.SplitOpensH3) != 0 {
 					t.Fatalf("[%s] ordinary spectra_h2 unexpectedly used split opens: %+v", tc.name, em)
 				}
 			}
+			if tc.name == "h3_cleartext_ws_fallback_2c" {
+				// On cleartext ws:// URLs, Transport="h3" falls back via DialVortexH3 to Vortex TCP
+				// (h2c on /ws/sync/vortex), NOT native QUIC/H3 and NOT WebSocket. Assert the concrete
+				// server-observed route and HTTP version honestly.
+				reqs := obs.Snapshot()
+				var sawVortexTCP, sawH3, sawWS int
+				for _, rq := range reqs {
+					if rq.ProtoMaj == 3 {
+						sawH3++
+					}
+					if rq.IsUpgrade {
+						sawWS++
+					}
+					if srv.matchTunnelRoute(rq.Path) == "vortex" && (rq.ProtoMaj == 2 || rq.ProtoMaj == 1) {
+						sawVortexTCP++
+					}
+				}
+				if sawVortexTCP == 0 || sawH3 != 0 || sawWS != 0 {
+					t.Fatalf("[%s] unexpected server-observed cleartext fallback carrier: vortexTCP=%d h3=%d ws=%d (reqs=%+v)",
+						tc.name, sawVortexTCP, sawH3, sawWS, reqs)
+				}
+			}
+			logOutlierDiag := func() {
+				rb := relay.BacklogSnapshot()
+				var cliQ, srvQ carrier.QueueTelemetrySnapshot
+				if cs, cerr := mgr.Session(); cerr == nil && cs != nil {
+					cliQ = cs.QueueMetricsSnapshot()
+					srv.mu.Lock()
+					if ss := srv.sessions[cs.ID]; ss != nil && ss.sess != nil {
+						srvQ = ss.sess.QueueMetricsSnapshot()
+					}
+					srv.mu.Unlock()
+				}
+				t.Logf("[%s] spike-diag: relay(dl_peak=%dB dl_live=%dB ul_peak=%dB) | cli(out_peak=%dB high_max=%dus bulk_max=%dus) | srv(out_peak=%dB high_max=%dus bulk_max=%dus)",
+					tc.name, rb.DLPeakQueuedBytes, rb.DLQueuedBytes, rb.ULPeakQueuedBytes,
+					cliQ.PeakOutstandingBytes, cliQ.EnqueueToWriterHigh.MaxUs, cliQ.EnqueueToWriterBulk.MaxUs,
+					srvQ.PeakOutstandingBytes, srvQ.EnqueueToWriterHigh.MaxUs, srvQ.EnqueueToWriterBulk.MaxUs)
+			}
 			t.Logf("[%s] path=%s | %.2f Mbps in %v | open_handle=%dms first_payload=%dms idle=%dms smoke_floor(p50=%d p95=%d max=%d)ms (%d probes, 0 errs) | carriers=%d win=%dKB fecK=%d",
 				tc.name, st.ActiveTransport, res.mbps, res.elapsed.Round(time.Millisecond),
 				res.openHandleMs, res.firstPayloadMs, res.idleMs, res.p50LoadedMs, res.p95LoadedMs, res.maxLoadedMs, res.probeSamples,
 				st.ActiveCarriers, st.WindowBDPBytes/1024, st.FECActiveK)
+			if res.maxLoadedMs > 300 {
+				logOutlierDiag()
+			}
 			if res.mbps < tc.minMbps {
 				t.Fatalf("[%s] throughput collapsed under 16 Mbps cap: %.2f Mbps (want >= %.1f)", tc.name, res.mbps, tc.minMbps)
 			}
@@ -1221,5 +1391,211 @@ func TestServerStageTelemetryInjectedDelayIsolation(t *testing.T) {
 	}
 	if srvSnap.UpstreamReply.Count < 1 || srvSnap.UpstreamReply.LastUs < 40_000 {
 		t.Fatalf("expected injected 50ms delay in UpstreamReply (>=40ms), got %+v", srvSnap.UpstreamReply)
+	}
+}
+
+func generateLoopbackTestTLS(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+		IsCA:         true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	tlsCert := tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+		Leaf:        cert,
+	}
+	return tlsCert, pool
+}
+
+// TestNativeHTTP3AndSplitDomainPathVerification verifies real negotiated HTTP/3.0 over UDP/QUIC
+// (using an ephemeral loopback CA with full TLS verification) for Vortex H3, Spectra Edge H3,
+// Spectra Split-Domain H3 (asserting concrete server-observed requests on both upload and download
+// hosts), and Quanta H3.
+func TestNativeHTTP3AndSplitDomainPathVerification(t *testing.T) {
+	const psk = "r12-native-h3-split-verify-psk-0123"
+	echoHost, echoPort, stopEcho := startEchoTCP(t)
+	defer stopEcho()
+
+	srv := NewServer(psk, "r12-h3-admin", "/ws/sync", true, false, false, []string{"1.1.1.1:53"}, "")
+	defer srv.CloseAll()
+	obs := &pathObserverHandler{next: srv}
+
+	tlsCert, rootPool := generateLoopbackTestTLS(t)
+	carrier.SetExtraRootCAsForTesting(rootPool)
+	t.Cleanup(func() { carrier.SetExtraRootCAsForTesting(nil) })
+
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	qtr := &quic.Transport{Conn: udpConn}
+	h3TLS := http3.ConfigureTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS13,
+	})
+	qln, err := qtr.ListenEarly(h3TLS, &quic.Config{
+		MaxIdleTimeout:     30 * time.Second,
+		EnableDatagrams:    true,
+		MaxIncomingStreams: 256,
+	})
+	if err != nil {
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		t.Fatalf("ListenEarly: %v", err)
+	}
+	h3Srv := &http3.Server{
+		Handler:         obs,
+		EnableDatagrams: true,
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = h3Srv.ServeListener(qln)
+	}()
+	t.Cleanup(func() {
+		_ = h3Srv.Close()
+		_ = qln.Close()
+		_ = qtr.Close()
+		_ = udpConn.Close()
+		<-serveDone
+	})
+
+	_, portStr, err := net.SplitHostPort(udpConn.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	ipURL := "https://127.0.0.1:" + portStr + "/ws/sync"
+	localURL := "https://localhost:" + portStr + "/ws/sync"
+
+	cases := []struct {
+		name           string
+		ep             carrier.Endpoint
+		wantRoute      string
+		wantSplitHosts bool
+	}{
+		{
+			name:      "vortex_native_h3",
+			ep:        carrier.Endpoint{Name: "h3-vtx", URL: ipURL, Transport: "h3", ALPNMode: "h3", WireMask: true},
+			wantRoute: "vortex",
+		},
+		{
+			name:      "spectra_edge_native_h3",
+			ep:        carrier.Endpoint{Name: "sp-h3", URL: ipURL, Transport: "spectra", SpectraMode: "edge", ALPNMode: "h3"},
+			wantRoute: "spectra",
+		},
+		{
+			name: "spectra_split_native_h3",
+			ep: carrier.Endpoint{
+				Name: "sp-split-h3", URL: ipURL, Transport: "spectra", SpectraMode: "edge", ALPNMode: "h3",
+				DomainMode: "split", UploadURL: ipURL, DownloadURL: localURL,
+			},
+			wantRoute:      "spectra",
+			wantSplitHosts: true,
+		},
+		{
+			name:      "quanta_native_h3",
+			ep:        carrier.Endpoint{Name: "qn-h3", URL: ipURL, Transport: "quanta", ALPNMode: "h3"},
+			wantRoute: "quanta",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs.Reset()
+			mgr, err := session.NewClientManager(session.ClientConfig{
+				PSK:       psk,
+				Carriers:  1,
+				Cipher:    "xchacha20-poly1305",
+				PQLevel:   "768",
+				Endpoints: []carrier.Endpoint{tc.ep},
+			}, nil)
+			if err != nil {
+				t.Fatalf("NewClientManager: %v", err)
+			}
+			defer mgr.Close()
+
+			sctx, scancel := context.WithTimeout(context.Background(), 6*time.Second)
+			if err := mgr.Start(sctx); err != nil {
+				scancel()
+				t.Fatalf("mgr.Start: %v", err)
+			}
+			scancel()
+
+			octx, ocancel := context.WithTimeout(context.Background(), 5*time.Second)
+			st, err := mgr.OpenStream(octx, echoHost, echoPort)
+			ocancel()
+			if err != nil {
+				t.Fatalf("OpenStream: %v", err)
+			}
+			msg := []byte("HELLO-NATIVE-H3-" + tc.name)
+			if _, err := st.Write(msg); err != nil {
+				_ = st.Close()
+				t.Fatalf("Write: %v", err)
+			}
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(st, got); err != nil {
+				_ = st.Close()
+				t.Fatalf("ReadFull: %v", err)
+			}
+			_ = st.Close()
+			if !bytes.Equal(got, msg) {
+				t.Fatalf("echo mismatch: got %q want %q", got, msg)
+			}
+
+			reqs := obs.Snapshot()
+			var h3Matches, nonH3, ipHostH3, localHostH3 int
+			for _, rq := range reqs {
+				if rq.ProtoMaj == 3 {
+					if srv.matchTunnelRoute(rq.Path) == tc.wantRoute {
+						h3Matches++
+					}
+					if strings.HasPrefix(rq.Host, "127.0.0.1:") {
+						ipHostH3++
+					} else if strings.HasPrefix(rq.Host, "localhost:") {
+						localHostH3++
+					}
+				} else {
+					nonH3++
+				}
+			}
+			if h3Matches == 0 || nonH3 != 0 {
+				t.Fatalf("[%s] expected pure negotiated HTTP/3.0 on route=%s: h3Matches=%d nonH3=%d reqs=%+v",
+					tc.name, tc.wantRoute, h3Matches, nonH3, reqs)
+			}
+			if tc.wantSplitHosts {
+				if ipHostH3 == 0 || localHostH3 == 0 {
+					t.Fatalf("[%s] expected server-observed HTTP/3.0 on BOTH split hosts: 127.0.0.1=%d localhost=%d reqs=%+v",
+						tc.name, ipHostH3, localHostH3, reqs)
+				}
+				if em, ok := mgr.SpectraEdgeMetrics(); !ok || em.SplitOpensH3 < 1 {
+					t.Fatalf("[%s] expected Spectra SplitOpensH3 >= 1, got ok=%v em=%+v", tc.name, ok, em)
+				}
+			}
+			t.Logf("[%s] verified server-observed HTTP/3.0 (matches=%d ipHost=%d localHost=%d nonH3=%d, ActiveTransport=%s)",
+				tc.name, h3Matches, ipHostH3, localHostH3, nonH3, mgr.Stats().ActiveTransport)
+		})
 	}
 }

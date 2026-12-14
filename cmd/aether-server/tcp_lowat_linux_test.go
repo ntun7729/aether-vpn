@@ -32,13 +32,8 @@ func TestListenServerTCPNotsentLowat(t *testing.T) {
 		return val
 	}
 
-	t.Run("default_128KiB", func(t *testing.T) {
-		t.Setenv("TCP_NOTSENT_LOWAT_KB", "")
-		ln, err := listenServerTCP("127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listenServerTCP: %v", err)
-		}
-		defer ln.Close()
+	dialOnce := func(t *testing.T, ln net.Listener) (net.Conn, net.Conn) {
+		t.Helper()
 		accepted := make(chan net.Conn, 1)
 		go func() {
 			c, aerr := ln.Accept()
@@ -50,11 +45,47 @@ func TestListenServerTCPNotsentLowat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Dial: %v", err)
 		}
-		defer cli.Close()
 		srv := <-accepted
+		return cli, srv
+	}
+
+	t.Run("default_disabled", func(t *testing.T) {
+		t.Setenv("TCP_NOTSENT_LOWAT_KB", "")
+		if got := configuredTCPNotsentLowatBytes(); got != 0 {
+			t.Fatalf("default configuredTCPNotsentLowatBytes=%d want 0", got)
+		}
+		ln, err := listenServerTCP("127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listenServerTCP: %v", err)
+		}
+		defer ln.Close()
+		cli, srv := dialOnce(t, ln)
+		defer cli.Close()
 		defer srv.Close()
-		if got := readLowat(t, srv); got != defaultTCPNotsentLowatB {
-			t.Fatalf("TCP_NOTSENT_LOWAT=%d want %d", got, defaultTCPNotsentLowatB)
+
+		st := GetTCPLowatStatus()
+		if !st.Supported || st.ConfiguredBytes != 0 || st.SampledConns < 1 || st.SetErrors != 0 {
+			t.Fatalf("unexpected default TCPLowatStatus: %+v", st)
+		}
+	})
+
+	t.Run("opt_in_128KiB_and_status", func(t *testing.T) {
+		t.Setenv("TCP_NOTSENT_LOWAT_KB", "128")
+		ln, err := listenServerTCP("127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listenServerTCP: %v", err)
+		}
+		defer ln.Close()
+		cli, srv := dialOnce(t, ln)
+		defer cli.Close()
+		defer srv.Close()
+
+		if got := readLowat(t, srv); got != 128*1024 {
+			t.Fatalf("TCP_NOTSENT_LOWAT=%d want %d", got, 128*1024)
+		}
+		st := GetTCPLowatStatus()
+		if !st.Supported || st.ConfiguredBytes != 128*1024 || st.EffectiveBytes != 128*1024 || st.SampledConns < 1 || st.SetErrors != 0 {
+			t.Fatalf("unexpected 128KiB TCPLowatStatus: %+v", st)
 		}
 	})
 

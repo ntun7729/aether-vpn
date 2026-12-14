@@ -8,12 +8,33 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/aether-vpn/aether/core/carrier"
 )
+
+var serverFirstChunkIW10 atomic.Bool
+
+func init() {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("AETHER_FIRST_CHUNK_IW10")))
+	if v == "1" || v == "true" || v == "yes" || v == "on" {
+		serverFirstChunkIW10.Store(true)
+	}
+}
+
+// SetServerFirstChunkIW10 toggles the opt-in 8 KiB server chunk #0 IW10 cap (disabled by default).
+func SetServerFirstChunkIW10(enabled bool) {
+	serverFirstChunkIW10.Store(enabled)
+}
+
+// ServerFirstChunkIW10Enabled reports whether the opt-in 8 KiB server chunk #0 IW10 cap is enabled.
+func ServerFirstChunkIW10Enabled() bool {
+	return serverFirstChunkIW10.Load()
+}
 
 type dummyAddr string
 
@@ -629,23 +650,15 @@ func (s *Stream) Write(p []byte) (int, error) {
 	if s.shaperFn != nil {
 		shaper = s.shaperFn()
 	}
-	chunks, pads := shaper.PlanChunks(p, s.txChunks)
-	// Cap ONLY the server's very first encrypted chunk at 8 KiB and flush immediately so
-	// fresh/idle 1500B-MTU TCP connections (IW10 ≈ 14.4 KiB) deliver and AEAD-decrypt the
-	// first useful payload in RTT #1 instead of waiting a second RTT for a 32 KiB tag.
-	firstServerIW10 := s.isServer && s.txChunks == 0 && len(chunks) > 0 && len(chunks[0]) > 8192
-	if firstServerIW10 {
-		first := chunks[0][:8192]
-		rest := chunks[0][8192:]
-		newChunks := make([][]byte, 0, len(chunks)+1)
-		newPads := make([]int, 0, len(pads)+1)
-		newChunks = append(newChunks, first, rest)
-		newPads = append(newPads, pads[0], 0)
-		newChunks = append(newChunks, chunks[1:]...)
-		newPads = append(newPads, pads[1:]...)
-		chunks = newChunks
-		pads = newPads
+	// Opt-in experiment (disabled by default): cap ONLY the server's very first encrypted chunk at
+	// 8 KiB inside the chunk planner so chunk #1+ keep full configured padding at their true indices
+	// while fresh/idle 1500B-MTU TCP connections (IW10 ≈ 14.4 KiB) can decrypt chunk #0 in RTT #1.
+	firstCap := 0
+	if s.isServer && s.txChunks == 0 && ServerFirstChunkIW10Enabled() {
+		firstCap = 8192
 	}
+	chunks, pads := shaper.PlanChunksWithFirstCap(p, s.txChunks, firstCap)
+	firstServerIW10 := firstCap > 0 && len(p) > firstCap && len(chunks) > 1
 	startIdx := 0
 
 	if !s.isServer && !s.openedFlag.Load() {
