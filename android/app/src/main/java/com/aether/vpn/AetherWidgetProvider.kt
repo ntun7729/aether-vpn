@@ -86,20 +86,39 @@ class AetherWidgetProvider : AppWidgetProvider() {
                     )
                 }
 
-                val (statusText, statusColor, btnText) = when {
-                    connecting -> Triple("LINKING...", Color.parseColor("#FBBF24"), "CANCEL")
-                    isRun -> Triple("ENCRYPTED", Color.parseColor("#34D399"), "STOP")
-                    else -> Triple("DISCONNECTED", Color.parseColor("#A1A1AA"), "CONNECT")
+                val svc = AetherServiceStateStore.snapshot
+                val effectiveSvc = svc.copy(
+                    connecting = connecting || svc.connecting,
+                    liveRateLine = speedLine ?: svc.liveRateLine
+                )
+                val display = resolveDisplayState(
+                    cfg = cfg,
+                    service = effectiveSvc,
+                    telemetry = HorizonTelemetrySample(running = isRun, activeTransport = svc.activeTransport),
+                    nowElapsedMs = android.os.SystemClock.elapsedRealtime()
+                )
+                val statusText = display.widgetStatus
+                val statusColor = when (display.phase) {
+                    ConnectionPhase.CONNECTED -> Color.parseColor("#8AF0D2")
+                    ConnectionPhase.CONNECTING,
+                    ConnectionPhase.RECONNECTING,
+                    ConnectionPhase.OFFLINE,
+                    ConnectionPhase.DISCONNECTING -> Color.parseColor("#FFCF84")
+                    ConnectionPhase.FAILED -> Color.parseColor("#FFAB99")
+                    else -> Color.parseColor("#A1C6FF")
                 }
-                val btnTextColor = when {
-                    connecting -> Color.parseColor("#FBBF24")
-                    isRun -> Color.parseColor("#FB7185")
-                    else -> Color.parseColor("#34D399")
+                val btnText = display.widgetAction
+                val btnTextColor = when (display.phase) {
+                    ConnectionPhase.CONNECTED -> Color.parseColor("#FFAB99")
+                    ConnectionPhase.CONNECTING,
+                    ConnectionPhase.RECONNECTING,
+                    ConnectionPhase.OFFLINE,
+                    ConnectionPhase.DISCONNECTING -> Color.parseColor("#FFCF84")
+                    else -> Color.parseColor("#8AF0D2")
                 }
-                val resolvedSpeedLine = speedLine ?: if (isRun) {
-                    AetherVpnService.liveTileSubtitle.ifBlank { "Multi-Path Active" }
-                } else {
-                    "Tap to secure traffic"
+                val resolvedSpeedLine = speedLine ?: when (display.phase) {
+                    ConnectionPhase.CONNECTED -> svc.liveRateLine.ifBlank { display.routeSubtitle }
+                    else -> display.subtitle
                 }
 
                 for (id in ids) {

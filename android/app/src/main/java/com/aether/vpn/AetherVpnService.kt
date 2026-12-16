@@ -269,13 +269,31 @@ class AetherVpnService : VpnService() {
         val action = intent?.action ?: ACTION_START
         when (action) {
             ACTION_STOP -> {
+                if (AetherServiceStateStore.snapshot.disconnecting) {
+                    return START_NOT_STICKY
+                }
                 val prevGen = sessionGen.get()
                 val gen = sessionGen.incrementAndGet()
+                val cmdId = AetherServiceStateStore.nextCommandId()
                 stopPending.set(true)
                 isConnecting = false
                 lastError = null
                 connectedSinceElapsedMs = 0L
-                liveTileSubtitle = ""
+                liveTileSubtitle = "Disconnecting"
+                AetherServiceStateStore.update { cur ->
+                    cur.copy(
+                        commandId = cmdId,
+                        connecting = false,
+                        reconnecting = false,
+                        disconnecting = true,
+                        networkOffline = false,
+                        networkHandoffConfirmed = false,
+                        tunnelReady = false,
+                        lastError = null,
+                        liveRateLine = ""
+                    )
+                }
+                refreshQuickTile()
                 saveWasConnected(false)
                 stopLiveNotifLoop()
                 cancelOlderDialAsync(prevGen)
@@ -291,14 +309,32 @@ class AetherVpnService : VpnService() {
             ACTION_RECONNECT -> {
                 val prevGen = sessionGen.get()
                 val gen = sessionGen.incrementAndGet()
+                val cmdId = AetherServiceStateStore.nextCommandId()
+                val prevAlias = AetherServiceStateStore.snapshot.activeEndpointAlias.takeIf { it.isNotBlank() }
                 stopPending.set(false)
                 isConnecting = true
                 lastError = null
                 connectedSinceElapsedMs = 0L
-                liveTileSubtitle = "Reconnecting..."
+                liveTileSubtitle = "Reconnecting"
+                AetherServiceStateStore.update { cur ->
+                    cur.copy(
+                        commandId = cmdId,
+                        connecting = false,
+                        reconnecting = true,
+                        disconnecting = false,
+                        networkOffline = false,
+                        networkHandoffConfirmed = false,
+                        tunnelReady = false,
+                        connectedSinceElapsedMs = 0L,
+                        lastError = null,
+                        previousEndpointAlias = prevAlias ?: cur.previousEndpointAlias,
+                        liveRateLine = ""
+                    )
+                }
                 stopLiveNotifLoop()
-                if (!startForegroundCompat("AetherVPN", "Reconnecting tunnel...")) {
+                if (!startForegroundCompat("AetherVPN · Reconnecting", "Re-establishing tunnel")) {
                     isConnecting = false
+                    AetherServiceStateStore.update { it.copy(reconnecting = false, lastError = lastError) }
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
@@ -307,7 +343,7 @@ class AetherVpnService : VpnService() {
                 vpnExecutor.execute {
                     if (sessionGen.get() != gen) return@execute
                     stopTunnelInternal(removeForeground = false)
-                    startTunnelInternal(gen, startId)
+                    startTunnelInternal(gen, startId, cmdId)
                 }
                 return START_STICKY
             }
@@ -316,15 +352,30 @@ class AetherVpnService : VpnService() {
                 val isBootStart = action == ACTION_BOOT_START
                 // Ignore duplicate tap while already connecting (unless a STOP was pending)
                 if (isConnecting && !stopPending.get()) {
-                    startForegroundCompat("AetherVPN", if (isBootStart) "Waiting for network after boot..." else "Connecting encrypted tunnel...")
+                    startForegroundCompat("AetherVPN · Connecting", if (isBootStart) "Waiting for network after boot" else "Establishing encrypted tunnel")
                     return START_STICKY
                 }
                 val gen = sessionGen.incrementAndGet()
+                val cmdId = AetherServiceStateStore.nextCommandId()
                 isConnecting = true
                 lastError = null
-                liveTileSubtitle = if (isBootStart) "Waiting for network..." else "Connecting..."
-                if (!startForegroundCompat("AetherVPN", if (isBootStart) "Waiting for network after boot..." else "Connecting encrypted tunnel...")) {
+                liveTileSubtitle = if (isBootStart) "Waiting for network" else "Connecting"
+                AetherServiceStateStore.update { cur ->
+                    cur.copy(
+                        commandId = cmdId,
+                        connecting = true,
+                        reconnecting = false,
+                        disconnecting = false,
+                        networkOffline = isBootStart,
+                        networkHandoffConfirmed = false,
+                        tunnelReady = false,
+                        lastError = null,
+                        liveRateLine = ""
+                    )
+                }
+                if (!startForegroundCompat("AetherVPN · Connecting", if (isBootStart) "Waiting for network after boot" else "Establishing encrypted tunnel")) {
                     isConnecting = false
+                    AetherServiceStateStore.update { it.copy(connecting = false, lastError = lastError) }
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
@@ -346,6 +397,16 @@ class AetherVpnService : VpnService() {
                         prevNotifRx = 0L
                         prevNotifTx = 0L
                         liveTileSubtitle = "Connected"
+                        AetherServiceStateStore.update { cur ->
+                            cur.copy(
+                                serviceRunning = true,
+                                tunnelReady = true,
+                                connecting = false,
+                                reconnecting = false,
+                                disconnecting = false,
+                                networkOffline = false
+                            )
+                        }
                         startLiveNotifLoop(gen)
                         refreshQuickTile()
                         return@execute
@@ -355,7 +416,7 @@ class AetherVpnService : VpnService() {
                         waitForBootNetwork(gen)
                         if (sessionGen.get() != gen) return@execute
                     }
-                    startTunnelInternal(gen, startId)
+                    startTunnelInternal(gen, startId, cmdId)
                 }
                 return START_STICKY
             }
@@ -435,7 +496,8 @@ class AetherVpnService : VpnService() {
         }
     }
 
-    private fun startTunnelInternal(gen: Long, startId: Int) {
+    private fun startTunnelInternal(gen: Long, startId: Int, cmdId: Long = AetherServiceStateStore.currentCommandId()) {
+        val startNetGen = AetherServiceStateStore.currentNetworkGen()
         var detachedFd = -1
         try {
             if (sessionGen.get() != gen) return
@@ -565,7 +627,7 @@ class AetherVpnService : VpnService() {
                 dialingGen.compareAndSet(gen, 0L)
             }
 
-            if (sessionGen.get() != gen) {
+            if (sessionGen.get() != gen || !AetherServiceStateStore.shouldAcceptCallback(cmdId, AetherServiceStateStore.currentCommandId(), startNetGen, AetherServiceStateStore.currentNetworkGen())) {
                 stopTunnelInternal(removeForeground = false)
                 return
             }
@@ -583,7 +645,24 @@ class AetherVpnService : VpnService() {
             prevNotifTx = 0L
             prevNotifRx = 0L
             prevNotifAt = SystemClock.elapsedRealtime()
+            val alias = resolveSavedRouteAlias(cfg)
             liveTileSubtitle = "Connected"
+            AetherServiceStateStore.update { cur ->
+                cur.copy(
+                    commandId = cmdId,
+                    serviceRunning = true,
+                    tunnelReady = true,
+                    connecting = false,
+                    reconnecting = false,
+                    disconnecting = false,
+                    networkOffline = false,
+                    networkHandoffConfirmed = false,
+                    connectedSinceElapsedMs = connectedSinceElapsedMs,
+                    lastError = null,
+                    activeEndpointAlias = alias,
+                    previousEndpointAlias = null
+                )
+            }
             registerRoamingCallback()
             startLiveNotifLoop(gen)
             refreshQuickTile()
@@ -603,6 +682,20 @@ class AetherVpnService : VpnService() {
                 val msg = t.message ?: t.toString()
                 if (!msg.contains("cancel", ignoreCase = true)) {
                     lastError = msg
+                }
+                AetherServiceStateStore.update { cur ->
+                    cur.copy(
+                        serviceRunning = false,
+                        tunnelReady = false,
+                        connecting = false,
+                        reconnecting = false,
+                        disconnecting = false,
+                        networkOffline = false,
+                        networkHandoffConfirmed = false,
+                        connectedSinceElapsedMs = 0L,
+                        lastError = lastError,
+                        liveRateLine = ""
+                    )
                 }
                 stopTunnelInternal(removeForeground = true)
                 stopSelf(startId)
@@ -688,14 +781,23 @@ class AetherVpnService : VpnService() {
                 val nextTitle = "AetherVPN · $badges"
                 val nextText = if (localBlocked > 0L) "↓ $dlStr  ↑ $ulStr · $localBlocked blocked" else "↓ $dlStr  ↑ $ulStr"
                 val prevSub = liveTileSubtitle
+                val rateSummary = "↓ $dlStr · ↑ $ulStr"
                 liveTileSubtitle = "$tr · ↓$dlStr"
+                AetherServiceStateStore.update { cur ->
+                    cur.copy(
+                        serviceRunning = true,
+                        tunnelReady = true,
+                        activeTransport = tr,
+                        liveRateLine = rateSummary
+                    )
+                }
 
                 if (nextTitle != lastNotifTitle || nextText != lastNotifText) {
                     updateNotificationIfCurrent(gen, nextTitle, nextText)
                 }
                 notifTickCount++
                 if (notifTickCount == 1 || notifTickCount % 3 == 0) {
-                    AetherWidgetProvider.updateAllWidgets(this, running = true, connecting = false, speedLine = "↓ $dlStr · ↑ $ulStr")
+                    AetherWidgetProvider.updateAllWidgets(this, running = true, connecting = false, speedLine = rateSummary)
                     if (liveTileSubtitle != prevSub) {
                         try {
                             TileService.requestListeningState(this, ComponentName(this, AetherTileService::class.java))
@@ -766,7 +868,26 @@ class AetherVpnService : VpnService() {
                     try {
                         Aethermobile.setNetworkProfile(netTag)
                         if (shouldRoam && Aethermobile.isRunning()) {
+                            val roamNetGen = AetherServiceStateStore.nextNetworkGen()
+                            AetherServiceStateStore.update { cur ->
+                                cur.copy(
+                                    networkGen = roamNetGen,
+                                    networkOffline = false,
+                                    reconnecting = true,
+                                    networkHandoffConfirmed = true,
+                                    liveRateLine = ""
+                                )
+                            }
+                            refreshQuickTile()
                             Aethermobile.onNetworkChanged()
+                            AetherServiceStateStore.update { cur ->
+                                if (cur.networkGen == roamNetGen && Aethermobile.isRunning()) {
+                                    cur.copy(reconnecting = false, networkHandoffConfirmed = false, tunnelReady = true)
+                                } else cur
+                            }
+                            refreshQuickTile()
+                        } else if (Aethermobile.isRunning()) {
+                            AetherServiceStateStore.update { it.copy(networkOffline = false) }
                         }
                     } catch (_: Throwable) {
                     }
@@ -788,7 +909,24 @@ class AetherVpnService : VpnService() {
                     try {
                         Aethermobile.setNetworkProfile(netTag)
                         if (Aethermobile.isRunning()) {
+                            val roamNetGen = AetherServiceStateStore.nextNetworkGen()
+                            AetherServiceStateStore.update { cur ->
+                                cur.copy(
+                                    networkGen = roamNetGen,
+                                    networkOffline = false,
+                                    reconnecting = true,
+                                    networkHandoffConfirmed = true,
+                                    liveRateLine = ""
+                                )
+                            }
+                            refreshQuickTile()
                             Aethermobile.onNetworkChanged()
+                            AetherServiceStateStore.update { cur ->
+                                if (cur.networkGen == roamNetGen && Aethermobile.isRunning()) {
+                                    cur.copy(reconnecting = false, networkHandoffConfirmed = false, tunnelReady = true)
+                                } else cur
+                            }
+                            refreshQuickTile()
                         }
                     } catch (_: Throwable) {
                     }
@@ -824,17 +962,32 @@ class AetherVpnService : VpnService() {
             }
 
             override fun onLost(network: Network) {
+                var lostActive = false
                 synchronized(cbLock) {
                     if (lastNetwork == network) {
                         lastNetwork = null
                         networkLostPending = true
                         lastLinkSignature = ""
                         lastRoamedHandle = -1L
+                        lostActive = true
                         try {
                             setUnderlyingNetworks(null)
                         } catch (_: Throwable) {
                         }
                     }
+                }
+                if (lostActive) {
+                    val lostNetGen = AetherServiceStateStore.nextNetworkGen()
+                    AetherServiceStateStore.update { cur ->
+                        cur.copy(
+                            networkGen = lostNetGen,
+                            networkOffline = true,
+                            networkHandoffConfirmed = false,
+                            autoRetryActive = true,
+                            liveRateLine = ""
+                        )
+                    }
+                    refreshQuickTile()
                 }
             }
         }
@@ -925,6 +1078,19 @@ class AetherVpnService : VpnService() {
         systemLockdownEnabled = false
         systemAlwaysOnEnabled = false
         if (removeForeground) {
+            AetherServiceStateStore.update { cur ->
+                cur.copy(
+                    serviceRunning = false,
+                    tunnelReady = false,
+                    connecting = false,
+                    reconnecting = false,
+                    disconnecting = false,
+                    networkOffline = false,
+                    networkHandoffConfirmed = false,
+                    connectedSinceElapsedMs = 0L,
+                    liveRateLine = ""
+                )
+            }
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } catch (_: Throwable) {

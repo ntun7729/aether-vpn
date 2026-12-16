@@ -85,6 +85,10 @@ jobs:
           echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/aether-release.p12"
           chmod 600 "$RUNNER_TEMP/aether-release.p12"
 
+      - name: Run Android JVM Unit Tests
+        working-directory: android
+        run: gradle testDebugUnitTest
+
       - name: Build Signed Android Release APK
         working-directory: android
         env:

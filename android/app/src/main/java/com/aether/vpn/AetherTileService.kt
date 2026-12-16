@@ -112,13 +112,21 @@ class AetherTileService : TileService() {
             } catch (_: Throwable) {
                 false
             }
-            val active = running || AetherVpnService.isConnecting
-            val sub = when {
-                AetherVpnService.isConnecting -> "Connecting..."
-                running -> AetherVpnService.liveTileSubtitle.ifBlank { "Connected" }
-                else -> "Tap to connect"
-            }
-            updateTileUi(active = active, subtitle = sub)
+            val cfg = ConfigStore.load(this)
+            val svc = AetherServiceStateStore.snapshot
+            val display = resolveDisplayState(
+                cfg = cfg,
+                service = svc,
+                telemetry = HorizonTelemetrySample(running = running, activeTransport = svc.activeTransport),
+                nowElapsedMs = android.os.SystemClock.elapsedRealtime()
+            )
+            val active = display.phase in setOf(
+                ConnectionPhase.CONNECTED,
+                ConnectionPhase.CONNECTING,
+                ConnectionPhase.RECONNECTING,
+                ConnectionPhase.OFFLINE
+            )
+            updateTileUi(active = active, subtitle = display.tileSubtitle)
         }
     }
 

@@ -242,7 +242,9 @@ data class AetherConfig(
     val cfScanCount: Int = 50,    // number of IPs to sample across CIDRs (10..500)
     val accentTheme: String = "emerald", // emerald | cyan | amber | violet | crimson | titanium | dynamic | monochrome
     val amoledBlack: Boolean = false,
-    val reducedMotion: Boolean = false
+    val reducedMotion: Boolean = false,
+    val themeMode: String = "dark", // system | dark | light (Horizon appearance mode)
+    val useLegacyUi: Boolean = false // temporary rollback flag to Build 67 UI until parity verification completes
 ) {
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
         "spectra" -> copy(
@@ -1223,7 +1225,11 @@ object ConfigStore {
             cfScanCount = p.getInt("cf_scan_count", 50).coerceIn(10, 500),
             accentTheme = p.getString("accent_theme", "emerald") ?: "emerald",
             amoledBlack = p.getBoolean("amoled_black", false),
-            reducedMotion = p.getBoolean("reduced_motion", false)
+            reducedMotion = p.getBoolean("reduced_motion", false),
+            themeMode = (p.getString("theme_mode", "dark") ?: "dark").lowercase(Locale.US).let {
+                if (it in setOf("system", "dark", "light")) it else "dark"
+            },
+            useLegacyUi = p.getBoolean("use_legacy_ui", false)
         )
     }
 
@@ -1309,6 +1315,8 @@ object ConfigStore {
             .putString("accent_theme", cfg.accentTheme)
             .putBoolean("amoled_black", cfg.amoledBlack)
             .putBoolean("reduced_motion", cfg.reducedMotion)
+            .putString("theme_mode", cfg.themeMode)
+            .putBoolean("use_legacy_ui", cfg.useLegacyUi)
             .apply()
     }
 }
