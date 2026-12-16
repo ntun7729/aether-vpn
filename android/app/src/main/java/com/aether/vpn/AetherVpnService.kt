@@ -45,6 +45,7 @@ class AetherVpnService : VpnService() {
         const val ACTION_BOOT_START = "com.aether.vpn.BOOT_START"
         const val ACTION_STOP = "com.aether.vpn.STOP"
         const val ACTION_RECONNECT = "com.aether.vpn.RECONNECT"
+        const val EXTRA_COMMAND_ID = "com.aether.vpn.EXTRA_COMMAND_ID"
         private const val CHANNEL_ID = "aether_vpn_channel"
         private const val NOTIF_ID = 1001
 
@@ -309,7 +310,8 @@ class AetherVpnService : VpnService() {
             ACTION_RECONNECT -> {
                 val prevGen = sessionGen.get()
                 val gen = sessionGen.incrementAndGet()
-                val cmdId = AetherServiceStateStore.nextCommandId()
+                val providedCmd = intent?.getLongExtra(EXTRA_COMMAND_ID, 0L) ?: 0L
+                val cmdId = if (providedCmd > 0L) AetherServiceStateStore.adoptCommandId(providedCmd) else AetherServiceStateStore.nextCommandId()
                 val prevAlias = AetherServiceStateStore.snapshot.activeEndpointAlias.takeIf { it.isNotBlank() }
                 stopPending.set(false)
                 isConnecting = true
@@ -356,7 +358,8 @@ class AetherVpnService : VpnService() {
                     return START_STICKY
                 }
                 val gen = sessionGen.incrementAndGet()
-                val cmdId = AetherServiceStateStore.nextCommandId()
+                val providedCmd = intent?.getLongExtra(EXTRA_COMMAND_ID, 0L) ?: 0L
+                val cmdId = if (providedCmd > 0L) AetherServiceStateStore.adoptCommandId(providedCmd) else AetherServiceStateStore.nextCommandId()
                 isConnecting = true
                 lastError = null
                 liveTileSubtitle = if (isBootStart) "Waiting for network" else "Connecting"

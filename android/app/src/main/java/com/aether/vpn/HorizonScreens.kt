@@ -1309,12 +1309,18 @@ private fun HorizonRoutesScreen(
                 color = hc.textSecondary
             )
 
-            // Recovery card if a route switch failed
-            if (display.phase == ConnectionPhase.FAILED && previousServerNode != null) {
+            // Recovery card if a route switch failed OR connected via fallback instead of target
+            if (previousServerNode != null &&
+                (display.phase == ConnectionPhase.FAILED || display.usingFallbackLabel != null)
+            ) {
                 HorizonBannerCard(
-                    title = "Couldn't reach ${display.routeAlias}",
-                    body = display.sanitizedError ?: "The previous route is still available.",
-                    accent = hc.errorAccent,
+                    title = display.usingFallbackLabel ?: "Couldn't reach ${display.routeAlias}",
+                    body = if (display.usingFallbackLabel != null) {
+                        "The requested server was unavailable, so Aether connected via fallback. Restore your previous server pair anytime."
+                    } else {
+                        display.sanitizedError ?: "The previous route is still available."
+                    },
+                    accent = if (display.usingFallbackLabel != null) hc.workingAccent else hc.errorAccent,
                     primaryLabel = "Return to ${previousServerNode.name}",
                     onPrimary = { onReturnToPreviousServer(previousServerNode) }
                 )

@@ -21,6 +21,13 @@ enum class ConnectionPhase {
     DISCONNECTING
 }
 
+enum class RouteSwitchOutcome {
+    PENDING,
+    CONFIRMED_TARGET,
+    USING_FALLBACK,
+    SUPERSEDED
+}
+
 @Immutable
 data class PendingRouteSwitch(
     val confirmedPrimaryId: String = "",
@@ -30,6 +37,8 @@ data class PendingRouteSwitch(
     val targetId: String = "",
     val targetUrl: String = "",
     val commandId: Long = 0L,
+    val networkGen: Long = 0L,
+    val retiredSuperseded: Boolean = false,
     val startedAtMs: Long = 0L
 )
 
@@ -43,6 +52,8 @@ fun encodePendingRouteSwitch(pending: PendingRouteSwitch?): String {
         put("target_id", pending.targetId)
         put("target_url", pending.targetUrl)
         put("command_id", pending.commandId)
+        put("network_gen", pending.networkGen)
+        put("retired_superseded", pending.retiredSuperseded)
         put("started_at_ms", pending.startedAtMs)
     }.toString()
 }
@@ -63,10 +74,64 @@ fun decodePendingRouteSwitch(raw: String?): PendingRouteSwitch? {
             targetId = j.optNonNullString("target_id", "").trim(),
             targetUrl = targetUrl,
             commandId = j.optLong("command_id", 0L),
+            networkGen = j.optLong("network_gen", 0L),
+            retiredSuperseded = j.optBoolean("retired_superseded", false),
             startedAtMs = j.optLong("started_at_ms", 0L)
         )
     } catch (_: Throwable) {
         null
+    }
+}
+
+fun endpointMatchesTarget(connectedEndpoint: String, targetUrl: String): Boolean {
+    val conn = connectedEndpoint.trim()
+    val target = targetUrl.trim()
+    if (conn.isEmpty() || target.isEmpty()) return false
+    if (conn.equals("connected", ignoreCase = true) || conn.equals("disconnected", ignoreCase = true)) return false
+    if (conn.equals(target, ignoreCase = true)) return true
+    val connHost = try { URI(conn).host?.trim().orEmpty() } catch (_: Throwable) { conn }
+    val targetHost = try { URI(target).host?.trim().orEmpty() } catch (_: Throwable) { target }
+    return connHost.isNotEmpty() && targetHost.isNotEmpty() && connHost.equals(targetHost, ignoreCase = true)
+}
+
+/**
+ * Evaluates a pending route switch strictly against the actual service command token,
+ * generation readiness, and connected target endpoint.
+ * - Never confirms a zero command ID or a mismatched/newer unrelated command ID.
+ * - Never clears a pending switch when a fallback endpoint connected instead of the target.
+ * - Explicitly marks superseded switches so their unconfirmed target is never promoted.
+ */
+fun reconcilePendingRouteSwitch(
+    pending: PendingRouteSwitch?,
+    service: ServiceStateSnapshot,
+    telemetry: HorizonTelemetrySample
+): RouteSwitchOutcome {
+    if (pending == null) return RouteSwitchOutcome.PENDING
+    if (pending.retiredSuperseded) return RouteSwitchOutcome.SUPERSEDED
+    // A zero command ID cannot confirm a switch; require a real bound service command token.
+    if (pending.commandId <= 0L) return RouteSwitchOutcome.PENDING
+    // A later unrelated command supersedes this pending switch without promoting its target!
+    if (service.commandId > pending.commandId) return RouteSwitchOutcome.SUPERSEDED
+    // Wait until the exact bound command token is active and path-ready on a non-stale generation.
+    if (service.commandId != pending.commandId) return RouteSwitchOutcome.PENDING
+    if (service.networkGen < pending.networkGen) return RouteSwitchOutcome.PENDING
+    val readyNow = service.serviceRunning &&
+        service.tunnelReady &&
+        !service.reconnecting &&
+        !service.disconnecting &&
+        telemetry.running &&
+        telemetry.pathReady &&
+        telemetry.roamConfirmedGeneration >= service.pendingRoamGen
+    if (!readyNow) return RouteSwitchOutcome.PENDING
+    return if (endpointMatchesTarget(telemetry.endpoint, pending.targetUrl)) {
+        RouteSwitchOutcome.CONFIRMED_TARGET
+    } else if (telemetry.endpoint.isNotBlank() &&
+        !telemetry.endpoint.equals("connected", ignoreCase = true) &&
+        !telemetry.endpoint.equals("disconnected", ignoreCase = true)
+    ) {
+        RouteSwitchOutcome.USING_FALLBACK
+    } else {
+        RouteSwitchOutcome.PENDING
     }
 }
 
@@ -79,6 +144,7 @@ fun beginRouteSwitch(
     cfg: AetherConfig,
     targetNode: ServerNode,
     commandId: Long,
+    networkGen: Long = 0L,
     existingPending: PendingRouteSwitch? = null,
     nowMs: Long = System.currentTimeMillis()
 ): Pair<AetherConfig, PendingRouteSwitch> {
@@ -104,6 +170,8 @@ fun beginRouteSwitch(
         targetId = targetNode.id,
         targetUrl = nextPrimary,
         commandId = commandId,
+        networkGen = networkGen,
+        retiredSuperseded = false,
         startedAtMs = nowMs
     )
     return cfg.copy(primaryUrl = nextPrimary, fallbackUrl = nextFallback) to pending
@@ -183,6 +251,13 @@ object AetherServiceStateStore {
 
     fun nextCommandId(): Long = commandCounter.incrementAndGet()
     fun currentCommandId(): Long = commandCounter.get()
+    fun adoptCommandId(id: Long): Long {
+        while (true) {
+            val cur = commandCounter.get()
+            if (id <= cur) return id
+            if (commandCounter.compareAndSet(cur, id)) return id
+        }
+    }
     fun nextNetworkGen(): Long = networkGenCounter.incrementAndGet()
     fun currentNetworkGen(): Long = networkGenCounter.get()
 
@@ -294,6 +369,7 @@ data class AetherDisplayState(
     val elapsedSec: Long?,
     val routeAlias: String,
     val previousRouteAlias: String?,
+    val usingFallbackLabel: String?,
     val routeSubtitle: String,
     val routeRttText: String,
     val downRateText: String,
@@ -593,7 +669,8 @@ fun resolveDisplayState(
     appliedSplitAppMode: String? = null,
     appliedBypassLan: Boolean? = null,
     hasOtherPendingConfigChanges: Boolean = false,
-    serverSyncFailed: Boolean = false
+    serverSyncFailed: Boolean = false,
+    pendingRouteSwitch: PendingRouteSwitch? = null
 ): AetherDisplayState {
     val usable = hasUsableProfile(cfg)
     val sanitizedErr = sanitizeConnectionError(service.lastError)
@@ -700,8 +777,13 @@ fun resolveDisplayState(
 
     val protoName = humanTransportName(cfg.transport)
     val carrierName = humanCarrierLabel(telemetry.activeTransport, telemetry.realityActive)
+    val switchOutcome = reconcilePendingRouteSwitch(pendingRouteSwitch, service, telemetry)
+    val usingFallbackLabel = if (isConnected && switchOutcome == RouteSwitchOutcome.USING_FALLBACK) {
+        "Using fallback $routeAlias"
+    } else null
     val routeSubtitle = when {
         phase == ConnectionPhase.NO_PROFILE -> "No server configured"
+        usingFallbackLabel != null -> "$usingFallbackLabel · $protoName"
         isConnected && carrierName.isNotBlank() -> "$protoName · $carrierName"
         isConnected -> "$protoName · Checking connection"
         phase == ConnectionPhase.RECONNECTING && !service.previousEndpointAlias.isNullOrBlank() ->
@@ -776,6 +858,7 @@ fun resolveDisplayState(
         elapsedSec = elapsedSec,
         routeAlias = routeAlias,
         previousRouteAlias = service.previousEndpointAlias,
+        usingFallbackLabel = usingFallbackLabel,
         routeSubtitle = routeSubtitle,
         routeRttText = routeRttText,
         downRateText = downRateText,

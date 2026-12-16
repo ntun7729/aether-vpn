@@ -177,6 +177,10 @@ type ClientSession struct {
 	ctrlMu       sync.Mutex
 	ctrl         *ctrlPipe
 	reconnecting atomic.Bool
+	roamMu       sync.Mutex
+	roamActive   bool
+	roamWait     chan struct{}
+	roamErr      error
 	ctrlHiCh     chan ctrlMsg // High-priority: Ping, Pong, Sync, Rekey, DNS (53), small gaming/VoIP UDP
 	ctrlSendCh   chan ctrlMsg // Bulk UDP (e.g. YouTube QUIC UDP/443)
 	lastCtrlRxNs atomic.Int64
@@ -1312,17 +1316,96 @@ func (s *ClientSession) pingAndRekeyLoop() {
 }
 
 func (s *ClientSession) reconnectControl(makeBeforeBreak bool) {
-	if s.closed.Load() || !s.reconnecting.CompareAndSwap(false, true) {
-		return
+	_ = s.reconnectControlSync(s.ctx, makeBeforeBreak)
+}
+
+func (s *ClientSession) reconnectControlSync(ctx context.Context, makeBeforeBreak bool) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
 	}
-	defer s.reconnecting.Store(false)
+	if ctx == nil {
+		ctx = s.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Join an equivalent in-flight control reconnect; if the prior attempt was canceled
+	// (e.g. superseded by our newer roam) while our ctx is still live, loop and start fresh!
+	var waitCh chan struct{}
+	for {
+		s.roamMu.Lock()
+		if s.closed.Load() {
+			s.roamMu.Unlock()
+			return ErrSessionClosed
+		}
+		if s.roamActive && s.roamWait != nil {
+			prevWait := s.roamWait
+			s.roamMu.Unlock()
+			var sDone <-chan struct{}
+			if s.ctx != nil {
+				sDone = s.ctx.Done()
+			}
+			select {
+			case <-prevWait:
+				s.roamMu.Lock()
+				err := s.roamErr
+				s.roamMu.Unlock()
+				if err == nil {
+					return nil
+				}
+				if errors.Is(err, context.Canceled) && ctx.Err() == nil && !s.closed.Load() {
+					continue
+				}
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-sDone:
+				return ErrSessionClosed
+			}
+		}
+		waitCh = make(chan struct{})
+		s.roamActive = true
+		s.roamWait = waitCh
+		s.roamErr = nil
+		s.reconnecting.Store(true)
+		s.roamMu.Unlock()
+		break
+	}
+
+	var resErr error
+	defer func() {
+		s.roamMu.Lock()
+		s.roamErr = resErr
+		s.roamActive = false
+		s.reconnecting.Store(false)
+		close(waitCh)
+		s.roamMu.Unlock()
+	}()
+
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	opCtx, opCancel := context.WithCancel(baseCtx)
+	stopBridge := context.AfterFunc(ctx, opCancel)
+	defer func() {
+		stopBridge()
+		opCancel()
+	}()
+
+	dialTimeout := s.dialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = 8 * time.Second
+	}
 
 	var lastErr error
-	for attempt := 0; attempt < 3 && !s.closed.Load(); attempt++ {
+	for attempt := 0; attempt < 3 && !s.closed.Load() && opCtx.Err() == nil; attempt++ {
 		if attempt > 0 {
 			select {
-			case <-s.ctx.Done():
-				return
+			case <-opCtx.Done():
+				resErr = opCtx.Err()
+				return resErr
 			case <-time.After(time.Duration(attempt*300) * time.Millisecond):
 			}
 		}
@@ -1332,12 +1415,12 @@ func (s *ClientSession) reconnectControl(makeBeforeBreak bool) {
 		if s.dialControlFn != nil {
 			dialFn = s.dialControlFn
 		}
-		dctx, dcancel := context.WithTimeout(s.ctx, s.dialTimeout)
+		dctx, dcancel := context.WithTimeout(opCtx, dialTimeout)
 		cp, _, _, _, err := dialFn(dctx, tryH3, ModeResume)
 		dcancel()
-		if err != nil && tryH3 && !errors.Is(err, ErrUnknownSession) && s.ctx.Err() == nil && plan.AllowsH2Fallback() {
+		if err != nil && tryH3 && !errors.Is(err, ErrUnknownSession) && opCtx.Err() == nil && plan.AllowsH2Fallback() {
 			// Fallback to H2 only when permitted by effective policy and context is live.
-			dctx2, dcancel2 := context.WithTimeout(s.ctx, s.dialTimeout)
+			dctx2, dcancel2 := context.WithTimeout(opCtx, dialTimeout)
 			cp, _, _, _, err = dialFn(dctx2, false, ModeResume)
 			dcancel2()
 			if err == nil {
@@ -1345,7 +1428,7 @@ func (s *ClientSession) reconnectControl(makeBeforeBreak bool) {
 				s.activeTransport.Store("quanta-h2")
 			}
 		}
-		if err == nil && cp != nil {
+		if err == nil && cp != nil && !s.closed.Load() && opCtx.Err() == nil {
 			s.ctrlMu.Lock()
 			old := s.ctrl
 			s.ctrl = cp
@@ -1362,7 +1445,14 @@ func (s *ClientSession) reconnectControl(makeBeforeBreak bool) {
 				}
 			}
 			_ = s.sendPingNow()
-			return
+			resErr = nil
+			return nil
+		}
+		if err == nil && cp == nil {
+			err = errors.New("quanta: resume returned nil control pipe")
+		}
+		if err == nil && opCtx.Err() != nil {
+			err = opCtx.Err()
 		}
 		lastErr = err
 		if errors.Is(err, ErrUnknownSession) {
@@ -1370,11 +1460,19 @@ func (s *ClientSession) reconnectControl(makeBeforeBreak bool) {
 		}
 	}
 
-	// Session dead on server or unreachable -> notify ClientManager to failover/redial cleanly!
-	_ = lastErr
-	if !s.closed.Load() && s.onDead != nil {
+	if opCtx.Err() != nil {
+		resErr = opCtx.Err()
+		return resErr
+	}
+	if lastErr == nil {
+		lastErr = ErrSessionClosed
+	}
+	resErr = lastErr
+	// Session dead on server or unreachable -> notify ClientManager when not caller-canceled.
+	if !s.closed.Load() && ctx.Err() == nil && s.onDead != nil {
 		s.onDead()
 	}
+	return resErr
 }
 
 // SendUDP sends a UDP/DNS datagram over the Quanta control stream.
@@ -1418,14 +1516,72 @@ func (s *ClientSession) TriggerRoaming() {
 	if s.closed.Load() {
 		return
 	}
+	go func() {
+		_ = s.TriggerRoamingSync(s.ctx)
+	}()
+}
+
+// TriggerRoamingSync synchronously completes (or joins) authenticated control resumption on the new
+// network interface and returns nil ONLY after a verified replacement control channel is installed.
+func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
 	s.lastH3WarmNs.Store(0)
 	s.lastH2WarmNs.Store(0)
-	go func() {
-		s.reconnectControl(false)
-		if !s.closed.Load() && !s.splitDomain && s.useH3.Load() {
-			carrier.PrewarmSharedH3Lane(s.currentEndpoint(), s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+	if err := s.reconnectControlSync(ctx, false); err != nil {
+		return err
+	}
+	if !s.closed.Load() && !s.splitDomain && s.useH3.Load() {
+		go carrier.PrewarmSharedH3Lane(s.currentEndpoint(), s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+	}
+	return nil
+}
+
+// NewRoamTestSession builds a minimal Quanta ClientSession with a custom control dial hook for unit tests.
+func NewRoamTestSession(dialHook func(ctx context.Context) error) (*ClientSession, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &ClientSession{
+		ctx:         ctx,
+		cancel:      cancel,
+		dialTimeout: 5 * time.Second,
+	}
+	s.dialControlFn = func(c context.Context, _ bool, _ byte) (*ctrlPipe, [32]byte, bool, bool, error) {
+		if err := dialHook(c); err != nil {
+			return nil, [32]byte{}, false, false, err
 		}
-	}()
+		ulPr, ulPw := io.Pipe()
+		dlPr, dlPw := io.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, ulPr) }()
+		sc, serr := NewStreamCipher([32]byte{}, make([]byte, 12), acrypto.CipherXChaCha20, false, "ctrl")
+		if serr != nil {
+			return nil, [32]byte{}, false, false, serr
+		}
+		cp := &ctrlPipe{
+			pr:     ulPr,
+			pw:     ulPw,
+			dlBody: dlPr,
+			sc:     sc,
+			cancel: func() {
+				_ = ulPw.Close()
+				_ = ulPr.Close()
+				_ = dlPw.Close()
+				_ = dlPr.Close()
+			},
+		}
+		return cp, [32]byte{}, false, false, nil
+	}
+	return s, func() {
+		s.closed.Store(true)
+		cancel()
+		s.ctrlMu.Lock()
+		cp := s.ctrl
+		s.ctrl = nil
+		s.ctrlMu.Unlock()
+		if cp != nil {
+			cp.close()
+		}
+	}
 }
 
 // TriggerRekey forces an immediate forward-secret epoch ratchet (used by tests & manual rekey).
@@ -1572,7 +1728,9 @@ func (s *ClientSession) IsAlive() bool {
 func (s *ClientSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		s.cancel()
+		if s.cancel != nil {
+			s.cancel()
+		}
 		s.ctrlMu.Lock()
 		cp := s.ctrl
 		s.ctrl = nil

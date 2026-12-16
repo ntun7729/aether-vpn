@@ -197,7 +197,9 @@ type ClientManager struct {
 	roamCommandID      int64
 	roamState          string // ""/"connected" | "reconnecting" | "failed" | "stopped"
 	roamDebounceWindow time.Duration
+	roamCancel         context.CancelFunc
 	roamRecoverFn      func(ctx context.Context, gen uint64) error
+	roamFailoverFn     func(ctx context.Context, gen uint64) error
 
 	// Optional carrier rotation reservation & v3 drain coalescing (failure recovery is exempt).
 	optRotMu             sync.Mutex
@@ -773,14 +775,21 @@ func (m *ClientManager) RoamingStatus() NetworkTransitionResult {
 	}
 }
 
-func (m *ClientManager) finishRoamTransition(gen uint64, ok bool) bool {
+func (m *ClientManager) finishRoamTransition(gen uint64, cmdID int64, ok bool) bool {
 	m.roamStateMu.Lock()
 	defer m.roamStateMu.Unlock()
-	// Reject late completion after Close() or after a newer accepted roam generation!
-	if m.closed.Load() || m.roamGen != gen {
+	// Reject late completion after Close(), after a newer accepted roam generation, or mismatched command ID.
+	if m.closed.Load() || m.roamGen != gen || m.roamCommandID != cmdID {
 		return false
 	}
 	if ok {
+		m.mu.RLock()
+		hasLive := m.sess != nil || m.phantomSess != nil || m.quantaSess != nil || m.spectraSess != nil || m.roamRecoverFn != nil
+		m.mu.RUnlock()
+		if !hasLive {
+			m.roamState = "failed"
+			return false
+		}
 		m.roamConfirmedGen = gen
 		m.roamState = "connected"
 	} else {
@@ -848,13 +857,19 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 			PathReady:           ready,
 		}
 	}
+	if m.roamCancel != nil {
+		m.roamCancel()
+	}
+	roamCtx, roamCancel := context.WithCancel(m.ctx)
 	m.roamGen++
 	gen := m.roamGen
 	m.roamCommandID = commandID
 	m.roamState = "reconnecting"
+	m.roamCancel = roamCancel
 	m.roaming.Store(true)
 	m.lastRoamNs.Store(nowNs)
 	recoverHook := m.roamRecoverFn
+	failoverHook := m.roamFailoverFn
 	curConf := m.roamConfirmedGen
 	m.roamStateMu.Unlock()
 
@@ -875,7 +890,8 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 	}
 
 	if recoverHook != nil {
-		go func(myGen uint64) {
+		go func(myGen uint64, myCmd int64, rctx context.Context, rcancel context.CancelFunc) {
+			defer rcancel()
 			defer func() {
 				m.roamStateMu.Lock()
 				if m.roamGen == myGen {
@@ -883,9 +899,9 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 				}
 				m.roamStateMu.Unlock()
 			}()
-			err := recoverHook(m.ctx, myGen)
-			m.finishRoamTransition(myGen, err == nil)
-		}(gen)
+			err := recoverHook(rctx, myGen)
+			m.finishRoamTransition(myGen, myCmd, err == nil && rctx.Err() == nil)
+		}(gen, commandID, roamCtx, roamCancel)
 		return acceptedRes
 	}
 
@@ -912,55 +928,95 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 	}
 
 	if ss != nil {
-		go func(myGen uint64) {
+		go func(myGen uint64, myCmd int64, rctx context.Context, rcancel context.CancelFunc) {
+			defer rcancel()
 			defer releaseRoaming(myGen)
-			ss.TriggerRoaming()
-			m.lastRoamNs.Store(time.Now().UnixNano())
-			m.finishRoamTransition(myGen, !m.closed.Load() && m.ctx.Err() == nil)
-		}(gen)
+			err := ss.TriggerRoamingSync(rctx)
+			if errors.Is(err, spectra.ErrDirectRedialRequired) || (err != nil && rctx.Err() == nil && !m.closed.Load()) {
+				if failoverHook != nil {
+					err = failoverHook(rctx, myGen)
+				} else if hasEp && rctx.Err() == nil && !m.closed.Load() {
+					fctx, fcancel := context.WithTimeout(rctx, 15*time.Second)
+					err = m.failoverFor(fctx, true, nil, nil, nil, ss)
+					fcancel()
+				}
+			}
+			if err == nil && rctx.Err() == nil && !m.closed.Load() {
+				// Confirm session identity is still active on manager (either same resumed ss or newly installed replacement).
+				m.mu.RLock()
+				curSS := m.spectraSess
+				m.mu.RUnlock()
+				if curSS != nil {
+					m.lastRoamNs.Store(time.Now().UnixNano())
+					m.finishRoamTransition(myGen, myCmd, true)
+					return
+				}
+			}
+			m.finishRoamTransition(myGen, myCmd, false)
+		}(gen, commandID, roamCtx, roamCancel)
 		return acceptedRes
 	}
 	if qs != nil {
-		go func(myGen uint64) {
+		go func(myGen uint64, myCmd int64, rctx context.Context, rcancel context.CancelFunc) {
+			defer rcancel()
 			defer releaseRoaming(myGen)
-			qs.TriggerRoaming()
-			m.lastRoamNs.Store(time.Now().UnixNano())
-			m.finishRoamTransition(myGen, !m.closed.Load() && m.ctx.Err() == nil)
-		}(gen)
+			err := qs.TriggerRoamingSync(rctx)
+			if err != nil && rctx.Err() == nil && !m.closed.Load() {
+				if failoverHook != nil {
+					err = failoverHook(rctx, myGen)
+				} else if hasEp && rctx.Err() == nil && !m.closed.Load() {
+					fctx, fcancel := context.WithTimeout(rctx, 15*time.Second)
+					err = m.failoverFor(fctx, true, nil, nil, qs, nil)
+					fcancel()
+				}
+			}
+			if err == nil && rctx.Err() == nil && !m.closed.Load() {
+				m.mu.RLock()
+				curQS := m.quantaSess
+				m.mu.RUnlock()
+				if curQS != nil {
+					m.lastRoamNs.Store(time.Now().UnixNano())
+					m.finishRoamTransition(myGen, myCmd, true)
+					return
+				}
+			}
+			m.finishRoamTransition(myGen, myCmd, false)
+		}(gen, commandID, roamCtx, roamCancel)
 		return acceptedRes
 	}
 	if ps != nil && hasEp {
-		go func(myGen uint64) {
+		go func(myGen uint64, myCmd int64, rctx context.Context, rcancel context.CancelFunc) {
+			defer rcancel()
 			defer releaseRoaming(myGen)
 			// Make-Before-Break PHANTOM roaming: dial a fresh lane on the new Wi-Fi/5G interface,
 			// verify end-to-end encrypted data plane with PingLane, then immediately retire dead old lanes!
 			firstLaneID, err := m.attachExtraPhantomLaneWithID(ps, ep, 0)
 			if err != nil {
 				if ps.LaneCount() == 0 {
-					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+					ctx, cancel := context.WithTimeout(rctx, 15*time.Second)
 					ferr := m.failoverFor(ctx, true, nil, ps, nil, nil)
 					cancel()
-					m.finishRoamTransition(myGen, ferr == nil)
+					m.finishRoamTransition(myGen, myCmd, ferr == nil && rctx.Err() == nil)
 				} else {
 					ps.PingAllLanes()
-					m.finishRoamTransition(myGen, false)
+					m.finishRoamTransition(myGen, myCmd, false)
 				}
 				return
 			}
 			if _, perr := ps.PingLane(firstLaneID, 1500*time.Millisecond); perr != nil {
 				ps.RetireLane(firstLaneID)
 				if ps.LaneCount() == 0 {
-					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+					ctx, cancel := context.WithTimeout(rctx, 15*time.Second)
 					ferr := m.failoverFor(ctx, true, nil, ps, nil, nil)
 					cancel()
-					m.finishRoamTransition(myGen, ferr == nil)
+					m.finishRoamTransition(myGen, myCmd, ferr == nil && rctx.Err() == nil)
 				} else {
 					ps.PingAllLanes()
-					m.finishRoamTransition(myGen, false)
+					m.finishRoamTransition(myGen, myCmd, false)
 				}
 				return
 			}
-			if !m.finishRoamTransition(myGen, true) {
+			if !m.finishRoamTransition(myGen, myCmd, rctx.Err() == nil) {
 				ps.RetireLane(firstLaneID)
 				return
 			}
@@ -970,46 +1026,48 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 			for k := 0; k < missing; k++ {
 				go m.attachExtraPhantomLane(ps, ep, k+1)
 			}
-		}(gen)
+		}(gen, commandID, roamCtx, roamCancel)
 		return acceptedRes
 	}
 	if s == nil || !hasEp {
+		roamCancel()
 		releaseRoaming(gen)
-		m.finishRoamTransition(gen, false)
+		m.finishRoamTransition(gen, commandID, false)
 		return m.RoamingStatus()
 	}
-	go func(myGen uint64) {
+	go func(myGen uint64, myCmd int64, rctx context.Context, rcancel context.CancelFunc) {
+		defer rcancel()
 		defer releaseRoaming(myGen)
 		// Dial at least one fresh carrier on the new network first so live streams survive seamlessly.
 		firstNewID, err := m.attachExtraCarrierWithID(s, ep)
 		if err != nil {
 			if errors.Is(err, carrier.ErrUnknownSession) || s.ActiveCarriers() == 0 {
-				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+				ctx, cancel := context.WithTimeout(rctx, 15*time.Second)
 				ferr := m.failoverFor(ctx, true, s, nil, nil, nil)
 				cancel()
-				m.finishRoamTransition(myGen, ferr == nil)
+				m.finishRoamTransition(myGen, myCmd, ferr == nil && rctx.Err() == nil)
 				return
 			}
 			// Fall back to probing existing carriers if the new network isn't ready yet (don't stamp lastRoamNs so immediate retry succeeds!).
 			_ = s.Ping()
-			m.finishRoamTransition(myGen, false)
+			m.finishRoamTransition(myGen, myCmd, false)
 			return
 		}
 		// Make-Before-Break: verify end-to-end encrypted data plane on the new carrier before retiring old ones!
 		if _, perr := s.PingCarrier(firstNewID, 1500*time.Millisecond); perr != nil {
 			s.CloseCarrier(firstNewID)
 			if s.ActiveCarriers() == 0 {
-				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+				ctx, cancel := context.WithTimeout(rctx, 15*time.Second)
 				ferr := m.failoverFor(ctx, true, s, nil, nil, nil)
 				cancel()
-				m.finishRoamTransition(myGen, ferr == nil)
+				m.finishRoamTransition(myGen, myCmd, ferr == nil && rctx.Err() == nil)
 			} else {
 				_ = s.Ping()
-				m.finishRoamTransition(myGen, false)
+				m.finishRoamTransition(myGen, myCmd, false)
 			}
 			return
 		}
-		if !m.finishRoamTransition(myGen, true) {
+		if !m.finishRoamTransition(myGen, myCmd, rctx.Err() == nil) {
 			s.CloseCarrier(firstNewID)
 			return
 		}
@@ -1023,7 +1081,7 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 		for k := 0; k < missing; k++ {
 			go func() { _, _ = m.attachExtraCarrierWithID(s, ep) }()
 		}
-	}(gen)
+	}(gen, commandID, roamCtx, roamCancel)
 	return acceptedRes
 }
 
@@ -1375,6 +1433,10 @@ func (m *ClientManager) Close() error {
 		return nil
 	}
 	m.roamStateMu.Lock()
+	if m.roamCancel != nil {
+		m.roamCancel()
+		m.roamCancel = nil
+	}
 	m.roamGen++
 	m.roamState = "stopped"
 	m.roaming.Store(false)

@@ -358,30 +358,37 @@ class MainActivity : ComponentActivity() {
         captureDeepLink(intent)
     }
 
+    private var pendingStartCommandId: Long = 0L
+
     private val vpnPermLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             vpnPermissionDeclined.value = false
-            startVpnService()
+            val cmd = pendingStartCommandId
+            pendingStartCommandId = 0L
+            startVpnService(cmd)
         } else {
+            pendingStartCommandId = 0L
             vpnPermissionDeclined.value = true
         }
     }
 
-    private fun requestAndStartVpn() {
+    private fun requestAndStartVpn(commandId: Long = 0L) {
         vpnPermissionDeclined.value = false
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
+            pendingStartCommandId = commandId
             vpnPermLauncher.launch(prepareIntent)
         } else {
-            startVpnService()
+            startVpnService(commandId)
         }
     }
 
-    private fun startVpnService() {
+    private fun startVpnService(commandId: Long = 0L) {
         val intent = Intent(this, AetherVpnService::class.java).apply {
             action = AetherVpnService.ACTION_START
+            if (commandId > 0L) putExtra(AetherVpnService.EXTRA_COMMAND_ID, commandId)
         }
         try {
             startForegroundService(intent)
@@ -390,14 +397,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun reconnectVpnService() {
+    private fun reconnectVpnService(commandId: Long = 0L) {
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
+            pendingStartCommandId = commandId
             vpnPermLauncher.launch(prepareIntent)
             return
         }
         val intent = Intent(this, AetherVpnService::class.java).apply {
             action = AetherVpnService.ACTION_RECONNECT
+            if (commandId > 0L) putExtra(AetherVpnService.EXTRA_COMMAND_ID, commandId)
         }
         try {
             startForegroundService(intent)
@@ -449,6 +458,11 @@ class MainActivity : ComponentActivity() {
                     ConfigStore.save(this, cfg)
                     AetherWidgetProvider.updateAllWidgets(this)
                     reconnectVpnService()
+                },
+                onReconnectWithCommandId = { cfg, cmdId ->
+                    ConfigStore.save(this, cfg)
+                    AetherWidgetProvider.updateAllWidgets(this)
+                    reconnectVpnService(cmdId)
                 },
                 onDisconnect = { stopVpnService() }
             )
@@ -900,6 +914,7 @@ private fun AetherApp(
     onSave: (AetherConfig) -> Unit,
     onConnect: (AetherConfig) -> Unit,
     onReconnect: (AetherConfig) -> Unit,
+    onReconnectWithCommandId: (AetherConfig, Long) -> Unit,
     onDisconnect: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1206,14 +1221,25 @@ private fun AetherApp(
                 if (isRun) {
                     val parsedH = parseHorizonTelemetryJson(statsRaw, running = true)
                     horizonTelemetry = parsedH
-                    // Confirm pending route switch ONLY when Go reports pathReady on a matching commandId
+                    // Reconcile pending route switch strictly against exact command token, generation & target endpoint
                     val pend = pendingRouteSwitch
                     val svcNow = AetherServiceStateStore.snapshot
-                    if (pend != null && parsedH.pathReady && !svcNow.reconnecting && !svcNow.disconnecting &&
-                        (pend.commandId == 0L || svcNow.commandId >= pend.commandId)
-                    ) {
-                        pendingRouteSwitch = null
-                        ConfigStore.savePendingRouteSwitch(context, null)
+                    if (pend != null) {
+                        when (reconcilePendingRouteSwitch(pend, svcNow, parsedH)) {
+                            RouteSwitchOutcome.CONFIRMED_TARGET -> {
+                                pendingRouteSwitch = null
+                                ConfigStore.savePendingRouteSwitch(context, null)
+                            }
+                            RouteSwitchOutcome.SUPERSEDED -> {
+                                if (!pend.retiredSuperseded) {
+                                    val retired = pend.copy(retiredSuperseded = true)
+                                    pendingRouteSwitch = retired
+                                    ConfigStore.savePendingRouteSwitch(context, retired)
+                                }
+                            }
+                            RouteSwitchOutcome.USING_FALLBACK,
+                            RouteSwitchOutcome.PENDING -> Unit
+                        }
                     }
                 } else {
                     horizonTelemetry = HorizonTelemetrySample(running = false)
@@ -1612,7 +1638,8 @@ private fun AetherApp(
             nowElapsedMs,
             vpnPermissionDeclined,
             pendingConfigBannerDismissed,
-            serverSyncFailed
+            serverSyncFailed,
+            pendingRouteSwitch
         ) {
             resolveDisplayState(
                 cfg = cfg,
@@ -1624,7 +1651,8 @@ private fun AetherApp(
                 appliedSplitAppMode = AetherVpnService.appliedSplitAppMode,
                 appliedBypassLan = AetherVpnService.appliedBypassLan,
                 hasOtherPendingConfigChanges = false,
-                serverSyncFailed = serverSyncFailed
+                serverSyncFailed = serverSyncFailed,
+                pendingRouteSwitch = pendingRouteSwitch
             ).let { st ->
                 if (pendingConfigBannerDismissed) st.copy(hasPendingConfigChanges = false) else st
             }
@@ -1700,19 +1728,25 @@ private fun AetherApp(
                         },
                         onSwitchServerConfirmed = { targetNode ->
                             val cur = latestCfg
-                            val nextCmdId = AetherServiceStateStore.currentCommandId() + 1L
+                            val isActiveSession = displayState.phase in setOf(
+                                ConnectionPhase.CONNECTED,
+                                ConnectionPhase.CONNECTING,
+                                ConnectionPhase.RECONNECTING
+                            )
+                            val boundCmdId = if (isActiveSession) AetherServiceStateStore.nextCommandId() else 0L
                             val (updated, pending) = beginRouteSwitch(
                                 cfg = cur,
                                 targetNode = targetNode,
-                                commandId = nextCmdId,
+                                commandId = boundCmdId,
+                                networkGen = AetherServiceStateStore.currentNetworkGen(),
                                 existingPending = pendingRouteSwitch
                             )
                             pendingRouteSwitch = pending
                             ConfigStore.savePendingRouteSwitch(context, pending)
                             cfg = updated
                             onSave(updated)
-                            if (displayState.phase in setOf(ConnectionPhase.CONNECTED, ConnectionPhase.CONNECTING, ConnectionPhase.RECONNECTING)) {
-                                reconnectTunnel(updated)
+                            if (isActiveSession) {
+                                onReconnectWithCommandId(updated, boundCmdId)
                             }
                         },
                         onReturnToPreviousServer = { _ ->

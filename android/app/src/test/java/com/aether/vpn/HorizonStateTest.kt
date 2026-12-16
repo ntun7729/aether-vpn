@@ -488,4 +488,86 @@ class HorizonStateTest {
         assertEquals(ConnectionPhase.FAILED, dispRoamFailed.phase)
         assertEquals("Couldn't connect", dispRoamFailed.headline)
     }
+
+    @Test
+    fun pendingRouteSwitchConfirmsOnlyMatchingCommandGenerationAndTargetEndpoint() {
+        val nodeA = ServerNode(id = "id_a", name = "Node A", url = "https://a.example.com/ws/sync")
+        val nodeB = ServerNode(id = "id_b", name = "Node B", url = "https://b.example.com/ws/sync")
+        val nodeC = ServerNode(id = "id_c", name = "Node C", url = "https://c.example.com/ws/sync")
+        val initialAB = AetherConfig(
+            psk = "test-secret-psk-123456",
+            primaryUrl = nodeA.url,
+            fallbackUrl = nodeB.url,
+            savedNodes = listOf(nodeA, nodeB, nodeC)
+        )
+
+        // Start A/B -> select C bound to exact command token 40, networkGen 2
+        val (switchedC, pendingC) = beginRouteSwitch(initialAB, nodeC, commandId = 40L, networkGen = 2L)
+        assertEquals(listOf(nodeC.url, nodeA.url), serializedEndpointUrls(switchedC))
+
+        // 1. A/B -> C/A -> fallback A connects under matching command 40:
+        //    MUST NOT clear pending switch; MUST report USING_FALLBACK and show "Using fallback Node A"!
+        val svc40Ready = ServiceStateSnapshot(
+            commandId = 40L,
+            networkGen = 2L,
+            serviceRunning = true,
+            tunnelReady = true,
+            connectedSinceElapsedMs = 100L
+        )
+        val fallbackATelemetry = HorizonTelemetrySample(
+            running = true,
+            endpoint = nodeA.url,
+            activeTransport = "spectra-h2",
+            carriers = 1,
+            rttMs = 42L,
+            pathReady = true
+        )
+        assertEquals(
+            RouteSwitchOutcome.USING_FALLBACK,
+            reconcilePendingRouteSwitch(pendingC, svc40Ready, fallbackATelemetry)
+        )
+        val dispFallback = resolveDisplayState(
+            cfg = switchedC,
+            service = svc40Ready,
+            telemetry = fallbackATelemetry,
+            nowElapsedMs = 5000L,
+            pendingRouteSwitch = pendingC
+        )
+        assertEquals("Using fallback Node A", dispFallback.usingFallbackLabel)
+        assertTrue(dispFallback.routeSubtitle.contains("Using fallback Node A"))
+        // Rollback after fallback A MUST restore serialized [A, B]!
+        val rolledBackFromFallback = rollbackRouteSwitch(switchedC, pendingC)
+        assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(rolledBackFromFallback))
+
+        // 2. A later unrelated command (commandId=41 > 40) connecting to C or A MUST NOT confirm pendingC:
+        //    MUST return SUPERSEDED (retiring pendingC without promoting C), and rollback still restores [A, B]!
+        val svc41Unrelated = svc40Ready.copy(commandId = 41L)
+        val targetCTelemetry = fallbackATelemetry.copy(endpoint = nodeC.url)
+        assertEquals(
+            RouteSwitchOutcome.SUPERSEDED,
+            reconcilePendingRouteSwitch(pendingC, svc41Unrelated, targetCTelemetry)
+        )
+        val retired = pendingC.copy(retiredSuperseded = true)
+        assertEquals(
+            RouteSwitchOutcome.SUPERSEDED,
+            reconcilePendingRouteSwitch(retired, svc40Ready, targetCTelemetry)
+        )
+        // Rehydrate across activity recreation and verify serialized rollback is still exact [A, B]!
+        val rehydrated = decodePendingRouteSwitch(encodePendingRouteSwitch(retired))!!
+        assertTrue(rehydrated.retiredSuperseded)
+        assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(rollbackRouteSwitch(switchedC, rehydrated)))
+
+        // 3. Zero commandId can NEVER confirm a switch!
+        val zeroPending = pendingC.copy(commandId = 0L)
+        assertEquals(
+            RouteSwitchOutcome.PENDING,
+            reconcilePendingRouteSwitch(zeroPending, svc40Ready, targetCTelemetry)
+        )
+
+        // 4. Exact matching commandId (40), non-stale networkGen (2), pathReady=true, AND target C -> CONFIRMED_TARGET!
+        assertEquals(
+            RouteSwitchOutcome.CONFIRMED_TARGET,
+            reconcilePendingRouteSwitch(pendingC, svc40Ready, targetCTelemetry)
+        )
+    }
 }

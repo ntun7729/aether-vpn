@@ -247,6 +247,11 @@ type ClientSession struct {
 	rxDedup      udpDedupWindow
 	gamingMode   atomic.Bool
 	reconnecting atomic.Bool
+	roamMu       sync.Mutex
+	roamActive   bool
+	roamWait     chan struct{}
+	roamErr      error
+	edgeResumeFn func(ctx context.Context, preferH3 bool) error
 	ctrlHiCh     chan ctrlMsg
 	udpSendCh    [2]chan ctrlMsg
 	lastCtrlRxNs atomic.Int64
@@ -2462,44 +2467,172 @@ func (s *ClientSession) currentShaper() PaddingShaper {
 	return ps
 }
 
-func (s *ClientSession) TriggerRoaming() {
-	if s.closed.Load() {
-		return
-	}
+// ErrDirectRedialRequired signals that Direct Spectra roaming must synchronously redial a
+// replacement session in ClientManager before the handoff may be reported as Connected.
+var ErrDirectRedialRequired = errors.New("spectra: direct mode requires session redial")
+
+func (s *ClientSession) resetRoamGeneration() {
 	newGen := s.netGen.Add(1)
-	s.hybridBrain.ResetForGeneration(newGen)
+	if s.hybridBrain != nil {
+		s.hybridBrain.ResetForGeneration(newGen)
+	}
 	s.edgeMetrics.ResetForGeneration(newGen)
 	s.h3DataErrs.Store(0)
 	s.lastH3WarmNs.Store(0)
 	s.lastH2WarmNs.Store(0)
-	if !s.directMode {
-		// Pool eviction is owned centrally by ClientManager.TriggerRoaming() so duplicate OS callbacks
-		// within the 500ms debounce window never evict fresh connections on the new network.
-		// Re-evaluate outer transport strictly via effectivePolicy (zero H3 probes under require_h2,
-		// zero H2 fallback under require_h3).
-		go func() {
-			if s.closed.Load() || !s.reconnecting.CompareAndSwap(false, true) {
-				return
+}
+
+func (s *ClientSession) TriggerRoaming() {
+	if s.closed.Load() {
+		return
+	}
+	// Reset generation & rolling windows synchronously so callers observing post-roam
+	// generation immediately after TriggerRoaming() never see stale pre-roam state.
+	s.resetRoamGeneration()
+	go func() {
+		if err := s.triggerRoamingSync(s.ctx, true); err != nil && !s.closed.Load() && s.onDead != nil {
+			s.onDead()
+		}
+	}()
+}
+
+// TriggerRoamingSync synchronously completes (or joins) authenticated edge resumption on the new
+// network interface, returning nil ONLY after resume succeeds. In Direct VPS mode, returns
+// ErrDirectRedialRequired so ClientManager synchronously waits for a verified replacement session.
+func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
+	return s.triggerRoamingSync(ctx, false)
+}
+
+func (s *ClientSession) triggerRoamingSync(ctx context.Context, alreadyReset bool) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	if ctx == nil {
+		ctx = s.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !alreadyReset {
+		s.resetRoamGeneration()
+	}
+
+	if s.directMode {
+		return ErrDirectRedialRequired
+	}
+
+	// Join an equivalent in-flight edge reconnect; if the prior attempt was canceled
+	// (e.g. superseded by our newer roam) while our ctx is still live, loop and start fresh!
+	var waitCh chan struct{}
+	for {
+		s.roamMu.Lock()
+		if s.closed.Load() {
+			s.roamMu.Unlock()
+			return ErrSessionClosed
+		}
+		if s.roamActive && s.roamWait != nil {
+			prevWait := s.roamWait
+			s.roamMu.Unlock()
+			var sDone <-chan struct{}
+			if s.ctx != nil {
+				sDone = s.ctx.Done()
 			}
-			defer s.reconnecting.Store(false)
-			ctx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
-			defer cancel()
-			ep := s.currentEndpoint()
-			plan := s.effectivePolicy()
-			wantH3 := plan.AllowsH3Probe()
-			if err := s.dialEdgeResumeAdaptive(ctx, wantH3); err == nil {
-				go s.openPriorityUDPLane(0)
-				go s.openPriorityUDPLane(1)
-				if !s.splitDomain && plan.AllowH3 && s.useH3.Load() {
-					carrier.PrewarmSharedH3Lane(ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+			select {
+			case <-prevWait:
+				s.roamMu.Lock()
+				err := s.roamErr
+				s.roamMu.Unlock()
+				if err == nil {
+					return nil
 				}
-			} else if s.onDead != nil && !s.closed.Load() {
-				s.onDead()
+				if errors.Is(err, context.Canceled) && ctx.Err() == nil && !s.closed.Load() {
+					continue
+				}
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-sDone:
+				return ErrSessionClosed
 			}
-		}()
-	} else if s.onDead != nil {
-		// Direct mode: trigger fast session re-dial on new physical network interface
-		go s.onDead()
+		}
+		waitCh = make(chan struct{})
+		s.roamActive = true
+		s.roamWait = waitCh
+		s.roamErr = nil
+		s.reconnecting.Store(true)
+		s.roamMu.Unlock()
+		break
+	}
+
+	var resErr error
+	defer func() {
+		s.roamMu.Lock()
+		s.roamErr = resErr
+		s.roamActive = false
+		s.reconnecting.Store(false)
+		close(waitCh)
+		s.roamMu.Unlock()
+	}()
+
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	opCtx, opCancel := context.WithCancel(baseCtx)
+	stopBridge := context.AfterFunc(ctx, opCancel)
+	defer func() {
+		stopBridge()
+		opCancel()
+	}()
+
+	dctx, dcancel := context.WithTimeout(opCtx, 6*time.Second)
+	defer dcancel()
+	ep := s.currentEndpoint()
+	plan := s.effectivePolicy()
+	wantH3 := plan.AllowsH3Probe()
+	resumeFn := s.dialEdgeResumeAdaptive
+	if s.edgeResumeFn != nil {
+		resumeFn = s.edgeResumeFn
+	}
+	if err := resumeFn(dctx, wantH3); err != nil {
+		if opCtx.Err() != nil {
+			resErr = opCtx.Err()
+		} else {
+			resErr = err
+		}
+		return resErr
+	}
+	if s.closed.Load() || opCtx.Err() != nil {
+		resErr = ErrSessionClosed
+		if opCtx.Err() != nil {
+			resErr = opCtx.Err()
+		}
+		return resErr
+	}
+	if s.edgeResumeFn == nil {
+		go s.openPriorityUDPLane(0)
+		go s.openPriorityUDPLane(1)
+		if !s.splitDomain && plan.AllowH3 && s.useH3.Load() {
+			go carrier.PrewarmSharedH3Lane(ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+		}
+	}
+	resErr = nil
+	return nil
+}
+
+// NewRoamTestSession builds a minimal Spectra ClientSession (Edge or Direct) for roaming unit tests.
+func NewRoamTestSession(directMode bool, resumeHook func(ctx context.Context, preferH3 bool) error) (*ClientSession, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &ClientSession{
+		ctx:          ctx,
+		cancel:       cancel,
+		directMode:   directMode,
+		dialTimeout:  5 * time.Second,
+		edgeResumeFn: resumeHook,
+	}
+	return s, func() {
+		s.closed.Store(true)
+		cancel()
 	}
 }
 
