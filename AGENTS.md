@@ -37,7 +37,7 @@ Custom multi-path encrypted VPN (`Aether v1`: X25519 + XChaCha20-Poly1305 + PSK)
    - `Dockerfile` only copies `go.mod`, `go.sum*`, `core/`, and `cmd/aether-server/`. Do not make `cmd/aether-server` depend on `mobile/` or `cmd/aether-client/`.
 7. **Default Android-First Scope & Evidence-Only Audits:**
    - Unless explicitly requested, keep changes scoped to `core/`, `cmd/aether-server/`, `mobile/`, and `android/` (leave `desktop/` and `cf-worker/` untouched).
-   - Report only 100% proven errors backed by compiler, test, log, or live-probe evidence — never speculative/instinct-only findings.
+   - Label findings **Reproduced** when an observed failure or test demonstrates them, **Source-verified** when a specific input follows a traceable production path to an incorrect result, or **Unverified** when an essential condition remains unknown. For the first two, give the trigger, expected outcome, actual outcome and file/line evidence. Keep unverified hypotheses out of the bug count. Never infer live frequency or user impact from a synthetic reproduction alone.
 8. **Full-Stack Config Sync & Dashboard Parity:**
    - Any new protocol, profile, or setting toggle (e.g., `spectra`, `direct_zero_copy`) must be wired end-to-end across `android/.../ConfigStore.kt` (`toCoreJson`, `toSyncPatchJson`, `sameEffectiveSettings`, `mergeFromServerSync`, `toShareUri`/`fromShareUri`), `mobile/mobile.go`, `cmd/aether-server/main.go` (`SyncConfig`, `SyncPatch`, `getSyncConfig`, `applySyncPatch`), and `cmd/aether-server/dashboard.go` (web controls).
 9. **Keep `mobile/go.mod` Minimal:**
@@ -69,17 +69,37 @@ Custom multi-path encrypted VPN (`Aether v1`: X25519 + XChaCha20-Poly1305 + PSK)
 - **Act autonomously:** When the user asks to deploy, configure, or fix something, complete the full setup (including provisioning `ADMIN_KEY` on Railway and verifying live) instead of stopping to ask for permission.
 - Do not modify `cf-worker/wrangler.toml` production routes or `ORIGIN_POOL` unless explicitly requested.
 
+### Proving a fix
+
+These instructions apply to reviews and implementation work; they do not authorize repository writes during a read-only audit. For bug fixes and behavior changes, use the smallest set of checks that can distinguish correct behavior from the original failure. Scale effort to risk. Skip unrelated checks for prose-only or cosmetic changes.
+
+1. **Define one observable invariant.** Write what a user or downstream consumer must observe and the event that makes it true. Identify what would disprove the fix.
+2. **Trace both ends.** For every changed boundary, follow a real value from the production writer through serialization, transport, parsing and the final decision. Record field meaning, units, identity, missing values and lifetime. Include one test using the actual producer output or a checked fixture captured from it. Mock only the external dependency needed to control the failure.
+3. **Prove the test can fail.** Run the regression against the parent and the fix when practical. Otherwise use an isolated overlay or temporary copy to restore the old behavior. Check the failure is for the intended reason. Never mutate the user's working tree to perform this check. If a negative control is unavailable, say so.
+4. **Challenge the result.** For async work, block real completion with a barrier, inspect state while blocked, then test success, failure, cancellation and a superseding request. For persisted settings, test restart, fallback and rollback against the final serialized state. For benchmarks, test invalid input and require the validator to refuse approval.
+5. **Review separately.** If the host provides a fresh review context, give it the requirement, base and head revisions, affected files and reproducible tests. Have it examine the diff before reading the implementation summary. Otherwise perform a second pass starting from the consumer and describe it as self-review. Never claim independent review without a separate reviewer.
+6. **Report precisely.** Give the revision, commands, outcomes, skipped checks and any unresolved release risk. Separate implementation status, verification and release recommendation. A successful build proves compilation. Claims about on-device behavior require device evidence.
+
+### AetherVPN examples to keep as regression tests
+
+| Boundary | Negative control | Required observation |
+|---|---|---|
+| Android route identity | Serialize two nodes with the same alias and different IDs, then two URLs sharing a host. Pass the actual Go stats shape to Kotlin. | Only the verified target ID confirms the switch. A fallback preserves recovery. Unknown identity stays pending. |
+| Disconnected selection | Start with A/B, select C offline, connect to C, recreate the activity, switch to D and fail. | The actual start command binds C. Rollback restores C/A in the serialized endpoint list. |
+| Roaming | Block the transport resume dial below the manager, then stop or supersede it. | No readiness before authenticated completion. Late success cannot revive a stopped or replaced session. |
+| Performance approval | Remove all upload startup timings from an otherwise complete release fixture. Repeat with one missing candidate row and a duplicated seed. | Incomplete evidence returns nonzero and cannot produce a promotion verdict. |
+
 ## Verification & Build Commands
 
 Run the relevant checks before claiming any change is complete:
 
-- **Go tests (with race detector):** `go test -race ./...`
-- **Go static checks:** `go vet ./...`
+- **Go static checks & race tests (Android-first release scope):** Include the changed packages. Run `go vet ./core/... ./cmd/aether-server/... ./tools/seekbench` and `go test -race -count=1 ./core/... ./cmd/aether-server/... ./tools/seekbench` (use `/home/nyan/.local/go/bin/go` in local WSL2). Match any higher repetition count requested by the user.
+- **Benchmark analyzer tests:** For benchmark changes run `python3 tools/seekbench/analyze_test.py` separately. Go tests do not run the Python analyzer suite.
 - **Build server & client:** `go build ./cmd/aether-server && go build ./cmd/aether-client`
-- **Verify mobile module compiles (without mutating `mobile/go.mod`):** Copy `core/`, `mobile/`, `go.mod`, `go.sum` into `/tmp/aether-android-check`, pin `gvisor.dev/gvisor@v0.0.0-20261204015318-5244d889b4f6`, run `go mod tidy && go vet ./... && go build ./...`, then remove `/tmp/aether-android-check` (full `.aar` + APK build runs in `.github/workflows/build-apk.yml`).
+- **Verify mobile module (without mutating `mobile/go.mod`):** Copy `core/`, `mobile/`, `go.mod`, `go.sum` into an isolated `/tmp/aether-android-check` directory, pin the gVisor version from the reviewed `.github/workflows/build-apk.yml` revision (currently `gvisor.dev/gvisor@v0.0.0-20261204015318-5244d889b4f6`), run `go mod tidy && go vet ./... && go test -race ./... && go build ./...` on a supported host, then remove `/tmp/aether-android-check`. The root Go module does not cover the nested `mobile/` module.
+- **Android logic, unit tests & APK builds:** For Android logic changes run the relevant JVM tests, including `testDebugUnitTest` when available. Prefer GitHub Actions (`.github/workflows/build-apk.yml`) for full `.aar` + signed APK builds, and verify the exact commit and executed steps when using CI. For a UI or lifecycle change, identify the remaining on-device scenarios explicitly.
 - **Cloudflare Worker syntax/dry-run:** `cd cf-worker && npx wrangler deploy --dry-run` (or `node --check src/index.js`)
-- **Android APK builds:** Prefer GitHub Actions (`.github/workflows/build-apk.yml`) over installing Android SDK/NDK locally in WSL2.
-- **Local WSL2 Go verification:** Use `/home/nyan/.local/go/bin/go` for fast `go vet` and `go test -race ./core/... ./cmd/aether-server/...`.
+- **Scope discipline:** Respect the current task's scope. If an out-of-scope component depends on a change, report the dependency and keep it untouched unless authorized.
 - If `go` or Android/Gradle toolchains are not installed in the current environment, state that explicitly rather than claiming tests passed.
 
 ## Code & Concurrency Conventions
