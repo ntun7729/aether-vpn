@@ -939,6 +939,11 @@ private fun AetherApp(
     var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var serverSyncFailed by remember { mutableStateOf(false) }
     var pendingConfigBannerDismissed by remember { mutableStateOf(false) }
+    var confirmedRoutePair by remember {
+        mutableStateOf(
+            ConfigStore.loadConfirmedRoutePair(context) ?: confirmedRoutePairFromConfig(initial)
+        )
+    }
     var pendingRouteSwitch by remember { mutableStateOf(ConfigStore.loadPendingRouteSwitch(context)) }
     var downHistory by remember { mutableStateOf(List(30) { 0f }) }
     var upHistory by remember { mutableStateOf(List(30) { 0f }) }
@@ -1221,12 +1226,16 @@ private fun AetherApp(
                 if (isRun) {
                     val parsedH = parseHorizonTelemetryJson(statsRaw, running = true)
                     horizonTelemetry = parsedH
-                    // Reconcile pending route switch strictly against exact command token, generation & target endpoint
-                    val pend = pendingRouteSwitch
+                    // Reconcile pending route switch strictly against exact command token, generation & opaque route_id
+                    val pend = ConfigStore.loadPendingRouteSwitch(context) ?: pendingRouteSwitch
+                    if (pend != pendingRouteSwitch) pendingRouteSwitch = pend
                     val svcNow = AetherServiceStateStore.snapshot
                     if (pend != null) {
                         when (reconcilePendingRouteSwitch(pend, svcNow, parsedH)) {
                             RouteSwitchOutcome.CONFIRMED_TARGET -> {
+                                val nextConfirmed = confirmedRoutePairFromConfig(latestCfg)
+                                confirmedRoutePair = nextConfirmed
+                                ConfigStore.saveConfirmedRoutePair(context, nextConfirmed)
                                 pendingRouteSwitch = null
                                 ConfigStore.savePendingRouteSwitch(context, null)
                             }
@@ -1239,6 +1248,14 @@ private fun AetherApp(
                             }
                             RouteSwitchOutcome.USING_FALLBACK,
                             RouteSwitchOutcome.PENDING -> Unit
+                        }
+                    } else if (parsedH.pathReady && parsedH.routeId.isNotBlank() &&
+                        parsedH.routeId == opaqueRouteIdForUrl(latestCfg.savedNodes, latestCfg.primaryUrl)
+                    ) {
+                        val curConf = confirmedRoutePairFromConfig(latestCfg)
+                        if (curConf != null && curConf != confirmedRoutePair) {
+                            confirmedRoutePair = curConf
+                            ConfigStore.saveConfirmedRoutePair(context, curConf)
                         }
                     }
                 } else {
@@ -1733,20 +1750,32 @@ private fun AetherApp(
                                 ConnectionPhase.CONNECTING,
                                 ConnectionPhase.RECONNECTING
                             )
-                            val boundCmdId = if (isActiveSession) AetherServiceStateStore.nextCommandId() else 0L
-                            val (updated, pending) = beginRouteSwitch(
-                                cfg = cur,
-                                targetNode = targetNode,
-                                commandId = boundCmdId,
-                                networkGen = AetherServiceStateStore.currentNetworkGen(),
-                                existingPending = pendingRouteSwitch
-                            )
-                            pendingRouteSwitch = pending
-                            ConfigStore.savePendingRouteSwitch(context, pending)
-                            cfg = updated
-                            onSave(updated)
                             if (isActiveSession) {
+                                val boundCmdId = AetherServiceStateStore.nextCommandId()
+                                val (updated, pending) = beginRouteSwitch(
+                                    cfg = cur,
+                                    targetNode = targetNode,
+                                    commandId = boundCmdId,
+                                    networkGen = AetherServiceStateStore.currentNetworkGen(),
+                                    existingPending = pendingRouteSwitch,
+                                    confirmedPair = confirmedRoutePair
+                                )
+                                pendingRouteSwitch = pending
+                                ConfigStore.savePendingRouteSwitch(context, pending)
+                                cfg = updated
+                                onSave(updated)
                                 onReconnectWithCommandId(updated, boundCmdId)
+                            } else {
+                                // Disconnected draft choice: ensure last confirmed pair is persisted before drafting C,
+                                // never save a zero-token PendingRouteSwitch, and bind only when Start actually runs!
+                                if (ConfigStore.loadConfirmedRoutePair(context) == null) {
+                                    val baseConf = confirmedRoutePair ?: confirmedRoutePairFromConfig(cur)
+                                    confirmedRoutePair = baseConf
+                                    ConfigStore.saveConfirmedRoutePair(context, baseConf)
+                                }
+                                val draft = applyDisconnectedRouteSelection(cur, targetNode, confirmedRoutePair)
+                                cfg = draft
+                                onSave(draft)
                             }
                         },
                         onReturnToPreviousServer = { _ ->

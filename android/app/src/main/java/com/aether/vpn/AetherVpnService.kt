@@ -360,6 +360,21 @@ class AetherVpnService : VpnService() {
                 val gen = sessionGen.incrementAndGet()
                 val providedCmd = intent?.getLongExtra(EXTRA_COMMAND_ID, 0L) ?: 0L
                 val cmdId = if (providedCmd > 0L) AetherServiceStateStore.adoptCommandId(providedCmd) else AetherServiceStateStore.nextCommandId()
+                // Bind any disconnected draft route change (including Quick Settings tile or widget starts)
+                // to this exact service command token while preserving the independently persisted confirmed pair.
+                val startCfg = ConfigStore.load(this)
+                val existingConfirmed = ConfigStore.loadConfirmedRoutePair(this)
+                val existingPending = ConfigStore.loadPendingRouteSwitch(this)
+                val boundPending = bindPendingSwitchForStart(
+                    cfg = startCfg,
+                    confirmedPair = existingConfirmed,
+                    commandId = cmdId,
+                    networkGen = AetherServiceStateStore.currentNetworkGen(),
+                    existingPending = existingPending
+                )
+                if (boundPending != null) {
+                    ConfigStore.savePendingRouteSwitch(this, boundPending)
+                }
                 isConnecting = true
                 lastError = null
                 liveTileSubtitle = if (isBootStart) "Waiting for network" else "Connecting"
@@ -825,11 +840,34 @@ class AetherVpnService : VpnService() {
 
                 val cfgNow = ConfigStore.load(this)
                 val svcSnap = AetherServiceStateStore.snapshot
+                val parsedTele = parseHorizonTelemetryJson(j.toString(), running = true)
+                val pendNow = ConfigStore.loadPendingRouteSwitch(this)
+                if (pendNow != null) {
+                    when (reconcilePendingRouteSwitch(pendNow, svcSnap, parsedTele)) {
+                        RouteSwitchOutcome.CONFIRMED_TARGET -> {
+                            ConfigStore.saveConfirmedRoutePair(this, confirmedRoutePairFromConfig(cfgNow))
+                            ConfigStore.savePendingRouteSwitch(this, null)
+                        }
+                        RouteSwitchOutcome.SUPERSEDED -> {
+                            if (!pendNow.retiredSuperseded) {
+                                ConfigStore.savePendingRouteSwitch(this, pendNow.copy(retiredSuperseded = true))
+                            }
+                        }
+                        RouteSwitchOutcome.USING_FALLBACK,
+                        RouteSwitchOutcome.PENDING -> Unit
+                    }
+                } else if (parsedTele.pathReady && parsedTele.routeId.isNotBlank() &&
+                    parsedTele.routeId == opaqueRouteIdForUrl(cfgNow.savedNodes, cfgNow.primaryUrl) &&
+                    ConfigStore.loadConfirmedRoutePair(this) == null
+                ) {
+                    ConfigStore.saveConfirmedRoutePair(this, confirmedRoutePairFromConfig(cfgNow))
+                }
                 val dispNow = resolveDisplayState(
                     cfg = cfgNow,
                     service = svcSnap,
-                    telemetry = parseHorizonTelemetryJson(j.toString(), running = true),
-                    nowElapsedMs = now
+                    telemetry = parsedTele,
+                    nowElapsedMs = now,
+                    pendingRouteSwitch = ConfigStore.loadPendingRouteSwitch(this)
                 )
                 val effectiveNotifTitle = if (dispNow.phase == ConnectionPhase.CONNECTED) nextTitle else dispNow.notificationTitle
                 val effectiveNotifText = if (dispNow.phase == ConnectionPhase.CONNECTED) nextText else dispNow.notificationText

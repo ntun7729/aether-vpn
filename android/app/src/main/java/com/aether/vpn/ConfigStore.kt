@@ -4,7 +4,27 @@ import android.content.Context
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.Locale
+
+/**
+ * Returns an opaque route identity for the given endpoint URL without exposing raw URLs or credentials.
+ * Prefers the user's saved node ID (distinguishing same-alias nodes and distinct ports/paths on one host),
+ * falling back to a deterministic 12-hex SHA-256 prefix for ad-hoc URLs.
+ */
+fun opaqueRouteIdForUrl(savedNodes: List<ServerNode>, rawUrl: String): String {
+    val u = rawUrl.trim()
+    if (u.isEmpty()) return ""
+    val matchedId = savedNodes.firstOrNull { it.url.trim().equals(u, ignoreCase = true) }?.id?.trim().orEmpty()
+    if (matchedId.isNotEmpty()) return matchedId
+    return try {
+        val digest = MessageDigest.getInstance("SHA-256").digest(u.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(6).joinToString("") { "%02x".format(it) }
+        "route_$hex"
+    } catch (_: Throwable) {
+        "route_${u.hashCode().toUInt().toString(16)}"
+    }
+}
 
 data class ServerNode(
     val id: String,
@@ -432,6 +452,7 @@ data class AetherConfig(
                 .let { if (it == "/health") "" else it }
             val effectivePath = nodePathRaw.ifBlank { cp }
             return JSONObject().apply {
+                put("route_id", opaqueRouteIdForUrl(savedNodes, u))
                 put("name", matchedNode?.name?.ifBlank { hostLabel(u, fallbackLabel) } ?: hostLabel(u, fallbackLabel))
                 put("url", u)
                 val nodeHasOwnIp = !matchedNode?.cfCleanIp.isNullOrBlank()
@@ -1231,6 +1252,22 @@ object ConfigStore {
             },
             useLegacyUi = p.getBoolean("use_legacy_ui", false)
         )
+    }
+
+    fun loadConfirmedRoutePair(context: Context): ConfirmedRoutePair? {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("confirmed_route_pair_json", null)
+        return decodeConfirmedRoutePair(raw)
+    }
+
+    fun saveConfirmedRoutePair(context: Context, pair: ConfirmedRoutePair?) {
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        if (pair == null) {
+            editor.remove("confirmed_route_pair_json")
+        } else {
+            editor.putString("confirmed_route_pair_json", encodeConfirmedRoutePair(pair))
+        }
+        editor.apply()
     }
 
     fun loadPendingRouteSwitch(context: Context): PendingRouteSwitch? {

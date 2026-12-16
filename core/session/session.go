@@ -101,6 +101,7 @@ type Stats struct {
 	Replays         uint64        `json:"replays"`
 	Failovers       uint64        `json:"failovers"`
 	Endpoint        string        `json:"endpoint"`
+	RouteID         string        `json:"route_id,omitempty"`
 	Cipher          string        `json:"cipher"`
 	ActiveTransport string        `json:"active_transport"`
 	UDPMode         string        `json:"udp_mode,omitempty"`

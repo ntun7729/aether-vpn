@@ -376,3 +376,66 @@ func TestSpectraEdgeAndDirectRealDispatchBlockedFailedAndSuccess(t *testing.T) {
 		t.Fatalf("failed Direct Spectra must stay unconfirmed: %+v", mgrDirectFail.RoamingStatus())
 	}
 }
+
+func TestUnrelatedSameProtocolReplacementDoesNotConfirmInPlaceResumeAndRouteIDPropagates(t *testing.T) {
+	// 1. Unrelated same-protocol Quanta session installed while an in-place resume is blocked
+	//    must prevent the old session's late resume from confirming PathReady!
+	started := make(chan struct{})
+	release := make(chan struct{})
+	qsOld, cancelOld := quanta.NewRoamTestSession(func(ctx context.Context) error {
+		close(started)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	defer cancelOld()
+
+	qsUnrelated, cancelNew := quanta.NewRoamTestSession(func(ctx context.Context) error { return nil })
+	defer cancelNew()
+
+	mgr, err := NewClientManager(ClientConfig{
+		PSK: "test-psk-route-id-and-identity",
+		Endpoints: []carrier.Endpoint{
+			{RouteID: "route_sg_01", Name: "Singapore 01", URL: "https://sg.example.net/tunnel", Priority: 0},
+			{RouteID: "route_jp_02", Name: "Tokyo 01", URL: "https://jp.example.net/tunnel", Priority: 1},
+		},
+		Carriers: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewClientManager: %v", err)
+	}
+	defer mgr.Close()
+	mgr.roamDebounceWindow = time.Millisecond
+	mgr.quantaSess = qsOld
+	mgr.epIndex = 0
+
+	// Verify Stats() propagates the exact opaque RouteID alongside display Name
+	if st := mgr.Stats(); st.RouteID != "route_sg_01" {
+		t.Fatalf("expected Stats().RouteID=route_sg_01, got %q", st.RouteID)
+	}
+	mgr.mu.Lock()
+	mgr.epIndex = 1
+	mgr.mu.Unlock()
+	if st := mgr.Stats(); st.RouteID != "route_jp_02" {
+		t.Fatalf("expected Stats().RouteID=route_jp_02 after fallback epIndex=1, got %q", st.RouteID)
+	}
+
+	// Start in-place resume on qsOld, then swap mgr.quantaSess to an unrelated qsUnrelated mid-resume.
+	res := mgr.TriggerRoamingWithResult(91)
+	if !res.Accepted || res.PathReady {
+		t.Fatalf("unexpected accepted roam: %+v", res)
+	}
+	<-started
+	mgr.mu.Lock()
+	mgr.quantaSess = qsUnrelated
+	mgr.mu.Unlock()
+	close(release)
+
+	waitUntil(t, time.Second, func() bool { return mgr.RoamingStatus().State == "failed" }, "rejected stale session identity")
+	if st := mgr.RoamingStatus(); st.PathReady || st.ConfirmedGeneration != 0 {
+		t.Fatalf("unrelated same-protocol replacement must not confirm stale in-place resume: %+v", st)
+	}
+}

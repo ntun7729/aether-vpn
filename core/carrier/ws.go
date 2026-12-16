@@ -80,6 +80,7 @@ type RotationNotifier interface {
 
 // Endpoint describes a server URL (Railway, Render, or Cloudflare Worker relay).
 type Endpoint struct {
+	RouteID       string `json:"route_id,omitempty"`       // Opaque route identity (never contains credentials)
 	Name          string `json:"name"`
 	URL           string `json:"url"`                      // e.g. wss://my-app.up.railway.app/ws/sync
 	ResolveIP     string `json:"resolve_ip,omitempty"`     // Optional Cloudflare clean IP or Clean Domain override

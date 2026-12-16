@@ -490,23 +490,30 @@ class HorizonStateTest {
     }
 
     @Test
-    fun pendingRouteSwitchConfirmsOnlyMatchingCommandGenerationAndTargetEndpoint() {
+    fun pendingRouteSwitchConfirmsOnlyMatchingCommandGenerationAndOpaqueRouteId() {
         val nodeA = ServerNode(id = "id_a", name = "Node A", url = "https://a.example.com/ws/sync")
         val nodeB = ServerNode(id = "id_b", name = "Node B", url = "https://b.example.com/ws/sync")
-        val nodeC = ServerNode(id = "id_c", name = "Node C", url = "https://c.example.com/ws/sync")
+        val nodeC = ServerNode(id = "id_sg01", name = "Singapore 01", url = "https://sg.example.net/tunnel")
+        val sameAliasNode = ServerNode(id = "id_sg02", name = "Singapore 01", url = "https://sg2.example.net/tunnel")
+        val sameHostPortA = ServerNode(id = "id_hp_a", name = "Edge 443", url = "https://edge.example.net:443/pathA")
+        val sameHostPortB = ServerNode(id = "id_hp_b", name = "Edge 8443", url = "https://edge.example.net:8443/pathB")
+
         val initialAB = AetherConfig(
             psk = "test-secret-psk-123456",
             primaryUrl = nodeA.url,
             fallbackUrl = nodeB.url,
-            savedNodes = listOf(nodeA, nodeB, nodeC)
+            savedNodes = listOf(nodeA, nodeB, nodeC, sameAliasNode, sameHostPortA, sameHostPortB)
         )
 
-        // Start A/B -> select C bound to exact command token 40, networkGen 2
+        // 1. Serialization-to-stats contract: toCoreJson() emits opaque route_id + display name.
         val (switchedC, pendingC) = beginRouteSwitch(initialAB, nodeC, commandId = 40L, networkGen = 2L)
-        assertEquals(listOf(nodeC.url, nodeA.url), serializedEndpointUrls(switchedC))
+        val coreJson = org.json.JSONObject(switchedC.toCoreJson())
+        val eps = coreJson.getJSONArray("endpoints")
+        assertEquals("id_sg01", eps.getJSONObject(0).getString("route_id"))
+        assertEquals("Singapore 01", eps.getJSONObject(0).getString("name"))
+        assertEquals("id_a", eps.getJSONObject(1).getString("route_id"))
+        assertEquals("Node A", eps.getJSONObject(1).getString("name"))
 
-        // 1. A/B -> C/A -> fallback A connects under matching command 40:
-        //    MUST NOT clear pending switch; MUST report USING_FALLBACK and show "Using fallback Node A"!
         val svc40Ready = ServiceStateSnapshot(
             commandId = 40L,
             networkGen = 2L,
@@ -514,60 +521,107 @@ class HorizonStateTest {
             tunnelReady = true,
             connectedSinceElapsedMs = 100L
         )
-        val fallbackATelemetry = HorizonTelemetrySample(
-            running = true,
-            endpoint = nodeA.url,
-            activeTransport = "spectra-h2",
-            carriers = 1,
-            rttMs = 42L,
-            pathReady = true
+        // Production Go stats returns display name in endpoint ("Singapore 01") AND opaque route_id ("id_sg01")!
+        val statsC = parseHorizonTelemetryJson(
+            """{"endpoint":"Singapore 01","route_id":"id_sg01","active_transport":"spectra-h2","active_carriers":1,"rtt_ms":42,"path_ready":true}""",
+            running = true
         )
-        assertEquals(
-            RouteSwitchOutcome.USING_FALLBACK,
-            reconcilePendingRouteSwitch(pendingC, svc40Ready, fallbackATelemetry)
-        )
+        assertEquals(RouteSwitchOutcome.CONFIRMED_TARGET, reconcilePendingRouteSwitch(pendingC, svc40Ready, statsC))
+
+        // 2. Two nodes with the SAME display alias ("Singapore 01"): connecting to sibling id_sg02 must NOT confirm id_sg01!
+        val statsSiblingSameAlias = statsC.copy(routeId = "id_sg02")
+        assertEquals(RouteSwitchOutcome.USING_FALLBACK, reconcilePendingRouteSwitch(pendingC, svc40Ready, statsSiblingSameAlias))
+
+        // 3. Two nodes with different ports/paths on ONE host: connecting to id_hp_b must NOT confirm id_hp_a!
+        val (_, pendingPortA) = beginRouteSwitch(initialAB, sameHostPortA, commandId = 45L, networkGen = 2L)
+        val svc45 = svc40Ready.copy(commandId = 45L)
+        val statsPortB = statsC.copy(endpoint = "Edge 8443", routeId = "id_hp_b")
+        assertEquals(RouteSwitchOutcome.USING_FALLBACK, reconcilePendingRouteSwitch(pendingPortA, svc45, statsPortB))
+        val statsPortA = statsC.copy(endpoint = "Edge 443", routeId = "id_hp_a")
+        assertEquals(RouteSwitchOutcome.CONFIRMED_TARGET, reconcilePendingRouteSwitch(pendingPortA, svc45, statsPortA))
+
+        // 4. Missing route_id is treated as UNKNOWN (PENDING), never falsely reported as fallback!
+        val statsMissingId = statsC.copy(routeId = "")
+        assertEquals(RouteSwitchOutcome.PENDING, reconcilePendingRouteSwitch(pendingC, svc40Ready, statsMissingId))
+
+        // 5. Verified fallback A (route_id="id_a") returns USING_FALLBACK, displays "Using fallback Node A",
+        //    retains recovery, and rollback restores exact serialized [A, B]!
+        val statsFallbackA = statsC.copy(endpoint = "Node A", routeId = "id_a")
+        assertEquals(RouteSwitchOutcome.USING_FALLBACK, reconcilePendingRouteSwitch(pendingC, svc40Ready, statsFallbackA))
         val dispFallback = resolveDisplayState(
             cfg = switchedC,
             service = svc40Ready,
-            telemetry = fallbackATelemetry,
+            telemetry = statsFallbackA,
             nowElapsedMs = 5000L,
             pendingRouteSwitch = pendingC
         )
         assertEquals("Using fallback Node A", dispFallback.usingFallbackLabel)
         assertTrue(dispFallback.routeSubtitle.contains("Using fallback Node A"))
-        // Rollback after fallback A MUST restore serialized [A, B]!
-        val rolledBackFromFallback = rollbackRouteSwitch(switchedC, pendingC)
-        assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(rolledBackFromFallback))
+        assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(rollbackRouteSwitch(switchedC, pendingC)))
 
-        // 2. A later unrelated command (commandId=41 > 40) connecting to C or A MUST NOT confirm pendingC:
-        //    MUST return SUPERSEDED (retiring pendingC without promoting C), and rollback still restores [A, B]!
-        val svc41Unrelated = svc40Ready.copy(commandId = 41L)
-        val targetCTelemetry = fallbackATelemetry.copy(endpoint = nodeC.url)
-        assertEquals(
-            RouteSwitchOutcome.SUPERSEDED,
-            reconcilePendingRouteSwitch(pendingC, svc41Unrelated, targetCTelemetry)
-        )
-        val retired = pendingC.copy(retiredSuperseded = true)
-        assertEquals(
-            RouteSwitchOutcome.SUPERSEDED,
-            reconcilePendingRouteSwitch(retired, svc40Ready, targetCTelemetry)
-        )
-        // Rehydrate across activity recreation and verify serialized rollback is still exact [A, B]!
-        val rehydrated = decodePendingRouteSwitch(encodePendingRouteSwitch(retired))!!
+        // 6. Later unrelated command (commandId=41 > 40) retires pending switch without promoting C;
+        //    activity recreation preserves retiredSuperseded and rollback still restores [A, B]!
+        assertEquals(RouteSwitchOutcome.SUPERSEDED, reconcilePendingRouteSwitch(pendingC, svc40Ready.copy(commandId = 41L), statsC))
+        val rehydrated = decodePendingRouteSwitch(encodePendingRouteSwitch(pendingC.copy(retiredSuperseded = true)))!!
         assertTrue(rehydrated.retiredSuperseded)
         assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(rollbackRouteSwitch(switchedC, rehydrated)))
 
-        // 3. Zero commandId can NEVER confirm a switch!
-        val zeroPending = pendingC.copy(commandId = 0L)
-        assertEquals(
-            RouteSwitchOutcome.PENDING,
-            reconcilePendingRouteSwitch(zeroPending, svc40Ready, targetCTelemetry)
-        )
+        // 7. Zero commandId is never a wildcard!
+        assertEquals(RouteSwitchOutcome.PENDING, reconcilePendingRouteSwitch(pendingC.copy(commandId = 0L), svc40Ready, statsC))
+    }
 
-        // 4. Exact matching commandId (40), non-stale networkGen (2), pathReady=true, AND target C -> CONFIRMED_TARGET!
-        assertEquals(
-            RouteSwitchOutcome.CONFIRMED_TARGET,
-            reconcilePendingRouteSwitch(pendingC, svc40Ready, targetCTelemetry)
+    @Test
+    fun disconnectedSelectionStaysDraftUntilStartAndCommitsEffectivePairOnSuccess() {
+        val nodeA = ServerNode(id = "id_a", name = "Node A", url = "https://a.example.com/ws/sync")
+        val nodeB = ServerNode(id = "id_b", name = "Node B", url = "https://b.example.com/ws/sync")
+        val nodeC = ServerNode(id = "id_c", name = "Node C", url = "https://c.example.com/ws/sync")
+        val nodeD = ServerNode(id = "id_d", name = "Node D", url = "https://d.example.com/ws/sync")
+
+        val initialAB = AetherConfig(
+            psk = "test-secret-psk-123456",
+            primaryUrl = nodeA.url,
+            fallbackUrl = nodeB.url,
+            savedNodes = listOf(nodeA, nodeB, nodeC, nodeD)
         )
+        var confirmedPair: ConfirmedRoutePair? = confirmedRoutePairFromConfig(initialAB)
+        var pendingSwitch: PendingRouteSwitch? = null
+
+        // 1. Disconnected: select C -> draft becomes C/A, confirmedPair stays A/B, NO zero-token pendingSwitch!
+        val draftC = applyDisconnectedRouteSelection(initialAB, nodeC, confirmedPair)
+        assertEquals(listOf(nodeC.url, nodeA.url), serializedEndpointUrls(draftC))
+        assertEquals(nodeA.url, confirmedPair!!.primaryUrl)
+        assertEquals(nodeB.url, confirmedPair!!.fallbackUrl)
+        assertNull(pendingSwitch)
+
+        // 2. VPN consent denied before Start -> bindPendingSwitchForStart is NOT called (zero commandId returns null);
+        //    confirmedPair stays A/B and no pendingSwitch is created!
+        assertNull(bindPendingSwitchForStart(draftC, confirmedPair, commandId = 0L))
+        assertEquals(nodeA.url, confirmedPair!!.primaryUrl)
+        assertEquals(nodeB.url, confirmedPair!!.fallbackUrl)
+
+        // 3. Tile / Connect start binds draft C to real service command token 60 (survives restart via encode/decode)!
+        pendingSwitch = bindPendingSwitchForStart(draftC, confirmedPair, commandId = 60L, networkGen = 1L)
+        assertNotNull(pendingSwitch)
+        val rehydratedPending = decodePendingRouteSwitch(encodePendingRouteSwitch(pendingSwitch))!!
+        val rehydratedConfirmed = decodeConfirmedRoutePair(encodeConfirmedRoutePair(confirmedPair))!!
+        assertEquals(60L, rehydratedPending.commandId)
+        assertEquals("id_c", rehydratedPending.targetId)
+        assertEquals(nodeA.url, rehydratedConfirmed.primaryUrl)
+        assertEquals(nodeB.url, rehydratedConfirmed.fallbackUrl)
+
+        // 4. C connects cleanly on command 60 with route_id="id_c" -> commits C/A as new ConfirmedRoutePair and clears pending!
+        val svc60 = ServiceStateSnapshot(commandId = 60L, networkGen = 1L, serviceRunning = true, tunnelReady = true, connectedSinceElapsedMs = 100L)
+        val teleC = HorizonTelemetrySample(running = true, endpoint = "Node C", routeId = "id_c", activeTransport = "spectra-h2", carriers = 1, pathReady = true)
+        assertEquals(RouteSwitchOutcome.CONFIRMED_TARGET, reconcilePendingRouteSwitch(rehydratedPending, svc60, teleC))
+        confirmedPair = confirmedRoutePairFromConfig(draftC)
+        pendingSwitch = null
+        assertEquals("id_c", confirmedPair!!.primaryId)
+        assertEquals("id_a", confirmedPair!!.fallbackId)
+
+        // 5. Now switch to D on command 61 and let D fail -> rollback restores C/A (NOT stale A/B)!
+        val (switchedD, pendingD) = beginRouteSwitch(draftC, nodeD, commandId = 61L, networkGen = 1L, confirmedPair = confirmedPair)
+        assertEquals(listOf(nodeD.url, nodeC.url), serializedEndpointUrls(switchedD))
+        val rolledBackFromFailedD = rollbackRouteSwitch(switchedD, pendingD)
+        assertEquals(listOf(nodeC.url, nodeA.url), serializedEndpointUrls(rolledBackFromFailedD))
     }
 }

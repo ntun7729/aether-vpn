@@ -931,8 +931,10 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 		go func(myGen uint64, myCmd int64, rctx context.Context, rcancel context.CancelFunc) {
 			defer rcancel()
 			defer releaseRoaming(myGen)
+			didFailover := false
 			err := ss.TriggerRoamingSync(rctx)
 			if errors.Is(err, spectra.ErrDirectRedialRequired) || (err != nil && rctx.Err() == nil && !m.closed.Load()) {
+				didFailover = true
 				if failoverHook != nil {
 					err = failoverHook(rctx, myGen)
 				} else if hasEp && rctx.Err() == nil && !m.closed.Load() {
@@ -942,11 +944,13 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 				}
 			}
 			if err == nil && rctx.Err() == nil && !m.closed.Load() {
-				// Confirm session identity is still active on manager (either same resumed ss or newly installed replacement).
+				// For in-place resume, require the exact same session pointer; an unrelated
+				// same-protocol replacement installed concurrently must not confirm our resume!
 				m.mu.RLock()
 				curSS := m.spectraSess
 				m.mu.RUnlock()
-				if curSS != nil {
+				identityOK := curSS != nil && (didFailover || curSS == ss)
+				if identityOK {
 					m.lastRoamNs.Store(time.Now().UnixNano())
 					m.finishRoamTransition(myGen, myCmd, true)
 					return
@@ -960,8 +964,10 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 		go func(myGen uint64, myCmd int64, rctx context.Context, rcancel context.CancelFunc) {
 			defer rcancel()
 			defer releaseRoaming(myGen)
+			didFailover := false
 			err := qs.TriggerRoamingSync(rctx)
 			if err != nil && rctx.Err() == nil && !m.closed.Load() {
+				didFailover = true
 				if failoverHook != nil {
 					err = failoverHook(rctx, myGen)
 				} else if hasEp && rctx.Err() == nil && !m.closed.Load() {
@@ -974,7 +980,8 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 				m.mu.RLock()
 				curQS := m.quantaSess
 				m.mu.RUnlock()
-				if curQS != nil {
+				identityOK := curQS != nil && (didFailover || curQS == qs)
+				if identityOK {
 					m.lastRoamNs.Store(time.Now().UnixNano())
 					m.finishRoamTransition(myGen, myCmd, true)
 					return
@@ -1405,6 +1412,11 @@ func (m *ClientManager) Stats() Stats {
 	qs := m.quantaSess
 	ps := m.phantomSess
 	s := m.sess
+	epIdx := m.epIndex
+	var activeRouteID string
+	if epIdx >= 0 && epIdx < len(m.cfg.Endpoints) {
+		activeRouteID = m.cfg.Endpoints[epIdx].RouteID
+	}
 	m.mu.RUnlock()
 	var st Stats
 	switch {
@@ -1422,6 +1434,7 @@ func (m *ClientManager) Stats() Stats {
 	default:
 		return Stats{}
 	}
+	st.RouteID = activeRouteID
 	st.TxBytes += m.archivedTx.Load()
 	st.RxBytes += m.archivedRx.Load()
 	return st

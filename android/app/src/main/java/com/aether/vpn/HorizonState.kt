@@ -28,6 +28,60 @@ enum class RouteSwitchOutcome {
     SUPERSEDED
 }
 
+/**
+ * Independently persisted last verified (connected) primary + fallback route pair.
+ * Never mutated by disconnected draft selections or failed switches; updated only when
+ * a connection is verified ready on the target route.
+ */
+@Immutable
+data class ConfirmedRoutePair(
+    val primaryId: String = "",
+    val primaryUrl: String = "",
+    val fallbackId: String = "",
+    val fallbackUrl: String = ""
+)
+
+fun encodeConfirmedRoutePair(pair: ConfirmedRoutePair?): String {
+    if (pair == null || pair.primaryUrl.isBlank()) return ""
+    return JSONObject().apply {
+        put("primary_id", pair.primaryId)
+        put("primary_url", pair.primaryUrl)
+        put("fallback_id", pair.fallbackId)
+        put("fallback_url", pair.fallbackUrl)
+    }.toString()
+}
+
+fun decodeConfirmedRoutePair(raw: String?): ConfirmedRoutePair? {
+    val clean = raw?.trim().orEmpty()
+    if (clean.isEmpty()) return null
+    return try {
+        val j = JSONObject(clean)
+        val pUrl = j.optNonNullString("primary_url", "").trim()
+        if (pUrl.isEmpty()) return null
+        ConfirmedRoutePair(
+            primaryId = j.optNonNullString("primary_id", "").trim(),
+            primaryUrl = pUrl,
+            fallbackId = j.optNonNullString("fallback_id", "").trim(),
+            fallbackUrl = j.optNonNullString("fallback_url", "").trim()
+        )
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+fun confirmedRoutePairFromConfig(cfg: AetherConfig): ConfirmedRoutePair? {
+    val pUrl = cfg.primaryUrl.trim()
+    if (pUrl.isEmpty()) return null
+    val fUrlRaw = cfg.fallbackUrl.trim()
+    val fUrl = if (fUrlRaw.equals(pUrl, ignoreCase = true)) "" else fUrlRaw
+    return ConfirmedRoutePair(
+        primaryId = opaqueRouteIdForUrl(cfg.savedNodes, pUrl),
+        primaryUrl = pUrl,
+        fallbackId = if (fUrl.isNotBlank()) opaqueRouteIdForUrl(cfg.savedNodes, fUrl) else "",
+        fallbackUrl = fUrl
+    )
+}
+
 @Immutable
 data class PendingRouteSwitch(
     val confirmedPrimaryId: String = "",
@@ -83,23 +137,77 @@ fun decodePendingRouteSwitch(raw: String?): PendingRouteSwitch? {
     }
 }
 
-fun endpointMatchesTarget(connectedEndpoint: String, targetUrl: String): Boolean {
-    val conn = connectedEndpoint.trim()
-    val target = targetUrl.trim()
-    if (conn.isEmpty() || target.isEmpty()) return false
-    if (conn.equals("connected", ignoreCase = true) || conn.equals("disconnected", ignoreCase = true)) return false
-    if (conn.equals(target, ignoreCase = true)) return true
-    val connHost = try { URI(conn).host?.trim().orEmpty() } catch (_: Throwable) { conn }
-    val targetHost = try { URI(target).host?.trim().orEmpty() } catch (_: Throwable) { target }
-    return connHost.isNotEmpty() && targetHost.isNotEmpty() && connHost.equals(targetHost, ignoreCase = true)
+/**
+ * Updates only the disconnected draft selection (primary + fallback) WITHOUT creating a zero-token
+ * pending switch and WITHOUT mutating the independently persisted ConfirmedRoutePair.
+ */
+fun applyDisconnectedRouteSelection(
+    cfg: AetherConfig,
+    targetNode: ServerNode,
+    confirmedPair: ConfirmedRoutePair? = null
+): AetherConfig {
+    val basePrimary = confirmedPair?.primaryUrl?.takeIf { it.isNotBlank() } ?: cfg.primaryUrl.trim()
+    val baseFallback = confirmedPair?.fallbackUrl ?: cfg.fallbackUrl.trim()
+    val nextPrimary = targetNode.url.trim()
+    val nextFallback = when {
+        basePrimary.isNotBlank() && !basePrimary.equals(nextPrimary, ignoreCase = true) -> basePrimary
+        baseFallback.isNotBlank() && !baseFallback.equals(nextPrimary, ignoreCase = true) -> baseFallback
+        else -> ""
+    }
+    return cfg.copy(primaryUrl = nextPrimary, fallbackUrl = nextFallback)
+}
+
+/**
+ * Binds a draft route change to the actual non-zero service command token when VPN Start/Reconnect
+ * actually begins (never on consent denial and never with commandId == 0).
+ */
+fun bindPendingSwitchForStart(
+    cfg: AetherConfig,
+    confirmedPair: ConfirmedRoutePair?,
+    commandId: Long,
+    networkGen: Long = 0L,
+    existingPending: PendingRouteSwitch? = null,
+    nowMs: Long = System.currentTimeMillis()
+): PendingRouteSwitch? {
+    if (commandId <= 0L) return null
+    val targetUrl = cfg.primaryUrl.trim()
+    if (targetUrl.isEmpty()) return null
+    val targetId = opaqueRouteIdForUrl(cfg.savedNodes, targetUrl)
+    val basePrimaryUrl = confirmedPair?.primaryUrl?.takeIf { it.isNotBlank() }
+        ?: existingPending?.confirmedPrimaryUrl?.takeIf { it.isNotBlank() }
+        ?: return null
+    val basePrimaryId = confirmedPair?.primaryId?.takeIf { it.isNotBlank() }
+        ?: existingPending?.confirmedPrimaryId?.takeIf { it.isNotBlank() }
+        ?: opaqueRouteIdForUrl(cfg.savedNodes, basePrimaryUrl)
+    val baseFallbackUrl = confirmedPair?.fallbackUrl ?: existingPending?.confirmedFallbackUrl.orEmpty()
+    val baseFallbackId = confirmedPair?.fallbackId?.takeIf { it.isNotBlank() }
+        ?: existingPending?.confirmedFallbackId?.takeIf { it.isNotBlank() }
+        ?: if (baseFallbackUrl.isNotBlank()) opaqueRouteIdForUrl(cfg.savedNodes, baseFallbackUrl) else ""
+
+    // No pending switch needed when starting on the already-confirmed primary route.
+    if (targetId == basePrimaryId && targetUrl.equals(basePrimaryUrl, ignoreCase = true)) {
+        return null
+    }
+    return PendingRouteSwitch(
+        confirmedPrimaryId = basePrimaryId,
+        confirmedPrimaryUrl = basePrimaryUrl,
+        confirmedFallbackId = baseFallbackId,
+        confirmedFallbackUrl = baseFallbackUrl,
+        targetId = targetId,
+        targetUrl = targetUrl,
+        commandId = commandId,
+        networkGen = networkGen,
+        retiredSuperseded = false,
+        startedAtMs = nowMs
+    )
 }
 
 /**
  * Evaluates a pending route switch strictly against the actual service command token,
- * generation readiness, and connected target endpoint.
+ * generation readiness, and opaque dialed route_id (never comparing display name vs URL).
  * - Never confirms a zero command ID or a mismatched/newer unrelated command ID.
- * - Never clears a pending switch when a fallback endpoint connected instead of the target.
- * - Explicitly marks superseded switches so their unconfirmed target is never promoted.
+ * - Treats missing/blank route_id as UNKNOWN (PENDING), never falsely claiming fallback.
+ * - Reports USING_FALLBACK only for a verified alternative opaque route_id.
  */
 fun reconcilePendingRouteSwitch(
     pending: PendingRouteSwitch?,
@@ -108,7 +216,7 @@ fun reconcilePendingRouteSwitch(
 ): RouteSwitchOutcome {
     if (pending == null) return RouteSwitchOutcome.PENDING
     if (pending.retiredSuperseded) return RouteSwitchOutcome.SUPERSEDED
-    // A zero command ID cannot confirm a switch; require a real bound service command token.
+    // Zero command ID is never a wildcard; require a real bound service command token.
     if (pending.commandId <= 0L) return RouteSwitchOutcome.PENDING
     // A later unrelated command supersedes this pending switch without promoting its target!
     if (service.commandId > pending.commandId) return RouteSwitchOutcome.SUPERSEDED
@@ -123,22 +231,22 @@ fun reconcilePendingRouteSwitch(
         telemetry.pathReady &&
         telemetry.roamConfirmedGeneration >= service.pendingRoamGen
     if (!readyNow) return RouteSwitchOutcome.PENDING
-    return if (endpointMatchesTarget(telemetry.endpoint, pending.targetUrl)) {
+
+    val actualRouteId = telemetry.routeId.trim()
+    val targetRouteId = pending.targetId.trim()
+    // Missing route identity is treated as UNKNOWN (never report fallback or confirm without identity!)
+    if (actualRouteId.isEmpty() || targetRouteId.isEmpty()) return RouteSwitchOutcome.PENDING
+    return if (actualRouteId == targetRouteId) {
         RouteSwitchOutcome.CONFIRMED_TARGET
-    } else if (telemetry.endpoint.isNotBlank() &&
-        !telemetry.endpoint.equals("connected", ignoreCase = true) &&
-        !telemetry.endpoint.equals("disconnected", ignoreCase = true)
-    ) {
-        RouteSwitchOutcome.USING_FALLBACK
     } else {
-        RouteSwitchOutcome.PENDING
+        RouteSwitchOutcome.USING_FALLBACK
     }
 }
 
 /**
- * Snapshots both confirmed endpoint IDs and URLs before switching routes.
- * If another unconfirmed switch is already pending, preserves the original confirmed pair so
- * chained failed switches still roll back cleanly to the last confirmed primary + fallback.
+ * Snapshots both confirmed endpoint IDs and URLs before switching routes while active.
+ * Prefers the independently persisted ConfirmedRoutePair (or existing unconfirmed pending pair)
+ * so chained failed switches always roll back to the last verified primary + fallback pair.
  */
 fun beginRouteSwitch(
     cfg: AetherConfig,
@@ -146,16 +254,24 @@ fun beginRouteSwitch(
     commandId: Long,
     networkGen: Long = 0L,
     existingPending: PendingRouteSwitch? = null,
+    confirmedPair: ConfirmedRoutePair? = null,
     nowMs: Long = System.currentTimeMillis()
 ): Pair<AetherConfig, PendingRouteSwitch> {
-    val confPrimaryUrl = existingPending?.confirmedPrimaryUrl ?: cfg.primaryUrl.trim()
-    val confFallbackUrl = existingPending?.confirmedFallbackUrl ?: cfg.fallbackUrl.trim()
-    val confPrimaryId = existingPending?.confirmedPrimaryId ?: cfg.savedNodes
-        .firstOrNull { it.url.trim().equals(confPrimaryUrl, ignoreCase = true) }?.id.orEmpty()
-    val confFallbackId = existingPending?.confirmedFallbackId ?: cfg.savedNodes
-        .firstOrNull { it.url.trim().equals(confFallbackUrl, ignoreCase = true) }?.id.orEmpty()
+    val confPrimaryUrl = confirmedPair?.primaryUrl?.takeIf { it.isNotBlank() }
+        ?: existingPending?.confirmedPrimaryUrl?.takeIf { it.isNotBlank() }
+        ?: cfg.primaryUrl.trim()
+    val confFallbackUrl = confirmedPair?.fallbackUrl
+        ?: existingPending?.confirmedFallbackUrl
+        ?: cfg.fallbackUrl.trim()
+    val confPrimaryId = confirmedPair?.primaryId?.takeIf { it.isNotBlank() }
+        ?: existingPending?.confirmedPrimaryId?.takeIf { it.isNotBlank() }
+        ?: opaqueRouteIdForUrl(cfg.savedNodes, confPrimaryUrl)
+    val confFallbackId = confirmedPair?.fallbackId?.takeIf { it.isNotBlank() }
+        ?: existingPending?.confirmedFallbackId?.takeIf { it.isNotBlank() }
+        ?: if (confFallbackUrl.isNotBlank()) opaqueRouteIdForUrl(cfg.savedNodes, confFallbackUrl) else ""
 
     val nextPrimary = targetNode.url.trim()
+    val targetId = targetNode.id.trim().ifBlank { opaqueRouteIdForUrl(cfg.savedNodes, nextPrimary) }
     val nextFallback = when {
         confPrimaryUrl.isNotBlank() && !confPrimaryUrl.equals(nextPrimary, ignoreCase = true) -> confPrimaryUrl
         confFallbackUrl.isNotBlank() && !confFallbackUrl.equals(nextPrimary, ignoreCase = true) -> confFallbackUrl
@@ -167,7 +283,7 @@ fun beginRouteSwitch(
         confirmedPrimaryUrl = confPrimaryUrl,
         confirmedFallbackId = confFallbackId,
         confirmedFallbackUrl = confFallbackUrl,
-        targetId = targetNode.id,
+        targetId = targetId,
         targetUrl = nextPrimary,
         commandId = commandId,
         networkGen = networkGen,
@@ -291,6 +407,7 @@ object AetherServiceStateStore {
 data class HorizonTelemetrySample(
     val running: Boolean = false,
     val endpoint: String = "",
+    val routeId: String = "",
     val carriers: Int = 0,
     val streams: Int = 0,
     val rttMs: Long = 0L,
@@ -460,26 +577,37 @@ fun humanCarrierLabel(activeTransportRaw: String, realityActive: Boolean = false
 }
 
 /**
- * Resolves the saved alias for the currently selected route, or the actual connected endpoint
- * when the tunnel connected to a fallback endpoint instead of primaryUrl.
- * Never infers a country from an edge IP.
+ * Resolves the display alias for the active route.
+ * When connected, matches the opaque dialed route_id first (accurately distinguishing same-alias
+ * nodes and distinct ports/paths on one host), then falls back to display name or selected node.
+ * Never infers a country from an edge IP and never exposes credential-bearing URLs.
  */
-fun resolveSavedRouteAlias(cfg: AetherConfig, connectedEndpoint: String = ""): String {
+fun resolveSavedRouteAlias(
+    cfg: AetherConfig,
+    connectedRouteId: String = "",
+    connectedEndpoint: String = ""
+): String {
+    val cleanId = connectedRouteId.trim()
+    if (cleanId.isNotEmpty()) {
+        val byId = cfg.savedNodes.firstOrNull { it.id.trim() == cleanId }
+        if (byId != null && byId.name.isNotBlank()) return byId.name.trim()
+        if (cfg.primaryUrl.isNotBlank() && opaqueRouteIdForUrl(cfg.savedNodes, cfg.primaryUrl) == cleanId) {
+            return try { URI(cfg.primaryUrl.trim()).host?.takeIf { it.isNotBlank() } ?: "Primary" } catch (_: Throwable) { "Primary" }
+        }
+        if (cfg.fallbackUrl.isNotBlank() && opaqueRouteIdForUrl(cfg.savedNodes, cfg.fallbackUrl) == cleanId) {
+            return try { URI(cfg.fallbackUrl.trim()).host?.takeIf { it.isNotBlank() } ?: "Fallback" } catch (_: Throwable) { "Fallback" }
+        }
+    }
     val cleanConnected = connectedEndpoint.trim()
     val useConnected = cleanConnected.isNotBlank() &&
         !cleanConnected.equals("connected", ignoreCase = true) &&
         !cleanConnected.equals("disconnected", ignoreCase = true)
     if (useConnected) {
-        val matchedConn = cfg.savedNodes.firstOrNull { node ->
-            val nu = node.url.trim()
-            if (nu.equals(cleanConnected, ignoreCase = true)) return@firstOrNull true
-            val nh = try { URI(nu).host.orEmpty() } catch (_: Throwable) { "" }
-            val ch = try { URI(cleanConnected).host.orEmpty() } catch (_: Throwable) { cleanConnected }
-            nh.isNotBlank() && nh.equals(ch, ignoreCase = true)
-        }
-        if (matchedConn != null && matchedConn.name.isNotBlank()) return matchedConn.name.trim()
-        val connHost = try { URI(cleanConnected).host?.takeIf { it.isNotBlank() } ?: cleanConnected } catch (_: Throwable) { cleanConnected }
-        return connHost
+        val matchedByName = cfg.savedNodes.firstOrNull { it.name.trim().equals(cleanConnected, ignoreCase = true) }
+        if (matchedByName != null) return matchedByName.name.trim()
+        val matchedByUrl = cfg.savedNodes.firstOrNull { it.url.trim().equals(cleanConnected, ignoreCase = true) }
+        if (matchedByUrl != null && matchedByUrl.name.isNotBlank()) return matchedByUrl.name.trim()
+        return try { URI(cleanConnected).host?.takeIf { it.isNotBlank() } ?: cleanConnected } catch (_: Throwable) { cleanConnected }
     }
     val activeUrl = cfg.primaryUrl.trim().ifBlank { cfg.fallbackUrl.trim() }
     if (activeUrl.isBlank()) return "No server selected"
@@ -696,9 +824,9 @@ fun resolveDisplayState(
     }
 
     val isConnected = phase == ConnectionPhase.CONNECTED
-    // When connected, display the actual connected route (including if fallback connected instead of primary!)
+    // When connected, display the actual connected route by opaque route_id (including fallback!)
     val routeAlias = if (isConnected) {
-        resolveSavedRouteAlias(cfg, telemetry.endpoint)
+        resolveSavedRouteAlias(cfg, telemetry.routeId, telemetry.endpoint)
     } else {
         resolveSavedRouteAlias(cfg)
     }
@@ -1042,6 +1170,7 @@ fun parseHorizonTelemetryJson(raw: String, running: Boolean): HorizonTelemetrySa
         HorizonTelemetrySample(
             running = true,
             endpoint = j.optNonNullString("endpoint", ""),
+            routeId = j.optNonNullString("route_id", "").trim(),
             carriers = j.optInt("active_carriers", 0),
             streams = j.optInt("active_streams", 0),
             rttMs = j.optLong("rtt_ms", 0L),
