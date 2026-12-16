@@ -110,6 +110,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -178,7 +179,12 @@ private data class AetherPalette(
     val accentBright: Color,
     val onAccent: Color,
     val dialCoreTop: Color,
-    val dialCoreBottom: Color
+    val dialCoreBottom: Color,
+    val textPrimary: Color = Color(0xFFFAFAFA),
+    val textSecondary: Color = Color(0xFFA1A1AA),
+    val textDim: Color = Color(0xFF71717A),
+    val signalAmber: Color = Color(0xFFF59E0B),
+    val signalRose: Color = Color(0xFFF43F5E)
 )
 
 private fun buildAetherPalette(
@@ -286,11 +292,11 @@ private val SignalEmerald: Color @Composable get() = LocalAetherPalette.current.
 private val SignalEmeraldBright: Color @Composable get() = LocalAetherPalette.current.accentBright
 private val OnEmeraldDark: Color @Composable get() = LocalAetherPalette.current.onAccent
 
-private val TextPrimary = Color(0xFFFAFAFA)
-private val TextSecondary = Color(0xFFA1A1AA)
-private val TextDim = Color(0xFF71717A)
-private val SignalAmber = Color(0xFFF59E0B)
-private val SignalRose = Color(0xFFF43F5E)
+private val TextPrimary: Color @Composable get() = LocalAetherPalette.current.textPrimary
+private val TextSecondary: Color @Composable get() = LocalAetherPalette.current.textSecondary
+private val TextDim: Color @Composable get() = LocalAetherPalette.current.textDim
+private val SignalAmber: Color @Composable get() = LocalAetherPalette.current.signalAmber
+private val SignalRose: Color @Composable get() = LocalAetherPalette.current.signalRose
 
 @Composable
 private fun specularCardBorderBrush(highlightAccent: Boolean = false): Brush {
@@ -333,6 +339,7 @@ private data class FloatingSaveState(
 class MainActivity : ComponentActivity() {
 
     private val pendingDeepLinkUri = mutableStateOf<String?>(null)
+    private val vpnPermissionDeclined = mutableStateOf(false)
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -355,11 +362,15 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
+            vpnPermissionDeclined.value = false
             startVpnService()
+        } else {
+            vpnPermissionDeclined.value = true
         }
     }
 
     private fun requestAndStartVpn() {
+        vpnPermissionDeclined.value = false
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
             vpnPermLauncher.launch(prepareIntent)
@@ -422,6 +433,8 @@ class MainActivity : ComponentActivity() {
             AetherApp(
                 initial = initialCfg,
                 deepLinkUri = pendingDeepLinkUri.value,
+                vpnPermissionDeclined = vpnPermissionDeclined.value,
+                onClearPermissionDeclined = { vpnPermissionDeclined.value = false },
                 onDeepLinkHandled = { pendingDeepLinkUri.value = null },
                 onSave = {
                     ConfigStore.save(this, it)
@@ -881,6 +894,8 @@ private val appIconCache = LruCache<String, ImageBitmap>(96)
 private fun AetherApp(
     initial: AetherConfig,
     deepLinkUri: String?,
+    vpnPermissionDeclined: Boolean,
+    onClearPermissionDeclined: () -> Unit,
     onDeepLinkHandled: () -> Unit,
     onSave: (AetherConfig) -> Unit,
     onConnect: (AetherConfig) -> Unit,
@@ -904,6 +919,12 @@ private fun AetherApp(
     val latestCfg by rememberUpdatedState(cfg)
 
     var telemetry by remember { mutableStateOf(LiveTelemetry()) }
+    var horizonTelemetry by remember { mutableStateOf(HorizonTelemetrySample()) }
+    var serviceSnapshot by remember { mutableStateOf(AetherServiceStateStore.snapshot) }
+    var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var serverSyncFailed by remember { mutableStateOf(false) }
+    var pendingConfigBannerDismissed by remember { mutableStateOf(false) }
+    var previousSwitchNode by remember { mutableStateOf<ServerNode?>(null) }
     var downHistory by remember { mutableStateOf(List(30) { 0f }) }
     var upHistory by remember { mutableStateOf(List(30) { 0f }) }
     var peakMbps by remember { mutableDoubleStateOf(0.0) }
@@ -912,7 +933,7 @@ private fun AetherApp(
     var pendingReconnect by remember { mutableStateOf(false) }
     var dnsPullGen by remember { mutableIntStateOf(0) }
     var floatingSave by remember { mutableStateOf<FloatingSaveState?>(null) }
-    val (curAppVersion, _) = remember { appVersionInfo(context) }
+    val (curAppVersion, curAppVersionCode) = remember { appVersionInfo(context) }
 
     // Hoisted Diagnostics session state so switching tabs/screens never loses an active Speedtest, Security Check, or Benchmark!
     var diagState by remember { mutableStateOf(DiagSessionState()) }
@@ -1068,9 +1089,11 @@ private fun AetherApp(
                 onSave(withServerTs)
             }
 
+            serverSyncFailed = !synced && stamped.psk.isNotBlank() && stamped.autoSync
+
             showBanner(
-                if (synced) "Saved & synced with server" else "Saved locally",
-                if (synced) BannerTone.SUCCESS else BannerTone.INFO
+                if (synced) "Saved & synced with server" else if (serverSyncFailed) "Saved on this phone. Server sync failed." else "Saved locally",
+                if (synced) BannerTone.SUCCESS else if (serverSyncFailed) BannerTone.WARNING else BannerTone.INFO
             )
 
             if (shouldReconnect) {
@@ -1178,6 +1201,13 @@ private fun AetherApp(
                 }
                 val (isRun, statsRaw, seq) = snapshot
                 errorText = AetherVpnService.lastError
+                serviceSnapshot = AetherServiceStateStore.snapshot
+                nowElapsedMs = SystemClock.elapsedRealtime()
+                if (isRun) {
+                    horizonTelemetry = parseHorizonTelemetryJson(statsRaw, running = true)
+                } else {
+                    horizonTelemetry = HorizonTelemetrySample(running = false)
+                }
 
                 if (isRun) {
                     val nowMs = SystemClock.elapsedRealtime()
@@ -1351,7 +1381,13 @@ private fun AetherApp(
                     )
                 }
 
-                delay(if (isConnectingNow && !isRun) 200L else 600L)
+                delay(
+                    when {
+                        isConnectingNow && !isRun -> 250L
+                        !latestCfg.useLegacyUi -> 1000L
+                        else -> 600L
+                    }
+                )
             }
         }
     }
@@ -1525,6 +1561,377 @@ private fun AetherApp(
                 onDone()
             }
         }
+    }
+
+    // Default experience: Aether Horizon 4-tab native Compose UI.
+    // Temporary rollback toggle (cfg.useLegacyUi) preserves Build 67 UI until device parity completes.
+    if (!cfg.useLegacyUi) {
+        val horizonIsDark = resolveHorizonDarkMode(cfg.themeMode)
+        val horizonColors = remember(horizonIsDark, cfg.accentTheme, cfg.amoledBlack, dynScheme) {
+            buildHorizonColors(
+                isDark = horizonIsDark,
+                accentKey = cfg.accentTheme,
+                amoledBlack = cfg.amoledBlack,
+                dynamicPrimary = dynScheme?.primary
+            )
+        }
+        val horizonCompatPalette = remember(horizonColors) {
+            AetherPalette(
+                bg = horizonColors.background,
+                card = horizonColors.surface,
+                elevated = horizonColors.surfaceElevated,
+                recessed = horizonColors.surfaceRecessed,
+                border = horizonColors.border,
+                specularTop = horizonColors.border,
+                accent = horizonColors.connectedAccent,
+                accentBright = horizonColors.connectedAccent,
+                onAccent = horizonColors.connectedOnAccent,
+                dialCoreTop = horizonColors.surfaceElevated,
+                dialCoreBottom = horizonColors.background,
+                textPrimary = horizonColors.textPrimary,
+                textSecondary = horizonColors.textSecondary,
+                textDim = horizonColors.textMuted,
+                signalAmber = horizonColors.workingAccent,
+                signalRose = horizonColors.errorAccent
+            )
+        }
+        val displayState = remember(
+            cfg,
+            serviceSnapshot,
+            horizonTelemetry,
+            nowElapsedMs,
+            vpnPermissionDeclined,
+            pendingConfigBannerDismissed,
+            serverSyncFailed
+        ) {
+            resolveDisplayState(
+                cfg = cfg,
+                service = serviceSnapshot,
+                telemetry = horizonTelemetry,
+                nowElapsedMs = nowElapsedMs,
+                permissionDeclined = vpnPermissionDeclined,
+                appliedBypassApps = AetherVpnService.appliedBypassApps,
+                appliedSplitAppMode = AetherVpnService.appliedSplitAppMode,
+                appliedBypassLan = AetherVpnService.appliedBypassLan,
+                hasOtherPendingConfigChanges = false,
+                serverSyncFailed = serverSyncFailed
+            ).let { st ->
+                if (pendingConfigBannerDismissed) st.copy(hasPendingConfigChanges = false) else st
+            }
+        }
+
+        val toggleGamingHorizon: () -> Unit = {
+            val nextGaming = !latestCfg.gamingMode
+            val nextCfg = latestCfg.copy(gamingMode = nextGaming)
+            cfg = nextCfg
+            onSave(nextCfg)
+            scope.launch(Dispatchers.IO) {
+                try {
+                    if (Aethermobile.isRunning()) {
+                        Aethermobile.setGamingMode(nextGaming)
+                    }
+                } catch (_: Throwable) {}
+            }
+            syncToRailway(nextCfg, reconnectIfNeeded = false)
+            showBanner(
+                if (nextGaming) "Gaming QoS enabled" else "Gaming QoS disabled",
+                if (nextGaming) BannerTone.SUCCESS else BannerTone.INFO
+            )
+        }
+
+        HorizonTheme(
+            themeMode = cfg.themeMode,
+            accentTheme = cfg.accentTheme,
+            amoledBlack = cfg.amoledBlack,
+            dynamicPrimary = dynScheme?.primary
+        ) {
+            CompositionLocalProvider(LocalAetherPalette provides horizonCompatPalette) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    AetherHorizonScaffold(
+                        cfg = cfg,
+                        display = displayState,
+                        telemetry = horizonTelemetry,
+                        liveCarriers = telemetry.carrierList,
+                        diagState = diagState,
+                        updateState = updateState,
+                        appVersionName = curAppVersion,
+                        appVersionCode = curAppVersionCode,
+                        hasDirtySettingsDraft = floatingSave != null,
+                        floatingSaveLabel = floatingSave?.label,
+                        onApplyFloatingSave = floatingSave?.onApply,
+                        onDiscardFloatingSave = {
+                            floatingSave = null
+                            dnsPullGen++
+                        },
+                        onPrimaryAction = {
+                            onClearPermissionDeclined()
+                            when (displayState.phase) {
+                                ConnectionPhase.CONNECTED,
+                                ConnectionPhase.CONNECTING,
+                                ConnectionPhase.RECONNECTING,
+                                ConnectionPhase.OFFLINE -> onDisconnect()
+                                ConnectionPhase.DISCONNECTED,
+                                ConnectionPhase.FAILED -> {
+                                    pendingConfigBannerDismissed = false
+                                    onConnect(latestCfg)
+                                }
+                                else -> Unit
+                            }
+                        },
+                        onReconnectNow = {
+                            pendingConfigBannerDismissed = false
+                            reconnectTunnel(latestCfg)
+                        },
+                        onDismissPendingReconnect = {
+                            pendingConfigBannerDismissed = true
+                        },
+                        onRetryServerSync = {
+                            syncToRailway(latestCfg, reconnectIfNeeded = false)
+                        },
+                        onSwitchServerConfirmed = { targetNode ->
+                            val cur = latestCfg
+                            val prevNode = cur.savedNodes.firstOrNull {
+                                it.url.trim().equals(cur.primaryUrl.trim(), ignoreCase = true)
+                            }
+                            previousSwitchNode = prevNode
+                            val nextP = targetNode.url.trim()
+                            val nextF = when {
+                                cur.primaryUrl.isNotBlank() && !cur.primaryUrl.trim().equals(nextP, ignoreCase = true) -> cur.primaryUrl.trim()
+                                cur.fallbackUrl.isNotBlank() && !cur.fallbackUrl.trim().equals(nextP, ignoreCase = true) -> cur.fallbackUrl.trim()
+                                else -> cur.savedNodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
+                            }
+                            val updated = cur.copy(primaryUrl = nextP, fallbackUrl = nextF)
+                            cfg = updated
+                            onSave(updated)
+                            if (displayState.phase in setOf(ConnectionPhase.CONNECTED, ConnectionPhase.CONNECTING, ConnectionPhase.RECONNECTING)) {
+                                reconnectTunnel(updated)
+                            }
+                        },
+                        onReturnToPreviousServer = { prevNode ->
+                            val cur = latestCfg
+                            val updated = cur.copy(primaryUrl = prevNode.url.trim())
+                            previousSwitchNode = null
+                            cfg = updated
+                            onSave(updated)
+                            onConnect(updated)
+                        },
+                        previousServerNode = previousSwitchNode,
+                        onToggleGamingMode = toggleGamingHorizon,
+                        onImportUriConfirmed = { rawUri ->
+                            val imported = AetherConfig.fromShareUri(rawUri, latestCfg)
+                            if (imported != null) {
+                                val needsReconnect = imported.toCoreJson() != latestCfg.toCoreJson()
+                                syncToRailway(imported, reconnectIfNeeded = needsReconnect)
+                                showBanner("Imported connection profile", BannerTone.SUCCESS)
+                            } else {
+                                showBanner("Invalid aether:// link", BannerTone.WARNING)
+                            }
+                        },
+                        onSaveKey = { updated ->
+                            val pskChanged = updated.psk.trim() != latestCfg.psk.trim()
+                            cfg = updated
+                            onSave(updated)
+                            showBanner("Access key saved", BannerTone.SUCCESS)
+                            if (pskChanged && telemetry.running) {
+                                reconnectTunnel(updated)
+                            }
+                        },
+                        onUpdateAppearance = { updated ->
+                            cfg = updated
+                            onSave(updated)
+                        },
+                        onOpenUpdateDialog = { showUpdateDialog = true },
+                        onCheckUpdates = { triggerManualUpdateCheck(openDialogOnResult = false) },
+                        onStartUpdateDownload = { rel -> startUpdateDownload(rel) },
+                        onInstallVerifiedApk = { apkFile ->
+                            val launched = AetherUpdateManager.launchApkInstaller(context, apkFile)
+                            if (!launched) {
+                                Toast.makeText(context, "Allow 'Install unknown apps' for AetherVPN, then tap Install again", Toast.LENGTH_LONG).show()
+                            }
+                        },
+                        onRunSpeedTest = { runDiagnosticsSpeedTest() },
+                        onCancelSpeedTest = { cancelDiagnosticsSpeedTest() },
+                        onRunSecurityCheck = { runDiagnosticsSecurityCheck() },
+                        onRunBenchmark = { runDiagnosticsBenchmark() },
+                        onSelectTransport = { tr ->
+                            val next = clearPrimaryNodeTransportOverride(latestCfg.copy(transport = tr))
+                            val updated = next.copy(protocolProfile = inferProtocolProfile(next))
+                            syncToRailway(updated, reconnectIfNeeded = true)
+                        },
+                        routesAdvancedContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                DomainRoutingCard(
+                                    cfg = cfg,
+                                    pullGen = dnsPullGen,
+                                    onApplyAndSync = { updated ->
+                                        syncToRailway(updated, reconnectIfNeeded = true)
+                                    }
+                                )
+                                NodesFleetScreen(
+                                    cfg = cfg,
+                                    pullGen = dnsPullGen,
+                                    cardColor = horizonCompatPalette.card,
+                                    elevatedColor = horizonCompatPalette.elevated,
+                                    recessedColor = horizonCompatPalette.recessed,
+                                    borderColor = horizonCompatPalette.border,
+                                    specularTop = horizonCompatPalette.specularTop,
+                                    accent = horizonCompatPalette.accent,
+                                    accentBright = horizonCompatPalette.accentBright,
+                                    onAccent = horizonCompatPalette.onAccent,
+                                    onSaveAndSync = { updated ->
+                                        val cur = latestCfg
+                                        val reconnect = updated.copy(autoReturnPrimary = cur.autoReturnPrimary).toCoreJson() != cur.toCoreJson()
+                                        syncToRailway(updated, reconnectIfNeeded = reconnect)
+                                    },
+                                    onFloatingChange = { lbl, _, act ->
+                                        floatingSave = if (lbl != null && act != null) {
+                                            FloatingSaveState(lbl, act)
+                                        } else null
+                                    }
+                                )
+                            }
+                        },
+                        protocolSettingsContent = {
+                            ProtocolSubScreen(
+                                cfg = cfg,
+                                pullGen = dnsPullGen,
+                                onApplyAndSync = { updatedRaw ->
+                                    val cur = latestCfg
+                                    val updated = if (updatedRaw.transport != cur.transport || updatedRaw.protocolProfile != cur.protocolProfile) {
+                                        clearPrimaryNodeTransportOverride(updatedRaw)
+                                    } else updatedRaw
+                                    val reconnect = updated.transport != cur.transport ||
+                                        updated.savedNodes != cur.savedNodes ||
+                                        updated.carriers != cur.carriers ||
+                                        updated.cipher != cur.cipher ||
+                                        updated.pqEnabled != cur.pqEnabled ||
+                                        updated.pqLevel != cur.pqLevel ||
+                                        updated.fingerprint != cur.fingerprint ||
+                                        updated.fragmentMode != cur.fragmentMode ||
+                                        updated.recordSplit != cur.recordSplit ||
+                                        updated.wireMask != cur.wireMask ||
+                                        updated.totpPaths != cur.totpPaths ||
+                                        updated.zeroRtt != cur.zeroRtt ||
+                                        updated.customPath != cur.customPath
+                                    syncToRailway(updated, reconnectIfNeeded = reconnect)
+                                },
+                                onFloatingSave = { floatingSave = it }
+                            )
+                        },
+                        appsRoutingSettingsContent = {
+                            BypassAppsSubScreen(
+                                cfg = cfg,
+                                running = telemetry.running,
+                                onUpdateBypass = { updated ->
+                                    pendingConfigBannerDismissed = false
+                                    cfg = updated
+                                    onSave(updated)
+                                },
+                                onReconnectNow = { updated ->
+                                    pendingConfigBannerDismissed = false
+                                    reconnectTunnel(updated)
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        },
+                        dnsSettingsContent = {
+                            DnsShieldSubScreen(
+                                cfg = cfg,
+                                pullGen = dnsPullGen,
+                                onSyncToRailway = { updated ->
+                                    val cur = latestCfg
+                                    val autoSyncChanged = updated.autoSync != cur.autoSync
+                                    val onlyLocalChanged = updated.sameEffectiveSettings(cur)
+                                    if (onlyLocalChanged) {
+                                        cfg = updated
+                                        onSave(updated)
+                                        if (telemetry.running && autoSyncChanged) {
+                                            scope.launch(Dispatchers.IO) {
+                                                try { Aethermobile.pushConfigJSON("{\"auto_sync\":${updated.autoSync}}") } catch (_: Throwable) {}
+                                            }
+                                        }
+                                        showBanner("Saved local preferences", BannerTone.INFO)
+                                    } else {
+                                        if (telemetry.running && autoSyncChanged) {
+                                            scope.launch(Dispatchers.IO) {
+                                                try { Aethermobile.pushConfigJSON("{\"auto_sync\":${updated.autoSync}}") } catch (_: Throwable) {}
+                                            }
+                                        }
+                                        syncToRailway(updated, reconnectIfNeeded = false)
+                                    }
+                                },
+                                onPullFromRailway = { onDone -> pullFromServer(onDone) },
+                                onFloatingSave = { floatingSave = it }
+                            )
+                        },
+                        encryptionSettingsContent = {
+                            EncryptionSubScreen(
+                                cfg = cfg,
+                                pullGen = dnsPullGen,
+                                onApplyAndSync = { updated ->
+                                    val reconnect = updated.cipher != cfg.cipher ||
+                                        updated.pqEnabled != cfg.pqEnabled ||
+                                        updated.pqLevel != cfg.pqLevel ||
+                                        updated.echEnabled != cfg.echEnabled ||
+                                        updated.echDomain != cfg.echDomain ||
+                                        updated.fingerprint != cfg.fingerprint ||
+                                        updated.fragmentMode != cfg.fragmentMode ||
+                                        updated.recordSplit != cfg.recordSplit ||
+                                        updated.wireMask != cfg.wireMask ||
+                                        updated.fragDelayMs != cfg.fragDelayMs ||
+                                        updated.uaProfile != cfg.uaProfile ||
+                                        updated.customReferer != cfg.customReferer ||
+                                        updated.alpnMode != cfg.alpnMode ||
+                                        updated.customPath != cfg.customPath ||
+                                        updated.sniHost != cfg.sniHost ||
+                                        updated.hostHeader != cfg.hostHeader ||
+                                        updated.rotatePaths != cfg.rotatePaths ||
+                                        updated.totpPaths != cfg.totpPaths
+                                    syncToRailway(updated, reconnectIfNeeded = reconnect)
+                                },
+                                onFloatingSave = { floatingSave = it }
+                            )
+                        }
+                    )
+
+                    AetherFloatingBannerHost(
+                        message = bannerMessage,
+                        cardColor = horizonCompatPalette.elevated,
+                        borderColor = horizonCompatPalette.border,
+                        accent = horizonCompatPalette.accent,
+                        accentBright = horizonCompatPalette.accentBright,
+                        onDismiss = { bannerMessage = null },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 56.dp)
+                    )
+
+                    if (showUpdateDialog) {
+                        AetherUpdateDialog(
+                            state = updateState,
+                            currentVersion = curAppVersion,
+                            accent = horizonCompatPalette.accent,
+                            accentBright = horizonCompatPalette.accentBright,
+                            onAccent = horizonCompatPalette.onAccent,
+                            cardBg = horizonCompatPalette.card,
+                            recessedBg = horizonCompatPalette.recessed,
+                            borderColor = horizonCompatPalette.border,
+                            onDismiss = { showUpdateDialog = false },
+                            onStartDownload = { rel -> startUpdateDownload(rel) },
+                            onInstallNow = { apkFile ->
+                                val launched = AetherUpdateManager.launchApkInstaller(context, apkFile)
+                                if (!launched) {
+                                    Toast.makeText(context, "Allow 'Install unknown apps' for AetherVPN, then tap Install again", Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            onRetryCheck = { triggerManualUpdateCheck(openDialogOnResult = true) }
+                        )
+                    }
+                }
+            }
+        }
+        return
     }
 
     CompositionLocalProvider(LocalAetherPalette provides livePalette) {
@@ -2809,6 +3216,7 @@ private fun LinkingProgressStrip() {
         ),
         label = "linkPos"
     )
+    val amberCol = SignalAmber
     Canvas(
         modifier = Modifier
             .width(168.dp)
@@ -2820,7 +3228,7 @@ private fun LinkingProgressStrip() {
         val startX = pos * size.width - barW * 0.5f
         drawRoundRect(
             brush = Brush.horizontalGradient(
-                colors = listOf(Color.Transparent, SignalAmber, Color(0xFFFDE68A), SignalAmber, Color.Transparent),
+                colors = listOf(Color.Transparent, amberCol, Color(0xFFFDE68A), amberCol, Color.Transparent),
                 startX = startX,
                 endX = startX + barW
             ),
@@ -2952,7 +3360,7 @@ private fun MachinedPowerDial(
                 val baseR = size.minDimension * 0.34f
                 val maxR = size.minDimension * 0.498f
                 val waveR = baseR + (maxR - baseR) * radarProgress
-                val pulseColor = if (running) palette.accent else SignalAmber
+                val pulseColor = if (running) palette.accent else palette.signalAmber
                 if (!reducedMotion) {
                     drawCircle(
                         color = pulseColor.copy(alpha = (1f - radarProgress) * 0.28f),
@@ -2974,8 +3382,8 @@ private fun MachinedPowerDial(
 
                 val tickColor = when {
                     running -> if (isMajor) palette.accentBright.copy(alpha = 0.85f) else palette.accent.copy(alpha = 0.32f)
-                    connecting -> if (isMajor) SignalAmber.copy(alpha = 0.80f) else SignalAmber.copy(alpha = 0.30f)
-                    else -> if (isMajor) TextDim.copy(alpha = 0.72f) else palette.border
+                    connecting -> if (isMajor) palette.signalAmber.copy(alpha = 0.80f) else palette.signalAmber.copy(alpha = 0.30f)
+                    else -> if (isMajor) palette.textDim.copy(alpha = 0.72f) else palette.border
                 }
 
                 drawLine(
@@ -2990,7 +3398,7 @@ private fun MachinedPowerDial(
             drawCircle(
                 color = when {
                     running -> palette.accent.copy(alpha = 0.16f)
-                    connecting -> SignalAmber.copy(alpha = 0.18f)
+                    connecting -> palette.signalAmber.copy(alpha = 0.18f)
                     else -> palette.border.copy(alpha = 0.75f)
                 },
                 radius = sweepRadius,
@@ -3003,8 +3411,8 @@ private fun MachinedPowerDial(
                 val counterSweep = counterSweepState?.value ?: 270f
                 val arcTopLeft = Offset(center.x - sweepRadius, center.y - sweepRadius)
                 val arcSize = Size(sweepRadius * 2f, sweepRadius * 2f)
-                val tailColor = if (running) palette.accent.copy(alpha = 0.36f) else SignalAmber.copy(alpha = 0.36f)
-                val headColor = if (running) palette.accentBright else SignalAmber
+                val tailColor = if (running) palette.accent.copy(alpha = 0.36f) else palette.signalAmber.copy(alpha = 0.36f)
+                val headColor = if (running) palette.accentBright else palette.signalAmber
                 drawArc(
                     color = tailColor,
                     startAngle = sweepAngle - 95f,
@@ -6095,6 +6503,17 @@ private fun AccessKeySubScreen(
                 checked = cfg.reducedMotion,
                 onCheckedChange = { enabled ->
                     onUpdateAppearance(cfg.copy(reducedMotion = enabled))
+                }
+            )
+
+            HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
+
+            SwitchSettingRow(
+                title = "Use Aether Horizon UI",
+                subtitle = "Switch back to the 4-tab Aether Horizon interface",
+                checked = !cfg.useLegacyUi,
+                onCheckedChange = { horizonEnabled ->
+                    onUpdateAppearance(cfg.copy(useLegacyUi = !horizonEnabled))
                 }
             )
         }

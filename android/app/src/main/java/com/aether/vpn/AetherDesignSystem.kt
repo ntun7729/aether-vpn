@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -84,6 +85,9 @@ fun ObsidianGlassCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(18.dp)
+    val isLightSurface = cardColor.luminance() > 0.5f
+    val titleColor = if (highlightAccent) accentBright else if (isLightSurface) Color(0xFF12212A) else Color(0xFFE4E6EB)
+    val subColor = if (isLightSurface) Color(0xFF465F6C) else Color(0xFF8B949E)
     val bgColor = if (highlightAccent) {
         elevatedColor.copy(alpha = 0.96f)
     } else {
@@ -119,7 +123,7 @@ fun ObsidianGlassCard(
                             text = calmTitleCase(title),
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (highlightAccent) accentBright else Color(0xFFE4E6EB),
+                            color = titleColor,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
@@ -129,7 +133,7 @@ fun ObsidianGlassCard(
                         Text(
                             text = subtitle,
                             fontSize = 11.5.sp,
-                            color = Color(0xFF8B949E),
+                            color = subColor,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -170,6 +174,9 @@ fun GlassAccordionCard(
         label = "accChev"
     )
     val shape = RoundedCornerShape(16.dp)
+    val isLightSurface = cardColor.luminance() > 0.5f
+    val accTitleColor = if (expanded) accentBright else if (isLightSurface) Color(0xFF12212A) else Color(0xFFE4E6EB)
+    val accSubColor = if (isLightSurface) Color(0xFF465F6C) else Color(0xFF8B949E)
     val rimColor = if (expanded) accent.copy(alpha = 0.32f) else borderColor.copy(alpha = 0.65f)
 
     Column(
@@ -195,7 +202,7 @@ fun GlassAccordionCard(
                     text = calmTitleCase(title),
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (expanded) accentBright else Color(0xFFE4E6EB),
+                    color = accTitleColor,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis
@@ -204,7 +211,7 @@ fun GlassAccordionCard(
                     Text(
                         text = summary,
                         fontSize = 11.5.sp,
-                        color = Color(0xFF8B949E),
+                        color = accSubColor,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis
