@@ -244,12 +244,14 @@ type ClientSession struct {
 	ctrl         *ctrlPipe
 	udpLaneMu    sync.Mutex
 	udpLanes     [2]*ctrlPipe
+	udpRolling   [2]atomic.Bool
 	udpTxSeq     atomic.Uint32
 	rxDedup      udpDedupWindow
 	gamingMode   atomic.Bool
 	reconnecting atomic.Bool
 	roamMu       sync.Mutex
 	roamActive   bool
+	roamSeq      uint64
 	roamWait     chan struct{}
 	roamErr      error
 	edgeResumeFn func(ctx context.Context, preferH3 bool) error
@@ -1017,15 +1019,34 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 		}
 		return ErrAuthFailed
 	}
+	stopReplyCancel := context.AfterFunc(ctx, func() {
+		pcancel()
+		_ = resp.Body.Close()
+		_ = pw.Close()
+	})
 	if werr := <-writeErrCh; werr != nil {
+		stopReplyCancel()
 		_ = resp.Body.Close()
 		pcancel()
 		_ = pw.Close()
 		release()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return werr
 	}
 
 	status, master, pqAct, dgramOK, _, err := ReadServerControlReply(resp.Body, s.psk, hsState)
+	if !stopReplyCancel() {
+		_ = resp.Body.Close()
+		pcancel()
+		_ = pw.Close()
+		release()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
+	}
 	if err != nil {
 		_ = resp.Body.Close()
 		pcancel()
@@ -1113,6 +1134,11 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 		openedAt: time.Now(),
 	}
 	s.ctrlMu.Lock()
+	if s.closed.Load() {
+		s.ctrlMu.Unlock()
+		cp.close()
+		return ErrSessionClosed
+	}
 	old := s.ctrl
 	s.ctrl = cp
 	s.ctrlMu.Unlock()
@@ -1133,6 +1159,10 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 // so gaming/VoIP/DNS/YouTube UDP never shares head-of-line queue with bulk TCP or across flows!
 func (s *ClientSession) openPriorityUDPLane(slot int) {
 	slot = slot & 1
+	if !s.udpRolling[slot].CompareAndSwap(false, true) {
+		return
+	}
+	defer s.udpRolling[slot].Store(false)
 	if s.closed.Load() || s.datagramActive.Load() {
 		return
 	}
@@ -2154,7 +2184,13 @@ func (s *ClientSession) handleCtrlDrop(dropped *ctrlPipe) {
 	if !isCurrent || s.closed.Load() {
 		return
 	}
-	if !s.directMode && s.reconnecting.CompareAndSwap(false, true) {
+	if !s.directMode {
+		// If roaming or an edge rollover already holds s.reconnecting, let that owner decide
+		// recovery outcome instead of firing a spurious onDead() mid-roam!
+		if !s.reconnecting.CompareAndSwap(false, true) {
+			return
+		}
+		startGen := s.netGen.Load()
 		go func() {
 			defer s.reconnecting.Store(false)
 			ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
@@ -2162,7 +2198,8 @@ func (s *ClientSession) handleCtrlDrop(dropped *ctrlPipe) {
 			if err := s.dialEdgeResumeAdaptive(ctx, s.useH3.Load()); err == nil {
 				return
 			}
-			if s.onDead != nil && !s.closed.Load() {
+			// Suppress onDead() if a superseding roam bumped netGen while we were dialing.
+			if s.onDead != nil && !s.closed.Load() && s.netGen.Load() == startGen {
 				s.onDead()
 			}
 		}()
@@ -2532,8 +2569,10 @@ func (s *ClientSession) triggerRoamingSync(ctx context.Context, alreadyReset boo
 		return ErrDirectRedialRequired
 	}
 
-	// Join an equivalent in-flight edge reconnect; if the prior attempt was canceled
-	// (e.g. superseded by our newer roam) while our ctx is still live, loop and start fresh!
+	// Join an equivalent in-flight edge reconnect; if this call superseded the prior roam
+	// (new netGen/roamSeq), NEVER inherit the superseded attempt's stale nil or eviction error —
+	// wait for it to unwind, then dial fresh on the new network!
+	myNetGen := s.netGen.Load()
 	var waitCh chan struct{}
 	for {
 		s.roamMu.Lock()
@@ -2543,6 +2582,7 @@ func (s *ClientSession) triggerRoamingSync(ctx context.Context, alreadyReset boo
 		}
 		if s.roamActive && s.roamWait != nil {
 			prevWait := s.roamWait
+			prevSeq := s.roamSeq
 			s.roamMu.Unlock()
 			var sDone <-chan struct{}
 			if s.ctx != nil {
@@ -2550,13 +2590,24 @@ func (s *ClientSession) triggerRoamingSync(ctx context.Context, alreadyReset boo
 			}
 			select {
 			case <-prevWait:
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if s.closed.Load() {
+					return ErrSessionClosed
+				}
+				// If we bumped netGen (!alreadyReset) or prevSeq was started before our netGen,
+				// always loop and dial fresh on the new network rather than inheriting stale results.
+				if !alreadyReset || prevSeq < myNetGen {
+					continue
+				}
 				s.roamMu.Lock()
 				err := s.roamErr
 				s.roamMu.Unlock()
 				if err == nil {
 					return nil
 				}
-				if errors.Is(err, context.Canceled) && ctx.Err() == nil && !s.closed.Load() {
+				if errors.Is(err, context.Canceled) {
 					continue
 				}
 				return err
@@ -2568,6 +2619,7 @@ func (s *ClientSession) triggerRoamingSync(ctx context.Context, alreadyReset boo
 		}
 		waitCh = make(chan struct{})
 		s.roamActive = true
+		s.roamSeq = myNetGen
 		s.roamWait = waitCh
 		s.roamErr = nil
 		s.reconnecting.Store(true)

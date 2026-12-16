@@ -59,17 +59,33 @@ func IsAutoHealEligible(ep Endpoint) bool {
 			return true
 		}
 	}
-	cleanDomainMu.RLock()
-	ent := cleanDomainCache[host]
-	cleanDomainMu.RUnlock()
-	if ent != nil {
-		for _, ip := range ent.ips {
-			if IsCloudflareAnycastIP(ip) {
-				return true
-			}
+	for _, ip := range cachedCleanIPsForHost(host) {
+		if IsCloudflareAnycastIP(ip) {
+			return true
 		}
 	}
 	return false
+}
+
+func cachedCleanIPsForHost(host string) []string {
+	lh := strings.ToLower(strings.TrimSpace(host))
+	if lh == "" {
+		return nil
+	}
+	prefix := lh + "|"
+	now := time.Now()
+	var out []string
+	cleanDomainMu.RLock()
+	for k, ent := range cleanDomainCache {
+		if ent == nil || now.After(ent.expiresAt) {
+			continue
+		}
+		if k == lh || strings.HasPrefix(k, prefix) {
+			out = append(out, ent.ips...)
+		}
+	}
+	cleanDomainMu.RUnlock()
+	return out
 }
 
 // ProbeBetterCleanIP silently races up to 8 Cloudflare Anycast edge IPs (learned NetBrain IPs +
@@ -203,15 +219,10 @@ func collectAutoHealCandidates(host, excludeIP string, maxN int) []string {
 			add(ip)
 		}
 	}
-	// 2. Cached DNS A records for host
-	cleanDomainMu.RLock()
-	ent := cleanDomainCache[host]
-	cleanDomainMu.RUnlock()
-	if ent != nil {
-		for _, ip := range ent.ips {
-			if IsCloudflareAnycastIP(ip) {
-				add(ip)
-			}
+	// 2. Cached DNS A records for host (matching cleanDomainCache "host|port|iface" keys)
+	for _, ip := range cachedCleanIPsForHost(host) {
+		if IsCloudflareAnycastIP(ip) {
+			add(ip)
 		}
 	}
 	// 3. Diverse random Cloudflare Anycast /24 samples

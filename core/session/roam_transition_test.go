@@ -439,3 +439,48 @@ func TestUnrelatedSameProtocolReplacementDoesNotConfirmInPlaceResumeAndRouteIDPr
 		t.Fatalf("unrelated same-protocol replacement must not confirm stale in-place resume: %+v", st)
 	}
 }
+
+// F-06 regression: when Spectra in-place roam fails and failover switches cross-protocol
+// (clearing spectraSess and installing a live Quanta/PHANTOM/V5 session), RoamingStatus
+// must transition to ready/confirmed rather than staying permanently trapped in "failed".
+func TestSpectraCrossProtocolRoamFailoverConfirmsReady(t *testing.T) {
+	ss, cancelSS := spectra.NewRoamTestSession(false, func(ctx context.Context, preferH3 bool) error {
+		return errors.New("spectra edge unreachable after roam")
+	})
+	defer cancelSS()
+	defer ss.Close()
+
+	qsReplacement, cancelQS := quanta.NewRoamTestSession(func(ctx context.Context) error { return nil })
+	defer cancelQS()
+	defer qsReplacement.Close()
+
+	mgr, err := NewClientManager(ClientConfig{
+		PSK: "test-psk-cross-protocol-roam-failover",
+		Endpoints: []carrier.Endpoint{
+			{RouteID: "r1", Name: "Primary", URL: "https://example.net/ws/sync", Transport: "auto", Priority: 0},
+		},
+		Carriers: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewClientManager: %v", err)
+	}
+	defer mgr.Close()
+	mgr.roamDebounceWindow = time.Millisecond
+	mgr.spectraSess = ss
+	mgr.roamFailoverFn = func(ctx context.Context, gen uint64) error {
+		mgr.mu.Lock()
+		mgr.spectraSess = nil
+		mgr.quantaSess = qsReplacement
+		mgr.mu.Unlock()
+		return nil
+	}
+
+	res := mgr.TriggerRoamingWithResult(101)
+	if !res.Accepted {
+		t.Fatalf("expected roam to be accepted: %+v", res)
+	}
+	waitUntil(t, time.Second, func() bool {
+		st := mgr.RoamingStatus()
+		return st.State == "connected" && st.PathReady && st.ConfirmedGeneration == res.Generation
+	}, "cross-protocol roam failover confirms ready")
+}

@@ -94,7 +94,7 @@ func (m *ClientManager) dialNewQuantaSession(ctx context.Context, ep carrier.End
 }
 
 func (m *ClientManager) onQuantaSessionDeadFor(deadQS *quanta.ClientSession) {
-	if m.closed.Load() {
+	if m.closed.Load() || deadQS == nil {
 		return
 	}
 	go func() {

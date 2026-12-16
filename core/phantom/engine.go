@@ -1373,6 +1373,11 @@ func (s *Session) AddLane(laneID uint32, raw RawLane, onLaneClosed func()) error
 	})
 
 	s.lanesMu.Lock()
+	if s.closed.Load() {
+		s.lanesMu.Unlock()
+		lc.close()
+		return net.ErrClosed
+	}
 	s.lanes = append(s.lanes, lc)
 	s.lanesMu.Unlock()
 

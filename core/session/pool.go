@@ -932,24 +932,28 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 			defer rcancel()
 			defer releaseRoaming(myGen)
 			didFailover := false
+			switched := false
 			err := ss.TriggerRoamingSync(rctx)
 			if errors.Is(err, spectra.ErrDirectRedialRequired) || (err != nil && rctx.Err() == nil && !m.closed.Load()) {
 				didFailover = true
 				if failoverHook != nil {
 					err = failoverHook(rctx, myGen)
+					switched = err == nil
 				} else if hasEp && rctx.Err() == nil && !m.closed.Load() {
 					fctx, fcancel := context.WithTimeout(rctx, 15*time.Second)
-					err = m.failoverFor(fctx, true, nil, nil, nil, ss)
+					switched, err = m.failoverForWithOutcome(fctx, true, nil, nil, nil, ss)
 					fcancel()
 				}
 			}
 			if err == nil && rctx.Err() == nil && !m.closed.Load() {
-				// For in-place resume, require the exact same session pointer; an unrelated
-				// same-protocol replacement installed concurrently must not confirm our resume!
+				// For in-place resume, require the exact same session pointer; for failover,
+				// accept cross-protocol replacement (e.g. Spectra -> PHANTOM/V5/Quanta) ONLY when
+				// this failover actually installed a live replacement session!
 				m.mu.RLock()
 				curSS := m.spectraSess
+				hasLive := m.spectraSess != nil || m.quantaSess != nil || m.phantomSess != nil || (m.sess != nil && m.sess.ActiveCarriers() > 0)
 				m.mu.RUnlock()
-				identityOK := curSS != nil && (didFailover || curSS == ss)
+				identityOK := (!didFailover && curSS != nil && curSS == ss) || (didFailover && switched && hasLive)
 				if identityOK {
 					m.lastRoamNs.Store(time.Now().UnixNano())
 					m.finishRoamTransition(myGen, myCmd, true)
@@ -965,22 +969,25 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 			defer rcancel()
 			defer releaseRoaming(myGen)
 			didFailover := false
+			switched := false
 			err := qs.TriggerRoamingSync(rctx)
 			if err != nil && rctx.Err() == nil && !m.closed.Load() {
 				didFailover = true
 				if failoverHook != nil {
 					err = failoverHook(rctx, myGen)
+					switched = err == nil
 				} else if hasEp && rctx.Err() == nil && !m.closed.Load() {
 					fctx, fcancel := context.WithTimeout(rctx, 15*time.Second)
-					err = m.failoverFor(fctx, true, nil, nil, qs, nil)
+					switched, err = m.failoverForWithOutcome(fctx, true, nil, nil, qs, nil)
 					fcancel()
 				}
 			}
 			if err == nil && rctx.Err() == nil && !m.closed.Load() {
 				m.mu.RLock()
 				curQS := m.quantaSess
+				hasLive := m.spectraSess != nil || m.quantaSess != nil || m.phantomSess != nil || (m.sess != nil && m.sess.ActiveCarriers() > 0)
 				m.mu.RUnlock()
-				identityOK := curQS != nil && (didFailover || curQS == qs)
+				identityOK := (!didFailover && curQS != nil && curQS == qs) || (didFailover && switched && hasLive)
 				if identityOK {
 					m.lastRoamNs.Store(time.Now().UnixNano())
 					m.finishRoamTransition(myGen, myCmd, true)
@@ -2086,11 +2093,25 @@ func (m *ClientManager) failover(ctx context.Context, force bool) error {
 	return m.failoverFor(ctx, force, nil, nil, nil, nil)
 }
 
+func (m *ClientManager) clearFailedRoamIfRecovered() {
+	m.roamStateMu.Lock()
+	if m.roamState == "failed" {
+		m.roamConfirmedGen = m.roamGen
+		m.roamState = "connected"
+	}
+	m.roamStateMu.Unlock()
+}
+
 func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Session, deadPS *phantom.Session, deadQS *quanta.ClientSession, deadSS *spectra.ClientSession) error {
+	_, err := m.failoverForWithOutcome(ctx, force, deadS, deadPS, deadQS, deadSS)
+	return err
+}
+
+func (m *ClientManager) failoverForWithOutcome(ctx context.Context, force bool, deadS *Session, deadPS *phantom.Session, deadQS *quanta.ClientSession, deadSS *spectra.ClientSession) (bool, error) {
 	m.failoverMu.Lock()
 	defer m.failoverMu.Unlock()
 	if m.closed.Load() {
-		return ErrSessionClosed
+		return false, ErrSessionClosed
 	}
 
 	m.mu.RLock()
@@ -2104,25 +2125,25 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 	m.mu.RUnlock()
 	n := len(eps)
 	if n == 0 {
-		return ErrNoCarriers
+		return false, ErrNoCarriers
 	}
 
 	// Ignore stale failover triggers from an already-replaced session (stops ErrUnknownSession cascade!).
 	if deadS != nil && curSess != deadS {
-		return nil
+		return false, nil
 	}
 	if deadPS != nil && curPS != deadPS {
-		return nil
+		return false, nil
 	}
 	if deadQS != nil && curQS != deadQS {
-		return nil
+		return false, nil
 	}
 	if deadSS != nil && curSS != deadSS {
-		return nil
+		return false, nil
 	}
 
 	if !force && ((curSess != nil && curSess.ActiveCarriers() > 0) || (curPS != nil && curPS.LaneCount() > 0) || (curQS != nil && curQS.IsAlive()) || (curSS != nil && curSS.IsAlive())) {
-		return nil
+		return false, nil
 	}
 
 	for offset := 1; offset <= n; offset++ {
@@ -2136,7 +2157,7 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 				if m.closed.Load() {
 					m.mu.Unlock()
 					_ = ss.Close()
-					return ErrSessionClosed
+					return false, ErrSessionClosed
 				}
 				oldS := m.sess
 				oldPS := m.phantomSess
@@ -2162,7 +2183,8 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 				if oldSS != nil {
 					_ = oldSS.Close()
 				}
-				return nil
+				m.clearFailedRoamIfRecovered()
+				return true, nil
 			}
 			if !errors.Is(serr, spectra.ErrInvalidPolicy) && errors.Is(serr, spectra.ErrUnsupportedEdge) && transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) != transportpolicy.OuterRequireH3 {
 				ep.Transport = "strata"
@@ -2183,7 +2205,7 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 				if m.closed.Load() {
 					m.mu.Unlock()
 					_ = qs.Close()
-					return ErrSessionClosed
+					return false, ErrSessionClosed
 				}
 				oldS := m.sess
 				oldPS := m.phantomSess
@@ -2209,7 +2231,8 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 				if oldSS != nil {
 					_ = oldSS.Close()
 				}
-				return nil
+				m.clearFailedRoamIfRecovered()
+				return true, nil
 			}
 			if !errors.Is(qerr, quanta.ErrInvalidPolicy) && errors.Is(qerr, quanta.ErrUnsupportedEdge) && transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) != transportpolicy.OuterRequireH3 {
 				ep.Transport = "strata"
@@ -2238,7 +2261,7 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 				if m.closed.Load() {
 					m.mu.Unlock()
 					_ = ps.Close()
-					return ErrSessionClosed
+					return false, ErrSessionClosed
 				}
 				oldS := m.sess
 				oldPS := m.phantomSess
@@ -2267,7 +2290,8 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 				for k := 1; k < carriersCount; k++ {
 					go m.attachExtraPhantomLane(ps, ep, k)
 				}
-				return nil
+				m.clearFailedRoamIfRecovered()
+				return true, nil
 			}
 			if normTr == "phantom" {
 				continue
@@ -2282,7 +2306,7 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 		if m.closed.Load() {
 			m.mu.Unlock()
 			_ = s.Close()
-			return ErrSessionClosed
+			return false, ErrSessionClosed
 		}
 		oldS := m.sess
 		oldPS := m.phantomSess
@@ -2313,9 +2337,10 @@ func (m *ClientManager) failoverFor(ctx context.Context, force bool, deadS *Sess
 		for k := 1; k < carriersCount; k++ {
 			go m.attachExtraCarrier(s, ep)
 		}
-		return nil
+		m.clearFailedRoamIfRecovered()
+		return true, nil
 	}
-	return ErrNoCarriers
+	return false, ErrNoCarriers
 }
 
 func (m *ClientManager) watchdogLoop() {

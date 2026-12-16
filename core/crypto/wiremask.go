@@ -64,11 +64,14 @@ func (m *WireMask) rekeyLocked() {
 
 // XORKeyStream masks or unmasks src into dst (dst and src may alias for in-place masking).
 func (m *WireMask) XORKeyStream(dst, src []byte) {
-	if m == nil || m.stream == nil || len(src) == 0 || len(dst) < len(src) {
+	if m == nil || len(src) == 0 || len(dst) < len(src) {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.stream == nil {
+		return
+	}
 	for len(src) > 0 {
 		rem := wireMaskRekeyBytes - m.bytesUsed
 		if rem == 0 {

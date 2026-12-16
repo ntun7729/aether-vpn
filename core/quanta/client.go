@@ -180,6 +180,7 @@ type ClientSession struct {
 	reconnecting atomic.Bool
 	roamMu       sync.Mutex
 	roamActive   bool
+	roamSeq      uint64
 	roamWait     chan struct{}
 	roamErr      error
 	ctrlHiCh     chan ctrlMsg // High-priority: Ping, Pong, Sync, Rekey, DNS (53), small gaming/VoIP UDP
@@ -1339,13 +1340,24 @@ func (s *ClientSession) reconnectControlSync(ctx context.Context, makeBeforeBrea
 			}
 			select {
 			case <-prevWait:
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if s.closed.Load() {
+					return ErrSessionClosed
+				}
+				// A non-MBB reconnect (roaming handoff) must ALWAYS dial fresh on the new network
+				// once the prior attempt unwinds, never inheriting a stale nil or eviction error!
+				if !makeBeforeBreak {
+					continue
+				}
 				s.roamMu.Lock()
 				err := s.roamErr
 				s.roamMu.Unlock()
 				if err == nil {
 					return nil
 				}
-				if errors.Is(err, context.Canceled) && ctx.Err() == nil && !s.closed.Load() {
+				if errors.Is(err, context.Canceled) {
 					continue
 				}
 				return err
@@ -1357,6 +1369,7 @@ func (s *ClientSession) reconnectControlSync(ctx context.Context, makeBeforeBrea
 		}
 		waitCh = make(chan struct{})
 		s.roamActive = true
+		s.roamSeq++
 		s.roamWait = waitCh
 		s.roamErr = nil
 		s.reconnecting.Store(true)
@@ -1419,8 +1432,18 @@ func (s *ClientSession) reconnectControlSync(ctx context.Context, makeBeforeBrea
 				s.activeTransport.Store("quanta-h2")
 			}
 		}
-		if err == nil && cp != nil && !s.closed.Load() && opCtx.Err() == nil {
+		if err == nil && cp != nil {
 			s.ctrlMu.Lock()
+			if s.closed.Load() || opCtx.Err() != nil {
+				s.ctrlMu.Unlock()
+				cp.close()
+				if s.closed.Load() {
+					resErr = ErrSessionClosed
+				} else {
+					resErr = opCtx.Err()
+				}
+				return resErr
+			}
 			old := s.ctrl
 			s.ctrl = cp
 			s.ctrlMu.Unlock()
@@ -1438,6 +1461,9 @@ func (s *ClientSession) reconnectControlSync(ctx context.Context, makeBeforeBrea
 			_ = s.sendPingNow()
 			resErr = nil
 			return nil
+		}
+		if cp != nil {
+			cp.close()
 		}
 		if err == nil && cp == nil {
 			err = errors.New("quanta: resume returned nil control pipe")

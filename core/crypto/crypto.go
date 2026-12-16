@@ -787,12 +787,29 @@ func (sc *SessionCipher) OpenInPlace(packet []byte) ([]byte, error) {
 		currAEAD, currSalt := sc.recvAEAD, sc.recvSalt
 		var prevBuf [maxPrevRecvKeys]prevRecvKey
 		nPrev := copy(prevBuf[:], sc.recvPrev)
-		sc.recvMu.RUnlock()
 		if currAEAD == nil {
+			sc.recvMu.RUnlock()
 			return nil, ErrDecryptFailed
 		}
 
 		fillNonce(nonce, currSalt, seq)
+
+		if nPrev == 0 {
+			// Zero-alloc in-place fast path: hold recvMu.RLock across currAEAD.Open so
+			// RotateRecvKey cannot concurrently swap recvAEAD mid-Open (Go's AES-GCM and
+			// ChaCha20-Poly1305 zero dst in place on auth failure, which would otherwise
+			// destroy packet[8:] before a retry). Multiple readers run fully in parallel.
+			plain, err := currAEAD.Open(packet[8:8], nonce, packet[8:], nil)
+			sc.recvMu.RUnlock()
+			if err != nil {
+				return nil, ErrDecryptFailed
+			}
+			if !sc.replay.checkAndMark(seq) {
+				return nil, ErrReplayDetected
+			}
+			return plain, nil
+		}
+		sc.recvMu.RUnlock()
 
 		if nPrev > 0 {
 			now := time.Now()
@@ -839,15 +856,9 @@ func (sc *SessionCipher) OpenInPlace(packet []byte) ([]byte, error) {
 		}
 
 		if attempt == 0 {
-			// Check if RotateRecvKey might race on failure; Open into nil only on fallback? Fast-path in-place!
-			// Note: AEAD Open does NOT clobber ciphertext on auth failure in Go's stdlib AES-GCM & XChaCha20-Poly1305
-			// when plaintext is short, wait: Go's chacha20poly1305 DOES zero dst on failure! So if rotated retry is
-			// needed, we only decrypt into packet[8:8] when we won't retry — or check rotated after auth fails only
-			// if we keep ciphertext intact. To stay zero-alloc on steady state (99.9999%) AND safe on concurrent
-			// RotateRecvKey: only retry if RotateRecvKey didn't overwrite packet[8:]. Actually AES-GCM/ChaCha20
-			// verify Poly1305/GHASH tag BEFORE decrypting (ChaCha20-Poly1305 checks tag first!), so ciphertext
-			// is preserved untouched on auth error in Go's x/crypto/chacha20poly1305 and stdlib crypto/cipher/gcm!
-			plain, err := currAEAD.Open(packet[8:8], nonce, packet[8:], nil)
+			// Prev keys just expired: decrypt non-destructively so a concurrent RotateRecvKey retry
+			// still has intact ciphertext in packet[8:].
+			plain, err := currAEAD.Open(nil, nonce, packet[8:], nil)
 			if err == nil {
 				if !sc.replay.checkAndMark(seq) {
 					return nil, ErrReplayDetected

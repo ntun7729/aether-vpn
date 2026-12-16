@@ -96,7 +96,7 @@ func (m *ClientManager) dialNewSpectraSession(ctx context.Context, ep carrier.En
 }
 
 func (m *ClientManager) onSpectraSessionDeadFor(deadSS *spectra.ClientSession) {
-	if m.closed.Load() {
+	if m.closed.Load() || deadSS == nil {
 		return
 	}
 	go func() {

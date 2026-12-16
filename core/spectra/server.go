@@ -72,6 +72,7 @@ type ServerSession struct {
 	ctrlCancel   context.CancelFunc
 	udpCancelMu  sync.Mutex
 	udpCancels   [2]context.CancelFunc
+	udpLaneGen   [2]uint64
 	udpLaneUp    [2]atomic.Bool
 	hasUDPLane   atomic.Bool
 
@@ -865,18 +866,25 @@ func (sv *Server) handleHTTPUDPLane(w http.ResponseWriter, r *http.Request, flus
 	if sess.udpCancels[slot] != nil {
 		sess.udpCancels[slot]()
 	}
+	sess.udpLaneGen[slot]++
+	myLaneGen := sess.udpLaneGen[slot]
 	sess.udpCancels[slot] = lcancel
-	sess.udpCancelMu.Unlock()
 	sess.udpLaneUp[slot].Store(true)
 	sess.hasUDPLane.Store(true)
+	sess.udpCancelMu.Unlock()
 	sess.udpMode.Store("priority-lane")
 
 	defer func() {
 		lcancel()
-		sess.udpLaneUp[slot].Store(false)
-		if !sess.udpLaneUp[0].Load() && !sess.udpLaneUp[1].Load() {
-			sess.hasUDPLane.Store(false)
+		sess.udpCancelMu.Lock()
+		if sess.udpLaneGen[slot] == myLaneGen {
+			sess.udpCancels[slot] = nil
+			sess.udpLaneUp[slot].Store(false)
+			if !sess.udpLaneUp[0].Load() && !sess.udpLaneUp[1].Load() {
+				sess.hasUDPLane.Store(false)
+			}
 		}
+		sess.udpCancelMu.Unlock()
 	}()
 
 	var writeMu sync.Mutex
