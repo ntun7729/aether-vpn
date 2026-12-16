@@ -49,7 +49,10 @@ def make_valid_row(
         "ul_mbps": ul_mbps,
         "dl_rpc_ms": [60] * 200,
         "ul_rpc_ms": [60] * 200,
+        "ul_startup_attempted": 5,
         "ul_startup_ms": [65] * 5,
+        "ul_startup_errs": 0,
+        "ul_startup_timeout_errs": 0,
         "seek256_ttfb_ms": [ttfb] * n_seeks,
         "seek256_done_ms": [done] * n_seeks,
         "seek1m_ttfb_ms": [ttfb] * n_seeks,
@@ -456,6 +459,57 @@ class AnalyzeStrictGateTests(unittest.TestCase):
         self.assertEqual(code_exp, 0, out_exp)
         self.assertIn("EXPLORATORY", out_exp)
         self.assertNotIn("-> **PROMOTABLE", out_exp)
+
+    def test_rejects_missing_null_empty_candidate_only_and_timed_out_upload_startup(self):
+        # 1. Absent ul_startup_ms -> exit 2, INCOMPLETE
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            del r["ul_startup_ms"]
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+        self.assertNotIn("PROMOTABLE", out)
+
+        # 2. Null ul_startup_ms -> exit 2, INCOMPLETE
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            r["ul_startup_ms"] = None
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+        self.assertNotIn("PROMOTABLE", out)
+
+        # 3. Empty ul_startup_ms (exact Codex Round 15 repro) -> exit 2, INCOMPLETE
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            r["ul_startup_ms"] = []
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+        self.assertNotIn("PROMOTABLE", out)
+
+        # 4. Candidate-only missing ul_startup_ms -> exit 2, INCOMPLETE
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            if r["cell"] == "C1_LOWAT":
+                r["ul_startup_ms"] = []
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+        self.assertNotIn("PROMOTABLE", out)
+
+        # 5. Timed-out upload startup (1 timeout out of 5 attempted) -> counted as failure, rejects promotion!
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            if r["kind"] == "matrix4" and r["cell"] == "C1_LOWAT" and r["profile"] == "100m_60ms" and r["loss_pct"] == 0.0:
+                r["ul_startup_ms"] = [65] * 4
+                r["ul_startup_timeout_errs"] = 1
+                break
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 0, out)
+        self.assertIn("errs=1>0", out)
+        self.assertIn("`C1_LOWAT`: matrix4=15/16", out)
+        self.assertIn("`C1_LOWAT`: matrix4=15/16, transports8_lowat=22/22 -> **REJECTED (HOLD DEFAULT OFF)**", out)
 
 
 if __name__ == "__main__":

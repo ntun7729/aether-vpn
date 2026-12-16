@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -87,8 +88,10 @@ type CellResult struct {
 	Sim4ReplaceTTFBMs []int64 `json:"sim4_replace_ttfb_ms,omitempty"`
 	Sim4Errs          int     `json:"sim4_errs"`
 
-	ULStartupMs   []int64 `json:"ul_startup_ms"`
-	ULStartupErrs int     `json:"ul_startup_errs"`
+	ULStartupAttempted  int     `json:"ul_startup_attempted"`
+	ULStartupMs         []int64 `json:"ul_startup_ms"`
+	ULStartupErrs       int     `json:"ul_startup_errs"`
+	ULStartupTimeouts   int     `json:"ul_startup_timeout_errs"`
 	ULMbps        float64 `json:"ul_mbps"`
 	ULRPCMs       []int64 `json:"ul_rpc_ms"`
 	ULRPCOpenE    int     `json:"ul_rpc_open_errs"`
@@ -926,13 +929,28 @@ func runSingleCell(
 	time.Sleep(350 * time.Millisecond)
 
 	// === PHASE 3a: Upload Startup Latency (Measured Separately) ===
+	isTimeoutErr := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return true
+		}
+		var ne net.Error
+		return errors.As(err, &ne) && ne.Timeout()
+	}
+	res.ULStartupAttempted = 5
 	for i := 0; i < 5; i++ {
 		t0 := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		st, oerr := mgr.OpenStream(ctx, up.dataHost, up.dataPort)
 		cancel()
 		if oerr != nil {
-			res.ULStartupErrs++
+			if isTimeoutErr(oerr) {
+				res.ULStartupTimeouts++
+			} else {
+				res.ULStartupErrs++
+			}
 			continue
 		}
 		_ = st.SetDeadline(time.Now().Add(15 * time.Second))
@@ -940,14 +958,22 @@ func runSingleCell(
 		binary.BigEndian.PutUint32(hdr[:], 0x80000000)
 		if _, werr := st.Write(hdr[:]); werr != nil {
 			_ = st.Close()
-			res.ULStartupErrs++
+			if isTimeoutErr(werr) {
+				res.ULStartupTimeouts++
+			} else {
+				res.ULStartupErrs++
+			}
 			continue
 		}
 		_ = st.CloseWrite()
 		var okBuf [4]byte
 		if _, rerr := io.ReadFull(st, okBuf[:]); rerr != nil || string(okBuf[:]) != "OKAY" {
 			_ = st.Close()
-			res.ULStartupErrs++
+			if isTimeoutErr(rerr) {
+				res.ULStartupTimeouts++
+			} else {
+				res.ULStartupErrs++
+			}
 			continue
 		}
 		res.ULStartupMs = append(res.ULStartupMs, time.Since(t0).Milliseconds())

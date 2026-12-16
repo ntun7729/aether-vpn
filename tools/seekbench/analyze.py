@@ -240,7 +240,6 @@ def validate_records(
         # Populated RPC distributions with finite nonnegative samples
         dl_rpc = r.get("dl_rpc_ms") or []
         ul_rpc = r.get("ul_rpc_ms") or []
-        ul_start = r.get("ul_startup_ms") or []
         if len(dl_rpc) == 0:
             errors.append(f"{rk}: empty dl_rpc_ms")
         elif any(not is_nonneg_finite(v) for v in dl_rpc):
@@ -249,8 +248,37 @@ def validate_records(
             errors.append(f"{rk}: empty ul_rpc_ms")
         elif any(not is_nonneg_finite(v) for v in ul_rpc):
             errors.append(f"{rk}: non-finite or negative sample in ul_rpc_ms")
-        if any(not is_nonneg_finite(v) for v in ul_start):
-            errors.append(f"{rk}: non-finite or negative sample in ul_startup_ms")
+
+        # Explicit upload startup evidence required for every row (never silently map empty [] to 0ms!)
+        if "ul_startup_ms" not in r or not isinstance(r.get("ul_startup_ms"), list):
+            errors.append(f"{rk}: missing or non-list ul_startup_ms")
+        else:
+            ul_start = r["ul_startup_ms"]
+            ul_start_errs = r.get("ul_startup_errs", 0)
+            ul_start_timeouts = r.get("ul_startup_timeout_errs", 0)
+            ul_start_attempted = r.get("ul_startup_attempted")
+            if not isinstance(ul_start_errs, int) or isinstance(ul_start_errs, bool) or ul_start_errs < 0:
+                errors.append(f"{rk}: invalid ul_startup_errs={ul_start_errs!r}")
+                ul_start_errs = 0
+            if not isinstance(ul_start_timeouts, int) or isinstance(ul_start_timeouts, bool) or ul_start_timeouts < 0:
+                errors.append(f"{rk}: invalid ul_startup_timeout_errs={ul_start_timeouts!r}")
+                ul_start_timeouts = 0
+            if any(not is_nonneg_finite(v) for v in ul_start):
+                errors.append(f"{rk}: non-finite or negative sample in ul_startup_ms")
+            total_accounted = len(ul_start) + ul_start_errs + ul_start_timeouts
+            if ul_start_attempted is not None:
+                if (
+                    not isinstance(ul_start_attempted, int)
+                    or isinstance(ul_start_attempted, bool)
+                    or ul_start_attempted <= 0
+                ):
+                    errors.append(f"{rk}: invalid ul_startup_attempted={ul_start_attempted!r}")
+                elif total_accounted != ul_start_attempted:
+                    errors.append(
+                        f"{rk}: ul_startup accounting mismatch ok={len(ul_start)} + errs={ul_start_errs} + timeouts={ul_start_timeouts} != attempted={ul_start_attempted}"
+                    )
+            if len(ul_start) == 0:
+                errors.append(f"{rk}: empty ul_startup_ms (no established upload startup measurements)")
 
         # Populated seek TTFB + completion arrays (1:1 lengths, finite nonnegative, completion >= first byte per sample!)
         def check_paired_timings(name, ttfb_arr, done_arr, required=True):
@@ -378,6 +406,7 @@ def total_row_errs(r):
         + r.get("seek1m_read_errs", 0)
         + r.get("sim4_errs", 0)
         + r.get("ul_startup_errs", 0)
+        + r.get("ul_startup_timeout_errs", 0)
         + r.get("ul_rpc_open_errs", 0)
         + r.get("ul_rpc_errs", 0)
         + r.get("img36_errs", 0)
