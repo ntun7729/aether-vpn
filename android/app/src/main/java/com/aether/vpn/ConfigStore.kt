@@ -6,23 +6,112 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.Locale
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Canonicalizes a URL for route matching: lowercases ONLY scheme and host (authority),
+ * preserving exact path, query, and fragment case so case-sensitive origins (e.g. /Live vs /live)
+ * never collapse onto the same route identity.
+ */
+fun canonicalRouteUrl(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return ""
+    val schemeIdx = trimmed.indexOf("://")
+    if (schemeIdx <= 0) return trimmed
+    val scheme = trimmed.substring(0, schemeIdx).lowercase(Locale.US)
+    val rest = trimmed.substring(schemeIdx + 3)
+    val authEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        .let { if (it < 0) rest.length else it }
+    val authority = rest.substring(0, authEnd)
+    val suffix = rest.substring(authEnd)
+    val atIdx = authority.lastIndexOf('@')
+    val userInfo = if (atIdx >= 0) authority.substring(0, atIdx + 1) else ""
+    val hostPort = if (atIdx >= 0) authority.substring(atIdx + 1) else authority
+    return "$scheme://$userInfo${hostPort.lowercase(Locale.US)}$suffix"
+}
+
+/**
+ * Compares two endpoint URLs using scheme+host case-insensitive, path+query case-sensitive equality.
+ */
+fun routeUrlsEqual(a: String, b: String): Boolean {
+    val ca = canonicalRouteUrl(a)
+    val cb = canonicalRouteUrl(b)
+    return ca.isNotEmpty() && ca == cb
+}
+
+/**
+ * Looks up a saved node by explicit node ID first, falling back to case-preserving canonical URL
+ * matching only when unambiguous (unique URL match).
+ */
+fun findSavedNodeForRoute(
+    savedNodes: List<ServerNode>,
+    rawUrl: String,
+    preferredNodeId: String = ""
+): ServerNode? {
+    val prefId = preferredNodeId.trim()
+    if (prefId.isNotEmpty()) {
+        savedNodes.firstOrNull { it.id.trim() == prefId }?.let { return it }
+    }
+    val canon = canonicalRouteUrl(rawUrl)
+    if (canon.isEmpty()) return null
+    val matches = savedNodes.filter { canonicalRouteUrl(it.url) == canon }
+    return if (matches.size == 1) matches[0] else null
+}
 
 /**
  * Returns an opaque route identity for the given endpoint URL without exposing raw URLs or credentials.
- * Prefers the user's saved node ID (distinguishing same-alias nodes and distinct ports/paths on one host),
- * falling back to a deterministic 12-hex SHA-256 prefix for ad-hoc URLs.
+ * Prefers the explicit node ID, then an unambiguous case-preserving canonical URL match in savedNodes,
+ * falling back to a deterministic 12-hex SHA-256 prefix over the canonical URL.
  */
-fun opaqueRouteIdForUrl(savedNodes: List<ServerNode>, rawUrl: String): String {
+fun opaqueRouteIdForUrl(
+    savedNodes: List<ServerNode>,
+    rawUrl: String,
+    preferredNodeId: String = ""
+): String {
     val u = rawUrl.trim()
     if (u.isEmpty()) return ""
-    val matchedId = savedNodes.firstOrNull { it.url.trim().equals(u, ignoreCase = true) }?.id?.trim().orEmpty()
-    if (matchedId.isNotEmpty()) return matchedId
+    val prefId = preferredNodeId.trim()
+    if (prefId.isNotEmpty()) {
+        savedNodes.firstOrNull { it.id.trim() == prefId }?.id?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    }
+    val canon = canonicalRouteUrl(u)
+    val matches = savedNodes.filter { canonicalRouteUrl(it.url) == canon }
+    if (matches.size == 1) {
+        val matchedId = matches[0].id.trim()
+        if (matchedId.isNotEmpty()) return matchedId
+    }
     return try {
-        val digest = MessageDigest.getInstance("SHA-256").digest(u.toByteArray(Charsets.UTF_8))
+        val digest = MessageDigest.getInstance("SHA-256").digest(canon.toByteArray(Charsets.UTF_8))
         val hex = digest.take(6).joinToString("") { "%02x".format(it) }
         "route_$hex"
     } catch (_: Throwable) {
-        "route_${u.hashCode().toUInt().toString(16)}"
+        "route_${canon.hashCode().toUInt().toString(16)}"
+    }
+}
+
+/**
+ * Computes the stealth PSK-HMAC signature for /cfg HTTP config sync requests.
+ * Exact wire contract shared with cmd/aether-server/main.go and mobile/mobile.go:
+ *   "aether-http-sync-v1:<METHOD>:<ts>:<sha256HexLower(body)>:<nonce>"
+ */
+fun buildHttpSyncSignature(
+    method: String,
+    ts: String,
+    nonce: String,
+    body: ByteArray,
+    psk: String
+): String {
+    val bodyDigest = MessageDigest.getInstance("SHA-256").digest(body)
+    val bodyHex = buildString(bodyDigest.size * 2) {
+        for (b in bodyDigest) append(String.format(Locale.US, "%02x", b.toInt() and 0xff))
+    }
+    val msg = "aether-http-sync-v1:${method.trim().uppercase(Locale.US)}:${ts.trim()}:$bodyHex:${nonce.trim()}"
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(psk.trim().toByteArray(Charsets.UTF_8), "HmacSHA256"))
+    val raw = mac.doFinal(msg.toByteArray(Charsets.UTF_8))
+    return buildString(raw.size * 2) {
+        for (b in raw) append(String.format(Locale.US, "%02x", b.toInt() and 0xff))
     }
 }
 
@@ -90,7 +179,7 @@ fun defaultSavedNodes(
             )
         )
     }
-    if (fallbackUrl.isNotBlank() && !fallbackUrl.trim().equals(primaryUrl.trim(), ignoreCase = true)) {
+    if (fallbackUrl.isNotBlank() && !routeUrlsEqual(fallbackUrl, primaryUrl)) {
         val u = fallbackUrl.trim()
         val label = try { java.net.URI(u).host?.takeIf { it.isNotBlank() } ?: "Fallback Node" } catch (_: Exception) { "Fallback Node" }
         list.add(
@@ -186,6 +275,8 @@ data class AetherConfig(
     val psk: String = "",
     val primaryUrl: String = "",
     val fallbackUrl: String = "",
+    val primaryNodeId: String = "",
+    val fallbackNodeId: String = "",
     val cfCleanIp: String = "",
     val domainMode: String = "main", // main | split (1-domain vs Upload+Download 2-domain across all protocols)
     val uploadDomain: String = "",   // Upload-leg domain/URL when domainMode == "split"
@@ -437,9 +528,9 @@ data class AetherConfig(
         val globalSni = sniHost.trim()
         val globalHost = hostHeader.trim()
 
-        fun buildEndpoint(rawUrl: String, fallbackLabel: String, priority: Int): JSONObject {
+        fun buildEndpoint(rawUrl: String, fallbackLabel: String, priority: Int, preferredNodeId: String = ""): JSONObject {
             val u = rawUrl.trim()
-            val matchedNode = savedNodes.firstOrNull { it.url.trim().equals(u, ignoreCase = true) }
+            val matchedNode = findSavedNodeForRoute(savedNodes, u, preferredNodeId)
             val effectiveCleanIp = (matchedNode?.cfCleanIp?.ifBlank { cfCleanIp } ?: cfCleanIp).trim()
             val effectiveSni = (matchedNode?.sniHost?.ifBlank { globalSni } ?: globalSni).trim()
             val effectiveHost = (matchedNode?.hostHeader?.ifBlank { globalHost } ?: globalHost).trim()
@@ -452,7 +543,7 @@ data class AetherConfig(
                 .let { if (it == "/health") "" else it }
             val effectivePath = nodePathRaw.ifBlank { cp }
             return JSONObject().apply {
-                put("route_id", opaqueRouteIdForUrl(savedNodes, u))
+                put("route_id", opaqueRouteIdForUrl(savedNodes, u, preferredNodeId))
                 put("name", matchedNode?.name?.ifBlank { hostLabel(u, fallbackLabel) } ?: hostLabel(u, fallbackLabel))
                 put("url", u)
                 val nodeHasOwnIp = !matchedNode?.cfCleanIp.isNullOrBlank()
@@ -494,10 +585,14 @@ data class AetherConfig(
         }
 
         if (primaryUrl.isNotBlank()) {
-            endpoints.put(buildEndpoint(primaryUrl, "primary", 0))
+            endpoints.put(buildEndpoint(primaryUrl, "primary", 0, preferredNodeId = primaryNodeId))
         }
-        if (fallbackUrl.isNotBlank() && !fallbackUrl.trim().equals(primaryUrl.trim(), ignoreCase = true)) {
-            endpoints.put(buildEndpoint(fallbackUrl, "fallback", 1))
+        val fallbackDistinctFromPrimary = fallbackUrl.isNotBlank() && (
+            !routeUrlsEqual(fallbackUrl, primaryUrl) ||
+                (fallbackNodeId.isNotBlank() && fallbackNodeId.trim() != primaryNodeId.trim())
+            )
+        if (fallbackDistinctFromPrimary) {
+            endpoints.put(buildEndpoint(fallbackUrl, "fallback", 1, preferredNodeId = fallbackNodeId))
         }
         fun splitRules(raw: String): JSONArray =
             JSONArray(normalizeRuleTokens(raw))
@@ -756,7 +851,7 @@ data class AetherConfig(
                 val rawFb = j.optNonNullString("fallback_url", "").trim()
                 when {
                     rawFb.isBlank() -> ""
-                    rawFb.equals(primaryUrl.trim(), ignoreCase = true) -> ""
+                    routeUrlsEqual(rawFb, primaryUrl) -> ""
                     else -> rawFb
                 }
             } else {
@@ -865,16 +960,21 @@ data class AetherConfig(
     fun toShareUri(): String {
         val epsArr = JSONArray()
         val ordered = mutableListOf<ServerNode>()
-        fun addUnique(u: String, fallbackName: String) {
+        fun addUnique(u: String, fallbackName: String, preferredId: String = "") {
             val clean = u.trim()
             if (clean.isBlank()) return
-            if (ordered.any { it.url.trim().equals(clean, ignoreCase = true) }) return
-            val existing = savedNodes.firstOrNull { it.url.trim().equals(clean, ignoreCase = true) }
+            val existing = findSavedNodeForRoute(savedNodes, clean, preferredId)
+            val existingId = existing?.id?.trim().orEmpty()
+            if (ordered.any { o ->
+                    if (existingId.isNotEmpty() && o.id.trim() == existingId) true
+                    else routeUrlsEqual(o.url, clean) && (existingId.isEmpty() || o.id.trim() == existingId)
+                }
+            ) return
             ordered.add(existing ?: ServerNode(id = "node_${ordered.size}", name = hostLabel(clean, fallbackName), url = clean))
         }
-        addUnique(primaryUrl, "Primary")
-        addUnique(fallbackUrl, "Fallback")
-        savedNodes.forEach { n -> addUnique(n.url, n.name) }
+        addUnique(primaryUrl, "Primary", primaryNodeId)
+        addUnique(fallbackUrl, "Fallback", fallbackNodeId)
+        savedNodes.forEach { n -> addUnique(n.url, n.name, n.id) }
         ordered.forEachIndexed { idx, n ->
             epsArr.put(JSONObject().apply {
                 put("name", n.name.ifBlank { hostLabel(n.url, "Node ${idx + 1}") })
@@ -1041,13 +1141,13 @@ data class AetherConfig(
                     hasImportedEndpoints || !j.isNull("fallback_url") -> ""
                     else -> current.fallbackUrl
                 }
-                val nextFallback = if (rawNextFallback.equals(nextPrimary, ignoreCase = true)) "" else rawNextFallback
+                val nextFallback = if (routeUrlsEqual(rawNextFallback, nextPrimary)) "" else rawNextFallback
 
                 // Merge imported nodes with primary/fallback so Saved Nodes list stays in sync immediately!
                 val mergedNodes = mutableListOf<ServerNode>()
                 fun appendNode(n: ServerNode) {
                     if (n.url.isBlank()) return
-                    if (mergedNodes.none { it.url.trim().equals(n.url.trim(), ignoreCase = true) }) {
+                    if (mergedNodes.none { routeUrlsEqual(it.url, n.url) }) {
                         mergedNodes.add(n)
                     }
                 }
@@ -1168,6 +1268,8 @@ object ConfigStore {
             psk = p.getString("psk", "") ?: "",
             primaryUrl = primary,
             fallbackUrl = fallback,
+            primaryNodeId = p.getString("primary_node_id", "") ?: "",
+            fallbackNodeId = p.getString("fallback_node_id", "") ?: "",
             cfCleanIp = cleanIp,
             domainMode = if ((p.getString("domain_mode", "main") ?: "main").equals("split", ignoreCase = true)) "split" else "main",
             uploadDomain = p.getString("upload_domain", "") ?: "",
@@ -1254,13 +1356,15 @@ object ConfigStore {
         )
     }
 
-    fun loadConfirmedRoutePair(context: Context): ConfirmedRoutePair? {
+    private val routePairLock = Any()
+
+    fun loadConfirmedRoutePair(context: Context): ConfirmedRoutePair? = synchronized(routePairLock) {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("confirmed_route_pair_json", null)
-        return decodeConfirmedRoutePair(raw)
+        decodeConfirmedRoutePair(raw)
     }
 
-    fun saveConfirmedRoutePair(context: Context, pair: ConfirmedRoutePair?) {
+    fun saveConfirmedRoutePair(context: Context, pair: ConfirmedRoutePair?) = synchronized(routePairLock) {
         val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
         if (pair == null) {
             editor.remove("confirmed_route_pair_json")
@@ -1270,13 +1374,13 @@ object ConfigStore {
         editor.apply()
     }
 
-    fun loadPendingRouteSwitch(context: Context): PendingRouteSwitch? {
+    fun loadPendingRouteSwitch(context: Context): PendingRouteSwitch? = synchronized(routePairLock) {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("pending_route_switch_json", null)
-        return decodePendingRouteSwitch(raw)
+        decodePendingRouteSwitch(raw)
     }
 
-    fun savePendingRouteSwitch(context: Context, pending: PendingRouteSwitch?) {
+    fun savePendingRouteSwitch(context: Context, pending: PendingRouteSwitch?) = synchronized(routePairLock) {
         val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
         if (pending == null) {
             editor.remove("pending_route_switch_json")
@@ -1286,11 +1390,68 @@ object ConfigStore {
         editor.apply()
     }
 
+    /**
+     * Single-owner atomic route-switch confirmation: verifies the stored pending switch matches
+     * expectedPending (command token, network generation, target ID, and pending revision) and
+     * reconciles CONFIRMED_TARGET, then persists the snapshotted verified pair and clears the
+     * matching pending switch in a single SharedPreferences transaction without touching newer drafts.
+     */
+    fun commitVerifiedRouteSwitch(
+        context: Context,
+        expectedPending: PendingRouteSwitch,
+        service: ServiceStateSnapshot,
+        telemetry: HorizonTelemetrySample
+    ): RoutePersistenceState = synchronized(routePairLock) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val cur = RoutePersistenceState(
+            confirmedPair = decodeConfirmedRoutePair(prefs.getString("confirmed_route_pair_json", null)),
+            pendingSwitch = decodePendingRouteSwitch(prefs.getString("pending_route_switch_json", null))
+        )
+        val (next, changed) = applyVerifiedRouteConfirmation(cur, expectedPending, service, telemetry)
+        if (changed) {
+            val editor = prefs.edit()
+            if (next.confirmedPair == null) {
+                editor.remove("confirmed_route_pair_json")
+            } else {
+                editor.putString("confirmed_route_pair_json", encodeConfirmedRoutePair(next.confirmedPair))
+            }
+            if (next.pendingSwitch == null) {
+                editor.remove("pending_route_switch_json")
+            } else {
+                editor.putString("pending_route_switch_json", encodePendingRouteSwitch(next.pendingSwitch))
+            }
+            editor.apply()
+        }
+        next
+    }
+
+    /**
+     * Atomically retires a superseded pending switch only if the currently stored pending switch
+     * still has the exact same commandId and pendingRevision.
+     */
+    fun retireSupersededPendingRouteSwitch(context: Context, expectedPending: PendingRouteSwitch): PendingRouteSwitch? =
+        synchronized(routePairLock) {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val stored = decodePendingRouteSwitch(prefs.getString("pending_route_switch_json", null))
+                ?: return@synchronized null
+            if (stored.commandId != expectedPending.commandId ||
+                stored.pendingRevision != expectedPending.pendingRevision ||
+                stored.retiredSuperseded
+            ) {
+                return@synchronized stored
+            }
+            val retired = stored.copy(retiredSuperseded = true)
+            prefs.edit().putString("pending_route_switch_json", encodePendingRouteSwitch(retired)).apply()
+            retired
+        }
+
     fun save(context: Context, cfg: AetherConfig) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("psk", cfg.psk)
             .putString("primary_url", cfg.primaryUrl)
             .putString("fallback_url", cfg.fallbackUrl)
+            .putString("primary_node_id", cfg.primaryNodeId)
+            .putString("fallback_node_id", cfg.fallbackNodeId)
             .putString("cf_clean_ip", cfg.cfCleanIp)
             .putString("domain_mode", if (cfg.domainMode.equals("split", ignoreCase = true)) "split" else "main")
             .putString("upload_domain", cfg.uploadDomain.trim())

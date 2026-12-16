@@ -69,18 +69,31 @@ fun decodeConfirmedRoutePair(raw: String?): ConfirmedRoutePair? {
     }
 }
 
+private val pendingSwitchRevGen = AtomicLong(0L)
+
 fun confirmedRoutePairFromConfig(cfg: AetherConfig): ConfirmedRoutePair? {
     val pUrl = cfg.primaryUrl.trim()
     if (pUrl.isEmpty()) return null
+    val pId = opaqueRouteIdForUrl(cfg.savedNodes, pUrl, cfg.primaryNodeId)
     val fUrlRaw = cfg.fallbackUrl.trim()
-    val fUrl = if (fUrlRaw.equals(pUrl, ignoreCase = true)) "" else fUrlRaw
+    val fIdRaw = if (fUrlRaw.isNotBlank()) opaqueRouteIdForUrl(cfg.savedNodes, fUrlRaw, cfg.fallbackNodeId) else ""
+    val sameRoute = fUrlRaw.isNotBlank() && routeUrlsEqual(fUrlRaw, pUrl) &&
+        (fIdRaw.isEmpty() || pId.isEmpty() || fIdRaw == pId)
+    val fUrl = if (sameRoute) "" else fUrlRaw
+    val fId = if (sameRoute || fUrl.isEmpty()) "" else fIdRaw
     return ConfirmedRoutePair(
-        primaryId = opaqueRouteIdForUrl(cfg.savedNodes, pUrl),
+        primaryId = pId,
         primaryUrl = pUrl,
-        fallbackId = if (fUrl.isNotBlank()) opaqueRouteIdForUrl(cfg.savedNodes, fUrl) else "",
+        fallbackId = fId,
         fallbackUrl = fUrl
     )
 }
+
+@Immutable
+data class RoutePersistenceState(
+    val confirmedPair: ConfirmedRoutePair? = null,
+    val pendingSwitch: PendingRouteSwitch? = null
+)
 
 @Immutable
 data class PendingRouteSwitch(
@@ -90,11 +103,59 @@ data class PendingRouteSwitch(
     val confirmedFallbackUrl: String = "",
     val targetId: String = "",
     val targetUrl: String = "",
+    val appliedPrimaryId: String = "",
+    val appliedPrimaryUrl: String = "",
+    val appliedFallbackId: String = "",
+    val appliedFallbackUrl: String = "",
     val commandId: Long = 0L,
     val networkGen: Long = 0L,
+    val pendingRevision: Long = 0L,
     val retiredSuperseded: Boolean = false,
     val startedAtMs: Long = 0L
 )
+
+fun confirmedPairForPendingTarget(pending: PendingRouteSwitch): ConfirmedRoutePair? {
+    val pUrl = pending.appliedPrimaryUrl.trim().ifBlank { pending.targetUrl.trim() }
+    if (pUrl.isEmpty()) return null
+    val pId = pending.appliedPrimaryId.trim().ifBlank { pending.targetId.trim() }
+    val fUrlRaw = pending.appliedFallbackUrl.trim()
+    val fIdRaw = pending.appliedFallbackId.trim()
+    val sameRoute = fUrlRaw.isNotEmpty() && routeUrlsEqual(fUrlRaw, pUrl) &&
+        (fIdRaw.isEmpty() || pId.isEmpty() || fIdRaw == pId)
+    return ConfirmedRoutePair(
+        primaryId = pId,
+        primaryUrl = pUrl,
+        fallbackId = if (sameRoute || fUrlRaw.isEmpty()) "" else fIdRaw,
+        fallbackUrl = if (sameRoute) "" else fUrlRaw
+    )
+}
+
+/**
+ * Pure, atomic confirmation transition: verifies expectedPending matches the currently stored
+ * pending switch across commandId, networkGen, targetId, and pendingRevision, reconciles
+ * CONFIRMED_TARGET, and promotes ONLY the snapshotted applied pair (never newer unverified drafts).
+ */
+fun applyVerifiedRouteConfirmation(
+    currentState: RoutePersistenceState,
+    expectedPending: PendingRouteSwitch,
+    service: ServiceStateSnapshot,
+    telemetry: HorizonTelemetrySample
+): Pair<RoutePersistenceState, Boolean> {
+    val stored = currentState.pendingSwitch ?: return currentState to false
+    if (stored.retiredSuperseded ||
+        stored.commandId != expectedPending.commandId ||
+        stored.networkGen != expectedPending.networkGen ||
+        stored.targetId != expectedPending.targetId ||
+        stored.pendingRevision != expectedPending.pendingRevision
+    ) {
+        return currentState to false
+    }
+    if (reconcilePendingRouteSwitch(stored, service, telemetry) != RouteSwitchOutcome.CONFIRMED_TARGET) {
+        return currentState to false
+    }
+    val committed = confirmedPairForPendingTarget(stored) ?: return currentState to false
+    return RoutePersistenceState(confirmedPair = committed, pendingSwitch = null) to true
+}
 
 fun encodePendingRouteSwitch(pending: PendingRouteSwitch?): String {
     if (pending == null) return ""
@@ -105,8 +166,13 @@ fun encodePendingRouteSwitch(pending: PendingRouteSwitch?): String {
         put("confirmed_fallback_url", pending.confirmedFallbackUrl)
         put("target_id", pending.targetId)
         put("target_url", pending.targetUrl)
+        put("applied_primary_id", pending.appliedPrimaryId.ifBlank { pending.targetId })
+        put("applied_primary_url", pending.appliedPrimaryUrl.ifBlank { pending.targetUrl })
+        put("applied_fallback_id", pending.appliedFallbackId)
+        put("applied_fallback_url", pending.appliedFallbackUrl)
         put("command_id", pending.commandId)
         put("network_gen", pending.networkGen)
+        put("pending_revision", pending.pendingRevision)
         put("retired_superseded", pending.retiredSuperseded)
         put("started_at_ms", pending.startedAtMs)
     }.toString()
@@ -120,15 +186,39 @@ fun decodePendingRouteSwitch(raw: String?): PendingRouteSwitch? {
         val targetUrl = j.optNonNullString("target_url", "").trim()
         val confPrimary = j.optNonNullString("confirmed_primary_url", "").trim()
         if (targetUrl.isEmpty() && confPrimary.isEmpty()) return null
+        val targetId = j.optNonNullString("target_id", "").trim()
+        val confPrimaryId = j.optNonNullString("confirmed_primary_id", "").trim()
+        val appliedPrimaryUrl = j.optNonNullString("applied_primary_url", "").trim().ifBlank { targetUrl }
+        val appliedPrimaryId = j.optNonNullString("applied_primary_id", "").trim().ifBlank { targetId }
+        val hasAppliedFb = !j.isNull("applied_fallback_url")
+        val appliedFallbackUrl = if (hasAppliedFb) {
+            j.optNonNullString("applied_fallback_url", "").trim()
+        } else if (confPrimary.isNotEmpty() && !routeUrlsEqual(confPrimary, appliedPrimaryUrl)) {
+            confPrimary
+        } else {
+            ""
+        }
+        val appliedFallbackId = if (hasAppliedFb) {
+            j.optNonNullString("applied_fallback_id", "").trim()
+        } else if (appliedFallbackUrl.isNotEmpty()) {
+            confPrimaryId
+        } else {
+            ""
+        }
         PendingRouteSwitch(
-            confirmedPrimaryId = j.optNonNullString("confirmed_primary_id", "").trim(),
+            confirmedPrimaryId = confPrimaryId,
             confirmedPrimaryUrl = confPrimary,
             confirmedFallbackId = j.optNonNullString("confirmed_fallback_id", "").trim(),
             confirmedFallbackUrl = j.optNonNullString("confirmed_fallback_url", "").trim(),
-            targetId = j.optNonNullString("target_id", "").trim(),
+            targetId = targetId,
             targetUrl = targetUrl,
+            appliedPrimaryId = appliedPrimaryId,
+            appliedPrimaryUrl = appliedPrimaryUrl,
+            appliedFallbackId = appliedFallbackId,
+            appliedFallbackUrl = appliedFallbackUrl,
             commandId = j.optLong("command_id", 0L),
             networkGen = j.optLong("network_gen", 0L),
+            pendingRevision = j.optLong("pending_revision", 0L),
             retiredSuperseded = j.optBoolean("retired_superseded", false),
             startedAtMs = j.optLong("started_at_ms", 0L)
         )
@@ -138,28 +228,43 @@ fun decodePendingRouteSwitch(raw: String?): PendingRouteSwitch? {
 }
 
 /**
- * Updates only the disconnected draft selection (primary + fallback) WITHOUT creating a zero-token
- * pending switch and WITHOUT mutating the independently persisted ConfirmedRoutePair.
+ * Updates only the disconnected draft selection (primary + fallback + explicit node IDs)
+ * WITHOUT creating a zero-token pending switch and WITHOUT mutating the persisted ConfirmedRoutePair.
  */
 fun applyDisconnectedRouteSelection(
     cfg: AetherConfig,
     targetNode: ServerNode,
     confirmedPair: ConfirmedRoutePair? = null
 ): AetherConfig {
-    val basePrimary = confirmedPair?.primaryUrl?.takeIf { it.isNotBlank() } ?: cfg.primaryUrl.trim()
-    val baseFallback = confirmedPair?.fallbackUrl ?: cfg.fallbackUrl.trim()
+    val basePrimaryUrl = confirmedPair?.primaryUrl?.takeIf { it.isNotBlank() } ?: cfg.primaryUrl.trim()
+    val basePrimaryId = confirmedPair?.primaryId?.takeIf { it.isNotBlank() }
+        ?: opaqueRouteIdForUrl(cfg.savedNodes, basePrimaryUrl, cfg.primaryNodeId)
+    val baseFallbackUrl = confirmedPair?.fallbackUrl ?: cfg.fallbackUrl.trim()
+    val baseFallbackId = confirmedPair?.fallbackId?.takeIf { it.isNotBlank() }
+        ?: if (baseFallbackUrl.isNotBlank()) opaqueRouteIdForUrl(cfg.savedNodes, baseFallbackUrl, cfg.fallbackNodeId) else ""
     val nextPrimary = targetNode.url.trim()
-    val nextFallback = when {
-        basePrimary.isNotBlank() && !basePrimary.equals(nextPrimary, ignoreCase = true) -> basePrimary
-        baseFallback.isNotBlank() && !baseFallback.equals(nextPrimary, ignoreCase = true) -> baseFallback
-        else -> ""
+    val nextPrimaryId = targetNode.id.trim().ifBlank { opaqueRouteIdForUrl(cfg.savedNodes, nextPrimary) }
+    val sameAsBasePrimary = basePrimaryUrl.isNotBlank() && routeUrlsEqual(basePrimaryUrl, nextPrimary) &&
+        (basePrimaryId.isEmpty() || nextPrimaryId.isEmpty() || basePrimaryId == nextPrimaryId)
+    val sameAsBaseFallback = baseFallbackUrl.isNotBlank() && routeUrlsEqual(baseFallbackUrl, nextPrimary) &&
+        (baseFallbackId.isEmpty() || nextPrimaryId.isEmpty() || baseFallbackId == nextPrimaryId)
+    val (nextFallback, nextFallbackId) = when {
+        basePrimaryUrl.isNotBlank() && !sameAsBasePrimary -> basePrimaryUrl to basePrimaryId
+        baseFallbackUrl.isNotBlank() && !sameAsBaseFallback -> baseFallbackUrl to baseFallbackId
+        else -> "" to ""
     }
-    return cfg.copy(primaryUrl = nextPrimary, fallbackUrl = nextFallback)
+    return cfg.copy(
+        primaryUrl = nextPrimary,
+        fallbackUrl = nextFallback,
+        primaryNodeId = nextPrimaryId,
+        fallbackNodeId = nextFallbackId
+    )
 }
 
 /**
  * Binds a draft route change to the actual non-zero service command token when VPN Start/Reconnect
- * actually begins (never on consent denial and never with commandId == 0).
+ * actually begins (never on consent denial and never with commandId == 0), snapshotting the exact
+ * intended applied pair so later draft edits cannot contaminate confirmation.
  */
 fun bindPendingSwitchForStart(
     cfg: AetherConfig,
@@ -172,7 +277,7 @@ fun bindPendingSwitchForStart(
     if (commandId <= 0L) return null
     val targetUrl = cfg.primaryUrl.trim()
     if (targetUrl.isEmpty()) return null
-    val targetId = opaqueRouteIdForUrl(cfg.savedNodes, targetUrl)
+    val targetId = opaqueRouteIdForUrl(cfg.savedNodes, targetUrl, cfg.primaryNodeId)
     val basePrimaryUrl = confirmedPair?.primaryUrl?.takeIf { it.isNotBlank() }
         ?: existingPending?.confirmedPrimaryUrl?.takeIf { it.isNotBlank() }
         ?: return null
@@ -185,9 +290,12 @@ fun bindPendingSwitchForStart(
         ?: if (baseFallbackUrl.isNotBlank()) opaqueRouteIdForUrl(cfg.savedNodes, baseFallbackUrl) else ""
 
     // No pending switch needed when starting on the already-confirmed primary route.
-    if (targetId == basePrimaryId && targetUrl.equals(basePrimaryUrl, ignoreCase = true)) {
+    if (targetId == basePrimaryId && routeUrlsEqual(targetUrl, basePrimaryUrl)) {
         return null
     }
+    val appliedPair = confirmedRoutePairFromConfig(cfg)
+    val appliedFbUrl = appliedPair?.fallbackUrl.orEmpty()
+    val appliedFbId = appliedPair?.fallbackId.orEmpty()
     return PendingRouteSwitch(
         confirmedPrimaryId = basePrimaryId,
         confirmedPrimaryUrl = basePrimaryUrl,
@@ -195,8 +303,13 @@ fun bindPendingSwitchForStart(
         confirmedFallbackUrl = baseFallbackUrl,
         targetId = targetId,
         targetUrl = targetUrl,
+        appliedPrimaryId = targetId,
+        appliedPrimaryUrl = targetUrl,
+        appliedFallbackId = appliedFbId,
+        appliedFallbackUrl = appliedFbUrl,
         commandId = commandId,
         networkGen = networkGen,
+        pendingRevision = pendingSwitchRevGen.incrementAndGet(),
         retiredSuperseded = false,
         startedAtMs = nowMs
     )
@@ -265,17 +378,21 @@ fun beginRouteSwitch(
         ?: cfg.fallbackUrl.trim()
     val confPrimaryId = confirmedPair?.primaryId?.takeIf { it.isNotBlank() }
         ?: existingPending?.confirmedPrimaryId?.takeIf { it.isNotBlank() }
-        ?: opaqueRouteIdForUrl(cfg.savedNodes, confPrimaryUrl)
+        ?: opaqueRouteIdForUrl(cfg.savedNodes, confPrimaryUrl, cfg.primaryNodeId)
     val confFallbackId = confirmedPair?.fallbackId?.takeIf { it.isNotBlank() }
         ?: existingPending?.confirmedFallbackId?.takeIf { it.isNotBlank() }
-        ?: if (confFallbackUrl.isNotBlank()) opaqueRouteIdForUrl(cfg.savedNodes, confFallbackUrl) else ""
+        ?: if (confFallbackUrl.isNotBlank()) opaqueRouteIdForUrl(cfg.savedNodes, confFallbackUrl, cfg.fallbackNodeId) else ""
 
     val nextPrimary = targetNode.url.trim()
     val targetId = targetNode.id.trim().ifBlank { opaqueRouteIdForUrl(cfg.savedNodes, nextPrimary) }
-    val nextFallback = when {
-        confPrimaryUrl.isNotBlank() && !confPrimaryUrl.equals(nextPrimary, ignoreCase = true) -> confPrimaryUrl
-        confFallbackUrl.isNotBlank() && !confFallbackUrl.equals(nextPrimary, ignoreCase = true) -> confFallbackUrl
-        else -> ""
+    val sameAsConfPrimary = confPrimaryUrl.isNotBlank() && routeUrlsEqual(confPrimaryUrl, nextPrimary) &&
+        (confPrimaryId.isEmpty() || targetId.isEmpty() || confPrimaryId == targetId)
+    val sameAsConfFallback = confFallbackUrl.isNotBlank() && routeUrlsEqual(confFallbackUrl, nextPrimary) &&
+        (confFallbackId.isEmpty() || targetId.isEmpty() || confFallbackId == targetId)
+    val (nextFallback, nextFallbackId) = when {
+        confPrimaryUrl.isNotBlank() && !sameAsConfPrimary -> confPrimaryUrl to confPrimaryId
+        confFallbackUrl.isNotBlank() && !sameAsConfFallback -> confFallbackUrl to confFallbackId
+        else -> "" to ""
     }
 
     val pending = PendingRouteSwitch(
@@ -285,12 +402,22 @@ fun beginRouteSwitch(
         confirmedFallbackUrl = confFallbackUrl,
         targetId = targetId,
         targetUrl = nextPrimary,
+        appliedPrimaryId = targetId,
+        appliedPrimaryUrl = nextPrimary,
+        appliedFallbackId = nextFallbackId,
+        appliedFallbackUrl = nextFallback,
         commandId = commandId,
         networkGen = networkGen,
+        pendingRevision = pendingSwitchRevGen.incrementAndGet(),
         retiredSuperseded = false,
         startedAtMs = nowMs
     )
-    return cfg.copy(primaryUrl = nextPrimary, fallbackUrl = nextFallback) to pending
+    return cfg.copy(
+        primaryUrl = nextPrimary,
+        fallbackUrl = nextFallback,
+        primaryNodeId = targetId,
+        fallbackNodeId = nextFallbackId
+    ) to pending
 }
 
 /**
@@ -298,24 +425,29 @@ fun beginRouteSwitch(
  * or edits) while preserving all unrelated newer edits or newer remote revisions in currentCfg.
  */
 fun rollbackRouteSwitch(currentCfg: AetherConfig, pending: PendingRouteSwitch): AetherConfig {
-    val resolvedPrimary = pending.confirmedPrimaryId
+    val resolvedPrimaryNode = pending.confirmedPrimaryId
         .takeIf { it.isNotBlank() }
-        ?.let { id -> currentCfg.savedNodes.firstOrNull { it.id == id }?.url?.trim() }
-        ?.takeIf { it.isNotBlank() }
+        ?.let { id -> currentCfg.savedNodes.firstOrNull { it.id == id } }
+    val resolvedPrimary = resolvedPrimaryNode?.url?.trim()?.takeIf { it.isNotBlank() }
         ?: pending.confirmedPrimaryUrl.trim()
-    val resolvedFallbackRaw = pending.confirmedFallbackId
+    val resolvedPrimaryId = resolvedPrimaryNode?.id?.trim()
+        ?: pending.confirmedPrimaryId.trim()
+    val resolvedFallbackNode = pending.confirmedFallbackId
         .takeIf { it.isNotBlank() }
-        ?.let { id -> currentCfg.savedNodes.firstOrNull { it.id == id }?.url?.trim() }
-        ?.takeIf { it.isNotBlank() }
+        ?.let { id -> currentCfg.savedNodes.firstOrNull { it.id == id } }
+    val resolvedFallbackRaw = resolvedFallbackNode?.url?.trim()?.takeIf { it.isNotBlank() }
         ?: pending.confirmedFallbackUrl.trim()
-    val resolvedFallback = if (resolvedFallbackRaw.equals(resolvedPrimary, ignoreCase = true)) {
-        ""
-    } else {
-        resolvedFallbackRaw
-    }
+    val resolvedFallbackIdRaw = resolvedFallbackNode?.id?.trim()
+        ?: pending.confirmedFallbackId.trim()
+    val sameRoute = resolvedFallbackRaw.isNotBlank() && routeUrlsEqual(resolvedFallbackRaw, resolvedPrimary) &&
+        (resolvedFallbackIdRaw.isEmpty() || resolvedPrimaryId.isEmpty() || resolvedFallbackIdRaw == resolvedPrimaryId)
+    val resolvedFallback = if (sameRoute) "" else resolvedFallbackRaw
+    val resolvedFallbackId = if (sameRoute || resolvedFallback.isEmpty()) "" else resolvedFallbackIdRaw
     return currentCfg.copy(
         primaryUrl = resolvedPrimary,
-        fallbackUrl = resolvedFallback
+        fallbackUrl = resolvedFallback,
+        primaryNodeId = resolvedPrimaryId,
+        fallbackNodeId = resolvedFallbackId
     )
 }
 
@@ -325,7 +457,7 @@ fun resolvePreviousConfirmedNode(cfg: AetherConfig, pending: PendingRouteSwitch?
         cfg.savedNodes.firstOrNull { it.id == id }
     }
     if (byId != null) return byId
-    val byUrl = cfg.savedNodes.firstOrNull { it.url.trim().equals(pending.confirmedPrimaryUrl.trim(), ignoreCase = true) }
+    val byUrl = findSavedNodeForRoute(cfg.savedNodes, pending.confirmedPrimaryUrl)
     if (byUrl != null) return byUrl
     val host = try { URI(pending.confirmedPrimaryUrl).host ?: pending.confirmedPrimaryUrl } catch (_: Throwable) { pending.confirmedPrimaryUrl }
     return ServerNode(id = pending.confirmedPrimaryId.ifBlank { "prev_confirmed" }, name = host, url = pending.confirmedPrimaryUrl)
@@ -591,10 +723,10 @@ fun resolveSavedRouteAlias(
     if (cleanId.isNotEmpty()) {
         val byId = cfg.savedNodes.firstOrNull { it.id.trim() == cleanId }
         if (byId != null && byId.name.isNotBlank()) return byId.name.trim()
-        if (cfg.primaryUrl.isNotBlank() && opaqueRouteIdForUrl(cfg.savedNodes, cfg.primaryUrl) == cleanId) {
+        if (cfg.primaryUrl.isNotBlank() && opaqueRouteIdForUrl(cfg.savedNodes, cfg.primaryUrl, cfg.primaryNodeId) == cleanId) {
             return try { URI(cfg.primaryUrl.trim()).host?.takeIf { it.isNotBlank() } ?: "Primary" } catch (_: Throwable) { "Primary" }
         }
-        if (cfg.fallbackUrl.isNotBlank() && opaqueRouteIdForUrl(cfg.savedNodes, cfg.fallbackUrl) == cleanId) {
+        if (cfg.fallbackUrl.isNotBlank() && opaqueRouteIdForUrl(cfg.savedNodes, cfg.fallbackUrl, cfg.fallbackNodeId) == cleanId) {
             return try { URI(cfg.fallbackUrl.trim()).host?.takeIf { it.isNotBlank() } ?: "Fallback" } catch (_: Throwable) { "Fallback" }
         }
     }
@@ -605,13 +737,14 @@ fun resolveSavedRouteAlias(
     if (useConnected) {
         val matchedByName = cfg.savedNodes.firstOrNull { it.name.trim().equals(cleanConnected, ignoreCase = true) }
         if (matchedByName != null) return matchedByName.name.trim()
-        val matchedByUrl = cfg.savedNodes.firstOrNull { it.url.trim().equals(cleanConnected, ignoreCase = true) }
+        val matchedByUrl = findSavedNodeForRoute(cfg.savedNodes, cleanConnected)
         if (matchedByUrl != null && matchedByUrl.name.isNotBlank()) return matchedByUrl.name.trim()
         return try { URI(cleanConnected).host?.takeIf { it.isNotBlank() } ?: cleanConnected } catch (_: Throwable) { cleanConnected }
     }
     val activeUrl = cfg.primaryUrl.trim().ifBlank { cfg.fallbackUrl.trim() }
     if (activeUrl.isBlank()) return "No server selected"
-    val saved = cfg.savedNodes.firstOrNull { it.url.trim().equals(activeUrl, ignoreCase = true) }
+    val activeNodeId = if (cfg.primaryUrl.isNotBlank()) cfg.primaryNodeId else cfg.fallbackNodeId
+    val saved = findSavedNodeForRoute(cfg.savedNodes, activeUrl, activeNodeId)
     if (saved != null && saved.name.isNotBlank()) return saved.name.trim()
     return try {
         URI(activeUrl).host?.takeIf { it.isNotBlank() } ?: activeUrl

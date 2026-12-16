@@ -624,4 +624,148 @@ class HorizonStateTest {
         val rolledBackFromFailedD = rollbackRouteSwitch(switchedD, pendingD)
         assertEquals(listOf(nodeC.url, nodeA.url), serializedEndpointUrls(rolledBackFromFailedD))
     }
+
+    @Test
+    fun httpSyncSignatureMatchesServerGoldenVectors() {
+        val psk = "test-golden-psk-0123456789"
+        val ts = "1797418800"
+        val nonce = "0123456789abcdef"
+        val emptyGetSig = buildHttpSyncSignature("GET", ts, nonce, ByteArray(0), psk)
+        assertEquals("5e05e45825a90b3b06a06129065a6915119504e971b256ba57e9fa0f4ba13487", emptyGetSig)
+
+        val postBody = """{"gaming_mode":true,"sync_seq":7}""".toByteArray(Charsets.UTF_8)
+        val postSig = buildHttpSyncSignature("POST", ts, nonce, postBody, psk)
+        assertEquals("dbace4750e5eb62cc4e279d23cf544e3cd681b149da90340bdc2f12f5b041b49", postSig)
+    }
+
+    @Test
+    fun caseSensitiveUrlPathsPreserveDistinctRouteIdsAndNodeOverrides() {
+        val nodeUpper = ServerNode(
+            id = "id_upper_live",
+            name = "Edge Upper",
+            url = "https://EDGE.EXAMPLE/Live",
+            sniHost = "upper.sni.example",
+            customPath = "/UpperPath",
+            transport = "spectra"
+        )
+        val nodeLower = ServerNode(
+            id = "id_lower_live",
+            name = "Edge Lower",
+            url = "https://edge.example/live",
+            sniHost = "lower.sni.example",
+            customPath = "/LowerPath",
+            transport = "quanta"
+        )
+        // Host/scheme case-insensitive equality still holds while path case stays distinct!
+        assertTrue(routeUrlsEqual("HTTPS://EDGE.EXAMPLE/Live", "https://edge.example/Live"))
+        assertFalse(routeUrlsEqual(nodeUpper.url, nodeLower.url))
+
+        // Select nodeLower as primary with nodeUpper as fallback (differing ONLY by path case!).
+        val cfg = AetherConfig(
+            psk = "test-secret-psk-123456",
+            primaryUrl = nodeLower.url,
+            fallbackUrl = nodeUpper.url,
+            primaryNodeId = nodeLower.id,
+            fallbackNodeId = nodeUpper.id,
+            savedNodes = listOf(nodeUpper, nodeLower)
+        )
+        val core = org.json.JSONObject(cfg.toCoreJson())
+        val eps = core.getJSONArray("endpoints")
+        assertEquals(2, eps.length())
+
+        val ep0 = eps.getJSONObject(0)
+        val ep1 = eps.getJSONObject(1)
+        assertEquals("id_lower_live", ep0.getString("route_id"))
+        assertEquals("lower.sni.example", ep0.getString("sni_host"))
+        assertEquals("/LowerPath", ep0.getString("custom_path"))
+        assertEquals("quanta", ep0.getString("transport"))
+
+        assertEquals("id_upper_live", ep1.getString("route_id"))
+        assertEquals("upper.sni.example", ep1.getString("sni_host"))
+        assertEquals("/UpperPath", ep1.getString("custom_path"))
+        assertEquals("spectra", ep1.getString("transport"))
+
+        // Switching from nodeUpper to nodeLower must keep nodeUpper as fallback and distinguish active ID on failover.
+        val confirmedUpper = ConfirmedRoutePair(primaryId = nodeUpper.id, primaryUrl = nodeUpper.url)
+        val (switchedLower, pendingLower) = beginRouteSwitch(
+            cfg = cfg.copy(primaryUrl = nodeUpper.url, fallbackUrl = "", primaryNodeId = nodeUpper.id, fallbackNodeId = ""),
+            targetNode = nodeLower,
+            commandId = 77L,
+            networkGen = 2L,
+            confirmedPair = confirmedUpper
+        )
+        assertEquals(listOf(nodeLower.url, nodeUpper.url), serializedEndpointUrls(switchedLower))
+        assertEquals("id_lower_live", pendingLower.targetId)
+        assertEquals("id_upper_live", pendingLower.appliedFallbackId)
+
+        val svc77 = ServiceStateSnapshot(commandId = 77L, networkGen = 2L, serviceRunning = true, tunnelReady = true, connectedSinceElapsedMs = 100L)
+        val teleFailoverToUpper = HorizonTelemetrySample(running = true, endpoint = "Edge Upper", routeId = "id_upper_live", activeTransport = "spectra-h2", carriers = 1, pathReady = true)
+        assertEquals(RouteSwitchOutcome.USING_FALLBACK, reconcilePendingRouteSwitch(pendingLower, svc77, teleFailoverToUpper))
+
+        val teleConfirmedLower = teleFailoverToUpper.copy(endpoint = "Edge Lower", routeId = "id_lower_live")
+        assertEquals(RouteSwitchOutcome.CONFIRMED_TARGET, reconcilePendingRouteSwitch(pendingLower, svc77, teleConfirmedLower))
+    }
+
+    @Test
+    fun verifiedRouteConfirmationCommitsSnapshottedPairWithoutPersistingNewerDraft() {
+        val nodeA = ServerNode(id = "id_a", name = "Node A", url = "https://a.example.com/ws/sync")
+        val nodeB = ServerNode(id = "id_b", name = "Node B", url = "https://b.example.com/ws/sync")
+        val nodeC = ServerNode(id = "id_c", name = "Node C", url = "https://c.example.com/ws/sync")
+        val nodeD = ServerNode(id = "id_d", name = "Node D", url = "https://d.example.com/ws/sync")
+
+        val initialAB = AetherConfig(
+            psk = "test-secret-psk-123456",
+            primaryUrl = nodeA.url,
+            fallbackUrl = nodeB.url,
+            primaryNodeId = nodeA.id,
+            fallbackNodeId = nodeB.id,
+            savedNodes = listOf(nodeA, nodeB, nodeC, nodeD)
+        )
+        val initialConfirmed = confirmedRoutePairFromConfig(initialAB)!!
+
+        // 1. Start route switch from A/B -> C/A on command 90 (snapshotting applied pair C/A).
+        val (cfgCA, pendingCA) = beginRouteSwitch(
+            cfg = initialAB,
+            targetNode = nodeC,
+            commandId = 90L,
+            networkGen = 3L,
+            confirmedPair = initialConfirmed
+        )
+        // Rehydrate across simulated process recreation.
+        val storedPendingCA = decodePendingRouteSwitch(encodePendingRouteSwitch(pendingCA))!!
+        assertEquals("id_c", storedPendingCA.appliedPrimaryId)
+        assertEquals("id_a", storedPendingCA.appliedFallbackId)
+
+        // 2. While C/A confirmation is still held, user edits a newer disconnected draft D/C WITHOUT replacing command 90!
+        val newerDraftDC = applyDisconnectedRouteSelection(cfgCA, nodeD, confirmedPair = ConfirmedRoutePair(primaryId = "id_c", primaryUrl = nodeC.url))
+        assertEquals(nodeD.url, newerDraftDC.primaryUrl)
+
+        // 3. Telemetry now confirms C (route_id="id_c") for original command 90!
+        val svc90 = ServiceStateSnapshot(commandId = 90L, networkGen = 3L, serviceRunning = true, tunnelReady = true, connectedSinceElapsedMs = 200L)
+        val teleC = HorizonTelemetrySample(running = true, endpoint = "Node C", routeId = "id_c", activeTransport = "spectra-h2", carriers = 1, pathReady = true)
+
+        val stateBefore = RoutePersistenceState(confirmedPair = initialConfirmed, pendingSwitch = storedPendingCA)
+        val (stateAfter, committed) = applyVerifiedRouteConfirmation(stateBefore, storedPendingCA, svc90, teleC)
+        assertTrue(committed)
+        // MUST commit C/A (the verified snapshotted pair) — NEVER D/C from newerDraftDC!
+        assertEquals("id_c", stateAfter.confirmedPair?.primaryId)
+        assertEquals(nodeC.url, stateAfter.confirmedPair?.primaryUrl)
+        assertEquals("id_a", stateAfter.confirmedPair?.fallbackId)
+        assertEquals(nodeA.url, stateAfter.confirmedPair?.fallbackUrl)
+        assertNull(stateAfter.pendingSwitch)
+        // Newer draft D/C remains intact independently.
+        assertEquals(nodeD.url, newerDraftDC.primaryUrl)
+
+        // 4. Delayed UI poll attempting to re-commit stale pendingCA after service cleared pending MUST be a no-op!
+        val (stateAfterDelayedPoll, committedAgain) = applyVerifiedRouteConfirmation(stateAfter, storedPendingCA, svc90, teleC)
+        assertFalse(committedAgain)
+        assertNull(stateAfterDelayedPoll.pendingSwitch)
+        assertEquals("id_c", stateAfterDelayedPoll.confirmedPair?.primaryId)
+
+        // 5. Subsequent Tile start binds the preserved D/C draft against confirmed C/A cleanly!
+        val tilePendingD = bindPendingSwitchForStart(newerDraftDC, stateAfter.confirmedPair, commandId = 91L, networkGen = 3L)!!
+        assertEquals("id_c", tilePendingD.confirmedPrimaryId)
+        assertEquals("id_a", tilePendingD.confirmedFallbackId)
+        assertEquals("id_d", tilePendingD.appliedPrimaryId)
+    }
 }

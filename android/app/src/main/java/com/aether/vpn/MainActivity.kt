@@ -778,9 +778,7 @@ private fun applySyncAuthHeaders(conn: HttpURLConnection, method: String, psk: S
     val nonce = buildString(16) {
         for (b in nonceBytes) append(String.format(Locale.US, "%02x", b.toInt() and 0xff))
     }
-    val bodyHex = sha256HexLower(body)
-    val msg = "aether-http-sync-v1:$method:$ts:$nonce:$bodyHex"
-    val sig = hmacSha256HexLower(psk.trim(), msg)
+    val sig = buildHttpSyncSignature(method, ts, nonce, body, psk)
     conn.setRequestProperty("X-Sync-Ts", ts)
     conn.setRequestProperty("X-Sync-Nonce", nonce)
     conn.setRequestProperty("X-Sync-Auth", sig)
@@ -1226,37 +1224,32 @@ private fun AetherApp(
                 if (isRun) {
                     val parsedH = parseHorizonTelemetryJson(statsRaw, running = true)
                     horizonTelemetry = parsedH
-                    // Reconcile pending route switch strictly against exact command token, generation & opaque route_id
-                    val pend = ConfigStore.loadPendingRouteSwitch(context) ?: pendingRouteSwitch
-                    if (pend != pendingRouteSwitch) pendingRouteSwitch = pend
+                    // Observe authoritative persisted pending/confirmed route state owned by AetherVpnService.
+                    // Never resurrect cleared pending state from stale in-memory Compose state and never
+                    // overwrite ConfirmedRoutePair with unverified newer UI drafts (latestCfg).
+                    val storedPend = ConfigStore.loadPendingRouteSwitch(context)
+                    val storedConf = ConfigStore.loadConfirmedRoutePair(context)
                     val svcNow = AetherServiceStateStore.snapshot
-                    if (pend != null) {
-                        when (reconcilePendingRouteSwitch(pend, svcNow, parsedH)) {
+                    if (storedPend != null) {
+                        when (reconcilePendingRouteSwitch(storedPend, svcNow, parsedH)) {
                             RouteSwitchOutcome.CONFIRMED_TARGET -> {
-                                val nextConfirmed = confirmedRoutePairFromConfig(latestCfg)
-                                confirmedRoutePair = nextConfirmed
-                                ConfigStore.saveConfirmedRoutePair(context, nextConfirmed)
-                                pendingRouteSwitch = null
-                                ConfigStore.savePendingRouteSwitch(context, null)
+                                val nextState = ConfigStore.commitVerifiedRouteSwitch(context, storedPend, svcNow, parsedH)
+                                confirmedRoutePair = nextState.confirmedPair
+                                pendingRouteSwitch = nextState.pendingSwitch
                             }
                             RouteSwitchOutcome.SUPERSEDED -> {
-                                if (!pend.retiredSuperseded) {
-                                    val retired = pend.copy(retiredSuperseded = true)
-                                    pendingRouteSwitch = retired
-                                    ConfigStore.savePendingRouteSwitch(context, retired)
-                                }
+                                pendingRouteSwitch = ConfigStore.retireSupersededPendingRouteSwitch(context, storedPend)
+                                confirmedRoutePair = storedConf
                             }
                             RouteSwitchOutcome.USING_FALLBACK,
-                            RouteSwitchOutcome.PENDING -> Unit
+                            RouteSwitchOutcome.PENDING -> {
+                                pendingRouteSwitch = storedPend
+                                confirmedRoutePair = storedConf
+                            }
                         }
-                    } else if (parsedH.pathReady && parsedH.routeId.isNotBlank() &&
-                        parsedH.routeId == opaqueRouteIdForUrl(latestCfg.savedNodes, latestCfg.primaryUrl)
-                    ) {
-                        val curConf = confirmedRoutePairFromConfig(latestCfg)
-                        if (curConf != null && curConf != confirmedRoutePair) {
-                            confirmedRoutePair = curConf
-                            ConfigStore.saveConfirmedRoutePair(context, curConf)
-                        }
+                    } else {
+                        if (pendingRouteSwitch != null) pendingRouteSwitch = null
+                        if (storedConf != confirmedRoutePair) confirmedRoutePair = storedConf
                     }
                 } else {
                     horizonTelemetry = HorizonTelemetrySample(running = false)

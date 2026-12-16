@@ -87,6 +87,12 @@ class AetherVpnService : VpnService() {
         @Volatile
         var systemAlwaysOnEnabled: Boolean = false
 
+        @Volatile
+        var activeDialedCommandId: Long = 0L
+
+        @Volatile
+        var activeDialedPair: ConfirmedRoutePair? = null
+
         // Non-RFC1918 IPv4 route table used when bypassLan=true on Android 8-12 (API 26-32),
         // where VpnService.Builder.excludeRoute() is unavailable (also excludes 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16).
         private val nonLanIpv4Routes = listOf(
@@ -494,14 +500,18 @@ class AetherVpnService : VpnService() {
             val secondHealthy = healthyUrls.getOrNull(1).orEmpty()
             val nextPrimary = bestUrl.ifBlank { cfg.primaryUrl.trim() }
             val nextFallback = when {
-                secondHealthy.isNotBlank() && !secondHealthy.equals(nextPrimary, ignoreCase = true) -> secondHealthy
-                cfg.fallbackUrl.trim().isNotBlank() && !cfg.fallbackUrl.trim().equals(nextPrimary, ignoreCase = true) -> cfg.fallbackUrl.trim()
+                secondHealthy.isNotBlank() && !routeUrlsEqual(secondHealthy, nextPrimary) -> secondHealthy
+                cfg.fallbackUrl.trim().isNotBlank() && !routeUrlsEqual(cfg.fallbackUrl, nextPrimary) -> cfg.fallbackUrl.trim()
                 else -> ""
             }
-            if (bestUrl.isNotBlank() && (!nextPrimary.equals(cfg.primaryUrl.trim(), ignoreCase = true) || !nextFallback.equals(cfg.fallbackUrl.trim(), ignoreCase = true))) {
+            if (bestUrl.isNotBlank() && (!routeUrlsEqual(nextPrimary, cfg.primaryUrl) || !routeUrlsEqual(nextFallback, cfg.fallbackUrl))) {
+                val nextPrimaryNode = findSavedNodeForRoute(cfg.savedNodes, nextPrimary)
+                val nextFallbackNode = if (nextFallback.isNotBlank()) findSavedNodeForRoute(cfg.savedNodes, nextFallback) else null
                 val nextCfg = cfg.copy(
                     primaryUrl = nextPrimary,
-                    fallbackUrl = nextFallback
+                    fallbackUrl = nextFallback,
+                    primaryNodeId = nextPrimaryNode?.id?.trim().orEmpty(),
+                    fallbackNodeId = nextFallbackNode?.id?.trim().orEmpty()
                 )
                 ConfigStore.save(this, nextCfg)
                 configReloadGenAtomic.incrementAndGet()
@@ -529,12 +539,28 @@ class AetherVpnService : VpnService() {
             }
             if (cfg.autoFastestNode && cfg.savedNodes.size >= 2) {
                 updateNotificationIfCurrent(gen, "AetherVPN", "Selecting fastest server node...")
+                val prevPrimary = cfg.primaryUrl
+                val prevPrimaryId = cfg.primaryNodeId
                 cfg = pickFastestConfigIfEnabled(cfg)
                 if (sessionGen.get() != gen) return
+                // Keep PendingRouteSwitch aligned when autoFastestNode picks a faster node before dialing.
+                if (!routeUrlsEqual(cfg.primaryUrl, prevPrimary) || cfg.primaryNodeId != prevPrimaryId) {
+                    val reBound = bindPendingSwitchForStart(
+                        cfg = cfg,
+                        confirmedPair = ConfigStore.loadConfirmedRoutePair(this),
+                        commandId = cmdId,
+                        networkGen = startNetGen,
+                        existingPending = ConfigStore.loadPendingRouteSwitch(this)
+                    )
+                    if (reBound != null) {
+                        ConfigStore.savePendingRouteSwitch(this, reBound)
+                    }
+                }
             }
+            activeDialedCommandId = cmdId
+            activeDialedPair = confirmedRoutePairFromConfig(cfg)
 
-            val primaryNodeTr = cfg.savedNodes
-                .firstOrNull { it.url.trim().equals(cfg.primaryUrl.trim(), ignoreCase = true) }
+            val primaryNodeTr = findSavedNodeForRoute(cfg.savedNodes, cfg.primaryUrl, cfg.primaryNodeId)
                 ?.transport
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
@@ -845,22 +871,27 @@ class AetherVpnService : VpnService() {
                 if (pendNow != null) {
                     when (reconcilePendingRouteSwitch(pendNow, svcSnap, parsedTele)) {
                         RouteSwitchOutcome.CONFIRMED_TARGET -> {
-                            ConfigStore.saveConfirmedRoutePair(this, confirmedRoutePairFromConfig(cfgNow))
-                            ConfigStore.savePendingRouteSwitch(this, null)
+                            // Single-owner atomic confirmation: persists ONLY the snapshotted applied pair
+                            // for pendNow (never newer unverified drafts from cfgNow) and clears pendNow.
+                            ConfigStore.commitVerifiedRouteSwitch(this, pendNow, svcSnap, parsedTele)
                         }
                         RouteSwitchOutcome.SUPERSEDED -> {
                             if (!pendNow.retiredSuperseded) {
-                                ConfigStore.savePendingRouteSwitch(this, pendNow.copy(retiredSuperseded = true))
+                                ConfigStore.retireSupersededPendingRouteSwitch(this, pendNow)
                             }
                         }
                         RouteSwitchOutcome.USING_FALLBACK,
                         RouteSwitchOutcome.PENDING -> Unit
                     }
                 } else if (parsedTele.pathReady && parsedTele.routeId.isNotBlank() &&
-                    parsedTele.routeId == opaqueRouteIdForUrl(cfgNow.savedNodes, cfgNow.primaryUrl) &&
                     ConfigStore.loadConfirmedRoutePair(this) == null
                 ) {
-                    ConfigStore.saveConfirmedRoutePair(this, confirmedRoutePairFromConfig(cfgNow))
+                    // Initial connect with no prior ConfirmedRoutePair: commit ONLY the exact pair dialed
+                    // for this active commandId (never an unrelated newer draft edited in cfgNow).
+                    val dialedPair = if (activeDialedCommandId == svcSnap.commandId) activeDialedPair else null
+                    if (dialedPair != null && parsedTele.routeId == dialedPair.primaryId) {
+                        ConfigStore.saveConfirmedRoutePair(this, dialedPair)
+                    }
                 }
                 val dispNow = resolveDisplayState(
                     cfg = cfgNow,

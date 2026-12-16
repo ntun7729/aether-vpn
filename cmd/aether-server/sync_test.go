@@ -650,3 +650,94 @@ func TestV15StrataVortexWSWireMaskAdminHardeningReplayAndPersistence(t *testing.
 		t.Fatalf("ws wiremask echo mismatch: got %q want %q", got2, msg2)
 	}
 }
+
+// TestClientSyncHTTPGoldenVectorsAndRevision verifies the exact cross-language PSK-HMAC signing
+// formula shared with Android ConfigStore.buildHttpSyncSignature (empty GET + non-empty POST),
+// confirms the expected updated_at revision is returned, and rejects the old swapped nonce/bodyHex order.
+func TestClientSyncHTTPGoldenVectorsAndRevision(t *testing.T) {
+	const (
+		psk   = "test-golden-psk-0123456789"
+		ts    = "1797418800"
+		nonce = "0123456789abcdef"
+	)
+	// Fixed cross-language golden signatures verified identically in Android HorizonStateTest.
+	const (
+		wantGetSig  = "5e05e45825a90b3b06a06129065a6915119504e971b256ba57e9fa0f4ba13487"
+		wantPostSig = "dbace4750e5eb62cc4e279d23cf544e3cd681b149da90340bdc2f12f5b041b49"
+	)
+	postBody := []byte(`{"gaming_mode":true,"sync_seq":7}`)
+
+	sign := func(method, tsStr, nonceStr string, body []byte, swapped bool) string {
+		bh := sha256.Sum256(body)
+		bodyHex := hex.EncodeToString(bh[:])
+		var msg string
+		if swapped {
+			msg = "aether-http-sync-v1:" + method + ":" + tsStr + ":" + nonceStr + ":" + bodyHex
+		} else {
+			msg = "aether-http-sync-v1:" + method + ":" + tsStr + ":" + bodyHex + ":" + nonceStr
+		}
+		mac := hmac.New(sha256.New, []byte(psk))
+		mac.Write([]byte(msg))
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	if got := sign("GET", ts, nonce, nil, false); got != wantGetSig {
+		t.Fatalf("GET golden vector mismatch: got %s want %s", got, wantGetSig)
+	}
+	if got := sign("POST", ts, nonce, postBody, false); got != wantPostSig {
+		t.Fatalf("POST golden vector mismatch: got %s want %s", got, wantPostSig)
+	}
+
+	srv := NewServer(psk, "admin-key-test", "/ws/sync", true, false, false, nil, "")
+	liveTs := strconv.FormatInt(time.Now().Unix(), 10)
+
+	// Negative control: old Android swapped format ($ts:$nonce:$bodyHex) MUST be rejected with decoy HTML.
+	badReq := httptest.NewRequest(http.MethodPost, "http://example.com/ws/sync/cfg", bytes.NewReader(postBody))
+	badReq.Header.Set("X-Sync-Ts", liveTs)
+	badReq.Header.Set("X-Sync-Nonce", "badnonce00000001")
+	badReq.Header.Set("X-Sync-Auth", sign("POST", liveTs, "badnonce00000001", postBody, true))
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badReq)
+	if !strings.Contains(strings.ToLower(badRec.Header().Get("Content-Type")), "text/html") {
+		t.Fatalf("expected swapped HMAC order to receive decoy text/html, got Content-Type=%q", badRec.Header().Get("Content-Type"))
+	}
+
+	// Valid POST with canonical format ($ts:$bodyHex:$nonce) MUST return JSON ok=true with revision updated_at > 0.
+	postReq := httptest.NewRequest(http.MethodPost, "http://example.com/ws/sync/cfg", bytes.NewReader(postBody))
+	postReq.Header.Set("X-Sync-Ts", liveTs)
+	postReq.Header.Set("X-Sync-Nonce", "goodnonce0000001")
+	postReq.Header.Set("X-Sync-Auth", sign("POST", liveTs, "goodnonce0000001", postBody, false))
+	postRec := httptest.NewRecorder()
+	srv.ServeHTTP(postRec, postReq)
+	if !strings.Contains(strings.ToLower(postRec.Header().Get("Content-Type")), "application/json") {
+		t.Fatalf("expected valid POST to return application/json, got %q body=%s", postRec.Header().Get("Content-Type"), postRec.Body.String())
+	}
+	var postResp struct {
+		OK         bool       `json:"ok"`
+		SyncConfig SyncConfig `json:"sync_config"`
+	}
+	if err := json.Unmarshal(postRec.Body.Bytes(), &postResp); err != nil {
+		t.Fatalf("unmarshal POST resp: %v", err)
+	}
+	if !postResp.OK || !postResp.SyncConfig.GamingMode || postResp.SyncConfig.UpdatedAt <= 0 {
+		t.Fatalf("unexpected POST response: %+v", postResp)
+	}
+
+	// Valid empty GET MUST return the exact same updated_at revision and gaming_mode=true.
+	getReq := httptest.NewRequest(http.MethodGet, "http://example.com/ws/sync/cfg", nil)
+	getReq.Header.Set("X-Sync-Ts", liveTs)
+	getReq.Header.Set("X-Sync-Nonce", "goodnonce0000002")
+	getReq.Header.Set("X-Sync-Auth", sign("GET", liveTs, "goodnonce0000002", nil, false))
+	getRec := httptest.NewRecorder()
+	srv.ServeHTTP(getRec, getReq)
+	if !strings.Contains(strings.ToLower(getRec.Header().Get("Content-Type")), "application/json") {
+		t.Fatalf("expected valid GET to return application/json, got %q", getRec.Header().Get("Content-Type"))
+	}
+	var getCfg SyncConfig
+	if err := json.Unmarshal(getRec.Body.Bytes(), &getCfg); err != nil {
+		t.Fatalf("unmarshal GET resp: %v", err)
+	}
+	if !getCfg.GamingMode || getCfg.UpdatedAt != postResp.SyncConfig.UpdatedAt {
+		t.Fatalf("GET revision mismatch: got gaming=%v updated_at=%d want gaming=true updated_at=%d",
+			getCfg.GamingMode, getCfg.UpdatedAt, postResp.SyncConfig.UpdatedAt)
+	}
+}
