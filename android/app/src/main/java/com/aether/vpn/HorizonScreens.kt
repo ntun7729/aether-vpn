@@ -331,7 +331,7 @@ fun AetherHorizonScaffold(
                         display.compatibility.applyDisabledReason
                     } else null
 
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = hasDirtySettingsDraft && floatingSaveLabel != null && onApplyFloatingSave != null,
                         enter = fadeIn(tween(150)),
                         exit = fadeOut(tween(120)),
