@@ -46,6 +46,8 @@ const (
 	StageTUNBacklog
 	StageServerConnect
 	StageUpstreamReply
+	StageSocketWriteHigh
+	StageSocketWriteBulk
 )
 
 // HistogramSnapshot is a bounded, aggregate-only duration distribution (no PII, hosts, or payloads).
@@ -171,6 +173,8 @@ type queueGenWindow struct {
 	tunBacklog           BoundedHistogram
 	serverConnect        BoundedHistogram
 	upstreamReply        BoundedHistogram
+	socketWriteHigh      BoundedHistogram
+	socketWriteBulk      BoundedHistogram
 	peakOutstandingBytes atomic.Int64
 	retransmittedBytes   atomic.Uint64
 	pathChanges          atomic.Uint64
@@ -187,6 +191,8 @@ type QueueTelemetrySnapshot struct {
 	TUNBacklog           HistogramSnapshot `json:"tun_backlog_us"`
 	ServerConnect        HistogramSnapshot `json:"server_connect_us"`
 	UpstreamReply        HistogramSnapshot `json:"upstream_reply_us"`
+	SocketWriteHigh      HistogramSnapshot `json:"socket_write_high_us"`
+	SocketWriteBulk      HistogramSnapshot `json:"socket_write_bulk_us"`
 	OutstandingBytes     int64             `json:"outstanding_bytes"`
 	PeakOutstandingBytes int64             `json:"peak_outstanding_bytes"`
 	RetransmittedBytes   uint64            `json:"retransmitted_bytes"`
@@ -352,6 +358,25 @@ func (qt *QueueTelemetry) RecordUpstreamReply(gen uint64, d time.Duration) {
 	}
 }
 
+// RecordSocketWrite records time spent blocked inside the underlying transport socket write
+// separately from EnqueueToWriter (time waiting for the writer goroutine).
+func (qt *QueueTelemetry) RecordSocketWrite(gen uint64, high bool, d time.Duration) {
+	if high {
+		qt.MarkStageAvailable(StageSocketWriteHigh)
+	} else {
+		qt.MarkStageAvailable(StageSocketWriteBulk)
+	}
+	w := qt.windowForGen(gen)
+	if w == nil {
+		return
+	}
+	if high {
+		w.socketWriteHigh.Record(d)
+	} else {
+		w.socketWriteBulk.Record(d)
+	}
+}
+
 // AddOutstandingBytes adjusts the exact in-flight byte total across attached carriers.
 // Callers must reserve bytes before publishing an item and subtract the exact same count
 // upon dequeue, failed admission, or carrier shutdown reconciliation.
@@ -404,6 +429,8 @@ func (qt *QueueTelemetry) Snapshot() QueueTelemetrySnapshot {
 		TUNBacklog:           withAvail(w.tunBacklog.Snapshot(), StageTUNBacklog),
 		ServerConnect:        withAvail(w.serverConnect.Snapshot(), StageServerConnect),
 		UpstreamReply:        withAvail(w.upstreamReply.Snapshot(), StageUpstreamReply),
+		SocketWriteHigh:      withAvail(w.socketWriteHigh.Snapshot(), StageSocketWriteHigh),
+		SocketWriteBulk:      withAvail(w.socketWriteBulk.Snapshot(), StageSocketWriteBulk),
 		OutstandingBytes:     qt.outstandingBytes.Load(),
 		PeakOutstandingBytes: w.peakOutstandingBytes.Load(),
 		RetransmittedBytes:   w.retransmittedBytes.Load(),

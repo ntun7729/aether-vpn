@@ -35,19 +35,24 @@ const (
 
 // CellResult stores unabridged raw timing samples and metrics for one benchmark execution.
 type CellResult struct {
-	Kind      string  `json:"kind"` // "matrix4" or "transports8"
-	Profile   string  `json:"profile"`
-	RateMbps  int     `json:"rate_mbps"`
-	RTTMs     int     `json:"rtt_ms"`
-	LossPct   float64 `json:"loss_pct"`
-	Seed      int     `json:"seed"`
-	Rep       int     `json:"rep"`
-	OrderIdx  int     `json:"order_idx"`
-	Cell      string  `json:"cell"`
-	LowatKB   int     `json:"lowat_kb"`
-	IW10      bool    `json:"iw10"`
-	Transport string  `json:"transport"`
-	Carriers  int     `json:"carriers"`
+	BuildSHA           string  `json:"build_sha,omitempty"`
+	Kind               string  `json:"kind"` // "matrix4" or "transports8"
+	Profile            string  `json:"profile"`
+	RateMbps           int     `json:"rate_mbps"`
+	RTTMs              int     `json:"rtt_ms"`
+	LossPct            float64 `json:"loss_pct"`
+	Seed               int     `json:"seed"`
+	Rep                int     `json:"rep"`
+	OrderIdx           int     `json:"order_idx"`
+	Cell               string  `json:"cell"`
+	LowatKB            int     `json:"lowat_kb"`
+	IW10               bool    `json:"iw10"`
+	Transport          string  `json:"transport"`
+	Carriers           int     `json:"carriers"`
+	NegotiatedProto    string  `json:"negotiated_proto,omitempty"`
+	ExpectedProto      string  `json:"expected_proto,omitempty"`
+	NetemPacketsShaped int64   `json:"netem_packets_shaped"`
+	SetupError         string  `json:"setup_error,omitempty"`
 
 	LowatConfigured int   `json:"lowat_configured_bytes"`
 	LowatEffective  int   `json:"lowat_effective_bytes"`
@@ -58,19 +63,29 @@ type CellResult struct {
 	DLRPCOpenE int     `json:"dl_rpc_open_errs"`
 	DLRPCErrs  int     `json:"dl_rpc_errs"`
 
-	Seek256TTFBMs []int64 `json:"seek256_ttfb_ms"`
-	Seek256DoneMs []int64 `json:"seek256_done_ms"`
-	Seek256OpenE  int     `json:"seek256_open_errs"`
-	Seek256ReadE  int     `json:"seek256_read_errs"`
+	Seek256TTFBMs        []int64 `json:"seek256_ttfb_ms"`
+	Seek256DoneMs        []int64 `json:"seek256_done_ms"`
+	Seek256CloseMs       []int64 `json:"seek256_close_ms,omitempty"`
+	Seek256OpenMs        []int64 `json:"seek256_open_ms,omitempty"`
+	Seek256ReplaceTTFBMs []int64 `json:"seek256_replace_ttfb_ms,omitempty"`
+	Seek256ReplaceDoneMs []int64 `json:"seek256_replace_done_ms,omitempty"`
+	Seek256OpenE         int     `json:"seek256_open_errs"`
+	Seek256ReadE         int     `json:"seek256_read_errs"`
 
-	Seek1MTTFBMs []int64 `json:"seek1m_ttfb_ms"`
-	Seek1MDoneMs []int64 `json:"seek1m_done_ms"`
-	Seek1MOpenE  int     `json:"seek1m_open_errs"`
-	Seek1MReadE  int     `json:"seek1m_read_errs"`
+	Seek1MTTFBMs        []int64 `json:"seek1m_ttfb_ms"`
+	Seek1MDoneMs        []int64 `json:"seek1m_done_ms"`
+	Seek1MCloseMs       []int64 `json:"seek1m_close_ms,omitempty"`
+	Seek1MOpenMs        []int64 `json:"seek1m_open_ms,omitempty"`
+	Seek1MReplaceTTFBMs []int64 `json:"seek1m_replace_ttfb_ms,omitempty"`
+	Seek1MReplaceDoneMs []int64 `json:"seek1m_replace_done_ms,omitempty"`
+	Seek1MOpenE         int     `json:"seek1m_open_errs"`
+	Seek1MReadE         int     `json:"seek1m_read_errs"`
 
-	Sim4TTFBMs []int64 `json:"sim4_ttfb_ms"`
-	Sim4DoneMs []int64 `json:"sim4_done_ms"`
-	Sim4Errs   int     `json:"sim4_errs"`
+	Sim4TTFBMs        []int64 `json:"sim4_ttfb_ms"`
+	Sim4DoneMs        []int64 `json:"sim4_done_ms"`
+	Sim4CloseMs       []int64 `json:"sim4_close_ms,omitempty"`
+	Sim4ReplaceTTFBMs []int64 `json:"sim4_replace_ttfb_ms,omitempty"`
+	Sim4Errs          int     `json:"sim4_errs"`
 
 	ULStartupMs   []int64 `json:"ul_startup_ms"`
 	ULStartupErrs int     `json:"ul_startup_errs"`
@@ -359,10 +374,15 @@ func stopServerProcess(cmd *exec.Cmd) {
 	}
 }
 
-func newBenchManager(port int, transport string, carriers int) (*session.ClientManager, error) {
+func isNativeH3Transport(tr string) bool {
+	return tr == "h3_native" || tr == "spectra_h3" || tr == "quanta_h3"
+}
+
+func newBenchManager(port int, udpPort int, transport string, carriers int) (*session.ClientManager, error) {
 	httpURL := fmt.Sprintf("http://127.0.0.1:%d%s", port, benchPath)
 	wsURL := fmt.Sprintf("ws://127.0.0.1:%d%s", port, benchPath)
 	localHTTPURL := fmt.Sprintf("http://localhost:%d%s", port, benchPath)
+	h3URL := fmt.Sprintf("https://127.0.0.1:%d%s", udpPort, benchPath)
 
 	var ep carrier.Endpoint
 	switch transport {
@@ -375,6 +395,12 @@ func newBenchManager(port int, transport string, carriers int) (*session.ClientM
 		}
 	case "quanta":
 		ep = carrier.Endpoint{Name: "qn-h2", URL: httpURL, Transport: "quanta"}
+	case "h3_native":
+		ep = carrier.Endpoint{Name: "h3-nat", URL: h3URL, Transport: "h3", ALPNMode: "h3", WireMask: true}
+	case "spectra_h3":
+		ep = carrier.Endpoint{Name: "sp-h3", URL: h3URL, Transport: "spectra", SpectraMode: "edge", ALPNMode: "h3"}
+	case "quanta_h3":
+		ep = carrier.Endpoint{Name: "qn-h3", URL: h3URL, Transport: "quanta", ALPNMode: "h3"}
 	case "strata":
 		ep = carrier.Endpoint{Name: "st", URL: wsURL, Transport: "strata", WireMask: true}
 	case "phantom":
@@ -415,20 +441,63 @@ func newBenchManager(port int, transport string, carriers int) (*session.ClientM
 	return mgr, nil
 }
 
-func fetchSized(mgr *session.ClientManager, host string, port uint16, sz int, timeout time.Duration) (ttfbMs, doneMs int64, openErr bool, err error) {
-	t0 := time.Now()
+type seekSample struct {
+	CloseMs       int64
+	OpenMs        int64 // user-facing time from before Close() to OpenStream return
+	UserTTFBMs    int64 // user-facing time from before Close() to first authenticated byte
+	ReplaceTTFBMs int64 // replacement-only TTFB from after Close()
+	UserDoneMs    int64 // user-facing time from before Close() to full payload completion
+	ReplaceDoneMs int64 // replacement-only completion from after Close()
+}
+
+// measureSeekCancelAndReplace starts a single monotonic timer BEFORE closing the canceled
+// stream so cancellation stalls are always captured in user-facing TTFB and completion while
+// also preserving replacement-only timings separately for diagnosis.
+func measureSeekCancelAndReplace(
+	closeOld func() error,
+	openAndFetch func() (openMs, ttfbMs, doneMs int64, isOpenErr bool, err error),
+) (seekSample, bool, error) {
+	tStart := carrier.MonotonicNowNs()
+	if closeOld != nil {
+		_ = closeOld()
+	}
+	tAfterClose := carrier.MonotonicNowNs()
+	closeMs := (tAfterClose - tStart) / int64(time.Millisecond)
+	if closeMs < 0 {
+		closeMs = 0
+	}
+	repOpenMs, repTTFBMs, repDoneMs, isOpenErr, err := openAndFetch()
+	if err != nil {
+		return seekSample{CloseMs: closeMs}, isOpenErr, err
+	}
+	return seekSample{
+		CloseMs:       closeMs,
+		OpenMs:        closeMs + repOpenMs,
+		UserTTFBMs:    closeMs + repTTFBMs,
+		ReplaceTTFBMs: repTTFBMs,
+		UserDoneMs:    closeMs + repDoneMs,
+		ReplaceDoneMs: repDoneMs,
+	}, false, nil
+}
+
+func fetchSized(mgr *session.ClientManager, host string, port uint16, sz int, timeout time.Duration) (openMs, ttfbMs, doneMs int64, openErr bool, err error) {
+	t0 := carrier.MonotonicNowNs()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	st, oerr := mgr.OpenStream(ctx, host, port)
 	cancel()
 	if oerr != nil {
-		return 0, 0, true, oerr
+		return 0, 0, 0, true, oerr
+	}
+	openMs = (carrier.MonotonicNowNs() - t0) / int64(time.Millisecond)
+	if openMs < 0 {
+		openMs = 0
 	}
 	defer st.Close()
 	_ = st.SetDeadline(time.Now().Add(timeout))
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(sz))
 	if _, werr := st.Write(hdr[:]); werr != nil {
-		return 0, 0, false, werr
+		return openMs, 0, 0, false, werr
 	}
 	_ = st.CloseWrite()
 	buf := make([]byte, 32*1024)
@@ -438,7 +507,10 @@ func fetchSized(mgr *session.ClientManager, host string, port uint16, sz int, ti
 		n, rerr := st.Read(buf)
 		if n > 0 {
 			if first {
-				ttfbMs = time.Since(t0).Milliseconds()
+				ttfbMs = (carrier.MonotonicNowNs() - t0) / int64(time.Millisecond)
+				if ttfbMs < 0 {
+					ttfbMs = 0
+				}
 				first = false
 			}
 			got += n
@@ -447,10 +519,15 @@ func fetchSized(mgr *session.ClientManager, host string, port uint16, sz int, ti
 			if rerr == io.EOF && got == sz {
 				break
 			}
-			return ttfbMs, time.Since(t0).Milliseconds(), false, rerr
+			doneMs = (carrier.MonotonicNowNs() - t0) / int64(time.Millisecond)
+			return openMs, ttfbMs, doneMs, false, rerr
 		}
 	}
-	return ttfbMs, time.Since(t0).Milliseconds(), false, nil
+	doneMs = (carrier.MonotonicNowNs() - t0) / int64(time.Millisecond)
+	if doneMs < 0 {
+		doneMs = 0
+	}
+	return openMs, ttfbMs, doneMs, false, nil
 }
 
 func runInteractiveRPCs(mgr *session.ClientManager, echoHost string, echoPort uint16, streams, perStream int, tag string) (samples []int64, openErrs, ioErrs int) {
@@ -493,9 +570,21 @@ func runInteractiveRPCs(mgr *session.ClientManager, echoHost string, echoPort ui
 	return samples, int(oErr.Load()), int(rErr.Load())
 }
 
-func runSeekBatch(mgr *session.ClientManager, host string, port uint16, targetCount, workers, abortSz, abortAt, fetchSz int) (ttfbs, dones []int64, openErrs, readErrs int) {
+type seekBatchResult struct {
+	TTFBMs        []int64
+	DoneMs        []int64
+	CloseMs       []int64
+	OpenMs        []int64
+	ReplaceTTFBMs []int64
+	ReplaceDoneMs []int64
+	OpenErrs      int
+	ReadErrs      int
+}
+
+func runSeekBatch(mgr *session.ClientManager, host string, port uint16, targetCount, workers, abortSz, abortAt, fetchSz int) seekBatchResult {
+	var out seekBatchResult
 	if targetCount <= 0 {
-		return nil, nil, 0, 0
+		return out
 	}
 	var mu sync.Mutex
 	var completed atomic.Int32
@@ -516,7 +605,7 @@ func runSeekBatch(mgr *session.ClientManager, host string, port uint16, targetCo
 				if attempts.Add(1) > maxAttempts {
 					return
 				}
-				// 1) Start an active download segment and abort mid-flight.
+				// 1) Start an active download segment and read abortAt bytes before canceling.
 				actx, acancel := context.WithTimeout(context.Background(), 20*time.Second)
 				ast, aerr := mgr.OpenStream(actx, host, port)
 				acancel()
@@ -538,10 +627,15 @@ func runSeekBatch(mgr *session.ClientManager, host string, port uint16, targetCo
 					rErr.Add(1)
 					continue
 				}
-				_ = ast.Close()
 
-				// 2) Immediately open replacement seek stream and measure TTFB + full completion.
-				ttfb, done, isOpenErr, serr := fetchSized(mgr, host, port, fetchSz, 30*time.Second)
+				// 2) Start monotonic timer BEFORE Close() so cancellation latency is included
+				// in user-facing TTFB & completion while keeping replacement-only timings separate.
+				sample, isOpenErr, serr := measureSeekCancelAndReplace(
+					func() error { return ast.Close() },
+					func() (int64, int64, int64, bool, error) {
+						return fetchSized(mgr, host, port, fetchSz, 30*time.Second)
+					},
+				)
 				if serr != nil {
 					if isOpenErr {
 						oErr.Add(1)
@@ -551,9 +645,13 @@ func runSeekBatch(mgr *session.ClientManager, host string, port uint16, targetCo
 					continue
 				}
 				mu.Lock()
-				if len(ttfbs) < targetCount {
-					ttfbs = append(ttfbs, ttfb)
-					dones = append(dones, done)
+				if len(out.TTFBMs) < targetCount {
+					out.TTFBMs = append(out.TTFBMs, sample.UserTTFBMs)
+					out.DoneMs = append(out.DoneMs, sample.UserDoneMs)
+					out.CloseMs = append(out.CloseMs, sample.CloseMs)
+					out.OpenMs = append(out.OpenMs, sample.OpenMs)
+					out.ReplaceTTFBMs = append(out.ReplaceTTFBMs, sample.ReplaceTTFBMs)
+					out.ReplaceDoneMs = append(out.ReplaceDoneMs, sample.ReplaceDoneMs)
 					completed.Add(1)
 				}
 				mu.Unlock()
@@ -561,12 +659,50 @@ func runSeekBatch(mgr *session.ClientManager, host string, port uint16, targetCo
 		}()
 	}
 	wg.Wait()
-	return ttfbs, dones, int(oErr.Load()), int(rErr.Load())
+	out.OpenErrs = int(oErr.Load())
+	out.ReadErrs = int(rErr.Load())
+	return out
+}
+
+// readNetemShapedPackets sums packet counters across netem qdiscs (handles 20: and 30:) on lo.
+func readNetemShapedPackets() int64 {
+	b, err := exec.Command("tc", "-s", "qdisc", "show", "dev", "lo").Output()
+	if err != nil {
+		return 0
+	}
+	var total int64
+	inNetem := false
+	for _, line := range strings.Split(string(b), "\n") {
+		tr := strings.TrimSpace(line)
+		if strings.HasPrefix(tr, "qdisc netem ") {
+			inNetem = true
+			continue
+		}
+		if strings.HasPrefix(tr, "qdisc ") {
+			inNetem = false
+			continue
+		}
+		if inNetem && strings.HasPrefix(tr, "Sent ") {
+			fields := strings.Fields(tr)
+			// Format: "Sent <bytes> bytes <pkts> pkt ..."
+			for i := 0; i+1 < len(fields); i++ {
+				if fields[i+1] == "pkt" {
+					if pkts, perr := strconv.ParseInt(fields[i], 10, 64); perr == nil {
+						total += pkts
+					}
+					break
+				}
+			}
+		}
+	}
+	return total
 }
 
 func runSingleCell(
 	srvBin string,
+	buildSHA string,
 	port int,
+	udpPort int,
 	up *upstreamBenchServer,
 	kind, profile string,
 	rateMbps, rttMs int,
@@ -576,37 +712,53 @@ func runSingleCell(
 	lowatKB int,
 	iw10 bool,
 	transport string,
+	expectedProto string,
 	carriers int,
 	seeks256, seeks1M, sim4Count, seekWorkers int,
 	minSteadySec float64,
 ) (CellResult, error) {
 	res := CellResult{
-		Kind:      kind,
-		Profile:   profile,
-		RateMbps:  rateMbps,
-		RTTMs:     rttMs,
-		LossPct:   lossPct,
-		Seed:      seed,
-		Rep:       rep,
-		OrderIdx:  orderIdx,
-		Cell:      cell,
-		LowatKB:   lowatKB,
-		IW10:      iw10,
-		Transport: transport,
-		Carriers:  carriers,
+		BuildSHA:      buildSHA,
+		Kind:          kind,
+		Profile:       profile,
+		RateMbps:      rateMbps,
+		RTTMs:         rttMs,
+		LossPct:       lossPct,
+		Seed:          seed,
+		Rep:           rep,
+		OrderIdx:      orderIdx,
+		Cell:          cell,
+		LowatKB:       lowatKB,
+		IW10:          iw10,
+		Transport:     transport,
+		ExpectedProto: expectedProto,
+		Carriers:      carriers,
 	}
 
 	wallT0 := time.Now()
 	carrier.EvictSharedH2All()
+	pktsBefore := readNetemShapedPackets()
 
 	srvCmd, err := startServerProcess(srvBin, port, lowatKB, iw10)
 	if err != nil {
+		res.SetupError = err.Error()
 		return res, fmt.Errorf("start server: %w", err)
 	}
 	defer stopServerProcess(srvCmd)
 
-	mgr, err := newBenchManager(port, transport, carriers)
+	var h3Proxy *nativeH3EdgeProxy
+	if isNativeH3Transport(transport) {
+		h3Proxy, err = startNativeH3EdgeProxy(udpPort, port)
+		if err != nil {
+			res.SetupError = err.Error()
+			return res, fmt.Errorf("start native H3 edge proxy: %w", err)
+		}
+		defer h3Proxy.Close()
+	}
+
+	mgr, err := newBenchManager(port, udpPort, transport, carriers)
 	if err != nil {
+		res.SetupError = err.Error()
 		return res, fmt.Errorf("start manager(%s): %w", transport, err)
 	}
 	defer mgr.Close()
@@ -694,14 +846,27 @@ func runSingleCell(
 	res.DLMbps = float64(dlBytes.Load()) * 8.0 / (dlElapsed.Seconds() * 1e6)
 
 	// === PHASE 2: Rapid Repeated Seeking (256 KiB & 1 MiB) + Sim4 Cancellation under DL Congestion ===
-	res.Seek256TTFBMs, res.Seek256DoneMs, res.Seek256OpenE, res.Seek256ReadE = runSeekBatch(
-		mgr, up.dataHost, up.dataPort, seeks256, seekWorkers, 2*1024*1024, 32*1024, 256*1024,
-	)
-	res.Seek1MTTFBMs, res.Seek1MDoneMs, res.Seek1MOpenE, res.Seek1MReadE = runSeekBatch(
-		mgr, up.dataHost, up.dataPort, seeks1M, seekWorkers, 2*1024*1024, 32*1024, 1024*1024,
-	)
+	s256 := runSeekBatch(mgr, up.dataHost, up.dataPort, seeks256, seekWorkers, 2*1024*1024, 32*1024, 256*1024)
+	res.Seek256TTFBMs = s256.TTFBMs
+	res.Seek256DoneMs = s256.DoneMs
+	res.Seek256CloseMs = s256.CloseMs
+	res.Seek256OpenMs = s256.OpenMs
+	res.Seek256ReplaceTTFBMs = s256.ReplaceTTFBMs
+	res.Seek256ReplaceDoneMs = s256.ReplaceDoneMs
+	res.Seek256OpenE = s256.OpenErrs
+	res.Seek256ReadE = s256.ReadErrs
 
-	// Simultaneous 4-connection cancellation -> immediate 256 KiB seek.
+	s1m := runSeekBatch(mgr, up.dataHost, up.dataPort, seeks1M, seekWorkers, 2*1024*1024, 32*1024, 1024*1024)
+	res.Seek1MTTFBMs = s1m.TTFBMs
+	res.Seek1MDoneMs = s1m.DoneMs
+	res.Seek1MCloseMs = s1m.CloseMs
+	res.Seek1MOpenMs = s1m.OpenMs
+	res.Seek1MReplaceTTFBMs = s1m.ReplaceTTFBMs
+	res.Seek1MReplaceDoneMs = s1m.ReplaceDoneMs
+	res.Seek1MOpenE = s1m.OpenErrs
+	res.Seek1MReadE = s1m.ReadErrs
+
+	// Simultaneous 4-connection cancellation -> immediate 256 KiB seek (timed from before Close).
 	for repIdx := 0; repIdx < sim4Count; repIdx++ {
 		var aborts [4]*session.Stream
 		var awg sync.WaitGroup
@@ -732,17 +897,26 @@ func runSingleCell(
 			}(k)
 		}
 		awg.Wait()
-		for _, ast := range aborts {
-			if ast != nil {
-				_ = ast.Close()
-			}
-		}
-		t, d, _, serr := fetchSized(mgr, up.dataHost, up.dataPort, 256*1024, 25*time.Second)
+		sample, _, serr := measureSeekCancelAndReplace(
+			func() error {
+				for _, ast := range aborts {
+					if ast != nil {
+						_ = ast.Close()
+					}
+				}
+				return nil
+			},
+			func() (int64, int64, int64, bool, error) {
+				return fetchSized(mgr, up.dataHost, up.dataPort, 256*1024, 25*time.Second)
+			},
+		)
 		if serr != nil {
 			res.Sim4Errs++
 		} else {
-			res.Sim4TTFBMs = append(res.Sim4TTFBMs, t)
-			res.Sim4DoneMs = append(res.Sim4DoneMs, d)
+			res.Sim4TTFBMs = append(res.Sim4TTFBMs, sample.UserTTFBMs)
+			res.Sim4DoneMs = append(res.Sim4DoneMs, sample.UserDoneMs)
+			res.Sim4CloseMs = append(res.Sim4CloseMs, sample.CloseMs)
+			res.Sim4ReplaceTTFBMs = append(res.Sim4ReplaceTTFBMs, sample.ReplaceTTFBMs)
 		}
 	}
 
@@ -896,7 +1070,7 @@ func runSingleCell(
 		go func() {
 			defer imgWG.Done()
 			for sz := range jobs {
-				_, _, _, ferr := fetchSized(mgr, up.dataHost, up.dataPort, sz, 25*time.Second)
+				_, _, _, _, ferr := fetchSized(mgr, up.dataHost, up.dataPort, sz, 25*time.Second)
 				if ferr != nil {
 					imgErrs.Add(1)
 					continue
@@ -922,6 +1096,19 @@ func runSingleCell(
 		if em, ok := mgr.SpectraEdgeMetrics(); ok {
 			res.SplitOpensH2 = em.SplitOpensH2
 		}
+	}
+
+	if h3Proxy != nil {
+		if h3Proxy.h3Reqs.Load() > 0 && h3Proxy.nonH3Reqs.Load() == 0 {
+			res.NegotiatedProto = "HTTP/3.0"
+		} else {
+			res.NegotiatedProto = fmt.Sprintf("H3=%d,nonH3=%d", h3Proxy.h3Reqs.Load(), h3Proxy.nonH3Reqs.Load())
+		}
+	} else {
+		res.NegotiatedProto = mgr.Stats().ActiveTransport
+	}
+	if pktsAfter := readNetemShapedPackets(); pktsAfter > pktsBefore {
+		res.NetemPacketsShaped = pktsAfter - pktsBefore
 	}
 
 	// Capture server stats + TCP_NOTSENT_LOWAT effective status + resource deltas.
@@ -958,27 +1145,30 @@ func pctInt64(xs []int64, p int) int64 {
 
 func main() {
 	var (
-		srvBin       = flag.String("server-bin", "", "path to prebuilt aether-server binary")
-		port         = flag.Int("port", 19443, "fixed non-ephemeral server port")
-		kind         = flag.String("kind", "matrix4", "benchmark kind label (matrix4 or transports8)")
-		profile      = flag.String("profile", "100m_60ms", "profile label")
-		rateMbps     = flag.Int("rate", 100, "netem rate Mbps (metadata)")
-		rttMs        = flag.Int("rtt", 60, "netem RTT ms (metadata)")
-		lossPct      = flag.Float64("loss", 0, "netem packet loss % (metadata)")
-		seed         = flag.Int("seed", 424242, "tc netem seed (metadata)")
-		rep          = flag.Int("rep", 1, "repetition number")
-		orderIdx     = flag.Int("order-idx", 0, "execution order index within repetition")
-		cell         = flag.String("cell", "C0_BASE", "cell name")
-		lowatKB      = flag.Int("lowat-kb", 0, "TCP_NOTSENT_LOWAT_KB for server")
-		iw10         = flag.Bool("iw10", false, "AETHER_FIRST_CHUNK_IW10 for server")
-		transport    = flag.String("transport", "spectra", "transport name")
-		carriers     = flag.Int("carriers", 1, "carrier count")
-		seeks256     = flag.Int("seeks256", 100, "completed 256 KiB seeks per run")
-		seeks1M      = flag.Int("seeks1m", 100, "completed 1 MiB seeks per run")
-		sim4Count    = flag.Int("sim4", 10, "simultaneous 4-conn cancel seeks per run")
-		seekWorkers  = flag.Int("seek-workers", 4, "concurrent seek workers")
-		minSteadySec = flag.Float64("steady-sec", 2.5, "minimum steady-state DL/UL measurement window in seconds")
-		outJSONL     = flag.String("out", "", "optional path to append raw CellResult JSON line")
+		srvBin        = flag.String("server-bin", "", "path to prebuilt aether-server binary")
+		buildSHA      = flag.String("build-sha", "", "git commit SHA of the tested binary")
+		port          = flag.Int("port", 19443, "fixed non-ephemeral TCP server port")
+		udpPort       = flag.Int("udp-port", 19444, "fixed non-ephemeral UDP port for native H3 proxy")
+		kind          = flag.String("kind", "matrix4", "benchmark kind label (matrix4 or transports8)")
+		profile       = flag.String("profile", "100m_60ms", "profile label")
+		rateMbps      = flag.Int("rate", 100, "netem rate Mbps (metadata)")
+		rttMs         = flag.Int("rtt", 60, "netem RTT ms (metadata)")
+		lossPct       = flag.Float64("loss", 0, "netem packet loss % (metadata)")
+		seed          = flag.Int("seed", 424242, "tc netem seed (metadata)")
+		rep           = flag.Int("rep", 1, "repetition number")
+		orderIdx      = flag.Int("order-idx", 0, "execution order index within repetition")
+		cell          = flag.String("cell", "C0_BASE", "cell name")
+		lowatKB       = flag.Int("lowat-kb", 0, "TCP_NOTSENT_LOWAT_KB for server")
+		iw10          = flag.Bool("iw10", false, "AETHER_FIRST_CHUNK_IW10 for server")
+		transport     = flag.String("transport", "spectra", "transport name")
+		expectedProto = flag.String("expected-proto", "", "optional expected negotiated protocol string")
+		carriers      = flag.Int("carriers", 1, "carrier count")
+		seeks256      = flag.Int("seeks256", 100, "completed 256 KiB seeks per run")
+		seeks1M       = flag.Int("seeks1m", 100, "completed 1 MiB seeks per run")
+		sim4Count     = flag.Int("sim4", 10, "simultaneous 4-conn cancel seeks per run")
+		seekWorkers   = flag.Int("seek-workers", 4, "concurrent seek workers")
+		minSteadySec  = flag.Float64("steady-sec", 2.5, "minimum steady-state DL/UL measurement window in seconds")
+		outJSONL      = flag.String("out", "", "optional path to append raw CellResult JSON line")
 	)
 	flag.Parse()
 
@@ -995,8 +1185,8 @@ func main() {
 	defer up.Close()
 
 	res, err := runSingleCell(
-		*srvBin, *port, up, *kind, *profile, *rateMbps, *rttMs, *lossPct,
-		*seed, *rep, *orderIdx, *cell, *lowatKB, *iw10, *transport, *carriers,
+		*srvBin, *buildSHA, *port, *udpPort, up, *kind, *profile, *rateMbps, *rttMs, *lossPct,
+		*seed, *rep, *orderIdx, *cell, *lowatKB, *iw10, *transport, *expectedProto, *carriers,
 		*seeks256, *seeks1M, *sim4Count, *seekWorkers, *minSteadySec,
 	)
 	if err != nil {

@@ -383,6 +383,11 @@ func (r *retransmitRing) ProcessSACK(cumAck, sackLo, sackHi uint64, rxRateBps ui
 			if now.Sub(e.sentAt) < crossWin {
 				continue
 			}
+			// Do not trigger HoL-stall rescue on a carrier that is actively making forward
+			// progress (healthy congested TCP queue draining in-order, not HoL-stalled).
+			if lastProg, ok := r.lastProgressByCarrier[e.carrierID]; ok && now.Sub(lastProg) < crossWin {
+				continue
+			}
 			// Require proof that a DIFFERENT carrier has delivered a packet beyond seq.
 			hasOtherCarrierAhead := false
 			for lk, mseq := range r.maxAckedByLane {

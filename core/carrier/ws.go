@@ -913,7 +913,15 @@ func (c *Carrier) writerLoop() {
 			c.sendMask.XORKeyStream(pooled, data)
 			out = pooled
 		}
+		writeStartNs := MonotonicNowNs()
 		err := c.conn.WriteMessage(websocket.BinaryMessage, out)
+		if item.qt != nil {
+			wd := time.Duration(MonotonicNowNs() - writeStartNs)
+			if wd < 0 {
+				wd = 0
+			}
+			item.qt.RecordSocketWrite(item.enqGen, high, wd)
+		}
 		if pooled != nil {
 			ReleaseFrameBuf(pooled)
 		}

@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1164,6 +1165,8 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			obs.Reset()
 			relay.ResetPeaks()
+			var mem0 runtime.MemStats
+			runtime.ReadMemStats(&mem0)
 			mgr, err := session.NewClientManager(session.ClientConfig{
 				PSK:           psk,
 				Carriers:      tc.carriers,
@@ -1264,6 +1267,10 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 				}
 			}
 			logOutlierDiag := func() {
+				var mem1 runtime.MemStats
+				runtime.ReadMemStats(&mem1)
+				gcCount := mem1.NumGC - mem0.NumGC
+				gcPauseUs := (mem1.PauseTotalNs - mem0.PauseTotalNs) / 1000
 				rb := relay.BacklogSnapshot()
 				var cliQ, srvQ carrier.QueueTelemetrySnapshot
 				if cs, cerr := mgr.Session(); cerr == nil && cs != nil {
@@ -1274,10 +1281,11 @@ func TestV15SixteenMbpsBottleneckThroughputAndBufferbloat(t *testing.T) {
 					}
 					srv.mu.Unlock()
 				}
-				t.Logf("[%s] spike-diag: relay(dl_peak=%dB dl_live=%dB ul_peak=%dB) | cli(out_peak=%dB high_max=%dus bulk_max=%dus) | srv(out_peak=%dB high_max=%dus bulk_max=%dus)",
+				t.Logf("[%s] spike-diag: relay(dl_peak=%dB dl_live=%dB ul_peak=%dB) | cli(out_peak=%dB wait_high=%dus wait_bulk=%dus write_high=%dus write_bulk=%dus retx=%dB) | srv(out_peak=%dB wait_high=%dus wait_bulk=%dus write_high=%dus write_bulk=%dus retx=%dB) | sack=%d gc(n=%d pause=%dus)",
 					tc.name, rb.DLPeakQueuedBytes, rb.DLQueuedBytes, rb.ULPeakQueuedBytes,
-					cliQ.PeakOutstandingBytes, cliQ.EnqueueToWriterHigh.MaxUs, cliQ.EnqueueToWriterBulk.MaxUs,
-					srvQ.PeakOutstandingBytes, srvQ.EnqueueToWriterHigh.MaxUs, srvQ.EnqueueToWriterBulk.MaxUs)
+					cliQ.PeakOutstandingBytes, cliQ.EnqueueToWriterHigh.MaxUs, cliQ.EnqueueToWriterBulk.MaxUs, cliQ.SocketWriteHigh.MaxUs, cliQ.SocketWriteBulk.MaxUs, cliQ.RetransmittedBytes,
+					srvQ.PeakOutstandingBytes, srvQ.EnqueueToWriterHigh.MaxUs, srvQ.EnqueueToWriterBulk.MaxUs, srvQ.SocketWriteHigh.MaxUs, srvQ.SocketWriteBulk.MaxUs, srvQ.RetransmittedBytes,
+					st.SACKRetransmits, gcCount, gcPauseUs)
 			}
 			t.Logf("[%s] path=%s | %.2f Mbps in %v | open_handle=%dms first_payload=%dms idle=%dms smoke_floor(p50=%d p95=%d max=%d)ms (%d probes, 0 errs) | carriers=%d win=%dKB fecK=%d",
 				tc.name, st.ActiveTransport, res.mbps, res.elapsed.Round(time.Millisecond),

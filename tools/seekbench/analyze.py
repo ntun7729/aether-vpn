@@ -1,14 +1,28 @@
 #!/usr/bin/env python3
 """
-Analyze raw JSONL outputs from tools/seekbench and evaluate strict per-profile promotion criteria.
-Pools raw latency samples across matched-seed repetitions (never averaging percentiles) and checks
-every single criterion individually per (profile, loss, transport) cell.
+Strict fail-closed analyzer for tools/seekbench JSONL outputs.
+
+Validates an optional expected-run manifest, matched (build, profile, loss, transport, rep, seed)
+pairs, positive finite throughput, exact LOWAT kernel status, populated RPC & completion arrays,
+negotiated protocol / packet-counter assertions, and both TTFB and completion gates.
+
+Exits nonzero (code 2) and prints "INCOMPLETE" on any missing, duplicate, mismatched, or broken
+input so partial or corrupted runs can never falsely approve a candidate.
 """
 
+import argparse
 import json
 import math
 import sys
 from collections import defaultdict
+
+
+def is_pos_finite(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0.0
+
+
+def is_nonneg_finite(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0.0
 
 
 def pct(xs, p):
@@ -24,45 +38,234 @@ def mean(xs):
     return sum(xs) / len(xs) if xs else 0.0
 
 
+def row_key(r):
+    return (
+        str(r.get("kind", "matrix4")),
+        str(r.get("profile", "")),
+        round(float(r.get("loss_pct", 0.0)), 4),
+        str(r.get("transport", "")),
+        int(r.get("rep", 0)),
+        int(r.get("seed", 0)),
+        str(r.get("cell", "")),
+    )
+
+
+def pair_key(r):
+    return (
+        str(r.get("kind", "matrix4")),
+        str(r.get("profile", "")),
+        round(float(r.get("loss_pct", 0.0)), 4),
+        str(r.get("transport", "")),
+        int(r.get("rep", 0)),
+        int(r.get("seed", 0)),
+    )
+
+
+def validate_records(records, manifest=None, min_seeks=200, require_both=False, regression_only=False):
+    errors = []
+    if not records:
+        return ["no records supplied"]
+
+    # 1. Build SHA consistency check (if any row carries build_sha, all must match; manifest may pin one)
+    manifest_build = manifest.get("build_sha", "") if manifest else ""
+    seen_builds = {str(r.get("build_sha", "")).strip() for r in records if str(r.get("build_sha", "")).strip()}
+    if manifest_build:
+        for i, r in enumerate(records):
+            b = str(r.get("build_sha", "")).strip()
+            if b != manifest_build:
+                errors.append(f"row[{i}] build_sha={b!r} != manifest build_sha={manifest_build!r}")
+    elif len(seen_builds) > 1:
+        errors.append(f"mixed build_sha values across rows: {sorted(seen_builds)}")
+
+    # 2. Duplicate detection & per-row sanity checks
+    by_key = {}
+    expected_by_key = {}
+    if manifest:
+        for entry in manifest.get("runs", []):
+            ek = row_key(entry)
+            if ek in expected_by_key:
+                errors.append(f"manifest contains duplicate key {ek}")
+            expected_by_key[ek] = entry
+
+    for idx, r in enumerate(records):
+        rk = row_key(r)
+        if rk in by_key:
+            errors.append(f"duplicate row for key {rk}")
+            continue
+        by_key[rk] = r
+
+        kind = rk[0]
+        cell = rk[6]
+        if r.get("setup_error"):
+            errors.append(f"{rk}: setup_error={r['setup_error']!r}")
+
+        # Positive finite DL & UL goodput required (never treat 0 Mbps as 100% retention!)
+        if not is_pos_finite(r.get("dl_mbps")):
+            errors.append(f"{rk}: non-positive or non-finite dl_mbps={r.get('dl_mbps')!r}")
+        if not is_pos_finite(r.get("ul_mbps")):
+            errors.append(f"{rk}: non-positive or non-finite ul_mbps={r.get('ul_mbps')!r}")
+
+        # Treatment / kernel LOWAT verification
+        lowat_errs = r.get("lowat_set_errors", 0)
+        if not isinstance(lowat_errs, int) or lowat_errs != 0:
+            errors.append(f"{rk}: lowat_set_errors={lowat_errs!r} != 0")
+
+        lowat_kb = r.get("lowat_kb")
+        if lowat_kb is None:
+            lowat_kb = 128 if cell in ("C1_LOWAT", "C3_BOTH") else 0
+        expected_cfg = int(lowat_kb) * 1024
+        cfg_b = r.get("lowat_configured_bytes", -999)
+        eff_b = r.get("lowat_effective_bytes", -999)
+        if expected_cfg > 0:
+            if cfg_b != expected_cfg or eff_b != expected_cfg:
+                errors.append(
+                    f"{rk}: LOWAT ineffective/mismatch configured={cfg_b} effective={eff_b} want={expected_cfg}"
+                )
+        else:
+            if cfg_b not in (0, None):
+                errors.append(f"{rk}: baseline/non-LOWAT cell has lowat_configured_bytes={cfg_b} != 0")
+            if eff_b not in (0, -1, None):
+                errors.append(f"{rk}: baseline/non-LOWAT cell has unexpected lowat_effective_bytes={eff_b}")
+
+        # Populated RPC distributions
+        dl_rpc = r.get("dl_rpc_ms") or []
+        ul_rpc = r.get("ul_rpc_ms") or []
+        if len(dl_rpc) == 0:
+            errors.append(f"{rk}: empty dl_rpc_ms")
+        if len(ul_rpc) == 0:
+            errors.append(f"{rk}: empty ul_rpc_ms")
+
+        # Populated seek TTFB + completion arrays (1:1 lengths)
+        s256_t = r.get("seek256_ttfb_ms") or []
+        s256_d = r.get("seek256_done_ms") or []
+        s1m_t = r.get("seek1m_ttfb_ms") or []
+        s1m_d = r.get("seek1m_done_ms") or []
+        if len(s256_t) == 0 or len(s256_d) != len(s256_t):
+            errors.append(f"{rk}: invalid seek256 arrays ttfb={len(s256_t)} done={len(s256_d)}")
+        if len(s1m_t) == 0 or len(s1m_d) != len(s1m_t):
+            errors.append(f"{rk}: invalid seek1m arrays ttfb={len(s1m_t)} done={len(s1m_d)}")
+
+        # 36-image metrics
+        if not is_pos_finite(r.get("img36_10th_ms")) or not is_pos_finite(r.get("img36_36th_ms")):
+            errors.append(f"{rk}: missing/non-positive img36 timings")
+
+        # Manifest per-row expectations (negotiated protocol, packet counter, min per-row samples)
+        exp = expected_by_key.get(rk)
+        if exp is not None:
+            want_proto = exp.get("expected_proto", "")
+            got_proto = str(r.get("negotiated_proto", ""))
+            if want_proto and got_proto != want_proto:
+                errors.append(f"{rk}: negotiated_proto={got_proto!r} != expected {want_proto!r}")
+            if exp.get("require_shaped_packets"):
+                pkts = r.get("netem_packets_shaped", 0)
+                if not isinstance(pkts, int) or pkts <= 0:
+                    errors.append(f"{rk}: netem_packets_shaped={pkts!r} <= 0 (traffic did not traverse netem)")
+            if exp.get("min_seeks256") and len(s256_t) < int(exp["min_seeks256"]):
+                errors.append(f"{rk}: seek256 count {len(s256_t)} < manifest min {exp['min_seeks256']}")
+            if exp.get("min_seeks1m") and len(s1m_t) < int(exp["min_seeks1m"]):
+                errors.append(f"{rk}: seek1m count {len(s1m_t)} < manifest min {exp['min_seeks1m']}")
+            if exp.get("min_dl_rpcs") and len(dl_rpc) < int(exp["min_dl_rpcs"]):
+                errors.append(f"{rk}: dl_rpc count {len(dl_rpc)} < manifest min {exp['min_dl_rpcs']}")
+            if exp.get("min_ul_rpcs") and len(ul_rpc) < int(exp["min_ul_rpcs"]):
+                errors.append(f"{rk}: ul_rpc count {len(ul_rpc)} < manifest min {exp['min_ul_rpcs']}")
+        elif r.get("expected_proto"):
+            if str(r.get("negotiated_proto", "")) != str(r.get("expected_proto")):
+                errors.append(
+                    f"{rk}: negotiated_proto={r.get('negotiated_proto')!r} != expected {r.get('expected_proto')!r}"
+                )
+
+    # 3. Manifest completeness check (missing or unexpected rows)
+    if manifest:
+        missing = sorted(set(expected_by_key.keys()) - set(by_key.keys()))
+        extra = sorted(set(by_key.keys()) - set(expected_by_key.keys()))
+        for m in missing:
+            errors.append(f"missing expected manifest row {m}")
+        for ex in extra:
+            errors.append(f"unexpected row not in manifest {ex}")
+
+    # 4. Matched-pair validation: every (kind, profile, loss, transport, rep, seed) must have full expected cell set
+    pairs = defaultdict(dict)
+    for rk, r in by_key.items():
+        pairs[pair_key(r)][rk[6]] = r
+
+    kinds_present = set()
+    for pk, cell_map in sorted(pairs.items()):
+        kind = pk[0]
+        kinds_present.add(kind)
+        if regression_only or kind == "transports8":
+            req_cells = ("C0_BASE", "C1_LOWAT")
+        else:
+            req_cells = ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH")
+        missing_cells = [c for c in req_cells if c not in cell_map]
+        if missing_cells:
+            errors.append(f"matched pair {pk} missing cells {missing_cells}")
+
+    if require_both:
+        if "matrix4" not in kinds_present:
+            errors.append("require-both: missing tuning suite (kind='matrix4')")
+        if "transports8" not in kinds_present:
+            errors.append("require-both: missing regression suite (kind='transports8')")
+
+    # 5. Pooled sample-size validation per (kind, profile, loss, transport, cell)
+    pooled_counts = defaultdict(lambda: [0, 0])
+    for rk, r in by_key.items():
+        sk = (rk[0], rk[1], rk[2], rk[3], rk[6])
+        pooled_counts[sk][0] += len(r.get("seek256_ttfb_ms") or [])
+        pooled_counts[sk][1] += len(r.get("seek1m_ttfb_ms") or [])
+
+    for sk, (n256, n1m) in sorted(pooled_counts.items()):
+        kind = sk[0]
+        if kind != "transports8" and not regression_only:
+            if n256 < min_seeks:
+                errors.append(f"slice {sk}: pooled seek256 count {n256} < {min_seeks}")
+            if n1m < min_seeks:
+                errors.append(f"slice {sk}: pooled seek1m count {n1m} < {min_seeks}")
+
+    return errors
+
+
+def total_row_errs(r):
+    return (
+        r.get("dl_rpc_open_errs", 0)
+        + r.get("dl_rpc_errs", 0)
+        + r.get("seek256_open_errs", 0)
+        + r.get("seek256_read_errs", 0)
+        + r.get("seek1m_open_errs", 0)
+        + r.get("seek1m_read_errs", 0)
+        + r.get("sim4_errs", 0)
+        + r.get("ul_startup_errs", 0)
+        + r.get("ul_rpc_open_errs", 0)
+        + r.get("ul_rpc_errs", 0)
+        + r.get("img36_errs", 0)
+    )
+
+
 def aggregate(records):
     groups = defaultdict(list)
     for r in records:
-        key = (r["profile"], r["loss_pct"], r["transport"], r["cell"])
+        key = (str(r.get("kind", "matrix4")), r["profile"], round(float(r["loss_pct"]), 4), r["transport"], r["cell"])
         groups[key].append(r)
 
     agg = {}
     for key, rs in groups.items():
-        s256_t = [x for r in rs for x in (r.get("seek256_ttfb_ms") or [])]
-        s256_d = [x for r in rs for x in (r.get("seek256_done_ms") or [])]
-        s1m_t = [x for r in rs for x in (r.get("seek1m_ttfb_ms") or [])]
-        s1m_d = [x for r in rs for x in (r.get("seek1m_done_ms") or [])]
-        sim4_t = [x for r in rs for x in (r.get("sim4_ttfb_ms") or [])]
-        dl_rpc = [x for r in rs for x in (r.get("dl_rpc_ms") or [])]
-        ul_rpc = [x for r in rs for x in (r.get("ul_rpc_ms") or [])]
-        ul_st = [x for r in rs for x in (r.get("ul_startup_ms") or [])]
-
-        total_errs = sum(
-            r.get("dl_rpc_open_errs", 0)
-            + r.get("dl_rpc_errs", 0)
-            + r.get("seek256_open_errs", 0)
-            + r.get("seek256_read_errs", 0)
-            + r.get("seek1m_open_errs", 0)
-            + r.get("seek1m_read_errs", 0)
-            + r.get("sim4_errs", 0)
-            + r.get("ul_startup_errs", 0)
-            + r.get("ul_rpc_open_errs", 0)
-            + r.get("ul_rpc_errs", 0)
-            + r.get("img36_errs", 0)
-            for r in rs
-        )
+        rs_sorted = sorted(rs, key=lambda x: (int(x.get("rep", 0)), int(x.get("seed", 0))))
+        s256_t = [x for r in rs_sorted for x in (r.get("seek256_ttfb_ms") or [])]
+        s256_d = [x for r in rs_sorted for x in (r.get("seek256_done_ms") or [])]
+        s1m_t = [x for r in rs_sorted for x in (r.get("seek1m_ttfb_ms") or [])]
+        s1m_d = [x for r in rs_sorted for x in (r.get("seek1m_done_ms") or [])]
+        sim4_t = [x for r in rs_sorted for x in (r.get("sim4_ttfb_ms") or [])]
+        dl_rpc = [x for r in rs_sorted for x in (r.get("dl_rpc_ms") or [])]
+        ul_rpc = [x for r in rs_sorted for x in (r.get("ul_rpc_ms") or [])]
+        ul_st = [x for r in rs_sorted for x in (r.get("ul_startup_ms") or [])]
 
         agg[key] = {
-            "runs": len(rs),
-            "lowat_cfg": rs[0].get("lowat_configured_bytes", 0),
-            "lowat_eff": rs[0].get("lowat_effective_bytes", -1),
-            "lowat_err": sum(r.get("lowat_set_errors", 0) for r in rs),
-            "dl_mbps": mean([r["dl_mbps"] for r in rs]),
-            "ul_mbps": mean([r["ul_mbps"] for r in rs]),
+            "runs": len(rs_sorted),
+            "rows_by_pair": {(int(r.get("rep", 0)), int(r.get("seed", 0))): r for r in rs_sorted},
+            "lowat_cfg": rs_sorted[0].get("lowat_configured_bytes", 0),
+            "lowat_eff": rs_sorted[0].get("lowat_effective_bytes", -1),
+            "lowat_err": sum(r.get("lowat_set_errors", 0) for r in rs_sorted),
+            "dl_mbps": mean([r["dl_mbps"] for r in rs_sorted]),
+            "ul_mbps": mean([r["ul_mbps"] for r in rs_sorted]),
             "dl_rpc_p50": pct(dl_rpc, 50),
             "dl_rpc_p95": pct(dl_rpc, 95),
             "ul_rpc_p50": pct(ul_rpc, 50),
@@ -79,45 +282,81 @@ def aggregate(records):
             "s1m_max": pct(s1m_t, 100),
             "s1m_done95": pct(s1m_d, 95),
             "sim4_p95": pct(sim4_t, 95),
-            "img10": int(round(mean([r["img36_10th_ms"] for r in rs]))),
-            "img36": int(round(mean([r["img36_36th_ms"] for r in rs]))),
-            "cpu_total_ms": int(round(mean([r["client_cpu_ms"] + r["server_cpu_ms"] for r in rs]))),
-            "heap_mb": mean([r["client_heap_mb"] for r in rs]),
-            "srv_mem_mb": mean([r["server_mem_mb"] for r in rs]),
-            "total_errs": total_errs,
-            "seek_errs": sum(
-                r.get("seek256_open_errs", 0)
-                + r.get("seek256_read_errs", 0)
-                + r.get("seek1m_open_errs", 0)
-                + r.get("seek1m_read_errs", 0)
-                for r in rs
-            ),
+            "img10": int(round(mean([r["img36_10th_ms"] for r in rs_sorted]))),
+            "img36": int(round(mean([r["img36_36th_ms"] for r in rs_sorted]))),
+            "cpu_total_ms": int(round(mean([r["client_cpu_ms"] + r["server_cpu_ms"] for r in rs_sorted]))),
+            "heap_mb": mean([r["client_heap_mb"] for r in rs_sorted]),
+            "srv_mem_mb": mean([r["server_mem_mb"] for r in rs_sorted]),
+            "total_errs": sum(total_row_errs(r) for r in rs_sorted),
         }
     return agg
 
 
-def eval_gate(base, cand, require_seek_gain=True):
+def eval_gate(base, cand, require_seek_gain=True, min_seeks=200):
     reasons = []
-    # 1. Seek p95 improvement >= 20% (both 256 KiB and 1 MiB)
-    s256_imp = (base["s256_p95"] - cand["s256_p95"]) / base["s256_p95"] * 100.0 if base["s256_p95"] > 0 else 0.0
-    s1m_imp = (base["s1m_p95"] - cand["s1m_p95"]) / base["s1m_p95"] * 100.0 if base["s1m_p95"] > 0 else 0.0
+
+    # 0. Paired (rep, seed) consistency & matched-run retention before aggregation
+    base_pairs = base["rows_by_pair"]
+    cand_pairs = cand["rows_by_pair"]
+    if set(base_pairs.keys()) != set(cand_pairs.keys()):
+        reasons.append(f"pair_mismatch({sorted(base_pairs.keys())}!={sorted(cand_pairs.keys())})")
+    else:
+        dl_pair_ratios = []
+        ul_pair_ratios = []
+        for pk in sorted(base_pairs.keys()):
+            br = base_pairs[pk]
+            cr = cand_pairs[pk]
+            if not is_pos_finite(br.get("dl_mbps")) or not is_pos_finite(cr.get("dl_mbps")):
+                reasons.append(f"pair{pk}_invalid_dl")
+            else:
+                dl_pair_ratios.append(cr["dl_mbps"] / br["dl_mbps"] * 100.0)
+            if not is_pos_finite(br.get("ul_mbps")) or not is_pos_finite(cr.get("ul_mbps")):
+                reasons.append(f"pair{pk}_invalid_ul")
+            else:
+                ul_pair_ratios.append(cr["ul_mbps"] / br["ul_mbps"] * 100.0)
+            if total_row_errs(cr) > total_row_errs(br):
+                reasons.append(f"pair{pk}_errs={total_row_errs(cr)}>{total_row_errs(br)}")
+        dl_ret = mean(dl_pair_ratios) if dl_pair_ratios else 0.0
+        ul_ret = mean(ul_pair_ratios) if ul_pair_ratios else 0.0
+
+    # 1. Seek p95 TTFB improvement >= 20% (both 256 KiB and 1 MiB) + completion non-regression
+    if base["s256_p95"] <= 0 or base["s1m_p95"] <= 0:
+        reasons.append("nonpositive_baseline_seek_p95")
+        s256_imp = 0.0
+        s1m_imp = 0.0
+    else:
+        s256_imp = (base["s256_p95"] - cand["s256_p95"]) / base["s256_p95"] * 100.0
+        s1m_imp = (base["s1m_p95"] - cand["s1m_p95"]) / base["s1m_p95"] * 100.0
+
     if require_seek_gain:
-        if cand["s256_n"] < 200 or base["s256_n"] < 200:
-            reasons.append(f"s256_n<200({base['s256_n']}/{cand['s256_n']})")
-        if cand["s1m_n"] < 200 or base["s1m_n"] < 200:
-            reasons.append(f"s1m_n<200({base['s1m_n']}/{cand['s1m_n']})")
+        if cand["s256_n"] < min_seeks or base["s256_n"] < min_seeks:
+            reasons.append(f"s256_n<{min_seeks}({base['s256_n']}/{cand['s256_n']})")
+        if cand["s1m_n"] < min_seeks or base["s1m_n"] < min_seeks:
+            reasons.append(f"s1m_n<{min_seeks}({base['s1m_n']}/{cand['s1m_n']})")
         if s256_imp < 20.0:
             reasons.append(f"s256_imp={s256_imp:+.1f}%<20%")
         if s1m_imp < 20.0:
             reasons.append(f"s1m_imp={s1m_imp:+.1f}%<20%")
 
-    # 2. Goodput retention >= 95% (both DL and UL)
-    dl_ret = (cand["dl_mbps"] / base["dl_mbps"] * 100.0) if base["dl_mbps"] > 0 else 100.0
-    ul_ret = (cand["ul_mbps"] / base["ul_mbps"] * 100.0) if base["ul_mbps"] > 0 else 100.0
-    if dl_ret < 95.0:
-        reasons.append(f"DL_ret={dl_ret:.1f}%<95%")
-    if ul_ret < 95.0:
-        reasons.append(f"UL_ret={ul_ret:.1f}%<95%")
+    # Gate on completion p95 as well (must not regress > max(+10%, +25ms))
+    s256_done_lim = max(base["s256_done95"] * 1.10, base["s256_done95"] + 25)
+    if cand["s256_done95"] > s256_done_lim:
+        reasons.append(f"s256_done95={cand['s256_done95']}ms>{s256_done_lim:.0f}ms")
+    s1m_done_lim = max(base["s1m_done95"] * 1.10, base["s1m_done95"] + 25)
+    if cand["s1m_done95"] > s1m_done_lim:
+        reasons.append(f"s1m_done95={cand['s1m_done95']}ms>{s1m_done_lim:.0f}ms")
+
+    # 2. Goodput retention >= 95% (matched-pair mean AND pooled mean must both satisfy >= 95%)
+    pooled_dl_ret = (cand["dl_mbps"] / base["dl_mbps"] * 100.0) if is_pos_finite(base["dl_mbps"]) else 0.0
+    pooled_ul_ret = (cand["ul_mbps"] / base["ul_mbps"] * 100.0) if is_pos_finite(base["ul_mbps"]) else 0.0
+    if not (set(base_pairs.keys()) == set(cand_pairs.keys())):
+        dl_ret, ul_ret = pooled_dl_ret, pooled_ul_ret
+    eff_dl_ret = min(dl_ret, pooled_dl_ret)
+    eff_ul_ret = min(ul_ret, pooled_ul_ret)
+    if eff_dl_ret < 95.0:
+        reasons.append(f"DL_ret={eff_dl_ret:.1f}%<95%")
+    if eff_ul_ret < 95.0:
+        reasons.append(f"UL_ret={eff_ul_ret:.1f}%<95%")
 
     # 3. RPC p95 regression <= max(+10%, +10ms)
     dl_rpc_lim = max(base["dl_rpc_p95"] * 1.10, base["dl_rpc_p95"] + 10)
@@ -152,48 +391,72 @@ def eval_gate(base, cand, require_seek_gain=True):
     if cand["total_errs"] > base["total_errs"]:
         reasons.append(f"errs={cand['total_errs']}>{base['total_errs']}")
 
-    return (len(reasons) == 0), s256_imp, s1m_imp, dl_ret, ul_ret, reasons
+    return (len(reasons) == 0), s256_imp, s1m_imp, eff_dl_ret, eff_ul_ret, reasons
 
 
-def main():
-    if len(sys.argv) < 2:
-        print("usage: analyze.py <raw.jsonl> [--regression-only]", file=sys.stderr)
-        sys.exit(2)
-    path = sys.argv[1]
-    reg_only = "--regression-only" in sys.argv[2:]
+def analyze_files(paths, manifest_path=None, regression_only=False, require_both=False, min_seeks=200):
+    manifest = None
+    if manifest_path:
+        with open(manifest_path) as mf:
+            manifest = json.load(mf)
+        if manifest.get("require_both"):
+            require_both = True
+
     records = []
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                records.append(json.loads(line))
+    for p in paths:
+        with open(p) as f:
+            for lineno, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    return 2, f"INCOMPLETE\n- {p}:{lineno}: invalid JSON ({e})\n"
+
+    val_errors = validate_records(
+        records,
+        manifest=manifest,
+        min_seeks=min_seeks,
+        require_both=require_both,
+        regression_only=regression_only,
+    )
+    if val_errors:
+        lines = ["INCOMPLETE", "Validation failed; refusing to evaluate promotion gate:"]
+        for e in val_errors:
+            lines.append(f"- {e}")
+        return 2, "\n".join(lines) + "\n"
+
     agg = aggregate(records)
-    slices = sorted({(k[0], k[1], k[2]) for k in agg.keys()})
-    cells = ["C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"]
-    if reg_only:
-        cells = ["C0_BASE", "C1_LOWAT"]
+    slices = sorted({(k[0], k[1], k[2], k[3]) for k in agg.keys()})
+    out = [
+        "| Kind | Profile | Loss | Transport | Cell | n256/n1M | S256 p50/p95 (Δ%) | S256 done95 | S1M p50/p95 (Δ%) | S1M done95 | Sim4 p95 | DL Mbps (ret%) | UL Mbps (ret%) | UL start p95 | DL/UL RPC p95 | 36img 10th/36th | CPU ms | Heap/Srv MB | Errs | Gate |",
+        "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
 
-    print("| Profile | Loss | Transport | Cell | n256/n1M | S256 p50/p95 (Δ%) | S1M p50/p95 (Δ%) | Sim4 p95 | DL Mbps (ret%) | UL Mbps (ret%) | UL start p95 | DL/UL RPC p95 | 36img 10th/36th | CPU ms | Heap/Srv MB | Errs | Gate |")
-    print("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
-
-    cell_pass_counts = defaultdict(lambda: [0, 0])
-    for prof, loss, tr in slices:
-        base = agg.get((prof, loss, tr, "C0_BASE"))
+    # Track per-suite pass counts separately so promotion requires BOTH suites when require_both=True.
+    suite_pass = defaultdict(lambda: defaultdict(lambda: [0, 0]))
+    for kind, prof, loss, tr in slices:
+        base = agg.get((kind, prof, loss, tr, "C0_BASE"))
+        is_reg = regression_only or kind == "transports8"
+        cells = ["C0_BASE", "C1_LOWAT"] if is_reg else ["C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"]
         for c in cells:
-            m = agg.get((prof, loss, tr, c))
+            m = agg.get((kind, prof, loss, tr, c))
             if not m:
                 continue
-            if c == "C0_BASE" or not base:
+            if c == "C0_BASE":
                 gate = "BASELINE"
                 s256_s = f"{m['s256_p50']}/{m['s256_p95']}"
                 s1m_s = f"{m['s1m_p50']}/{m['s1m_p95']}"
                 dl_s = f"{m['dl_mbps']:.2f}"
                 ul_s = f"{m['ul_mbps']:.2f}"
             else:
-                ok, s256_i, s1m_i, dl_r, ul_r, reasons = eval_gate(base, m, require_seek_gain=not reg_only)
-                cell_pass_counts[c][1] += 1
+                ok, s256_i, s1m_i, dl_r, ul_r, reasons = eval_gate(
+                    base, m, require_seek_gain=not is_reg, min_seeks=min_seeks
+                )
+                suite_pass[kind][c][1] += 1
                 if ok:
-                    cell_pass_counts[c][0] += 1
+                    suite_pass[kind][c][0] += 1
                     gate = "PASS"
                 else:
                     gate = "FAIL: " + ", ".join(reasons)
@@ -201,17 +464,55 @@ def main():
                 s1m_s = f"{m['s1m_p50']}/{m['s1m_p95']} ({s1m_i:+.1f}%)"
                 dl_s = f"{m['dl_mbps']:.2f} ({dl_r:.1f}%)"
                 ul_s = f"{m['ul_mbps']:.2f} ({ul_r:.1f}%)"
-            print(
-                f"| {prof} | {loss:.1f}% | {tr} | {c} | {m['s256_n']}/{m['s1m_n']} | {s256_s} | {s1m_s} | {m['sim4_p95']}ms | {dl_s} | {ul_s} | {m['ul_start_p95']}ms | {m['dl_rpc_p95']}/{m['ul_rpc_p95']}ms | {m['img10']}/{m['img36']}ms | {m['cpu_total_ms']} | {m['heap_mb']:.1f}/{m['srv_mem_mb']:.1f} | {m['total_errs']} | {gate} |"
+            out.append(
+                f"| {kind} | {prof} | {loss:.1f}% | {tr} | {c} | {m['s256_n']}/{m['s1m_n']} | {s256_s} | {m['s256_done95']}ms | {s1m_s} | {m['s1m_done95']}ms | {m['sim4_p95']}ms | {dl_s} | {ul_s} | {m['ul_start_p95']}ms | {m['dl_rpc_p95']}/{m['ul_rpc_p95']}ms | {m['img10']}/{m['img36']}ms | {m['cpu_total_ms']} | {m['heap_mb']:.1f}/{m['srv_mem_mb']:.1f} | {m['total_errs']} | {gate} |"
             )
 
-    print("\n### Cell Gate Summary (Strict Per-Profile Rule)")
-    for c in cells:
-        if c == "C0_BASE":
-            continue
-        p, tot = cell_pass_counts[c]
-        verdict = "PROMOTABLE (ALL PROFILES PASS)" if (tot > 0 and p == tot) else "REJECTED (HOLD DEFAULT OFF)"
-        print(f"- `{c}`: {p}/{tot} profile slices passed -> **{verdict}**")
+    out.append("\n### Cell Gate Summary (Strict Per-Profile & Dual-Suite Rule)")
+    all_candidates = ["C1_LOWAT"] if regression_only else ["C1_LOWAT", "C2_IW10", "C3_BOTH"]
+    for c in all_candidates:
+        m4_p, m4_tot = suite_pass["matrix4"][c]
+        t8_p, t8_tot = suite_pass["transports8"][c]
+        # For C2_IW10/C3_BOTH, transports8 checks listener LOWAT via C1_LOWAT; require C1_LOWAT regression suite for LOWAT cells
+        if regression_only:
+            ok = t8_tot > 0 and t8_p == t8_tot
+            detail = f"transports8={t8_p}/{t8_tot}"
+        elif require_both:
+            reg_ok = (t8_tot > 0 and t8_p == t8_tot) if c == "C1_LOWAT" else (
+                suite_pass["transports8"]["C1_LOWAT"][1] > 0
+                and suite_pass["transports8"]["C1_LOWAT"][0] == suite_pass["transports8"]["C1_LOWAT"][1]
+                if c == "C3_BOTH"
+                else True
+            )
+            ok = (m4_tot > 0 and m4_p == m4_tot) and reg_ok
+            detail = f"matrix4={m4_p}/{m4_tot}, transports8_lowat={suite_pass['transports8']['C1_LOWAT'][0]}/{suite_pass['transports8']['C1_LOWAT'][1]}"
+        else:
+            ok = m4_tot > 0 and m4_p == m4_tot
+            detail = f"matrix4={m4_p}/{m4_tot}"
+        verdict = "PROMOTABLE (ALL PROFILES PASS)" if ok else "REJECTED (HOLD DEFAULT OFF)"
+        out.append(f"- `{c}`: {detail} -> **{verdict}**")
+
+    return 0, "\n".join(out) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Strict fail-closed analyzer for tools/seekbench JSONL outputs")
+    ap.add_argument("files", nargs="+", help="One or more raw JSONL result files")
+    ap.add_argument("--manifest", help="Expected run manifest JSON file")
+    ap.add_argument("--regression-only", action="store_true", help="Evaluate regression suite only (C0 vs C1)")
+    ap.add_argument("--require-both", action="store_true", help="Require both matrix4 and transports8 suites to pass")
+    ap.add_argument("--min-seeks", type=int, default=200, help="Minimum pooled completed seeks per size for tuning mode")
+    args = ap.parse_args()
+
+    code, text = analyze_files(
+        args.files,
+        manifest_path=args.manifest,
+        regression_only=args.regression_only,
+        require_both=args.require_both,
+        min_seeks=args.min_seeks,
+    )
+    sys.stdout.write(text)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

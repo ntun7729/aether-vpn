@@ -469,3 +469,37 @@ func TestSACKDualLaneNoFalseFastRetransmit(t *testing.T) {
 		t.Fatalf("expected 0 false loss samples, got %.2f", ring.LossRate())
 	}
 }
+
+func TestV5Pass2bProgressGuardNoSpuriousRetransmitWhileStallRescues(t *testing.T) {
+	ring := newRetransmitRing()
+	defer ring.Close()
+
+	// Carrier 1 carries seq=1..2 (bulk); Carrier 2 carries seq=3..7 (delivers faster).
+	ring.TrackWithLane(1, bytes.Repeat([]byte("A"), 8192), false, 1, 0)
+	ring.TrackWithLane(2, bytes.Repeat([]byte("B"), 8192), false, 1, 0)
+	for seq := uint64(3); seq <= 7; seq++ {
+		ring.TrackWithLane(seq, bytes.Repeat([]byte("C"), 8192), false, 2, 0)
+	}
+	now := time.Now()
+	ring.mu.Lock()
+	ring.srttNs = int64(50 * time.Millisecond)
+	ring.entries[2].sentAt = now.Add(-350 * time.Millisecond)
+	ring.mu.Unlock()
+
+	// 1. Carrier 1 just acked seq=1 (recent forward progress), while Carrier 2 acked seq=3..7.
+	// Pass 2b must NOT falsely retransmit seq=2 while Carrier 1 is actively draining.
+	// cumAck=1 => d=2..6 for seq=3..7 => bits 1..5.
+	sackLo := uint64((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5))
+	if retrans := ring.ProcessSACK(1, sackLo, 0, 2_000_000); len(retrans) != 0 {
+		t.Fatalf("Pass 2b spuriously retransmitted %d frame(s) on progressing carrier 1", len(retrans))
+	}
+
+	// 2. Now Carrier 1 genuinely stalls (no progress for > crossWin = 150ms) while Carrier 2 stays ahead.
+	ring.mu.Lock()
+	ring.lastProgressByCarrier[1] = time.Now().Add(-350 * time.Millisecond)
+	ring.mu.Unlock()
+	retrans := ring.ProcessSACK(1, sackLo, 0, 2_000_000)
+	if len(retrans) != 1 || retrans[0].relSeq != 2 {
+		t.Fatalf("Pass 2b failed to rescue genuinely stalled carrier 1: got %d entries (%+v)", len(retrans), retrans)
+	}
+}
