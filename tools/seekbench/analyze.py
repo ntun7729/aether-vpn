@@ -25,6 +25,7 @@ RELEASE_PLAN = {
         "losses": (0.0, 0.5, 1.0, 2.0),
         "transports": ("spectra", "quanta"),
         "cells": ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"),
+        "rep_seeds": {1: 424242, 2: 848484},
         "min_reps": 2,
     },
     "transports8": {
@@ -44,6 +45,7 @@ RELEASE_PLAN = {
             "h3_fallback",
         ),
         "cells": ("C0_BASE", "C1_LOWAT"),
+        "rep_seeds": {1: 424242, 2: 848484},
         "min_reps": 2,
     },
 }
@@ -116,22 +118,46 @@ def validate_release_plan(manifest, by_key, plan=None):
 
     for kind, spec in plan.items():
         min_reps = int(spec["min_reps"])
+        pinned_rep_seeds = spec.get("rep_seeds")
+        expected_pairs = set(pinned_rep_seeds.items()) if pinned_rep_seeds else None
         for prof in spec["profiles"]:
             for loss in spec["losses"]:
                 loss_r = round(float(loss), 4)
                 for tr in spec["transports"]:
+                    slice_cell_maps = {}
                     for cell in spec["cells"]:
                         sk = (kind, prof, loss_r, tr, cell)
-                        m_cnt = len(manifest_reps.get(sk, set()))
-                        r_cnt = len(record_reps.get(sk, set()))
-                        if m_cnt < min_reps:
+                        m_pairs = manifest_reps.get(sk, set())
+                        r_pairs = record_reps.get(sk, set())
+                        m_reps = {rep for rep, _ in m_pairs}
+                        m_seeds = {seed for _, seed in m_pairs}
+                        r_reps = {rep for rep, _ in r_pairs}
+                        r_seeds = {seed for _, seed in r_pairs}
+                        if len(m_pairs) < min_reps or len(m_reps) < min_reps or len(m_seeds) < min_reps:
                             errors.append(
-                                f"release plan manifest incomplete for {sk}: {m_cnt} reps < required {min_reps}"
+                                f"release plan manifest incomplete/collapsed for {sk}: pairs={sorted(m_pairs)} (need >= {min_reps} distinct reps and seeds)"
                             )
-                        elif r_cnt < min_reps:
+                        elif expected_pairs and not expected_pairs.issubset(m_pairs):
                             errors.append(
-                                f"release plan records incomplete for {sk}: {r_cnt} reps < required {min_reps}"
+                                f"release plan manifest rep->seed mismatch for {sk}: got {sorted(m_pairs)} want {sorted(expected_pairs)}"
                             )
+                        elif len(r_pairs) < min_reps or len(r_reps) < min_reps or len(r_seeds) < min_reps:
+                            errors.append(
+                                f"release plan records incomplete/collapsed for {sk}: pairs={sorted(r_pairs)} (need >= {min_reps} distinct reps and seeds)"
+                            )
+                        elif expected_pairs and not expected_pairs.issubset(r_pairs):
+                            errors.append(
+                                f"release plan records rep->seed mismatch for {sk}: got {sorted(r_pairs)} want {sorted(expected_pairs)}"
+                            )
+                        else:
+                            slice_cell_maps[cell] = r_pairs
+                    if len(slice_cell_maps) > 1:
+                        ref_cell, ref_pairs = next(iter(slice_cell_maps.items()))
+                        for cell, cpairs in slice_cell_maps.items():
+                            if cpairs != ref_pairs:
+                                errors.append(
+                                    f"release plan rep->seed mismatch across cells for {(kind, prof, loss_r, tr)}: {cell}={sorted(cpairs)} != {ref_cell}={sorted(ref_pairs)}"
+                                )
     return errors
 
 
@@ -211,27 +237,55 @@ def validate_records(
             if eff_b not in (0, -1, None):
                 errors.append(f"{rk}: baseline/non-LOWAT cell has unexpected lowat_effective_bytes={eff_b}")
 
-        # Populated RPC distributions
+        # Populated RPC distributions with finite nonnegative samples
         dl_rpc = r.get("dl_rpc_ms") or []
         ul_rpc = r.get("ul_rpc_ms") or []
+        ul_start = r.get("ul_startup_ms") or []
         if len(dl_rpc) == 0:
             errors.append(f"{rk}: empty dl_rpc_ms")
+        elif any(not is_nonneg_finite(v) for v in dl_rpc):
+            errors.append(f"{rk}: non-finite or negative sample in dl_rpc_ms")
         if len(ul_rpc) == 0:
             errors.append(f"{rk}: empty ul_rpc_ms")
+        elif any(not is_nonneg_finite(v) for v in ul_rpc):
+            errors.append(f"{rk}: non-finite or negative sample in ul_rpc_ms")
+        if any(not is_nonneg_finite(v) for v in ul_start):
+            errors.append(f"{rk}: non-finite or negative sample in ul_startup_ms")
 
-        # Populated seek TTFB + completion arrays (1:1 lengths)
+        # Populated seek TTFB + completion arrays (1:1 lengths, finite nonnegative, completion >= first byte per sample!)
+        def check_paired_timings(name, ttfb_arr, done_arr, required=True):
+            if required and len(ttfb_arr) == 0:
+                errors.append(f"{rk}: invalid {name} arrays ttfb={len(ttfb_arr)} done={len(done_arr)}")
+                return
+            if len(done_arr) != len(ttfb_arr):
+                errors.append(f"{rk}: invalid {name} arrays ttfb={len(ttfb_arr)} done={len(done_arr)}")
+                return
+            for si, (tv, dv) in enumerate(zip(ttfb_arr, done_arr)):
+                if not is_nonneg_finite(tv) or not is_nonneg_finite(dv):
+                    errors.append(f"{rk}: invalid {name}[{si}] non-finite/negative ttfb={tv!r} done={dv!r}")
+                    return
+                if dv < tv:
+                    errors.append(f"{rk}: impossible {name}[{si}] completion {dv} < first-byte {tv}")
+                    return
+
         s256_t = r.get("seek256_ttfb_ms") or []
         s256_d = r.get("seek256_done_ms") or []
         s1m_t = r.get("seek1m_ttfb_ms") or []
         s1m_d = r.get("seek1m_done_ms") or []
-        if len(s256_t) == 0 or len(s256_d) != len(s256_t):
-            errors.append(f"{rk}: invalid seek256 arrays ttfb={len(s256_t)} done={len(s256_d)}")
-        if len(s1m_t) == 0 or len(s1m_d) != len(s1m_t):
-            errors.append(f"{rk}: invalid seek1m arrays ttfb={len(s1m_t)} done={len(s1m_d)}")
+        sim4_t = r.get("sim4_ttfb_ms") or []
+        sim4_d = r.get("sim4_done_ms") or []
+        check_paired_timings("seek256", s256_t, s256_d, required=True)
+        check_paired_timings("seek1m", s1m_t, s1m_d, required=True)
+        if len(sim4_t) > 0 or len(sim4_d) > 0:
+            check_paired_timings("sim4", sim4_t, sim4_d, required=False)
 
-        # 36-image metrics
-        if not is_pos_finite(r.get("img36_10th_ms")) or not is_pos_finite(r.get("img36_36th_ms")):
+        # 36-image metrics (36th must be >= 10th)
+        img10 = r.get("img36_10th_ms")
+        img36 = r.get("img36_36th_ms")
+        if not is_pos_finite(img10) or not is_pos_finite(img36):
             errors.append(f"{rk}: missing/non-positive img36 timings")
+        elif img36 < img10:
+            errors.append(f"{rk}: impossible img36_36th_ms={img36} < img36_10th_ms={img10}")
 
         # Manifest per-row expectations (negotiated protocol, packet counter, min per-row samples)
         exp = expected_by_key.get(rk)

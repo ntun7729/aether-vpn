@@ -429,6 +429,34 @@ class AnalyzeStrictGateTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("build_sha", out)
 
+    def test_rejects_collapsed_seed_or_rep_and_impossible_completion_timings(self):
+        # Exact Codex Round 14 synthetic mutation suite: seed=1, rep=1, seek256_done_ms=[0]*n
+        for field in ("seed", "rep", "seek256_done_ms"):
+            rows, manifest = make_full_release_dataset()
+            for row in rows + manifest["runs"]:
+                if field in row:
+                    row[field] = [0] * len(row[field]) if field.endswith("_ms") else 1
+            code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+            self.assertEqual(code, 2, f"field={field} unexpectedly passed:\n{out}")
+            self.assertIn("INCOMPLETE", out)
+            self.assertNotIn("PROMOTABLE", out)
+
+        # Also reject negative or non-finite sample timings before aggregation
+        rows, manifest = make_full_valid_dataset()
+        rows[0]["seek1m_done_ms"][0] = -1
+        code_neg, out_neg = self.run_analyzer(rows, manifest=manifest, mode="exploratory")
+        self.assertEqual(code_neg, 2)
+        self.assertIn("non-finite/negative", out_neg)
+
+        # Exploratory mode STILL allows replaying a single seed for diagnostics (never PROMOTABLE)
+        rows_exp, manifest_exp = make_full_valid_dataset()
+        for r in rows_exp + manifest_exp["runs"]:
+            r["seed"] = 424242
+        code_exp, out_exp = self.run_analyzer(rows_exp, manifest=manifest_exp, mode="exploratory")
+        self.assertEqual(code_exp, 0, out_exp)
+        self.assertIn("EXPLORATORY", out_exp)
+        self.assertNotIn("-> **PROMOTABLE", out_exp)
+
 
 if __name__ == "__main__":
     unittest.main()
