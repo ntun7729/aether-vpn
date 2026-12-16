@@ -165,6 +165,7 @@ type ClientSession struct {
 	curEpoch     uint32
 	epochs       map[uint32][32]byte
 	pendingEpoch uint32
+	pendingSalt  [32]byte
 	pendingKey   [32]byte
 	lastRekeyAt  time.Time
 
@@ -1202,6 +1203,9 @@ func (s *ClientSession) handleCtrlMessage(msgType byte, body []byte) {
 			if acked == s.pendingEpoch && acked > s.curEpoch {
 				s.epochs[acked] = s.pendingKey
 				s.curEpoch = acked
+				s.pendingEpoch = 0
+				s.pendingSalt = [32]byte{}
+				s.pendingKey = [32]byte{}
 				s.lastRekeyAt = time.Now()
 				// Trim epochs older than curEpoch-2
 				for ep := range s.epochs {
@@ -1291,25 +1295,12 @@ func (s *ClientSession) pingAndRekeyLoop() {
 			s.knobMu.RLock()
 			rekeyMin := s.rekeyIntervalMin
 			s.knobMu.RUnlock()
-			if rekeyMin > 0 {
-				s.epochMu.Lock()
-				shouldRekey := time.Since(s.lastRekeyAt) >= time.Duration(rekeyMin)*time.Minute
-				var nextEpoch uint32
-				var salt [32]byte
-				if shouldRekey {
-					nextEpoch = s.curEpoch + 1
-					_, _ = rand.Read(salt[:])
-					s.pendingEpoch = nextEpoch
-					s.pendingKey = DeriveEpochKey(s.epochs[s.curEpoch], nextEpoch, salt)
-					s.lastRekeyAt = time.Now()
-				}
-				s.epochMu.Unlock()
-				if shouldRekey {
-					var buf [36]byte
-					binary.BigEndian.PutUint32(buf[0:4], nextEpoch)
-					copy(buf[4:36], salt[:])
-					_ = s.enqueueCtrl(CtrlRekey, buf[:], false)
-				}
+			s.epochMu.RLock()
+			pendingRetry := s.pendingEpoch == s.curEpoch+1
+			due := pendingRetry || (rekeyMin > 0 && time.Since(s.lastRekeyAt) >= time.Duration(rekeyMin)*time.Minute)
+			s.epochMu.RUnlock()
+			if due {
+				_ = s.TriggerRekey()
 			}
 		}
 	}
@@ -1585,6 +1576,7 @@ func NewRoamTestSession(dialHook func(ctx context.Context) error) (*ClientSessio
 }
 
 // TriggerRekey forces an immediate forward-secret epoch ratchet (used by tests & manual rekey).
+// If a rekey for curEpoch+1 is already pending (unacknowledged), it retries the exact same salt.
 func (s *ClientSession) TriggerRekey() error {
 	if s.closed.Load() {
 		return ErrSessionClosed
@@ -1592,10 +1584,17 @@ func (s *ClientSession) TriggerRekey() error {
 	s.epochMu.Lock()
 	nextEpoch := s.curEpoch + 1
 	var salt [32]byte
-	_, _ = rand.Read(salt[:])
-	s.pendingEpoch = nextEpoch
-	s.pendingKey = DeriveEpochKey(s.epochs[s.curEpoch], nextEpoch, salt)
-	s.lastRekeyAt = time.Now()
+	if s.pendingEpoch == nextEpoch {
+		salt = s.pendingSalt
+	} else {
+		if _, err := rand.Read(salt[:]); err != nil {
+			s.epochMu.Unlock()
+			return err
+		}
+		s.pendingEpoch = nextEpoch
+		s.pendingSalt = salt
+		s.pendingKey = DeriveEpochKey(s.epochs[s.curEpoch], nextEpoch, salt)
+	}
 	s.epochMu.Unlock()
 
 	var buf [36]byte

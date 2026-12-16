@@ -44,6 +44,7 @@ type ServerSession struct {
 	masterSecret [32]byte
 	curEpoch     uint32
 	epochs       map[uint32][32]byte
+	epochSalts   map[uint32][32]byte
 	saltReplay   *ReplayCache
 
 	knobMu        sync.RWMutex
@@ -587,23 +588,35 @@ func (sv *Server) handleServerCtrlMsg(sess *ServerSession, msgType byte, body []
 			newEpoch := binary.BigEndian.Uint32(body[0:4])
 			var salt [32]byte
 			copy(salt[:], body[4:36])
+			shouldAck := false
 			sess.epochMu.Lock()
 			if newEpoch == sess.curEpoch+1 {
 				prevKey := sess.epochs[sess.curEpoch]
 				sess.epochs[newEpoch] = DeriveEpochKey(prevKey, newEpoch, salt)
 				sess.curEpoch = newEpoch
+				if sess.epochSalts == nil {
+					sess.epochSalts = make(map[uint32][32]byte, 4)
+				}
+				sess.epochSalts[newEpoch] = salt
 				for ep := range sess.epochs {
 					if ep+2 < sess.curEpoch {
 						delete(sess.epochs, ep)
+						delete(sess.epochSalts, ep)
 					}
 				}
+				shouldAck = true
+			} else if prevSalt, ok := sess.epochSalts[newEpoch]; ok && prevSalt == salt {
+				// Idempotent retry carrying the exact salt already installed for newEpoch.
+				shouldAck = true
 			}
 			sess.epochMu.Unlock()
-			var ack [4]byte
-			binary.BigEndian.PutUint32(ack[:], newEpoch)
-			select {
-			case sess.ctrlHiCh <- ctrlMsg{msgType: CtrlRekeyAck, payload: ack[:]}:
-			default:
+			if shouldAck {
+				var ack [4]byte
+				binary.BigEndian.PutUint32(ack[:], newEpoch)
+				select {
+				case sess.ctrlHiCh <- ctrlMsg{msgType: CtrlRekeyAck, payload: ack[:]}:
+				default:
+				}
 			}
 		}
 	}

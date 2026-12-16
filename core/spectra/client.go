@@ -230,6 +230,7 @@ type ClientSession struct {
 	curEpoch     uint32
 	epochs       map[uint32][32]byte
 	pendingEpoch uint32
+	pendingSalt  [32]byte
 	pendingKey   [32]byte
 	lastRekeyAt  time.Time
 
@@ -2087,6 +2088,9 @@ func (s *ClientSession) ctrlReadLoop(cp *ctrlPipe, r io.Reader) {
 				if ackedEp == s.pendingEpoch && s.pendingEpoch > s.curEpoch {
 					s.curEpoch = s.pendingEpoch
 					s.epochs[s.curEpoch] = s.pendingKey
+					s.pendingEpoch = 0
+					s.pendingSalt = [32]byte{}
+					s.pendingKey = [32]byte{}
 					if len(s.epochs) > 4 {
 						for k := range s.epochs {
 							if k+3 < s.curEpoch {
@@ -2252,16 +2256,23 @@ func (s *ClientSession) maintenanceLoop() {
 }
 
 func (s *ClientSession) initiateRekey() {
-	var salt [32]byte
-	if _, err := rand.Read(salt[:]); err != nil {
-		return
-	}
 	s.epochMu.Lock()
 	nextEp := s.curEpoch + 1
-	curKey := s.epochs[s.curEpoch]
-	nextKey := DeriveNextEpoch(curKey, nextEp, salt)
-	s.pendingEpoch = nextEp
-	s.pendingKey = nextKey
+	var salt [32]byte
+	if s.pendingEpoch == nextEp {
+		// Reuse the exact pending salt on retry so client and server converge on one key.
+		salt = s.pendingSalt
+	} else {
+		if _, err := rand.Read(salt[:]); err != nil {
+			s.epochMu.Unlock()
+			return
+		}
+		curKey := s.epochs[s.curEpoch]
+		nextKey := DeriveNextEpoch(curKey, nextEp, salt)
+		s.pendingEpoch = nextEp
+		s.pendingSalt = salt
+		s.pendingKey = nextKey
+	}
 	s.epochMu.Unlock()
 
 	payload := make([]byte, 4+32)
