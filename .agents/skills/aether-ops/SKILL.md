@@ -36,17 +36,29 @@ description: >-
 
 Android's `UpdateManager.kt` checks `https://api.github.com/repos/ntun7729/aether-vpn/releases/latest` (not GitHub Actions artifacts), compares semver `versionName`, and verifies SHA-256 against `SHA256SUMS.txt`.
 
-1. Bump `versionCode` and `versionName` in `android/app/build.gradle.kts` (and fallback in `MainActivity.kt`), then commit and push to `main`.
-2. Wait for `Build Android APK` to complete `success`:
-   `gh run watch <run_id> --repo ntun7729/aether-vpn --exit-status`
-3. Download, verify checksum, and publish the release:
+1. Bump version in **all 3 places** so server, Docker image, and Android APK stay in sync:
+   - `cmd/aether-server/dashboard.go` (`const serverVersion = "<VER>"`)
+   - `android/app/build.gradle.kts` (`versionCode` and `versionName`)
+   - `android/app/src/main/java/com/aether/vpn/MainActivity.kt` (fallback `versionName` and `versionCode`)
+   Commit and push to `main`.
+2. Wait for **both** `Publish Docker Image to GHCR` and `Build Android APK` to complete `success` on the pushed SHA (`gh run watch <run_id> --exit-status`).
+3. Redeploy Railway `edge-sync` once GHCR succeeds and confirm `SUCCESS`.
+4. Download the APK artifact, verify checksums inside `/tmp/rel/apk/release/`, and publish the GitHub Release:
    - `gh run download <run_id> --repo ntun7729/aether-vpn -n AetherVPN-Android-APK -D /tmp/rel`
-   - `cd /tmp/rel/apk/release && sha256sum -c SHA256SUMS.txt`
-   - `gh release create v<VER> AetherVPN-v<VER>-android-arm64.apk SHA256SUMS.txt --repo ntun7729/aether-vpn --target main --latest --title "AetherVPN v<VER> (Build <CODE>) — <Summary>"`
-   - Remove `/tmp/rel` and confirm `gh api repos/ntun7729/aether-vpn/releases/latest` returns the new tag + both assets.
+   - `(cd /tmp/rel/apk/release && sha256sum -c SHA256SUMS.txt)`
+   - `gh release create v<VER> /tmp/rel/apk/release/AetherVPN-v<VER>-android-arm64.apk /tmp/rel/apk/release/SHA256SUMS.txt --repo ntun7729/aether-vpn --target <SHA> --title "AetherVPN v<VER> (Build <CODE>)"`
+   - Remove `/tmp/rel` and verify via `gh release view v<VER>`.
 
 ## 4. Shell & Tooling Notes (Windows PowerShell 5.1 → WSL2)
 
 - WSL2 binaries: Go at `/home/nyan/.local/go/bin/go`, GitHub CLI at `/home/nyan/.local/bin/gh`.
 - Do not use `&&` / `||` in PowerShell 5.1; avoid nested double quotes or unescaped `:`/`|` inside `wsl` commands (write small scratch scripts for multi-line commands).
 - **Offline `mobile/` compile check:** Check cached gVisor version via `ls /home/nyan/go/pkg/mod/gvisor.dev/`, copy `mobile/*.go` and `mobile/go.mod` to `/tmp/mobile-check`, run `go mod edit -replace=github.com/aether-vpn/aether=/home/nyan/Memory/aether-vpn -require=gvisor.dev/gvisor@<cached-ver>`, then `GOPROXY=off go mod tidy` and `GOPROXY=off go build .` (finishes in ~3s without hitting `proxy.golang.org` through host VPN). Clean up `/tmp/mobile-check` afterward.
+
+## 5. Local Reproducible `tc netem` Benchmarking (`tools/seekbench/`)
+
+1. **Unprivileged Linux namespace isolation:** Run each cell in `unshare -rn` with `ip link set lo up`, `ip link set dev lo mtu 1500`, and port-scoped `u32` `tc netem` filters on a **fixed non-ephemeral server port** (e.g., `19443` — never `127.0.0.1:0`, which can trigger Linux loopback ephemeral-port self-connect). Keep upstream echo/data sinks at `0 ms / 0%` loss.
+2. **Matched seeds & alternating order:** Tear down and re-apply `tc qdisc` with the exact same `loss <X>% seed <N>` before every cell (`Rep 1` seed `424242`: `C0→C1→C2→C3`; `Rep 2` seed `848484`: `C3→C2→C1→C0`). Pool raw millisecond samples across reps in `tools/seekbench/analyze.py` — never average percentiles.
+3. **Upload & stats hygiene:** Measure upload startup latency separately from steady-state upload throughput counted on **server-received bytes** (prevents client `AsyncPipe` burst distortion and `0.00 Mbps` artifacts), drain queues between phases, and query `GET /api/stats` with header `X-Admin-Key: <ADMIN_KEY>` to verify live `tcp_notsent_lowat` effective bytes.
+4. **Parallelize rate-paced slices across background tasks:** Rate-limited (`16 Mbps`) and lossy (`0.5%–2%`) slices consume `< 15–20%` of 1 CPU core each. Build binaries once (`SKIP_BUILD=1`), keep competing cells of the same `(profile, loss, transport)` slice strictly sequential, and shard independent slices (or `TSPECS_OVERRIDE` transport groups) across parallel background tasks within CPU headroom instead of running multi-hour sequential loops.
+5. **Safe process cleanup:** When stopping stray benchmark binaries with `pkill -f`, use a bracketed character class (e.g., `pkill -f "/tmp/aether-seekbench-r12/[b]in/"`) so `pkill` does not match and kill its own subshell.

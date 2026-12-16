@@ -50,8 +50,17 @@ Custom multi-path encrypted VPN (`Aether v1`: X25519 + XChaCha20-Poly1305 + PSK)
     - FakeIP UDP flows (`adns.IsFakeIP(dstIP)`, e.g. Chrome/YouTube HTTP/3 QUIC on UDP 443) must always use dedicated 1:1 `flowID`s so replies route through `gonet.UDPConn` and gVisor restores the FakeIP source IP.
     - Unsolicited real-IP Full-Cone NAT replies must be written directly to `tunFile` (under `tunWriteMu`) outward to Android's kernel — never via `linkEP.InjectInbound(...)`.
 12. **Android UI Layout Preferences (`android/`):**
-    - Keep a 2-tab floating dock (**Home** · **Settings**, no Shield tab) and a zero-scroll Home screen (no Protocol or AdBlock boxes on Home).
-    - Keep Server-Side AdBlock controls inside **Settings → DNS & AdBlock**.
+    - Default UI is **Aether Horizon** (native Jetpack Compose 4-tab navigation: **Home** · **Routes** · **Activity** · **Settings**, with `NavigationRail` at `>= 600 dp` and two-pane Routes/Settings at `>= 840 dp`), with a temporary `useLegacyUi` rollback switch in Settings → Appearance until on-device parity is verified.
+    - Keep the Home horizon artwork cached once via `drawWithCache` (zero continuous animation or per-frame blur), never invent missing throughput history samples, never auto-read clipboard on launch, and keep Server-Side AdBlock controls inside **Settings → DNS & ad blocking**.
+13. **Performance Experiments, Strict Gating & Regression Discipline:**
+    - Commit bug fixes and telemetry hardening separately from performance experiments.
+    - Gate every performance experiment behind an independent opt-in flag disabled by default (`0`/`false`) until validated across clean and lossy profiles (`0%`, `0.5%`, `1%`, `2%` loss) and all 8 transports.
+    - Apply strict per-profile promotion criteria: never promote based on aggregate averages hiding individual profile or non-target-transport regressions, and never relax existing test thresholds (e.g., `900 ms` in `v15_matrix_test.go`) to hide outliers.
+14. **Proven Transport & Shaping Guardrails (`core/quanta`, `core/spectra`, `cmd/aether-server`):**
+    - Any Quanta chunk-size cap must run inside `PaddingShaper.PlanChunksWithFirstCap` before `padForChunk` so split remainders and subsequent chunks retain configured padding (`FlagPad`) at their true outgoing chunk indices across `openingPhaseChunks`.
+    - Do not penalize pooled H2 lanes on `!cleanEOF` at `Close()` (normal `Content-Length` downloads and completed uploads close without reading trailing `io.EOF`, causing severe upload and image-burst regressions).
+    - Do not enable listener-wide `TCP_NOTSENT_LOWAT` by default on `listenServerTCP` (degrades non-H2 multi-carrier `vortex`/`helix` download goodput and fails lossy-mobile seek targets).
+    - For local loopback QUIC/HTTP/3 tests, inject an ephemeral CA via `carrier.SetExtraRootCAsForTesting` rather than disabling TLS certificate verification.
 
 ## Secrets, Sensitive Files & User Preferences
 
@@ -67,7 +76,7 @@ Run the relevant checks before claiming any change is complete:
 - **Go tests (with race detector):** `go test -race ./...`
 - **Go static checks:** `go vet ./...`
 - **Build server & client:** `go build ./cmd/aether-server && go build ./cmd/aether-client`
-- **Verify mobile module compiles:** `cd mobile && go vet ./...` (full `.aar` + APK build runs in `.github/workflows/build-apk.yml`)
+- **Verify mobile module compiles (without mutating `mobile/go.mod`):** Copy `core/`, `mobile/`, `go.mod`, `go.sum` into `/tmp/aether-android-check`, pin `gvisor.dev/gvisor@v0.0.0-20261204015318-5244d889b4f6`, run `go mod tidy && go vet ./... && go build ./...`, then remove `/tmp/aether-android-check` (full `.aar` + APK build runs in `.github/workflows/build-apk.yml`).
 - **Cloudflare Worker syntax/dry-run:** `cd cf-worker && npx wrangler deploy --dry-run` (or `node --check src/index.js`)
 - **Android APK builds:** Prefer GitHub Actions (`.github/workflows/build-apk.yml`) over installing Android SDK/NDK locally in WSL2.
 - **Local WSL2 Go verification:** Use `/home/nyan/.local/go/bin/go` for fast `go vet` and `go test -race ./core/... ./cmd/aether-server/...`.
