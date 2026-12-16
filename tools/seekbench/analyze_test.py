@@ -40,11 +40,14 @@ def make_valid_row(
         "cell": cell,
         "lowat_kb": lowat_kb,
         "iw10": cell in ("C2_IW10", "C3_BOTH"),
+        "iw10_effective": cell in ("C2_IW10", "C3_BOTH"),
+        "server_stats_ok": True,
         "lowat_configured_bytes": lowat_b,
         "lowat_effective_bytes": lowat_b,
         "lowat_set_errors": 0,
         "negotiated_proto": negotiated_proto,
         "netem_packets_shaped": netem_packets_shaped,
+        "split_opens_h2": 10 if transport == "spectra_split" else 0,
         "dl_mbps": dl_mbps,
         "ul_mbps": ul_mbps,
         "dl_rpc_ms": [60] * 200,
@@ -257,7 +260,7 @@ class AnalyzeStrictGateTests(unittest.TestCase):
         rows, manifest = make_full_release_dataset()
         code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
         self.assertEqual(code, 0, out)
-        self.assertIn("`C1_LOWAT`: matrix4=16/16, transports8_lowat=22/22 -> **PROMOTABLE (ALL PROFILES PASS)**", out)
+        self.assertIn("`C1_LOWAT`: matrix4=16/16, transports8=22/22 -> **PROMOTABLE (ALL PROFILES PASS)**", out)
         self.assertIn("`C2_IW10`: matrix4=0/16", out)
 
     def test_rejects_codex_six_row_synthetic_subset_in_release_mode(self):
@@ -509,7 +512,158 @@ class AnalyzeStrictGateTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("errs=1>0", out)
         self.assertIn("`C1_LOWAT`: matrix4=15/16", out)
-        self.assertIn("`C1_LOWAT`: matrix4=15/16, transports8_lowat=22/22 -> **REJECTED (HOLD DEFAULT OFF)**", out)
+        self.assertIn("`C1_LOWAT`: matrix4=15/16, transports8=22/22 -> **REJECTED (HOLD DEFAULT OFF)**", out)
+
+    def test_rejects_omitted_or_underreported_ul_startup_attempts_in_release_mode(self):
+        # Codex Round 16 #3: omitted ul_startup_attempted or 1-attempt rows MUST return INCOMPLETE (exit 2)!
+        for case_name in ("omit_count", "one_attempt", "extra_attempt"):
+            rows, manifest = make_full_release_dataset()
+            for r in rows:
+                if case_name == "omit_count":
+                    r.pop("ul_startup_attempted", None)
+                elif case_name == "one_attempt":
+                    r["ul_startup_ms"] = [65]
+                    r["ul_startup_attempted"] = 1
+                else:
+                    r["ul_startup_ms"] = [65] * 6
+                    r["ul_startup_attempted"] = 6
+            code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+            self.assertEqual(code, 2, f"{case_name}: {out}")
+            self.assertIn("INCOMPLETE", out, case_name)
+            self.assertNotIn("PROMOTABLE", out, case_name)
+
+        # Exploratory mode retains support for older partial datasets without ul_startup_attempted (never PROMOTABLE).
+        rows, manifest = make_full_valid_dataset()
+        for r in rows:
+            r.pop("ul_startup_attempted", None)
+        code_exp, out_exp = self.run_analyzer(rows, manifest=manifest, require_both=True, mode="exploratory")
+        self.assertEqual(code_exp, 0, out_exp)
+        self.assertNotIn("-> **PROMOTABLE", out_exp)
+
+    def test_rejects_swapped_or_disabled_treatments_and_failed_server_stats(self):
+        # F-03: swapped lowat_kb, wrong iw10, or server_stats_ok=False MUST fail closed as INCOMPLETE (exit 2).
+        mutations = [
+            ("disabled_lowat_on_c1", {"lowat_kb": 0, "lowat_configured_bytes": 0, "lowat_effective_bytes": 0}),
+            ("wrong_iw10_on_c1", {"iw10": True, "iw10_effective": True}),
+            ("wrong_iw10_effective", {"iw10_effective": True}),
+            ("failed_server_stats", {"server_stats_ok": False}),
+            ("bool_lowat_set_errors", {"lowat_set_errors": False}),
+        ]
+        for label, mut in mutations:
+            rows, manifest = make_full_release_dataset()
+            for r in rows:
+                if r["cell"] == "C1_LOWAT":
+                    r.update(mut)
+            code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+            self.assertEqual(code, 2, f"{label}: {out}")
+            self.assertIn("INCOMPLETE", out, label)
+            self.assertNotIn("PROMOTABLE", out, label)
+
+    def test_rejects_nan_negative_counters_equal_errors_and_server_mem_regression(self):
+        # F-04: negative error counters, negative CPU, non-finite JSON, huge server_mem_mb, and 500 symmetric errors.
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            if r["cell"] == "C1_LOWAT":
+                r["dl_rpc_errs"] = -50
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            if r["cell"] == "C1_LOWAT":
+                r["client_cpu_ms"] = -10
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+
+        # NaN in JSONL must fail closed as INCOMPLETE (exit 2), not silently pass NaN > lim as False.
+        with tempfile.TemporaryDirectory() as td:
+            jpath = os.path.join(td, "nan.jsonl")
+            with open(jpath, "w") as f:
+                f.write('{"kind":"matrix4","client_heap_mb":NaN}\n')
+            code, out = analyze.analyze_files([jpath], mode="release")
+            self.assertEqual(code, 2, out)
+            self.assertIn("INCOMPLETE", out)
+
+        # Unbounded server_mem_mb (50,000 MB) MUST fail the gate!
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            if r["cell"] == "C1_LOWAT":
+                r["server_mem_mb"] = 50000.0
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 0, out)
+        self.assertIn("SrvMem=", out)
+        self.assertIn("`C1_LOWAT`: matrix4=0/16, transports8=0/22 -> **REJECTED (HOLD DEFAULT OFF)**", out)
+
+        # 500 symmetric errors on both baseline and candidate MUST NOT be promoted!
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            r["dl_rpc_errs"] = 500
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 0, out)
+        self.assertIn("cand_errs=1000>0", out)
+        self.assertNotIn("PROMOTABLE", out)
+
+    def test_rejects_sim4_regression_transports8_ttfb_regression_and_weakened_release_manifests(self):
+        # F-14a: Sim4 empty -> INCOMPLETE; Sim4 99,999ms regression -> REJECTED!
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            if r["cell"] == "C1_LOWAT":
+                r["sim4_ttfb_ms"] = []
+                r["sim4_done_ms"] = []
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            if r["cell"] == "C1_LOWAT":
+                r["sim4_ttfb_ms"] = [99999] * 10
+                r["sim4_done_ms"] = [100000] * 10
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 0, out)
+        self.assertIn("sim4_p95=", out)
+        self.assertIn("`C1_LOWAT`: matrix4=0/16, transports8=0/22 -> **REJECTED (HOLD DEFAULT OFF)**", out)
+
+        # F-14b: 500% seek TTFB regression on transports8 MUST reject promotion!
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            if r["kind"] == "transports8" and r["cell"] == "C1_LOWAT":
+                r["seek256_ttfb_ms"] = [500] * 20
+                r["seek256_done_ms"] = [500] * 20
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 0, out)
+        self.assertIn("transports8=0/22 -> **REJECTED (HOLD DEFAULT OFF)**", out)
+
+        # F-14c: C2_IW10 passing matrix4 but failing transports8 MUST be REJECTED (never hardcoded reg_ok=True)!
+        rows, manifest = make_full_release_dataset()
+        for r in rows:
+            if r["cell"] == "C2_IW10":
+                if r["kind"] == "matrix4":
+                    r["seek256_ttfb_ms"] = [60] * 100
+                    r["seek1m_ttfb_ms"] = [60] * 100
+                else:
+                    r["dl_mbps"] = 10.0  # fail all transports8 slices for C2_IW10!
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 0, out)
+        self.assertIn("`C2_IW10`: matrix4=16/16, transports8=0/22 -> **REJECTED (HOLD DEFAULT OFF)**", out)
+
+        # F-14d: Weakened manifest (require_shaped_packets=False, 0 shaped packets, wrong proto, spectra_split split_opens_h2=0) -> INCOMPLETE!
+        rows, manifest = make_full_release_dataset()
+        for entry in manifest["runs"]:
+            entry["require_shaped_packets"] = False
+            entry["expected_proto"] = ""
+        for r in rows:
+            r["netem_packets_shaped"] = 0
+            if r["transport"] == "spectra":
+                r["negotiated_proto"] = "strata"
+            if r["transport"] == "spectra_split":
+                r["split_opens_h2"] = 0
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+        self.assertNotIn("PROMOTABLE", out)
 
 
 if __name__ == "__main__":

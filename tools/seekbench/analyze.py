@@ -3,8 +3,10 @@
 Strict fail-closed analyzer for tools/seekbench JSONL outputs.
 
 Validates an optional expected-run manifest, matched (build, profile, loss, transport, rep, seed)
-pairs, positive finite throughput, exact LOWAT kernel status, populated RPC & completion arrays,
-negotiated protocol / packet-counter assertions, and both TTFB and completion gates.
+pairs, exact cell-to-treatment invariants (lowat_kb, iw10, kernel effective bytes, server_stats_ok),
+positive finite throughput, non-negative finite resource/error counters, pinned upload startup
+attempt counts, populated RPC & Sim4 & seek completion arrays, negotiated protocol / packet-counter
+assertions, and both TTFB and completion/resource gates across both suites.
 
 Exits nonzero (code 2) and prints "INCOMPLETE" on any missing, duplicate, mismatched, or broken
 input so partial or corrupted runs can never falsely approve a candidate.
@@ -27,6 +29,10 @@ RELEASE_PLAN = {
         "cells": ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"),
         "rep_seeds": {1: 424242, 2: 848484},
         "min_reps": 2,
+        "expected_ul_startup_attempts": 5,
+        "min_sim4": 10,
+        "min_dl_rpcs": 5,
+        "min_ul_rpcs": 5,
     },
     "transports8": {
         "profiles": ("16m_40ms",),
@@ -44,11 +50,49 @@ RELEASE_PLAN = {
             "ws",
             "h3_fallback",
         ),
-        "cells": ("C0_BASE", "C1_LOWAT"),
+        "cells": ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"),
         "rep_seeds": {1: 424242, 2: 848484},
         "min_reps": 2,
+        "expected_ul_startup_attempts": 5,
+        "min_sim4": 4,
+        "min_dl_rpcs": 5,
+        "min_ul_rpcs": 5,
     },
 }
+
+# Exact expected treatment configuration per cell (never trust swapped or disabled treatments!).
+CELL_TREATMENTS = {
+    "C0_BASE": {"lowat": False, "iw10": False},
+    "C1_LOWAT": {"lowat": True, "iw10": False},
+    "C2_IW10": {"lowat": False, "iw10": True},
+    "C3_BOTH": {"lowat": True, "iw10": True},
+}
+
+ERR_FIELDS = (
+    "dl_rpc_open_errs",
+    "dl_rpc_errs",
+    "seek256_open_errs",
+    "seek256_read_errs",
+    "seek1m_open_errs",
+    "seek1m_read_errs",
+    "sim4_errs",
+    "ul_startup_errs",
+    "ul_startup_timeout_errs",
+    "ul_rpc_open_errs",
+    "ul_rpc_errs",
+    "img36_errs",
+)
+
+H3_TRANSPORTS = frozenset({"h3_native", "spectra_h3", "quanta_h3"})
+KNOWN_TRANSPORT_TOKENS = ("spectra", "quanta", "strata", "phantom", "vortex", "helix", "ws", "h3")
+
+
+def _reject_nonfinite_json(constant):
+    raise ValueError(f"non-finite JSON constant not allowed: {constant}")
+
+
+def is_strict_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 def is_pos_finite(v):
@@ -95,20 +139,52 @@ def pair_key(r):
     )
 
 
+def _protocol_matches_transport(transport, negotiated_proto):
+    tr = str(transport or "").strip().lower()
+    gp = str(negotiated_proto or "").strip()
+    if not gp:
+        return False
+    if tr in H3_TRANSPORTS:
+        return gp == "HTTP/3.0"
+    gpl = gp.lower()
+    # Allow generic HTTP/2.0 wire label in fixtures/H2 transports, but reject explicit fallback to a different transport!
+    if gpl == "http/2.0":
+        return True
+    expected_family = "spectra" if tr in ("spectra", "spectra_split") else ("h3" if tr == "h3_fallback" else tr)
+    for tok in KNOWN_TRANSPORT_TOKENS:
+        if tok == expected_family:
+            continue
+        if gpl == tok or gpl.startswith(tok + "-") or gpl.startswith(tok + "_"):
+            # h3_fallback legitimately negotiates ws/h2 fallback rather than native h3
+            if tr == "h3_fallback" and tok in ("ws", "h2"):
+                continue
+            return False
+    return True
+
+
 def validate_release_plan(manifest, by_key, plan=None):
     """Validate that a single build-pinned manifest + matched records cover the full release plan."""
     plan = plan or RELEASE_PLAN
     errors = []
-    if not manifest:
+    if not isinstance(manifest, dict) or not manifest:
         errors.append("release mode requires a build-pinned --manifest covering both matrix4 and transports8 suites")
         return errors
     build_sha = str(manifest.get("build_sha", "")).strip()
     if not build_sha:
         errors.append("release mode manifest missing non-empty build_sha")
+    if build_sha.endswith("-dirty"):
+        errors.append(f"release mode refuses dirty build_sha={build_sha!r}")
 
-    manifest_runs = manifest.get("runs") or []
+    manifest_runs = manifest.get("runs")
+    if not isinstance(manifest_runs, list):
+        errors.append("release mode manifest missing valid runs list")
+        return errors
+
     manifest_reps = defaultdict(set)
     for entry in manifest_runs:
+        if not isinstance(entry, dict):
+            errors.append("release mode manifest contains non-object run entry")
+            continue
         ek = row_key(entry)
         manifest_reps[(ek[0], ek[1], ek[2], ek[3], ek[6])].add((ek[4], ek[5]))
 
@@ -171,16 +247,22 @@ def validate_records(
     release_plan=None,
 ):
     errors = []
+    plan = release_plan or RELEASE_PLAN
     if mode not in ("release", "exploratory"):
         return [f"invalid mode {mode!r} (expected 'release' or 'exploratory')"]
+    if manifest is not None and not isinstance(manifest, dict):
+        return [f"invalid manifest root type {type(manifest).__name__} (expected JSON object)"]
     if not records:
         return ["no records supplied"]
 
     # 1. Build SHA consistency check (if any row carries build_sha, all must match; manifest may pin one)
-    manifest_build = manifest.get("build_sha", "") if manifest else ""
-    seen_builds = {str(r.get("build_sha", "")).strip() for r in records if str(r.get("build_sha", "")).strip()}
+    manifest_build = str(manifest.get("build_sha", "")).strip() if manifest else ""
+    seen_builds = {str(r.get("build_sha", "")).strip() for r in records if isinstance(r, dict) and str(r.get("build_sha", "")).strip()}
     if manifest_build:
         for i, r in enumerate(records):
+            if not isinstance(r, dict):
+                errors.append(f"row[{i}] is not a JSON object")
+                continue
             b = str(r.get("build_sha", "")).strip()
             if b != manifest_build:
                 errors.append(f"row[{i}] build_sha={b!r} != manifest build_sha={manifest_build!r}")
@@ -191,20 +273,35 @@ def validate_records(
     by_key = {}
     expected_by_key = {}
     if manifest:
-        for entry in manifest.get("runs", []):
+        runs = manifest.get("runs")
+        if not isinstance(runs, list):
+            errors.append("manifest missing valid runs list")
+            runs = []
+        for entry in runs:
+            if not isinstance(entry, dict):
+                errors.append("manifest contains non-object run entry")
+                continue
             ek = row_key(entry)
             if ek in expected_by_key:
                 errors.append(f"manifest contains duplicate key {ek}")
             expected_by_key[ek] = entry
 
     for idx, r in enumerate(records):
-        rk = row_key(r)
+        if not isinstance(r, dict):
+            errors.append(f"row[{idx}] is not a JSON object")
+            continue
+        try:
+            rk = row_key(r)
+        except (TypeError, ValueError) as e:
+            errors.append(f"row[{idx}] invalid key fields: {e}")
+            continue
         if rk in by_key:
             errors.append(f"duplicate row for key {rk}")
             continue
         by_key[rk] = r
 
         kind = rk[0]
+        transport = rk[3]
         cell = rk[6]
         if r.get("setup_error"):
             errors.append(f"{rk}: setup_error={r['setup_error']!r}")
@@ -215,41 +312,103 @@ def validate_records(
         if not is_pos_finite(r.get("ul_mbps")):
             errors.append(f"{rk}: non-positive or non-finite ul_mbps={r.get('ul_mbps')!r}")
 
-        # Treatment / kernel LOWAT verification
+        # Resource metrics validation (reject missing, bool, NaN/Inf, negative values)
+        for cpu_field in ("client_cpu_ms", "server_cpu_ms"):
+            if cpu_field not in r or not is_nonneg_finite(r.get(cpu_field)):
+                errors.append(f"{rk}: missing/invalid {cpu_field}={r.get(cpu_field)!r}")
+        for mem_field in ("client_heap_mb", "server_mem_mb"):
+            if mem_field not in r or not is_pos_finite(r.get(mem_field)):
+                errors.append(f"{rk}: missing/invalid {mem_field}={r.get(mem_field)!r}")
+
+        # Error counter validation (reject bool, NaN/Inf, negative counters that cancel real errors!)
+        for ef in ERR_FIELDS:
+            if ef in r:
+                ev = r.get(ef)
+                if not is_strict_int(ev) or ev < 0:
+                    errors.append(f"{rk}: invalid {ef}={ev!r} (must be non-negative integer)")
+
+        # Server stats fetch status check (required True in release mode)
+        if mode == "release":
+            if r.get("server_stats_ok") is not True:
+                errors.append(f"{rk}: release mode requires server_stats_ok=True (got {r.get('server_stats_ok')!r})")
+        elif "server_stats_ok" in r and r.get("server_stats_ok") is not True:
+            errors.append(f"{rk}: server_stats_ok={r.get('server_stats_ok')!r} != True")
+
+        # Exact cell-to-treatment verification (LOWAT + IW10 — never allow swapped or disabled treatments!)
         lowat_errs = r.get("lowat_set_errors", 0)
-        if not isinstance(lowat_errs, int) or lowat_errs != 0:
+        if not is_strict_int(lowat_errs) or lowat_errs != 0:
             errors.append(f"{rk}: lowat_set_errors={lowat_errs!r} != 0")
 
-        lowat_kb = r.get("lowat_kb")
-        if lowat_kb is None:
-            lowat_kb = 128 if cell in ("C1_LOWAT", "C3_BOTH") else 0
-        expected_cfg = int(lowat_kb) * 1024
-        cfg_b = r.get("lowat_configured_bytes", -999)
-        eff_b = r.get("lowat_effective_bytes", -999)
-        if expected_cfg > 0:
-            if cfg_b != expected_cfg or eff_b != expected_cfg:
-                errors.append(
-                    f"{rk}: LOWAT ineffective/mismatch configured={cfg_b} effective={eff_b} want={expected_cfg}"
-                )
+        treat = CELL_TREATMENTS.get(cell)
+        if treat is None:
+            errors.append(f"{rk}: unknown treatment cell {cell!r}")
         else:
-            if cfg_b not in (0, None):
-                errors.append(f"{rk}: baseline/non-LOWAT cell has lowat_configured_bytes={cfg_b} != 0")
-            if eff_b not in (0, -1, None):
-                errors.append(f"{rk}: baseline/non-LOWAT cell has unexpected lowat_effective_bytes={eff_b}")
+            want_lowat = treat["lowat"]
+            want_iw10 = treat["iw10"]
+            lowat_kb = r.get("lowat_kb")
+            if not is_strict_int(lowat_kb) or lowat_kb < 0:
+                errors.append(f"{rk}: missing/invalid lowat_kb={lowat_kb!r}")
+                expected_cfg = 128 * 1024 if want_lowat else 0
+            else:
+                if want_lowat and lowat_kb <= 0:
+                    errors.append(f"{rk}: LOWAT cell has disabled lowat_kb={lowat_kb} (must be > 0)")
+                elif not want_lowat and lowat_kb != 0:
+                    errors.append(f"{rk}: non-LOWAT cell has lowat_kb={lowat_kb} != 0")
+                expected_cfg = lowat_kb * 1024
+
+            cfg_b = r.get("lowat_configured_bytes", -999)
+            eff_b = r.get("lowat_effective_bytes", -999)
+            if not is_strict_int(cfg_b) or not is_strict_int(eff_b):
+                errors.append(f"{rk}: non-integer LOWAT bytes configured={cfg_b!r} effective={eff_b!r}")
+            elif want_lowat:
+                if expected_cfg <= 0 or cfg_b != expected_cfg or eff_b != expected_cfg:
+                    errors.append(
+                        f"{rk}: LOWAT ineffective/mismatch configured={cfg_b} effective={eff_b} want={expected_cfg}"
+                    )
+            else:
+                if cfg_b != 0:
+                    errors.append(f"{rk}: baseline/non-LOWAT cell has lowat_configured_bytes={cfg_b} != 0")
+                if eff_b not in (0, -1):
+                    errors.append(f"{rk}: baseline/non-LOWAT cell has unexpected lowat_effective_bytes={eff_b}")
+
+            iw10_val = r.get("iw10")
+            if not isinstance(iw10_val, bool):
+                errors.append(f"{rk}: missing/non-bool iw10={iw10_val!r}")
+            elif iw10_val is not want_iw10:
+                errors.append(f"{rk}: treatment mismatch iw10={iw10_val!r} != expected {want_iw10!r} for {cell}")
+
+            if mode == "release" or "iw10_effective" in r:
+                iw_eff = r.get("iw10_effective")
+                if not isinstance(iw_eff, bool) or iw_eff is not want_iw10:
+                    errors.append(f"{rk}: server iw10_effective={iw_eff!r} != expected {want_iw10!r} for {cell}")
 
         # Populated RPC distributions with finite nonnegative samples
-        dl_rpc = r.get("dl_rpc_ms") or []
-        ul_rpc = r.get("ul_rpc_ms") or []
-        if len(dl_rpc) == 0:
+        dl_rpc = r.get("dl_rpc_ms")
+        ul_rpc = r.get("ul_rpc_ms")
+        if not isinstance(dl_rpc, list):
+            errors.append(f"{rk}: non-list dl_rpc_ms")
+            dl_rpc = []
+        elif len(dl_rpc) == 0:
             errors.append(f"{rk}: empty dl_rpc_ms")
         elif any(not is_nonneg_finite(v) for v in dl_rpc):
             errors.append(f"{rk}: non-finite or negative sample in dl_rpc_ms")
-        if len(ul_rpc) == 0:
+        if not isinstance(ul_rpc, list):
+            errors.append(f"{rk}: non-list ul_rpc_ms")
+            ul_rpc = []
+        elif len(ul_rpc) == 0:
             errors.append(f"{rk}: empty ul_rpc_ms")
         elif any(not is_nonneg_finite(v) for v in ul_rpc):
             errors.append(f"{rk}: non-finite or negative sample in ul_rpc_ms")
 
-        # Explicit upload startup evidence required for every row (never silently map empty [] to 0ms!)
+        # Explicit upload startup evidence & pinned planned attempt count validation (Codex R16 #3)
+        suite_spec = plan.get(kind, {})
+        exp = expected_by_key.get(rk)
+        planned_ul_attempts = None
+        if exp is not None and exp.get("expected_ul_startup_attempts") is not None:
+            planned_ul_attempts = exp.get("expected_ul_startup_attempts")
+        elif suite_spec.get("expected_ul_startup_attempts") is not None:
+            planned_ul_attempts = suite_spec["expected_ul_startup_attempts"]
+
         if "ul_startup_ms" not in r or not isinstance(r.get("ul_startup_ms"), list):
             errors.append(f"{rk}: missing or non-list ul_startup_ms")
         else:
@@ -257,21 +416,27 @@ def validate_records(
             ul_start_errs = r.get("ul_startup_errs", 0)
             ul_start_timeouts = r.get("ul_startup_timeout_errs", 0)
             ul_start_attempted = r.get("ul_startup_attempted")
-            if not isinstance(ul_start_errs, int) or isinstance(ul_start_errs, bool) or ul_start_errs < 0:
-                errors.append(f"{rk}: invalid ul_startup_errs={ul_start_errs!r}")
+            if not is_strict_int(ul_start_errs) or ul_start_errs < 0:
                 ul_start_errs = 0
-            if not isinstance(ul_start_timeouts, int) or isinstance(ul_start_timeouts, bool) or ul_start_timeouts < 0:
-                errors.append(f"{rk}: invalid ul_startup_timeout_errs={ul_start_timeouts!r}")
+            if not is_strict_int(ul_start_timeouts) or ul_start_timeouts < 0:
                 ul_start_timeouts = 0
             if any(not is_nonneg_finite(v) for v in ul_start):
                 errors.append(f"{rk}: non-finite or negative sample in ul_startup_ms")
             total_accounted = len(ul_start) + ul_start_errs + ul_start_timeouts
-            if ul_start_attempted is not None:
-                if (
-                    not isinstance(ul_start_attempted, int)
-                    or isinstance(ul_start_attempted, bool)
-                    or ul_start_attempted <= 0
-                ):
+            if mode == "release":
+                if not is_strict_int(ul_start_attempted) or ul_start_attempted <= 0:
+                    errors.append(f"{rk}: release mode requires positive integer ul_startup_attempted (got {ul_start_attempted!r})")
+                else:
+                    if planned_ul_attempts is not None and ul_start_attempted != int(planned_ul_attempts):
+                        errors.append(
+                            f"{rk}: ul_startup_attempted={ul_start_attempted} != planned {int(planned_ul_attempts)}"
+                        )
+                    if total_accounted != ul_start_attempted:
+                        errors.append(
+                            f"{rk}: ul_startup accounting mismatch ok={len(ul_start)} + errs={ul_start_errs} + timeouts={ul_start_timeouts} != attempted={ul_start_attempted}"
+                        )
+            elif ul_start_attempted is not None:
+                if not is_strict_int(ul_start_attempted) or ul_start_attempted <= 0:
                     errors.append(f"{rk}: invalid ul_startup_attempted={ul_start_attempted!r}")
                 elif total_accounted != ul_start_attempted:
                     errors.append(
@@ -282,6 +447,9 @@ def validate_records(
 
         # Populated seek TTFB + completion arrays (1:1 lengths, finite nonnegative, completion >= first byte per sample!)
         def check_paired_timings(name, ttfb_arr, done_arr, required=True):
+            if not isinstance(ttfb_arr, list) or not isinstance(done_arr, list):
+                errors.append(f"{rk}: non-list {name} arrays")
+                return
             if required and len(ttfb_arr) == 0:
                 errors.append(f"{rk}: invalid {name} arrays ttfb={len(ttfb_arr)} done={len(done_arr)}")
                 return
@@ -296,16 +464,22 @@ def validate_records(
                     errors.append(f"{rk}: impossible {name}[{si}] completion {dv} < first-byte {tv}")
                     return
 
-        s256_t = r.get("seek256_ttfb_ms") or []
-        s256_d = r.get("seek256_done_ms") or []
-        s1m_t = r.get("seek1m_ttfb_ms") or []
-        s1m_d = r.get("seek1m_done_ms") or []
-        sim4_t = r.get("sim4_ttfb_ms") or []
-        sim4_d = r.get("sim4_done_ms") or []
-        check_paired_timings("seek256", s256_t, s256_d, required=True)
-        check_paired_timings("seek1m", s1m_t, s1m_d, required=True)
-        if len(sim4_t) > 0 or len(sim4_d) > 0:
-            check_paired_timings("sim4", sim4_t, sim4_d, required=False)
+        s256_t = r.get("seek256_ttfb_ms") if isinstance(r.get("seek256_ttfb_ms"), list) else []
+        s256_d = r.get("seek256_done_ms") if isinstance(r.get("seek256_done_ms"), list) else []
+        s1m_t = r.get("seek1m_ttfb_ms") if isinstance(r.get("seek1m_ttfb_ms"), list) else []
+        s1m_d = r.get("seek1m_done_ms") if isinstance(r.get("seek1m_done_ms"), list) else []
+        sim4_t = r.get("sim4_ttfb_ms") if isinstance(r.get("sim4_ttfb_ms"), list) else []
+        sim4_d = r.get("sim4_done_ms") if isinstance(r.get("sim4_done_ms"), list) else []
+        check_paired_timings("seek256", r.get("seek256_ttfb_ms"), r.get("seek256_done_ms"), required=True)
+        check_paired_timings("seek1m", r.get("seek1m_ttfb_ms"), r.get("seek1m_done_ms"), required=True)
+        require_sim4 = mode == "release"
+        if require_sim4 or len(sim4_t) > 0 or len(sim4_d) > 0:
+            check_paired_timings("sim4", r.get("sim4_ttfb_ms"), r.get("sim4_done_ms"), required=require_sim4)
+            if require_sim4:
+                min_sim4 = int(suite_spec.get("min_sim4", 1))
+                sim4_errs = r.get("sim4_errs", 0) if is_strict_int(r.get("sim4_errs", 0)) else 0
+                if len(sim4_t) + sim4_errs < min_sim4:
+                    errors.append(f"{rk}: sim4 count {len(sim4_t)} + errs {sim4_errs} < release min {min_sim4}")
 
         # 36-image metrics (36th must be >= 10th)
         img10 = r.get("img36_10th_ms")
@@ -315,16 +489,33 @@ def validate_records(
         elif img36 < img10:
             errors.append(f"{rk}: impossible img36_36th_ms={img36} < img36_10th_ms={img10}")
 
+        # Release-mode hard floors (cannot be weakened by manifest flags!)
+        got_proto = str(r.get("negotiated_proto", "")).strip()
+        if mode == "release":
+            pkts = r.get("netem_packets_shaped", 0)
+            if not is_strict_int(pkts) or pkts <= 0:
+                errors.append(f"{rk}: release mode requires netem_packets_shaped > 0 (got {pkts!r})")
+            if not _protocol_matches_transport(transport, got_proto):
+                errors.append(f"{rk}: negotiated_proto={got_proto!r} incompatible with transport={transport!r}")
+            if transport == "spectra_split":
+                sp_h2 = r.get("split_opens_h2", 0)
+                if not is_strict_int(sp_h2) or sp_h2 <= 0:
+                    errors.append(f"{rk}: spectra_split requires split_opens_h2 > 0 (got {sp_h2!r})")
+            min_dl_rpcs = int(suite_spec.get("min_dl_rpcs", 5))
+            min_ul_rpcs = int(suite_spec.get("min_ul_rpcs", 5))
+            if len(dl_rpc) < min_dl_rpcs:
+                errors.append(f"{rk}: dl_rpc count {len(dl_rpc)} < release floor {min_dl_rpcs}")
+            if len(ul_rpc) < min_ul_rpcs:
+                errors.append(f"{rk}: ul_rpc count {len(ul_rpc)} < release floor {min_ul_rpcs}")
+
         # Manifest per-row expectations (negotiated protocol, packet counter, min per-row samples)
-        exp = expected_by_key.get(rk)
         if exp is not None:
-            want_proto = exp.get("expected_proto", "")
-            got_proto = str(r.get("negotiated_proto", ""))
+            want_proto = str(exp.get("expected_proto", "")).strip()
             if want_proto and got_proto != want_proto:
                 errors.append(f"{rk}: negotiated_proto={got_proto!r} != expected {want_proto!r}")
             if exp.get("require_shaped_packets"):
                 pkts = r.get("netem_packets_shaped", 0)
-                if not isinstance(pkts, int) or pkts <= 0:
+                if not is_strict_int(pkts) or pkts <= 0:
                     errors.append(f"{rk}: netem_packets_shaped={pkts!r} <= 0 (traffic did not traverse netem)")
             if exp.get("min_seeks256") and len(s256_t) < int(exp["min_seeks256"]):
                 errors.append(f"{rk}: seek256 count {len(s256_t)} < manifest min {exp['min_seeks256']}")
@@ -335,9 +526,9 @@ def validate_records(
             if exp.get("min_ul_rpcs") and len(ul_rpc) < int(exp["min_ul_rpcs"]):
                 errors.append(f"{rk}: ul_rpc count {len(ul_rpc)} < manifest min {exp['min_ul_rpcs']}")
         elif r.get("expected_proto"):
-            if str(r.get("negotiated_proto", "")) != str(r.get("expected_proto")):
+            if got_proto != str(r.get("expected_proto")).strip():
                 errors.append(
-                    f"{rk}: negotiated_proto={r.get('negotiated_proto')!r} != expected {r.get('expected_proto')!r}"
+                    f"{rk}: negotiated_proto={got_proto!r} != expected {r.get('expected_proto')!r}"
                 )
 
     # 3. Manifest completeness check (missing or unexpected rows)
@@ -358,10 +549,10 @@ def validate_records(
     for pk, cell_map in sorted(pairs.items()):
         kind = pk[0]
         kinds_present.add(kind)
-        if regression_only or kind == "transports8":
+        if regression_only or (kind == "transports8" and mode == "exploratory"):
             req_cells = ("C0_BASE", "C1_LOWAT")
         else:
-            req_cells = ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH")
+            req_cells = tuple(plan.get(kind, {}).get("cells", ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH")))
         missing_cells = [c for c in req_cells if c not in cell_map]
         if missing_cells:
             errors.append(f"matched pair {pk} missing cells {missing_cells}")
@@ -370,7 +561,7 @@ def validate_records(
         if regression_only:
             errors.append("release mode cannot run with --regression-only; both matrix4 and transports8 suites are required")
         else:
-            errors.extend(validate_release_plan(manifest, by_key, plan=release_plan))
+            errors.extend(validate_release_plan(manifest, by_key, plan=plan))
 
     if require_both or mode == "release":
         if "matrix4" not in kinds_present:
@@ -397,20 +588,7 @@ def validate_records(
 
 
 def total_row_errs(r):
-    return (
-        r.get("dl_rpc_open_errs", 0)
-        + r.get("dl_rpc_errs", 0)
-        + r.get("seek256_open_errs", 0)
-        + r.get("seek256_read_errs", 0)
-        + r.get("seek1m_open_errs", 0)
-        + r.get("seek1m_read_errs", 0)
-        + r.get("sim4_errs", 0)
-        + r.get("ul_startup_errs", 0)
-        + r.get("ul_startup_timeout_errs", 0)
-        + r.get("ul_rpc_open_errs", 0)
-        + r.get("ul_rpc_errs", 0)
-        + r.get("img36_errs", 0)
-    )
+    return sum(r.get(f, 0) for f in ERR_FIELDS)
 
 
 def aggregate(records):
@@ -427,6 +605,7 @@ def aggregate(records):
         s1m_t = [x for r in rs_sorted for x in (r.get("seek1m_ttfb_ms") or [])]
         s1m_d = [x for r in rs_sorted for x in (r.get("seek1m_done_ms") or [])]
         sim4_t = [x for r in rs_sorted for x in (r.get("sim4_ttfb_ms") or [])]
+        sim4_d = [x for r in rs_sorted for x in (r.get("sim4_done_ms") or [])]
         dl_rpc = [x for r in rs_sorted for x in (r.get("dl_rpc_ms") or [])]
         ul_rpc = [x for r in rs_sorted for x in (r.get("ul_rpc_ms") or [])]
         ul_st = [x for r in rs_sorted for x in (r.get("ul_startup_ms") or [])]
@@ -454,7 +633,9 @@ def aggregate(records):
             "s1m_p95": pct(s1m_t, 95),
             "s1m_max": pct(s1m_t, 100),
             "s1m_done95": pct(s1m_d, 95),
+            "sim4_n": len(sim4_t),
             "sim4_p95": pct(sim4_t, 95),
+            "sim4_done95": pct(sim4_d, 95),
             "img10": int(round(mean([r["img36_10th_ms"] for r in rs_sorted]))),
             "img36": int(round(mean([r["img36_36th_ms"] for r in rs_sorted]))),
             "cpu_total_ms": int(round(mean([r["client_cpu_ms"] + r["server_cpu_ms"] for r in rs_sorted]))),
@@ -465,7 +646,7 @@ def aggregate(records):
     return agg
 
 
-def eval_gate(base, cand, require_seek_gain=True, min_seeks=200):
+def eval_gate(base, cand, require_seek_gain=True, min_seeks=200, require_zero_errs=True):
     reasons = []
 
     # 0. Paired (rep, seed) consistency & matched-run retention before aggregation
@@ -492,7 +673,7 @@ def eval_gate(base, cand, require_seek_gain=True, min_seeks=200):
         dl_ret = mean(dl_pair_ratios) if dl_pair_ratios else 0.0
         ul_ret = mean(ul_pair_ratios) if ul_pair_ratios else 0.0
 
-    # 1. Seek p95 TTFB improvement >= 20% (both 256 KiB and 1 MiB) + completion non-regression
+    # 1. Seek p95 TTFB: >= 20% gain on tuning suite, non-regression (<= max(+10%, +15ms)) on regression suite
     if base["s256_p95"] <= 0 or base["s1m_p95"] <= 0:
         reasons.append("nonpositive_baseline_seek_p95")
         s256_imp = 0.0
@@ -510,6 +691,13 @@ def eval_gate(base, cand, require_seek_gain=True, min_seeks=200):
             reasons.append(f"s256_imp={s256_imp:+.1f}%<20%")
         if s1m_imp < 20.0:
             reasons.append(f"s1m_imp={s1m_imp:+.1f}%<20%")
+    else:
+        s256_reg_lim = max(base["s256_p95"] * 1.10, base["s256_p95"] + 15)
+        if cand["s256_p95"] > s256_reg_lim:
+            reasons.append(f"s256_p95={cand['s256_p95']}ms>{s256_reg_lim:.0f}ms")
+        s1m_reg_lim = max(base["s1m_p95"] * 1.10, base["s1m_p95"] + 15)
+        if cand["s1m_p95"] > s1m_reg_lim:
+            reasons.append(f"s1m_p95={cand['s1m_p95']}ms>{s1m_reg_lim:.0f}ms")
 
     # Gate on completion p95 as well (must not regress > max(+10%, +25ms))
     s256_done_lim = max(base["s256_done95"] * 1.10, base["s256_done95"] + 25)
@@ -518,6 +706,18 @@ def eval_gate(base, cand, require_seek_gain=True, min_seeks=200):
     s1m_done_lim = max(base["s1m_done95"] * 1.10, base["s1m_done95"] + 25)
     if cand["s1m_done95"] > s1m_done_lim:
         reasons.append(f"s1m_done95={cand['s1m_done95']}ms>{s1m_done_lim:.0f}ms")
+
+    # Gate simultaneous 4-connection cancel+seek (Sim4) TTFB and completion non-regression
+    if base["sim4_n"] > 0 or cand["sim4_n"] > 0:
+        if base["sim4_n"] == 0 or cand["sim4_n"] == 0:
+            reasons.append(f"sim4_missing({base['sim4_n']}/{cand['sim4_n']})")
+        else:
+            sim4_ttfb_lim = max(base["sim4_p95"] * 1.15, base["sim4_p95"] + 25)
+            if cand["sim4_p95"] > sim4_ttfb_lim:
+                reasons.append(f"sim4_p95={cand['sim4_p95']}ms>{sim4_ttfb_lim:.0f}ms")
+            sim4_done_lim = max(base["sim4_done95"] * 1.15, base["sim4_done95"] + 25)
+            if cand["sim4_done95"] > sim4_done_lim:
+                reasons.append(f"sim4_done95={cand['sim4_done95']}ms>{sim4_done_lim:.0f}ms")
 
     # 2. Goodput retention >= 95% (matched-pair mean AND pooled mean must both satisfy >= 95%)
     pooled_dl_ret = (cand["dl_mbps"] / base["dl_mbps"] * 100.0) if is_pos_finite(base["dl_mbps"]) else 0.0
@@ -552,17 +752,22 @@ def eval_gate(base, cand, require_seek_gain=True, min_seeks=200):
     if cand["ul_start_p95"] > ulst_lim:
         reasons.append(f"ul_start={cand['ul_start_p95']}ms>{ulst_lim:.0f}ms")
 
-    # 6. CPU <= +10% (with +50ms noise floor), Heap <= max(+15%, +4MB)
+    # 6. CPU <= +10% (+50ms noise floor), Client Heap <= max(+15%, +4MB), Server Mem <= max(+25%, +20MB)
     cpu_lim = max(base["cpu_total_ms"] * 1.10, base["cpu_total_ms"] + 50)
     if cand["cpu_total_ms"] > cpu_lim:
         reasons.append(f"CPU={cand['cpu_total_ms']}ms>{cpu_lim:.0f}ms")
     heap_lim = max(base["heap_mb"] * 1.15, base["heap_mb"] + 4.0)
     if cand["heap_mb"] > heap_lim:
         reasons.append(f"Heap={cand['heap_mb']:.1f}MB>{heap_lim:.1f}MB")
+    srv_mem_lim = max(base["srv_mem_mb"] * 1.25, base["srv_mem_mb"] + 20.0)
+    if cand["srv_mem_mb"] > srv_mem_lim:
+        reasons.append(f"SrvMem={cand['srv_mem_mb']:.1f}MB>{srv_mem_lim:.1f}MB")
 
-    # 7. Reliability: zero added failures
+    # 7. Reliability: zero added failures (and zero candidate failures in release mode!)
     if cand["total_errs"] > base["total_errs"]:
         reasons.append(f"errs={cand['total_errs']}>{base['total_errs']}")
+    elif require_zero_errs and cand["total_errs"] > 0:
+        reasons.append(f"cand_errs={cand['total_errs']}>0")
 
     return (len(reasons) == 0), s256_imp, s1m_imp, eff_dl_ret, eff_ul_ret, reasons
 
@@ -580,9 +785,11 @@ def analyze_files(
     if manifest_path:
         try:
             with open(manifest_path) as mf:
-                manifest = json.load(mf)
-        except (OSError, json.JSONDecodeError) as e:
+                manifest = json.load(mf, parse_constant=_reject_nonfinite_json)
+        except (OSError, json.JSONDecodeError, ValueError) as e:
             return 2, f"INCOMPLETE\n- manifest {manifest_path}: {e}\n"
+        if not isinstance(manifest, dict):
+            return 2, f"INCOMPLETE\n- manifest {manifest_path}: root must be a JSON object\n"
         if manifest.get("require_both"):
             require_both = True
 
@@ -595,8 +802,8 @@ def analyze_files(
                     if not line:
                         continue
                     try:
-                        records.append(json.loads(line))
-                    except json.JSONDecodeError as e:
+                        records.append(json.loads(line, parse_constant=_reject_nonfinite_json))
+                    except (json.JSONDecodeError, ValueError) as e:
                         return 2, f"INCOMPLETE\n- {p}:{lineno}: invalid JSON ({e})\n"
         except OSError as e:
             return 2, f"INCOMPLETE\n- {p}: {e}\n"
@@ -619,16 +826,16 @@ def analyze_files(
     agg = aggregate(records)
     slices = sorted({(k[0], k[1], k[2], k[3]) for k in agg.keys()})
     out = [
-        "| Kind | Profile | Loss | Transport | Cell | n256/n1M | S256 p50/p95 (Δ%) | S256 done95 | S1M p50/p95 (Δ%) | S1M done95 | Sim4 p95 | DL Mbps (ret%) | UL Mbps (ret%) | UL start p95 | DL/UL RPC p95 | 36img 10th/36th | CPU ms | Heap/Srv MB | Errs | Gate |",
+        "| Kind | Profile | Loss | Transport | Cell | n256/n1M | S256 p50/p95 (Δ%) | S256 done95 | S1M p50/p95 (Δ%) | S1M done95 | Sim4 p95/done95 | DL Mbps (ret%) | UL Mbps (ret%) | UL start p95 | DL/UL RPC p95 | 36img 10th/36th | CPU ms | Heap/Srv MB | Errs | Gate |",
         "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
 
-    # Track per-suite pass counts separately so promotion requires BOTH suites when require_both=True.
+    # Track per-suite pass counts separately so promotion requires BOTH suites per candidate!
     suite_pass = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     for kind, prof, loss, tr in slices:
         base = agg.get((kind, prof, loss, tr, "C0_BASE"))
         is_reg = regression_only or kind == "transports8"
-        cells = ["C0_BASE", "C1_LOWAT"] if is_reg else ["C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"]
+        cells = ["C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"]
         for c in cells:
             m = agg.get((kind, prof, loss, tr, c))
             if not m:
@@ -641,7 +848,11 @@ def analyze_files(
                 ul_s = f"{m['ul_mbps']:.2f}"
             else:
                 ok, s256_i, s1m_i, dl_r, ul_r, reasons = eval_gate(
-                    base, m, require_seek_gain=not is_reg, min_seeks=min_seeks
+                    base,
+                    m,
+                    require_seek_gain=not is_reg,
+                    min_seeks=min_seeks,
+                    require_zero_errs=(mode == "release"),
                 )
                 suite_pass[kind][c][1] += 1
                 if ok:
@@ -654,7 +865,7 @@ def analyze_files(
                 dl_s = f"{m['dl_mbps']:.2f} ({dl_r:.1f}%)"
                 ul_s = f"{m['ul_mbps']:.2f} ({ul_r:.1f}%)"
             out.append(
-                f"| {kind} | {prof} | {loss:.1f}% | {tr} | {c} | {m['s256_n']}/{m['s1m_n']} | {s256_s} | {m['s256_done95']}ms | {s1m_s} | {m['s1m_done95']}ms | {m['sim4_p95']}ms | {dl_s} | {ul_s} | {m['ul_start_p95']}ms | {m['dl_rpc_p95']}/{m['ul_rpc_p95']}ms | {m['img10']}/{m['img36']}ms | {m['cpu_total_ms']} | {m['heap_mb']:.1f}/{m['srv_mem_mb']:.1f} | {m['total_errs']} | {gate} |"
+                f"| {kind} | {prof} | {loss:.1f}% | {tr} | {c} | {m['s256_n']}/{m['s1m_n']} | {s256_s} | {m['s256_done95']}ms | {s1m_s} | {m['s1m_done95']}ms | {m['sim4_p95']}/{m['sim4_done95']}ms | {dl_s} | {ul_s} | {m['ul_start_p95']}ms | {m['dl_rpc_p95']}/{m['ul_rpc_p95']}ms | {m['img10']}/{m['img36']}ms | {m['cpu_total_ms']} | {m['heap_mb']:.1f}/{m['srv_mem_mb']:.1f} | {m['total_errs']} | {gate} |"
             )
 
     mode_hdr = "Release Promotion Gate" if mode == "release" else "Exploratory Subset Summary (NOT ELIGIBLE FOR PROMOTION)"
@@ -663,19 +874,14 @@ def analyze_files(
     for c in all_candidates:
         m4_p, m4_tot = suite_pass["matrix4"][c]
         t8_p, t8_tot = suite_pass["transports8"][c]
-        # For C2_IW10/C3_BOTH, transports8 checks listener LOWAT via C1_LOWAT; require C1_LOWAT regression suite for LOWAT cells
         if regression_only:
             ok = t8_tot > 0 and t8_p == t8_tot
             detail = f"transports8={t8_p}/{t8_tot}"
         elif require_both or mode == "release":
-            reg_ok = (t8_tot > 0 and t8_p == t8_tot) if c == "C1_LOWAT" else (
-                suite_pass["transports8"]["C1_LOWAT"][1] > 0
-                and suite_pass["transports8"]["C1_LOWAT"][0] == suite_pass["transports8"]["C1_LOWAT"][1]
-                if c == "C3_BOTH"
-                else True
-            )
+            # Every candidate (C1_LOWAT, C2_IW10, C3_BOTH) MUST pass its own transports8 regression suite!
+            reg_ok = t8_tot > 0 and t8_p == t8_tot
             ok = (m4_tot > 0 and m4_p == m4_tot) and reg_ok
-            detail = f"matrix4={m4_p}/{m4_tot}, transports8_lowat={suite_pass['transports8']['C1_LOWAT'][0]}/{suite_pass['transports8']['C1_LOWAT'][1]}"
+            detail = f"matrix4={m4_p}/{m4_tot}, transports8={t8_p}/{t8_tot}"
         else:
             ok = m4_tot > 0 and m4_p == m4_tot
             detail = f"matrix4={m4_p}/{m4_tot}"

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"runtime"
 	"runtime/metrics"
 	"sort"
@@ -540,6 +541,10 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		"dns_cache_hit_pct": hitPct,
 		"adblock_stats":     s.adblockMgr.Stats(),
 		"tcp_notsent_lowat": GetTCPLowatStatus(),
+		"first_chunk_iw10": func() bool {
+			v := strings.ToLower(strings.TrimSpace(os.Getenv("AETHER_FIRST_CHUNK_IW10")))
+			return v == "1" || v == "true" || v == "yes" || v == "on"
+		}(),
 		"cf_tunnel": func() CloudflaredStatus {
 			if s.cfMgr != nil {
 				return s.cfMgr.Status()

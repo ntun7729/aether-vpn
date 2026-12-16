@@ -58,6 +58,8 @@ type CellResult struct {
 	LowatConfigured int   `json:"lowat_configured_bytes"`
 	LowatEffective  int   `json:"lowat_effective_bytes"`
 	LowatSetErrors  int64 `json:"lowat_set_errors"`
+	IW10Effective   bool  `json:"iw10_effective"`
+	ServerStatsOK   bool  `json:"server_stats_ok"`
 
 	DLMbps     float64 `json:"dl_mbps"`
 	DLRPCMs    []int64 `json:"dl_rpc_ms"`
@@ -299,6 +301,7 @@ func waitTCPReady(addr string, timeout time.Duration) error {
 
 type serverStatsResp struct {
 	MemAllocMB      float64 `json:"mem_alloc_mb"`
+	FirstChunkIW10  bool    `json:"first_chunk_iw10"`
 	TCPNotsentLowat struct {
 		Supported       bool   `json:"supported"`
 		ConfiguredBytes int    `json:"configured_bytes"`
@@ -740,7 +743,6 @@ func runSingleCell(
 
 	wallT0 := time.Now()
 	carrier.EvictSharedH2All()
-	pktsBefore := readNetemShapedPackets()
 
 	srvCmd, err := startServerProcess(srvBin, port, lowatKB, iw10)
 	if err != nil {
@@ -748,6 +750,9 @@ func runSingleCell(
 		return res, fmt.Errorf("start server: %w", err)
 	}
 	defer stopServerProcess(srvCmd)
+
+	// Read netem counter AFTER waitTCPReady completes so readiness probe packets are excluded.
+	pktsBefore := readNetemShapedPackets()
 
 	var h3Proxy *nativeH3EdgeProxy
 	if isNativeH3Transport(transport) {
@@ -872,6 +877,7 @@ func runSingleCell(
 	// Simultaneous 4-connection cancellation -> immediate 256 KiB seek (timed from before Close).
 	for repIdx := 0; repIdx < sim4Count; repIdx++ {
 		var aborts [4]*session.Stream
+		var setupFails atomic.Int32
 		var awg sync.WaitGroup
 		for k := 0; k < 4; k++ {
 			awg.Add(1)
@@ -881,6 +887,7 @@ func runSingleCell(
 				ast, oerr := mgr.OpenStream(ctx, up.dataHost, up.dataPort)
 				cancel()
 				if oerr != nil {
+					setupFails.Add(1)
 					return
 				}
 				_ = ast.SetDeadline(time.Now().Add(15 * time.Second))
@@ -888,18 +895,29 @@ func runSingleCell(
 				binary.BigEndian.PutUint32(hdr[:], uint32(2*1024*1024))
 				if _, werr := ast.Write(hdr[:]); werr != nil {
 					_ = ast.Close()
+					setupFails.Add(1)
 					return
 				}
 				_ = ast.CloseWrite()
 				tmp := make([]byte, 32*1024)
 				if _, rerr := io.ReadFull(ast, tmp); rerr != nil {
 					_ = ast.Close()
+					setupFails.Add(1)
 					return
 				}
 				aborts[idx] = ast
 			}(k)
 		}
 		awg.Wait()
+		if setupFails.Load() > 0 {
+			for _, ast := range aborts {
+				if ast != nil {
+					_ = ast.Close()
+				}
+			}
+			res.Sim4Errs++
+			continue
+		}
 		sample, _, serr := measureSeekCancelAndReplace(
 			func() error {
 				for _, ast := range aborts {
@@ -1137,12 +1155,19 @@ func runSingleCell(
 		res.NetemPacketsShaped = pktsAfter - pktsBefore
 	}
 
-	// Capture server stats + TCP_NOTSENT_LOWAT effective status + resource deltas.
+	// Capture server stats + TCP_NOTSENT_LOWAT & IW10 effective status + resource deltas.
 	if st, serr := fetchServerStats(port); serr == nil {
+		res.ServerStatsOK = true
 		res.LowatConfigured = st.TCPNotsentLowat.ConfiguredBytes
 		res.LowatEffective = st.TCPNotsentLowat.EffectiveBytes
 		res.LowatSetErrors = int64(st.TCPNotsentLowat.SetErrors)
+		res.IW10Effective = st.FirstChunkIW10
 		res.ServerMemMB = st.MemAllocMB
+	} else {
+		res.ServerStatsOK = false
+		if res.SetupError == "" {
+			res.SetupError = fmt.Sprintf("fetchServerStats: %v", serr)
+		}
 	}
 	res.ClientCPUMs = procCPUMsSelf() - cpuCli0
 	res.ServerCPUMs = procCPUMsPID(srvCmd.Process.Pid) - cpuSrv0

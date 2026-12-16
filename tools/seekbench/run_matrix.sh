@@ -15,7 +15,11 @@ OUT_DIR="${OUT_DIR:-/tmp/aether-seekbench-out}"
 MODE="${1:-matrix4}" # matrix4 | transports8 | smoke | h3smoke
 PORT="${PORT:-19443}"
 UDP_PORT="${UDP_PORT:-19444}"
-BUILD_SHA="${BUILD_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD)}"
+BUILD_SHA_RAW="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+  BUILD_SHA_RAW="${BUILD_SHA_RAW}-dirty"
+fi
+BUILD_SHA="${BUILD_SHA:-$BUILD_SHA_RAW}"
 
 mkdir -p "$OUT_DIR"
 
@@ -103,6 +107,7 @@ fi
 
 if [[ "$MODE" == "matrix4" ]]; then
   OUT_FILE="${OUT_FILE:-$OUT_DIR/raw_matrix4.jsonl}"
+  rm -f "$OUT_FILE"
   MANIFEST_FILE="${MANIFEST_FILE:-$OUT_DIR/manifest_matrix4.json}"
   PROFILES="${PROFILES:-100m_60ms:100:60 16m_40ms:16:40}"
   LOSSES="${LOSSES:-0 0.5 1 2}"
@@ -139,8 +144,9 @@ for pspec in profiles.split():
                         "require_shaped_packets": True,
                         "min_seeks256": int(s256),
                         "min_seeks1m": int(s1m),
-                        "min_dl_rpcs": 1,
-                        "min_ul_rpcs": 1,
+                        "min_dl_rpcs": 5,
+                        "min_ul_rpcs": 5,
+                        "expected_ul_startup_attempts": 5,
                     })
 with open(mpath, "w") as f:
     json.dump({"build_sha": sha, "require_both": False, "runs": runs}, f, indent=2)
@@ -181,6 +187,7 @@ fi
 
 if [[ "$MODE" == "transports8" ]]; then
   OUT_FILE="${OUT_FILE:-$OUT_DIR/raw_transports8.jsonl}"
+  rm -f "$OUT_FILE"
   MANIFEST_FILE="${MANIFEST_FILE:-$OUT_DIR/manifest_transports8.json}"
   PROFILES="${PROFILES:-16m_40ms:16:40}"
   LOSSES="${LOSSES:-0 1}"
@@ -217,7 +224,7 @@ for pspec in profiles.split():
             tr = tspec.split(':')[0]
             for rep in reps.split():
                 seed = 424242 if rep == "1" else 848484
-                cells = ("C0_BASE", "C1_LOWAT") if rep == "1" else ("C1_LOWAT", "C0_BASE")
+                cells = ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH") if rep == "1" else ("C3_BOTH", "C2_IW10", "C1_LOWAT", "C0_BASE")
                 for c in cells:
                     runs.append({
                         "kind": "transports8",
@@ -231,8 +238,9 @@ for pspec in profiles.split():
                         "require_shaped_packets": True,
                         "min_seeks256": 20,
                         "min_seeks1m": 10,
-                        "min_dl_rpcs": 1,
-                        "min_ul_rpcs": 1,
+                        "min_dl_rpcs": 5,
+                        "min_ul_rpcs": 5,
+                        "expected_ul_startup_attempts": 5,
                     })
 with open(mpath, "w") as f:
     json.dump({"build_sha": sha, "require_both": False, "runs": runs}, f, indent=2)
@@ -248,10 +256,10 @@ PY
         for rep in $REPS; do
           if [[ "$rep" == "1" ]]; then
             seed=424242
-            cells=("C0_BASE:0:false" "C1_LOWAT:128:false")
+            cells=("C0_BASE:0:false" "C1_LOWAT:128:false" "C2_IW10:0:true" "C3_BOTH:128:true")
           else
             seed=848484
-            cells=("C1_LOWAT:128:false" "C0_BASE:0:false")
+            cells=("C3_BOTH:128:true" "C2_IW10:0:true" "C1_LOWAT:128:false" "C0_BASE:0:false")
           fi
           oidx=0
           for cspec in "${cells[@]}"; do
