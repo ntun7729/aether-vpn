@@ -16,6 +16,38 @@ import math
 import sys
 from collections import defaultdict
 
+# Canonical agreed release plan matching tools/seekbench/run_matrix.sh.
+# A candidate may only receive PROMOTABLE in release mode when a single build-pinned manifest
+# and matching JSONL records satisfy EVERY required slice across both suites.
+RELEASE_PLAN = {
+    "matrix4": {
+        "profiles": ("100m_60ms", "16m_40ms"),
+        "losses": (0.0, 0.5, 1.0, 2.0),
+        "transports": ("spectra", "quanta"),
+        "cells": ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"),
+        "min_reps": 2,
+    },
+    "transports8": {
+        "profiles": ("16m_40ms",),
+        "losses": (0.0, 1.0),
+        "transports": (
+            "spectra",
+            "spectra_split",
+            "quanta",
+            "spectra_h3",
+            "h3_native",
+            "strata",
+            "phantom",
+            "vortex",
+            "helix",
+            "ws",
+            "h3_fallback",
+        ),
+        "cells": ("C0_BASE", "C1_LOWAT"),
+        "min_reps": 2,
+    },
+}
+
 
 def is_pos_finite(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0.0
@@ -61,8 +93,60 @@ def pair_key(r):
     )
 
 
-def validate_records(records, manifest=None, min_seeks=200, require_both=False, regression_only=False):
+def validate_release_plan(manifest, by_key, plan=None):
+    """Validate that a single build-pinned manifest + matched records cover the full release plan."""
+    plan = plan or RELEASE_PLAN
     errors = []
+    if not manifest:
+        errors.append("release mode requires a build-pinned --manifest covering both matrix4 and transports8 suites")
+        return errors
+    build_sha = str(manifest.get("build_sha", "")).strip()
+    if not build_sha:
+        errors.append("release mode manifest missing non-empty build_sha")
+
+    manifest_runs = manifest.get("runs") or []
+    manifest_reps = defaultdict(set)
+    for entry in manifest_runs:
+        ek = row_key(entry)
+        manifest_reps[(ek[0], ek[1], ek[2], ek[3], ek[6])].add((ek[4], ek[5]))
+
+    record_reps = defaultdict(set)
+    for rk in by_key.keys():
+        record_reps[(rk[0], rk[1], rk[2], rk[3], rk[6])].add((rk[4], rk[5]))
+
+    for kind, spec in plan.items():
+        min_reps = int(spec["min_reps"])
+        for prof in spec["profiles"]:
+            for loss in spec["losses"]:
+                loss_r = round(float(loss), 4)
+                for tr in spec["transports"]:
+                    for cell in spec["cells"]:
+                        sk = (kind, prof, loss_r, tr, cell)
+                        m_cnt = len(manifest_reps.get(sk, set()))
+                        r_cnt = len(record_reps.get(sk, set()))
+                        if m_cnt < min_reps:
+                            errors.append(
+                                f"release plan manifest incomplete for {sk}: {m_cnt} reps < required {min_reps}"
+                            )
+                        elif r_cnt < min_reps:
+                            errors.append(
+                                f"release plan records incomplete for {sk}: {r_cnt} reps < required {min_reps}"
+                            )
+    return errors
+
+
+def validate_records(
+    records,
+    manifest=None,
+    min_seeks=200,
+    require_both=False,
+    regression_only=False,
+    mode="release",
+    release_plan=None,
+):
+    errors = []
+    if mode not in ("release", "exploratory"):
+        return [f"invalid mode {mode!r} (expected 'release' or 'exploratory')"]
     if not records:
         return ["no records supplied"]
 
@@ -200,7 +284,13 @@ def validate_records(records, manifest=None, min_seeks=200, require_both=False, 
         if missing_cells:
             errors.append(f"matched pair {pk} missing cells {missing_cells}")
 
-    if require_both:
+    if mode == "release":
+        if regression_only:
+            errors.append("release mode cannot run with --regression-only; both matrix4 and transports8 suites are required")
+        else:
+            errors.extend(validate_release_plan(manifest, by_key, plan=release_plan))
+
+    if require_both or mode == "release":
         if "matrix4" not in kinds_present:
             errors.append("require-both: missing tuning suite (kind='matrix4')")
         if "transports8" not in kinds_present:
@@ -394,25 +484,39 @@ def eval_gate(base, cand, require_seek_gain=True, min_seeks=200):
     return (len(reasons) == 0), s256_imp, s1m_imp, eff_dl_ret, eff_ul_ret, reasons
 
 
-def analyze_files(paths, manifest_path=None, regression_only=False, require_both=False, min_seeks=200):
+def analyze_files(
+    paths,
+    manifest_path=None,
+    regression_only=False,
+    require_both=False,
+    min_seeks=200,
+    mode="release",
+    release_plan=None,
+):
     manifest = None
     if manifest_path:
-        with open(manifest_path) as mf:
-            manifest = json.load(mf)
+        try:
+            with open(manifest_path) as mf:
+                manifest = json.load(mf)
+        except (OSError, json.JSONDecodeError) as e:
+            return 2, f"INCOMPLETE\n- manifest {manifest_path}: {e}\n"
         if manifest.get("require_both"):
             require_both = True
 
     records = []
     for p in paths:
-        with open(p) as f:
-            for lineno, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    records.append(json.loads(line))
-                except json.JSONDecodeError as e:
-                    return 2, f"INCOMPLETE\n- {p}:{lineno}: invalid JSON ({e})\n"
+        try:
+            with open(p) as f:
+                for lineno, line in enumerate(f, 1):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        records.append(json.loads(line))
+                    except json.JSONDecodeError as e:
+                        return 2, f"INCOMPLETE\n- {p}:{lineno}: invalid JSON ({e})\n"
+        except OSError as e:
+            return 2, f"INCOMPLETE\n- {p}: {e}\n"
 
     val_errors = validate_records(
         records,
@@ -420,6 +524,8 @@ def analyze_files(paths, manifest_path=None, regression_only=False, require_both
         min_seeks=min_seeks,
         require_both=require_both,
         regression_only=regression_only,
+        mode=mode,
+        release_plan=release_plan,
     )
     if val_errors:
         lines = ["INCOMPLETE", "Validation failed; refusing to evaluate promotion gate:"]
@@ -468,7 +574,8 @@ def analyze_files(paths, manifest_path=None, regression_only=False, require_both
                 f"| {kind} | {prof} | {loss:.1f}% | {tr} | {c} | {m['s256_n']}/{m['s1m_n']} | {s256_s} | {m['s256_done95']}ms | {s1m_s} | {m['s1m_done95']}ms | {m['sim4_p95']}ms | {dl_s} | {ul_s} | {m['ul_start_p95']}ms | {m['dl_rpc_p95']}/{m['ul_rpc_p95']}ms | {m['img10']}/{m['img36']}ms | {m['cpu_total_ms']} | {m['heap_mb']:.1f}/{m['srv_mem_mb']:.1f} | {m['total_errs']} | {gate} |"
             )
 
-    out.append("\n### Cell Gate Summary (Strict Per-Profile & Dual-Suite Rule)")
+    mode_hdr = "Release Promotion Gate" if mode == "release" else "Exploratory Subset Summary (NOT ELIGIBLE FOR PROMOTION)"
+    out.append(f"\n### Cell Gate Summary ({mode_hdr})")
     all_candidates = ["C1_LOWAT"] if regression_only else ["C1_LOWAT", "C2_IW10", "C3_BOTH"]
     for c in all_candidates:
         m4_p, m4_tot = suite_pass["matrix4"][c]
@@ -477,7 +584,7 @@ def analyze_files(paths, manifest_path=None, regression_only=False, require_both
         if regression_only:
             ok = t8_tot > 0 and t8_p == t8_tot
             detail = f"transports8={t8_p}/{t8_tot}"
-        elif require_both:
+        elif require_both or mode == "release":
             reg_ok = (t8_tot > 0 and t8_p == t8_tot) if c == "C1_LOWAT" else (
                 suite_pass["transports8"]["C1_LOWAT"][1] > 0
                 and suite_pass["transports8"]["C1_LOWAT"][0] == suite_pass["transports8"]["C1_LOWAT"][1]
@@ -489,7 +596,10 @@ def analyze_files(paths, manifest_path=None, regression_only=False, require_both
         else:
             ok = m4_tot > 0 and m4_p == m4_tot
             detail = f"matrix4={m4_p}/{m4_tot}"
-        verdict = "PROMOTABLE (ALL PROFILES PASS)" if ok else "REJECTED (HOLD DEFAULT OFF)"
+        if mode == "exploratory":
+            verdict = "EXPLORATORY (SUBSET PASSED — NOT PROMOTABLE)" if ok else "EXPLORATORY (REJECTED)"
+        else:
+            verdict = "PROMOTABLE (ALL PROFILES PASS)" if ok else "REJECTED (HOLD DEFAULT OFF)"
         out.append(f"- `{c}`: {detail} -> **{verdict}**")
 
     return 0, "\n".join(out) + "\n"
@@ -498,8 +608,14 @@ def analyze_files(paths, manifest_path=None, regression_only=False, require_both
 def main():
     ap = argparse.ArgumentParser(description="Strict fail-closed analyzer for tools/seekbench JSONL outputs")
     ap.add_argument("files", nargs="+", help="One or more raw JSONL result files")
-    ap.add_argument("--manifest", help="Expected run manifest JSON file")
-    ap.add_argument("--regression-only", action="store_true", help="Evaluate regression suite only (C0 vs C1)")
+    ap.add_argument("--manifest", help="Expected run manifest JSON file (required in release mode)")
+    ap.add_argument(
+        "--mode",
+        choices=("release", "exploratory"),
+        default="release",
+        help="release (default, requires full build-pinned plan) or exploratory (subset only, never prints PROMOTABLE)",
+    )
+    ap.add_argument("--regression-only", action="store_true", help="Evaluate regression suite only (exploratory mode)")
     ap.add_argument("--require-both", action="store_true", help="Require both matrix4 and transports8 suites to pass")
     ap.add_argument("--min-seeks", type=int, default=200, help="Minimum pooled completed seeks per size for tuning mode")
     args = ap.parse_args()
@@ -510,6 +626,7 @@ def main():
         regression_only=args.regression_only,
         require_both=args.require_both,
         min_seeks=args.min_seeks,
+        mode=args.mode,
     )
     sys.stdout.write(text)
     sys.exit(code)

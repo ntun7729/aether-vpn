@@ -65,6 +65,113 @@ def make_valid_row(
     }
 
 
+def make_full_release_dataset(
+    build_sha="abc1234",
+    skip_transport=None,
+    skip_loss=None,
+    truncate_manifest_to=None,
+):
+    """Builds a complete build-pinned dataset covering the entire analyze.RELEASE_PLAN."""
+    rows = []
+    manifest_runs = []
+    seeds = [(1, 424242), (2, 848484)]
+
+    # matrix4: all profiles x all losses x all transports x all 4 cells x 2 reps (100+100 = 200 seeks/size)
+    m4 = analyze.RELEASE_PLAN["matrix4"]
+    for prof in m4["profiles"]:
+        for loss in m4["losses"]:
+            if skip_loss is not None and round(float(loss), 4) == round(float(skip_loss), 4):
+                continue
+            for tr in m4["transports"]:
+                for rep, seed in seeds:
+                    for cell in m4["cells"]:
+                        ttfb = 60 if cell in ("C1_LOWAT", "C3_BOTH") else 100
+                        done = 180 if cell in ("C1_LOWAT", "C3_BOTH") else 200
+                        rows.append(
+                            make_valid_row(
+                                kind="matrix4",
+                                profile=prof,
+                                loss_pct=loss,
+                                transport=tr,
+                                rep=rep,
+                                seed=seed,
+                                cell=cell,
+                                build_sha=build_sha,
+                                ttfb=ttfb,
+                                done=done,
+                                n_seeks=100,
+                            )
+                        )
+                        manifest_runs.append(
+                            {
+                                "kind": "matrix4",
+                                "profile": prof,
+                                "loss_pct": loss,
+                                "transport": tr,
+                                "rep": rep,
+                                "seed": seed,
+                                "cell": cell,
+                                "expected_proto": "HTTP/2.0",
+                                "require_shaped_packets": True,
+                                "min_seeks256": 100,
+                                "min_seeks1m": 100,
+                                "min_dl_rpcs": 200,
+                                "min_ul_rpcs": 200,
+                            }
+                        )
+
+    # transports8: all profiles x all losses x all 11 regression specs x C0/C1 x 2 reps
+    t8 = analyze.RELEASE_PLAN["transports8"]
+    for prof in t8["profiles"]:
+        for loss in t8["losses"]:
+            for tr in t8["transports"]:
+                if skip_transport is not None and tr == skip_transport:
+                    continue
+                exp_proto = "HTTP/3.0" if tr in ("h3_native", "spectra_h3", "quanta_h3") else "HTTP/2.0"
+                for rep, seed in seeds:
+                    for cell in t8["cells"]:
+                        rows.append(
+                            make_valid_row(
+                                kind="transports8",
+                                profile=prof,
+                                loss_pct=loss,
+                                transport=tr,
+                                rep=rep,
+                                seed=seed,
+                                cell=cell,
+                                build_sha=build_sha,
+                                ttfb=100,
+                                done=200,
+                                n_seeks=20,
+                                negotiated_proto=exp_proto,
+                            )
+                        )
+                        manifest_runs.append(
+                            {
+                                "kind": "transports8",
+                                "profile": prof,
+                                "loss_pct": loss,
+                                "transport": tr,
+                                "rep": rep,
+                                "seed": seed,
+                                "cell": cell,
+                                "expected_proto": exp_proto,
+                                "require_shaped_packets": True,
+                                "min_seeks256": 20,
+                                "min_seeks1m": 20,
+                                "min_dl_rpcs": 200,
+                                "min_ul_rpcs": 200,
+                            }
+                        )
+
+    if truncate_manifest_to is not None:
+        manifest_runs = manifest_runs[:truncate_manifest_to]
+        rows = rows[:truncate_manifest_to]
+
+    manifest = {"build_sha": build_sha, "require_both": True, "runs": manifest_runs}
+    return rows, manifest
+
+
 def make_full_valid_dataset():
     rows = []
     manifest_runs = []
@@ -144,11 +251,61 @@ class AnalyzeStrictGateTests(unittest.TestCase):
             return analyze.analyze_files([jpath], manifest_path=mpath, **kwargs)
 
     def test_valid_complete_dataset_promotes_passing_cell(self):
-        rows, manifest = make_full_valid_dataset()
-        code, out = self.run_analyzer(rows, manifest=manifest)
+        rows, manifest = make_full_release_dataset()
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
         self.assertEqual(code, 0, out)
-        self.assertIn("`C1_LOWAT`: matrix4=1/1, transports8_lowat=1/1 -> **PROMOTABLE (ALL PROFILES PASS)**", out)
-        self.assertIn("`C2_IW10`: matrix4=0/1", out)
+        self.assertIn("`C1_LOWAT`: matrix4=16/16, transports8_lowat=22/22 -> **PROMOTABLE (ALL PROFILES PASS)**", out)
+        self.assertIn("`C2_IW10`: matrix4=0/16", out)
+
+    def test_rejects_codex_six_row_synthetic_subset_in_release_mode(self):
+        # Exact Round 13 Codex repro: 6 synthetic rows with require_both=True must fail closed!
+        rows = []
+        for kind, count in [("matrix4", 4), ("transports8", 2)]:
+            for c in ["C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"][:count]:
+                base = c == "C0_BASE"
+                rows.append(
+                    make_valid_row(
+                        kind=kind,
+                        cell=c,
+                        n_seeks=200,
+                        ttfb=100 if base else 50,
+                        done=200 if base else 100,
+                    )
+                )
+        code, out = self.run_analyzer(rows, require_both=True)
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+        self.assertNotIn("PROMOTABLE", out)
+
+        # In exploratory mode, valid subset passes integrity checks but MUST print EXPLORATORY, never PROMOTABLE!
+        code_exp, out_exp = self.run_analyzer(rows, require_both=True, mode="exploratory")
+        self.assertEqual(code_exp, 0, out_exp)
+        self.assertIn("EXPLORATORY", out_exp)
+        self.assertNotIn("-> **PROMOTABLE", out_exp)
+
+    def test_rejects_truncated_manifest_in_release_mode(self):
+        rows, manifest = make_full_release_dataset(truncate_manifest_to=12)
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+        self.assertIn("release plan manifest incomplete", out)
+        self.assertNotIn("PROMOTABLE", out)
+
+    def test_rejects_missing_transport_in_transports8_release_plan(self):
+        rows, manifest = make_full_release_dataset(skip_transport="h3_native")
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+        self.assertIn("h3_native", out)
+        self.assertNotIn("PROMOTABLE", out)
+
+    def test_rejects_missing_loss_level_in_release_plan(self):
+        rows, manifest = make_full_release_dataset(skip_loss=2.0)
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+        self.assertEqual(code, 2, out)
+        self.assertIn("INCOMPLETE", out)
+        self.assertIn("2.0", out)
+        self.assertNotIn("PROMOTABLE", out)
 
     def test_rejects_codex_partial12_repro(self):
         rows = []
@@ -252,10 +409,11 @@ class AnalyzeStrictGateTests(unittest.TestCase):
             if r["kind"] == "matrix4" and r["cell"] == "C1_LOWAT":
                 r["seek256_ttfb_ms"] = [50] * 100
                 r["seek256_done_ms"] = [350] * 100  # +75% worse than baseline 200ms!
-        code, out = self.run_analyzer(rows, manifest=manifest)
+        code, out = self.run_analyzer(rows, manifest=manifest, mode="exploratory")
         self.assertEqual(code, 0, out)
         self.assertIn("s256_done95=350ms>225ms", out)
         self.assertIn("`C1_LOWAT`: matrix4=0/1", out)
+        self.assertNotIn("-> **PROMOTABLE", out)
 
     def test_rejects_promotion_without_regression_suite(self):
         rows, _ = make_full_valid_dataset()
