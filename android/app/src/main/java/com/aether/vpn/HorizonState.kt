@@ -21,6 +21,132 @@ enum class ConnectionPhase {
     DISCONNECTING
 }
 
+@Immutable
+data class PendingRouteSwitch(
+    val confirmedPrimaryId: String = "",
+    val confirmedPrimaryUrl: String = "",
+    val confirmedFallbackId: String = "",
+    val confirmedFallbackUrl: String = "",
+    val targetId: String = "",
+    val targetUrl: String = "",
+    val commandId: Long = 0L,
+    val startedAtMs: Long = 0L
+)
+
+fun encodePendingRouteSwitch(pending: PendingRouteSwitch?): String {
+    if (pending == null) return ""
+    return JSONObject().apply {
+        put("confirmed_primary_id", pending.confirmedPrimaryId)
+        put("confirmed_primary_url", pending.confirmedPrimaryUrl)
+        put("confirmed_fallback_id", pending.confirmedFallbackId)
+        put("confirmed_fallback_url", pending.confirmedFallbackUrl)
+        put("target_id", pending.targetId)
+        put("target_url", pending.targetUrl)
+        put("command_id", pending.commandId)
+        put("started_at_ms", pending.startedAtMs)
+    }.toString()
+}
+
+fun decodePendingRouteSwitch(raw: String?): PendingRouteSwitch? {
+    val clean = raw?.trim().orEmpty()
+    if (clean.isEmpty()) return null
+    return try {
+        val j = JSONObject(clean)
+        val targetUrl = j.optNonNullString("target_url", "").trim()
+        val confPrimary = j.optNonNullString("confirmed_primary_url", "").trim()
+        if (targetUrl.isEmpty() && confPrimary.isEmpty()) return null
+        PendingRouteSwitch(
+            confirmedPrimaryId = j.optNonNullString("confirmed_primary_id", "").trim(),
+            confirmedPrimaryUrl = confPrimary,
+            confirmedFallbackId = j.optNonNullString("confirmed_fallback_id", "").trim(),
+            confirmedFallbackUrl = j.optNonNullString("confirmed_fallback_url", "").trim(),
+            targetId = j.optNonNullString("target_id", "").trim(),
+            targetUrl = targetUrl,
+            commandId = j.optLong("command_id", 0L),
+            startedAtMs = j.optLong("started_at_ms", 0L)
+        )
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+/**
+ * Snapshots both confirmed endpoint IDs and URLs before switching routes.
+ * If another unconfirmed switch is already pending, preserves the original confirmed pair so
+ * chained failed switches still roll back cleanly to the last confirmed primary + fallback.
+ */
+fun beginRouteSwitch(
+    cfg: AetherConfig,
+    targetNode: ServerNode,
+    commandId: Long,
+    existingPending: PendingRouteSwitch? = null,
+    nowMs: Long = System.currentTimeMillis()
+): Pair<AetherConfig, PendingRouteSwitch> {
+    val confPrimaryUrl = existingPending?.confirmedPrimaryUrl ?: cfg.primaryUrl.trim()
+    val confFallbackUrl = existingPending?.confirmedFallbackUrl ?: cfg.fallbackUrl.trim()
+    val confPrimaryId = existingPending?.confirmedPrimaryId ?: cfg.savedNodes
+        .firstOrNull { it.url.trim().equals(confPrimaryUrl, ignoreCase = true) }?.id.orEmpty()
+    val confFallbackId = existingPending?.confirmedFallbackId ?: cfg.savedNodes
+        .firstOrNull { it.url.trim().equals(confFallbackUrl, ignoreCase = true) }?.id.orEmpty()
+
+    val nextPrimary = targetNode.url.trim()
+    val nextFallback = when {
+        confPrimaryUrl.isNotBlank() && !confPrimaryUrl.equals(nextPrimary, ignoreCase = true) -> confPrimaryUrl
+        confFallbackUrl.isNotBlank() && !confFallbackUrl.equals(nextPrimary, ignoreCase = true) -> confFallbackUrl
+        else -> ""
+    }
+
+    val pending = PendingRouteSwitch(
+        confirmedPrimaryId = confPrimaryId,
+        confirmedPrimaryUrl = confPrimaryUrl,
+        confirmedFallbackId = confFallbackId,
+        confirmedFallbackUrl = confFallbackUrl,
+        targetId = targetNode.id,
+        targetUrl = nextPrimary,
+        commandId = commandId,
+        startedAtMs = nowMs
+    )
+    return cfg.copy(primaryUrl = nextPrimary, fallbackUrl = nextFallback) to pending
+}
+
+/**
+ * Restores BOTH confirmed primaryUrl and fallbackUrl (resolving saved IDs after activity recreation
+ * or edits) while preserving all unrelated newer edits or newer remote revisions in currentCfg.
+ */
+fun rollbackRouteSwitch(currentCfg: AetherConfig, pending: PendingRouteSwitch): AetherConfig {
+    val resolvedPrimary = pending.confirmedPrimaryId
+        .takeIf { it.isNotBlank() }
+        ?.let { id -> currentCfg.savedNodes.firstOrNull { it.id == id }?.url?.trim() }
+        ?.takeIf { it.isNotBlank() }
+        ?: pending.confirmedPrimaryUrl.trim()
+    val resolvedFallbackRaw = pending.confirmedFallbackId
+        .takeIf { it.isNotBlank() }
+        ?.let { id -> currentCfg.savedNodes.firstOrNull { it.id == id }?.url?.trim() }
+        ?.takeIf { it.isNotBlank() }
+        ?: pending.confirmedFallbackUrl.trim()
+    val resolvedFallback = if (resolvedFallbackRaw.equals(resolvedPrimary, ignoreCase = true)) {
+        ""
+    } else {
+        resolvedFallbackRaw
+    }
+    return currentCfg.copy(
+        primaryUrl = resolvedPrimary,
+        fallbackUrl = resolvedFallback
+    )
+}
+
+fun resolvePreviousConfirmedNode(cfg: AetherConfig, pending: PendingRouteSwitch?): ServerNode? {
+    if (pending == null || pending.confirmedPrimaryUrl.isBlank()) return null
+    val byId = pending.confirmedPrimaryId.takeIf { it.isNotBlank() }?.let { id ->
+        cfg.savedNodes.firstOrNull { it.id == id }
+    }
+    if (byId != null) return byId
+    val byUrl = cfg.savedNodes.firstOrNull { it.url.trim().equals(pending.confirmedPrimaryUrl.trim(), ignoreCase = true) }
+    if (byUrl != null) return byUrl
+    val host = try { URI(pending.confirmedPrimaryUrl).host ?: pending.confirmedPrimaryUrl } catch (_: Throwable) { pending.confirmedPrimaryUrl }
+    return ServerNode(id = pending.confirmedPrimaryId.ifBlank { "prev_confirmed" }, name = host, url = pending.confirmedPrimaryUrl)
+}
+
 /**
  * Shared service-layer snapshot published atomically by AetherVpnService and consumed
  * by Home, foreground notification, Quick Settings tile, and home-screen widget.
@@ -29,6 +155,8 @@ enum class ConnectionPhase {
 data class ServiceStateSnapshot(
     val commandId: Long = 0L,
     val networkGen: Long = 0L,
+    val pendingRoamGen: Long = 0L,
+    val confirmedRoamGen: Long = 0L,
     val serviceRunning: Boolean = false,
     val tunnelReady: Boolean = false,
     val connecting: Boolean = false,
@@ -104,8 +232,16 @@ data class HorizonTelemetrySample(
     val effectiveAppQuicReason: String = "",
     val nativeDatagramsActive: Boolean = false,
     val tunBacklogUs: Long = 0L,
+    val tunInboundInjectUs: Long = 0L,
+    val tunOutboundWriteUs: Long = 0L,
     val clientAdmissionUs: Long = 0L,
+    val staleGenDrops: Long = 0L,
     val udpSendErrors: Map<String, Long> = emptyMap(),
+    val roamCommandId: Long = 0L,
+    val roamGeneration: Long = 0L,
+    val roamConfirmedGeneration: Long = 0L,
+    val roamState: String = "",
+    val pathReady: Boolean = true,
     val downHistory60: List<Float> = emptyList(),
     val upHistory60: List<Float> = emptyList(),
     val historySamples: Int = 0,
@@ -248,10 +384,27 @@ fun humanCarrierLabel(activeTransportRaw: String, realityActive: Boolean = false
 }
 
 /**
- * Resolves the saved alias for the currently selected route.
+ * Resolves the saved alias for the currently selected route, or the actual connected endpoint
+ * when the tunnel connected to a fallback endpoint instead of primaryUrl.
  * Never infers a country from an edge IP.
  */
-fun resolveSavedRouteAlias(cfg: AetherConfig): String {
+fun resolveSavedRouteAlias(cfg: AetherConfig, connectedEndpoint: String = ""): String {
+    val cleanConnected = connectedEndpoint.trim()
+    val useConnected = cleanConnected.isNotBlank() &&
+        !cleanConnected.equals("connected", ignoreCase = true) &&
+        !cleanConnected.equals("disconnected", ignoreCase = true)
+    if (useConnected) {
+        val matchedConn = cfg.savedNodes.firstOrNull { node ->
+            val nu = node.url.trim()
+            if (nu.equals(cleanConnected, ignoreCase = true)) return@firstOrNull true
+            val nh = try { URI(nu).host.orEmpty() } catch (_: Throwable) { "" }
+            val ch = try { URI(cleanConnected).host.orEmpty() } catch (_: Throwable) { cleanConnected }
+            nh.isNotBlank() && nh.equals(ch, ignoreCase = true)
+        }
+        if (matchedConn != null && matchedConn.name.isNotBlank()) return matchedConn.name.trim()
+        val connHost = try { URI(cleanConnected).host?.takeIf { it.isNotBlank() } ?: cleanConnected } catch (_: Throwable) { cleanConnected }
+        return connHost
+    }
     val activeUrl = cfg.primaryUrl.trim().ifBlank { cfg.fallbackUrl.trim() }
     if (activeUrl.isBlank()) return "No server selected"
     val saved = cfg.savedNodes.firstOrNull { it.url.trim().equals(activeUrl, ignoreCase = true) }
@@ -443,22 +596,37 @@ fun resolveDisplayState(
     serverSyncFailed: Boolean = false
 ): AetherDisplayState {
     val usable = hasUsableProfile(cfg)
-    val routeAlias = resolveSavedRouteAlias(cfg)
     val sanitizedErr = sanitizeConnectionError(service.lastError)
+
+    // Go core handoff readiness gating: an active old instance with stale transport/carrier/RTT
+    // MUST NOT produce Connected while a roam transition is still pending or failed!
+    val roamPending = service.reconnecting ||
+        telemetry.roamState.equals("reconnecting", ignoreCase = true) ||
+        (service.pendingRoamGen > 0L && telemetry.roamConfirmedGeneration < service.pendingRoamGen) ||
+        (telemetry.running && !telemetry.pathReady && !telemetry.roamState.equals("failed", ignoreCase = true))
+    val roamFailed = telemetry.running && telemetry.roamState.equals("failed", ignoreCase = true)
 
     val phase = when {
         !usable && !service.serviceRunning && !service.connecting -> ConnectionPhase.NO_PROFILE
         service.disconnecting -> ConnectionPhase.DISCONNECTING
         service.networkOffline && (service.serviceRunning || service.connecting || service.reconnecting) -> ConnectionPhase.OFFLINE
-        service.reconnecting -> ConnectionPhase.RECONNECTING
+        roamFailed -> ConnectionPhase.FAILED
+        roamPending -> ConnectionPhase.RECONNECTING
         service.connecting && !telemetry.running -> ConnectionPhase.CONNECTING
-        telemetry.running || (service.serviceRunning && service.tunnelReady) -> ConnectionPhase.CONNECTED
+        (telemetry.running && telemetry.pathReady) || (service.serviceRunning && service.tunnelReady && !roamPending) -> ConnectionPhase.CONNECTED
         sanitizedErr != null -> ConnectionPhase.FAILED
         else -> ConnectionPhase.DISCONNECTED
     }
 
     val isConnected = phase == ConnectionPhase.CONNECTED
-    val readinessKnown = telemetry.activeTransport.isNotBlank() || telemetry.carriers > 0 || telemetry.rttMs > 0L
+    // When connected, display the actual connected route (including if fallback connected instead of primary!)
+    val routeAlias = if (isConnected) {
+        resolveSavedRouteAlias(cfg, telemetry.endpoint)
+    } else {
+        resolveSavedRouteAlias(cfg)
+    }
+    val readinessKnown = isConnected && telemetry.pathReady &&
+        (telemetry.activeTransport.isNotBlank() || telemetry.carriers > 0 || telemetry.rttMs > 0L)
 
     val appliedApps = if (isConnected && appliedBypassApps != null) appliedBypassApps else cfg.bypassApps
     val appliedMode = if (isConnected && appliedSplitAppMode != null) appliedSplitAppMode else cfg.splitAppMode
@@ -712,7 +880,8 @@ fun buildRedactedDiagnosticsExport(
         appendLine("App QUIC selected/effective: ${telemetry.selectedAppQuicMode.ifBlank { cfg.quicMode }} / ${telemetry.effectiveAppQuicMode.ifBlank { "unknown" }}")
         appendLine("Native datagrams active: ${telemetry.nativeDatagramsActive}")
         appendLine("RTT / Jitter: ${if (telemetry.rttMs > 0) "${telemetry.rttMs} ms" else "—"} / ${if (telemetry.jitterMs > 0) "${telemetry.jitterMs} ms" else "—"}")
-        appendLine("TUN backlog / Client admission: ${telemetry.tunBacklogUs} us / ${telemetry.clientAdmissionUs} us")
+        appendLine("TUN inbound / outbound / admission: ${telemetry.tunInboundInjectUs} us / ${telemetry.tunOutboundWriteUs} us / ${telemetry.clientAdmissionUs} us")
+        appendLine("Roam state / gen / confirmed / ready: ${telemetry.roamState.ifBlank { "steady" }} / ${telemetry.roamGeneration} / ${telemetry.roamConfirmedGeneration} / ${telemetry.pathReady}")
         appendLine("UDP send errors: $udpErrs")
         appendLine("Traffic scope: ${display.trafficScopeSummary}")
         appendLine("Domain mode: ${cfg.domainMode}")
@@ -766,6 +935,27 @@ fun parseHorizonTelemetryJson(raw: String, running: Boolean): HorizonTelemetrySa
             }
         }
 
+        fun extractHistP95OrLast(key: String): Long {
+            val obj = j.optJSONObject(key)
+            if (obj != null) {
+                val p95 = obj.optLong("p95_us", 0L)
+                return if (p95 > 0L) p95 else obj.optLong("last_us", 0L)
+            }
+            return j.optLong(key, 0L)
+        }
+
+        val hasPathReadyField = j.has("path_ready") && !j.isNull("path_ready")
+        val parsedRoamState = j.optNonNullString("roam_state", "")
+        val parsedRoamGen = j.optLong("roam_generation", 0L)
+        val parsedRoamConfGen = j.optLong("roam_confirmed_generation", 0L)
+        val parsedPathReady = if (hasPathReadyField) {
+            j.optBoolean("path_ready", false)
+        } else {
+            !parsedRoamState.equals("reconnecting", ignoreCase = true) &&
+                !parsedRoamState.equals("failed", ignoreCase = true) &&
+                parsedRoamConfGen >= parsedRoamGen
+        }
+
         HorizonTelemetrySample(
             running = true,
             endpoint = j.optNonNullString("endpoint", ""),
@@ -776,20 +966,28 @@ fun parseHorizonTelemetryJson(raw: String, running: Boolean): HorizonTelemetrySa
             txBytes = j.optLong("tx_bytes", 0L),
             rxBytes = j.optLong("rx_bytes", 0L),
             failovers = j.optLong("failovers", 0L),
-            downMbps = downVal,
-            upMbps = upVal,
+            downMbps = if (parsedPathReady) downVal else null,
+            upMbps = if (parsedPathReady) upVal else null,
             activeTransport = j.optNonNullString("active_transport", ""),
             udpMode = j.optNonNullString("udp_mode", ""),
             selectedAppQuicMode = j.optNonNullString("selected_app_quic_mode", ""),
             effectiveAppQuicMode = j.optNonNullString("effective_app_quic_mode", ""),
             effectiveAppQuicReason = j.optNonNullString("effective_app_quic_reason", ""),
             nativeDatagramsActive = j.optBoolean("native_datagrams_active", false),
-            tunBacklogUs = j.optLong("tun_backlog_us", 0L),
-            clientAdmissionUs = j.optLong("client_admission_us", 0L),
+            tunBacklogUs = extractHistP95OrLast("tun_backlog_us"),
+            tunInboundInjectUs = extractHistP95OrLast("tun_inbound_inject_us"),
+            tunOutboundWriteUs = extractHistP95OrLast("tun_outbound_write_us"),
+            clientAdmissionUs = extractHistP95OrLast("client_admission_us"),
+            staleGenDrops = j.optLong("stale_gen_drops", 0L),
             udpSendErrors = udpErrMap,
-            downHistory60 = downList,
-            upHistory60 = upList,
-            historySamples = minOf(histSamples, minOf(downList.size, upList.size)),
+            roamCommandId = j.optLong("roam_command_id", 0L),
+            roamGeneration = parsedRoamGen,
+            roamConfirmedGeneration = parsedRoamConfGen,
+            roamState = parsedRoamState,
+            pathReady = parsedPathReady,
+            downHistory60 = if (parsedPathReady) downList else emptyList(),
+            upHistory60 = if (parsedPathReady) upList else emptyList(),
+            historySamples = if (parsedPathReady) minOf(histSamples, minOf(downList.size, upList.size)) else 0,
             zeroCopyActive = j.optBoolean("zero_copy_active", false),
             realityActive = j.optBoolean("reality_active", false),
             pqActive = j.optBoolean("pq_active", false),

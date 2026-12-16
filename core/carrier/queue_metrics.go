@@ -48,6 +48,8 @@ const (
 	StageUpstreamReply
 	StageSocketWriteHigh
 	StageSocketWriteBulk
+	StageTUNInboundInject
+	StageTUNOutboundWrite
 )
 
 // HistogramSnapshot is a bounded, aggregate-only duration distribution (no PII, hosts, or payloads).
@@ -175,6 +177,8 @@ type queueGenWindow struct {
 	upstreamReply        BoundedHistogram
 	socketWriteHigh      BoundedHistogram
 	socketWriteBulk      BoundedHistogram
+	tunInboundInject     BoundedHistogram
+	tunOutboundWrite     BoundedHistogram
 	peakOutstandingBytes atomic.Int64
 	retransmittedBytes   atomic.Uint64
 	pathChanges          atomic.Uint64
@@ -193,6 +197,8 @@ type QueueTelemetrySnapshot struct {
 	UpstreamReply        HistogramSnapshot `json:"upstream_reply_us"`
 	SocketWriteHigh      HistogramSnapshot `json:"socket_write_high_us"`
 	SocketWriteBulk      HistogramSnapshot `json:"socket_write_bulk_us"`
+	TUNInboundInject     HistogramSnapshot `json:"tun_inbound_inject_us"`
+	TUNOutboundWrite     HistogramSnapshot `json:"tun_outbound_write_us"`
 	OutstandingBytes     int64             `json:"outstanding_bytes"`
 	PeakOutstandingBytes int64             `json:"peak_outstanding_bytes"`
 	RetransmittedBytes   uint64            `json:"retransmitted_bytes"`
@@ -344,6 +350,24 @@ func (qt *QueueTelemetry) RecordTUNBacklog(gen uint64, d time.Duration) {
 	}
 }
 
+// RecordTUNInboundInject records packet construction and gVisor InjectInbound duration.
+// Callers must capture gen at operation start before beginning packet construction.
+func (qt *QueueTelemetry) RecordTUNInboundInject(gen uint64, d time.Duration) {
+	qt.MarkStageAvailable(StageTUNInboundInject)
+	if w := qt.windowForGen(gen); w != nil {
+		w.tunInboundInject.Record(d)
+	}
+}
+
+// RecordTUNOutboundWrite records copy, lock wait, and TUN fd write duration.
+// Callers must capture gen at operation start before copying or acquiring the TUN write lock.
+func (qt *QueueTelemetry) RecordTUNOutboundWrite(gen uint64, d time.Duration) {
+	qt.MarkStageAvailable(StageTUNOutboundWrite)
+	if w := qt.windowForGen(gen); w != nil {
+		w.tunOutboundWrite.Record(d)
+	}
+}
+
 func (qt *QueueTelemetry) RecordServerConnect(gen uint64, d time.Duration) {
 	qt.MarkStageAvailable(StageServerConnect)
 	if w := qt.windowForGen(gen); w != nil {
@@ -431,6 +455,8 @@ func (qt *QueueTelemetry) Snapshot() QueueTelemetrySnapshot {
 		UpstreamReply:        withAvail(w.upstreamReply.Snapshot(), StageUpstreamReply),
 		SocketWriteHigh:      withAvail(w.socketWriteHigh.Snapshot(), StageSocketWriteHigh),
 		SocketWriteBulk:      withAvail(w.socketWriteBulk.Snapshot(), StageSocketWriteBulk),
+		TUNInboundInject:     withAvail(w.tunInboundInject.Snapshot(), StageTUNInboundInject),
+		TUNOutboundWrite:     withAvail(w.tunOutboundWrite.Snapshot(), StageTUNOutboundWrite),
 		OutstandingBytes:     qt.outstandingBytes.Load(),
 		PeakOutstandingBytes: w.peakOutstandingBytes.Load(),
 		RetransmittedBytes:   w.retransmittedBytes.Load(),

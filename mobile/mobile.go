@@ -305,7 +305,8 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	if inst.cfgStripedMode == "" {
 		inst.cfgStripedMode = "smart"
 	}
-	inst.tunTelemetry.MarkStageAvailable(carrier.StageTUNBacklog)
+	inst.tunTelemetry.MarkStageAvailable(carrier.StageTUNInboundInject)
+	inst.tunTelemetry.MarkStageAvailable(carrier.StageTUNOutboundWrite)
 	inst.tunTelemetry.MarkStageAvailable(carrier.StageClientAdmission)
 	if inst.cfgPaddingMode == "" {
 		inst.cfgPaddingMode = "balanced"
@@ -720,6 +721,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				inst.trafficSnap.Record(appLabel, host, "PROXY", "TCP", 0, 0)
 				close(recDone)
 			}(dstHost)
+			var admitOpGen uint64
+			if inst.tunTelemetry != nil {
+				admitOpGen = inst.tunTelemetry.Generation()
+			}
 			openStartNs := carrier.MonotonicNowNs()
 			openCtx, openCancel := context.WithTimeout(inst.ctx, 15*time.Second)
 			st, err := mgr.OpenStreamWithEarlyData(openCtx, dstHost, id.LocalPort, peeked)
@@ -728,7 +733,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				if admitDur < 0 {
 					admitDur = 0
 				}
-				inst.tunTelemetry.RecordClientAdmission(inst.tunTelemetry.Generation(), admitDur)
+				inst.tunTelemetry.RecordClientAdmission(admitOpGen, admitDur)
 			}
 			openCancel()
 			if err != nil {
@@ -1156,6 +1161,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 			default:
 				continue
 			}
+			var injOpGen uint64
+			if inst.tunTelemetry != nil {
+				injOpGen = inst.tunTelemetry.Generation()
+			}
 			injStartNs := carrier.MonotonicNowNs()
 			v := buffer.NewViewWithData(buf[:n])
 			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
@@ -1168,7 +1177,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				if d < 0 {
 					d = 0
 				}
-				inst.tunTelemetry.RecordTUNBacklog(inst.tunTelemetry.Generation(), d)
+				inst.tunTelemetry.RecordTUNInboundInject(injOpGen, d)
 			}
 		}
 	}()
@@ -1183,6 +1192,10 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				return
 			}
 			slices := pkt.AsSlices()
+			var wrOpGen uint64
+			if inst.tunTelemetry != nil {
+				wrOpGen = inst.tunTelemetry.Generation()
+			}
 			wrStartNs := carrier.MonotonicNowNs()
 			var werr error
 			if len(slices) == 1 {
@@ -1211,7 +1224,7 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 				if d < 0 {
 					d = 0
 				}
-				inst.tunTelemetry.RecordTUNBacklog(inst.tunTelemetry.Generation(), d)
+				inst.tunTelemetry.RecordTUNOutboundWrite(wrOpGen, d)
 			}
 			if werr != nil && ctx.Err() == nil {
 				if !errors.Is(werr, syscall.EAGAIN) && !errors.Is(werr, syscall.ENOBUFS) {
@@ -1241,9 +1254,16 @@ func (inst *vpnInstance) runRateSampler() {
 			if inst.mgr == nil {
 				continue
 			}
+			roamSt := inst.mgr.RoamingStatus()
 			st := inst.mgr.Stats()
 			tx := st.TxBytes + inst.directTx.Load()
 			rx := st.RxBytes + inst.directRx.Load()
+			if !roamSt.PathReady {
+				prevTx = tx
+				prevRx = rx
+				prevAt = now
+				continue
+			}
 			if !prevAt.IsZero() {
 				dt := now.Sub(prevAt).Seconds()
 				if dt >= 0.25 && dt <= 5.0 {
@@ -1374,18 +1394,52 @@ func IsRunning() bool {
 }
 
 // OnNetworkChanged notifies the tunnel core when Android switches between Wi-Fi and 5G/LTE.
-// Eviction and recovery are owned by ClientManager.TriggerRoaming() after its debounce gate so
-// duplicate Android ConnectivityManager callbacks never evict fresh connections on the new network.
+// Eviction, generation advance, and rate invalidation occur ONLY when ClientManager accepts the
+// transition (never on a debounced duplicate callback).
 func OnNetworkChanged() {
+	_ = OnNetworkChangedJSON(0)
+}
+
+// OnNetworkChangedJSON triggers a command-tagged roaming transition and returns JSON describing
+// whether the transition was accepted or debounced, its generation, and current path readiness.
+func OnNetworkChangedJSON(commandID int64) string {
 	instMu.Lock()
 	inst := active
 	instMu.Unlock()
-	if inst != nil && inst.mgr != nil {
+	if inst == nil || inst.mgr == nil {
+		b, _ := json.Marshal(session.NetworkTransitionResult{
+			CommandID: commandID,
+			State:     "stopped",
+			PathReady: false,
+		})
+		return string(b)
+	}
+	res := inst.triggerNetworkTransition(commandID)
+	b, _ := json.Marshal(res)
+	return string(b)
+}
+
+func (inst *vpnInstance) triggerNetworkTransition(commandID int64) session.NetworkTransitionResult {
+	res := inst.mgr.TriggerRoamingWithResult(commandID)
+	if res.Accepted {
 		if inst.tunTelemetry != nil {
 			inst.tunTelemetry.AdvanceGeneration()
 		}
-		inst.mgr.TriggerRoaming()
+		inst.rateMu.Lock()
+		inst.liveRxBps = 0
+		inst.liveTxBps = 0
+		inst.histSamples = 0
+		for i := range inst.downHist {
+			inst.downHist[i] = 0
+			inst.upHist[i] = 0
+		}
+		for i := range inst.downHist60 {
+			inst.downHist60[i] = 0
+			inst.upHist60[i] = 0
+		}
+		inst.rateMu.Unlock()
 	}
+	return res
 }
 
 type mobileUDPSendErrors struct {
@@ -1462,13 +1516,21 @@ func GetStatsJSON() string {
 		HistorySamples         int                       `json:"history_samples"`
 		UDPRcvBuf              int                       `json:"udp_rcv_buf,omitempty"`
 		UDPSndBuf              int                       `json:"udp_snd_buf,omitempty"`
-		SelectedAppQUICMode    string                    `json:"selected_app_quic_mode,omitempty"`
-		EffectiveAppQUICMode   string                    `json:"effective_app_quic_mode,omitempty"`
-		EffectiveAppQUICReason string                    `json:"effective_app_quic_reason,omitempty"`
-		NativeDatagramsActive  bool                      `json:"native_datagrams_active"`
-		TUNBacklog             carrier.HistogramSnapshot `json:"tun_backlog_us"`
-		ClientAdmission        carrier.HistogramSnapshot `json:"client_admission_us"`
-		UDPSendErrors          mobileUDPSendErrors       `json:"udp_send_errors"`
+		SelectedAppQUICMode     string                    `json:"selected_app_quic_mode,omitempty"`
+		EffectiveAppQUICMode    string                    `json:"effective_app_quic_mode,omitempty"`
+		EffectiveAppQUICReason  string                    `json:"effective_app_quic_reason,omitempty"`
+		NativeDatagramsActive   bool                      `json:"native_datagrams_active"`
+		TUNBacklog              carrier.HistogramSnapshot `json:"tun_backlog_us"`
+		TUNInboundInject        carrier.HistogramSnapshot `json:"tun_inbound_inject_us"`
+		TUNOutboundWrite        carrier.HistogramSnapshot `json:"tun_outbound_write_us"`
+		ClientAdmission         carrier.HistogramSnapshot `json:"client_admission_us"`
+		StaleGenDrops           uint64                    `json:"stale_gen_drops"`
+		UDPSendErrors           mobileUDPSendErrors       `json:"udp_send_errors"`
+		RoamCommandID           int64                     `json:"roam_command_id"`
+		RoamGeneration          uint64                    `json:"roam_generation"`
+		RoamConfirmedGeneration uint64                    `json:"roam_confirmed_generation"`
+		RoamState               string                    `json:"roam_state"`
+		PathReady               bool                      `json:"path_ready"`
 	}
 	instMu.Lock()
 	inst := active
@@ -1522,33 +1584,42 @@ func GetStatsJSON() string {
 	}
 	udpErrs.Total = udpErrs.Closed + udpErrs.NoCarrier + udpErrs.Timeout + udpErrs.Suppressed + udpErrs.Other
 
+	roamSt := inst.mgr.RoamingStatus()
 	udpRcvBuf, udpSndBuf := carrier.EffectiveUDPSocketBuffers()
 	b, _ := json.Marshal(mobileStats{
-		Stats:                  st,
-		FakeIPActive:           inst.fakeIPEnabled.Load(),
-		FakeIPEntries:          inst.fakeIP.Size(),
-		ServerSynced:           inst.serverSynced.Load() && inst.ackedSyncSeq.Load() >= inst.pushSeqGen.Load(),
-		GamingMode:             inst.gamingMode.Load(),
-		LocalBlockedTotal:      inst.trafficSnap.BlockedTotal(),
-		RxBps:                  rxBps,
-		TxBps:                  txBps,
-		DownMbps:               rxBps * 8.0 / 1_000_000.0,
-		UpMbps:                 txBps * 8.0 / 1_000_000.0,
-		PeakMbps:               peak,
-		DownHistory:            dHist,
-		UpHistory:              uHist,
-		DownHistory60:          dHist60,
-		UpHistory60:            uHist60,
-		HistorySamples:         histSamples,
-		UDPRcvBuf:              udpRcvBuf,
-		UDPSndBuf:              udpSndBuf,
-		SelectedAppQUICMode:    selQUIC,
-		EffectiveAppQUICMode:   effQUIC,
-		EffectiveAppQUICReason: effQUICReason,
-		NativeDatagramsActive:  nativeDG,
-		TUNBacklog:             tunSnap.TUNBacklog,
-		ClientAdmission:        tunSnap.ClientAdmission,
-		UDPSendErrors:          udpErrs,
+		Stats:                   st,
+		FakeIPActive:            inst.fakeIPEnabled.Load(),
+		FakeIPEntries:           inst.fakeIP.Size(),
+		ServerSynced:            inst.serverSynced.Load() && inst.ackedSyncSeq.Load() >= inst.pushSeqGen.Load(),
+		GamingMode:              inst.gamingMode.Load(),
+		LocalBlockedTotal:       inst.trafficSnap.BlockedTotal(),
+		RxBps:                   rxBps,
+		TxBps:                   txBps,
+		DownMbps:                rxBps * 8.0 / 1_000_000.0,
+		UpMbps:                  txBps * 8.0 / 1_000_000.0,
+		PeakMbps:                peak,
+		DownHistory:             dHist,
+		UpHistory:               uHist,
+		DownHistory60:           dHist60,
+		UpHistory60:             uHist60,
+		HistorySamples:          histSamples,
+		UDPRcvBuf:               udpRcvBuf,
+		UDPSndBuf:               udpSndBuf,
+		SelectedAppQUICMode:     selQUIC,
+		EffectiveAppQUICMode:    effQUIC,
+		EffectiveAppQUICReason:  effQUICReason,
+		NativeDatagramsActive:   nativeDG,
+		TUNBacklog:              tunSnap.TUNBacklog,
+		TUNInboundInject:        tunSnap.TUNInboundInject,
+		TUNOutboundWrite:        tunSnap.TUNOutboundWrite,
+		ClientAdmission:         tunSnap.ClientAdmission,
+		StaleGenDrops:           tunSnap.StaleGenDrops,
+		UDPSendErrors:           udpErrs,
+		RoamCommandID:           roamSt.CommandID,
+		RoamGeneration:          roamSt.Generation,
+		RoamConfirmedGeneration: roamSt.ConfirmedGeneration,
+		RoamState:               roamSt.State,
+		PathReady:               roamSt.PathReady,
 	})
 	return string(b)
 }

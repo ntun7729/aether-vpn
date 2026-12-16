@@ -189,6 +189,16 @@ type ClientManager struct {
 	roaming           atomic.Bool
 	recoveringPrimary atomic.Bool
 
+	// Structured roaming transition state & generation fencing so clients (Android/UI)
+	// only report Connected after a matching new-path handshake confirms.
+	roamStateMu        sync.Mutex
+	roamGen            uint64
+	roamConfirmedGen   uint64
+	roamCommandID      int64
+	roamState          string // ""/"connected" | "reconnecting" | "failed" | "stopped"
+	roamDebounceWindow time.Duration
+	roamRecoverFn      func(ctx context.Context, gen uint64) error
+
 	// Optional carrier rotation reservation & v3 drain coalescing (failure recovery is exempt).
 	optRotMu             sync.Mutex
 	optRotInFlight       bool
@@ -710,26 +720,174 @@ func (m *ClientManager) chaffLoop() {
 	}
 }
 
+// NetworkTransitionResult describes the structured outcome of a network handoff request
+// or current roaming state, enabling exact generation/command-ID fencing on Android.
+type NetworkTransitionResult struct {
+	CommandID           int64  `json:"command_id"`
+	Accepted            bool   `json:"accepted"`
+	Debounced           bool   `json:"debounced"`
+	Generation          uint64 `json:"generation"`
+	ConfirmedGeneration uint64 `json:"confirmed_generation"`
+	State               string `json:"state"`
+	PathReady           bool   `json:"path_ready"`
+}
+
+func (m *ClientManager) roamDebounceDur() time.Duration {
+	if m.roamDebounceWindow > 0 {
+		return m.roamDebounceWindow
+	}
+	return 500 * time.Millisecond
+}
+
+// SetRoamRecoverHookForTesting installs a deterministic recovery hook for unit tests.
+func (m *ClientManager) SetRoamRecoverHookForTesting(fn func(ctx context.Context, gen uint64) error) {
+	m.roamStateMu.Lock()
+	m.roamRecoverFn = fn
+	m.roamStateMu.Unlock()
+}
+
+// RoamingStatus returns the current structured roaming generation and path readiness state.
+func (m *ClientManager) RoamingStatus() NetworkTransitionResult {
+	m.roamStateMu.Lock()
+	defer m.roamStateMu.Unlock()
+	if m.closed.Load() {
+		return NetworkTransitionResult{
+			CommandID:           m.roamCommandID,
+			Generation:          m.roamGen,
+			ConfirmedGeneration: m.roamConfirmedGen,
+			State:               "stopped",
+			PathReady:           false,
+		}
+	}
+	st := m.roamState
+	if st == "" {
+		st = "connected"
+	}
+	ready := st == "connected" && m.roamConfirmedGen >= m.roamGen
+	return NetworkTransitionResult{
+		CommandID:           m.roamCommandID,
+		Generation:          m.roamGen,
+		ConfirmedGeneration: m.roamConfirmedGen,
+		State:               st,
+		PathReady:           ready,
+	}
+}
+
+func (m *ClientManager) finishRoamTransition(gen uint64, ok bool) bool {
+	m.roamStateMu.Lock()
+	defer m.roamStateMu.Unlock()
+	// Reject late completion after Close() or after a newer accepted roam generation!
+	if m.closed.Load() || m.roamGen != gen {
+		return false
+	}
+	if ok {
+		m.roamConfirmedGen = gen
+		m.roamState = "connected"
+	} else {
+		m.roamState = "failed"
+	}
+	return true
+}
+
 // TriggerRoaming is called on Android Wi-Fi <-> 5G network changes or laptop wake.
 // Debounces rapid OS network callback bursts and proactively attaches fresh carriers on the new interface.
 func (m *ClientManager) TriggerRoaming() {
+	_ = m.TriggerRoamingWithResult(0)
+}
+
+// TriggerRoamingWithResult admits or debounces a network handoff transition and tracks its
+// asynchronous recovery generation so callers never report Connected before recovery confirms.
+func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransitionResult {
 	if m.closed.Load() {
-		return
+		return m.RoamingStatus()
 	}
 	nowNs := time.Now().UnixNano()
+	debounceNs := m.roamDebounceDur().Nanoseconds()
+
+	m.mu.RLock()
+	hasActiveSession := m.sess != nil || m.phantomSess != nil || m.quantaSess != nil || m.spectraSess != nil
+	m.mu.RUnlock()
+
+	m.roamStateMu.Lock()
+	if m.closed.Load() {
+		m.roamStateMu.Unlock()
+		return m.RoamingStatus()
+	}
+	if !hasActiveSession && m.roamRecoverFn == nil {
+		curGen := m.roamGen
+		curConf := m.roamConfirmedGen
+		m.roamStateMu.Unlock()
+		return NetworkTransitionResult{
+			CommandID:           commandID,
+			Accepted:            false,
+			Debounced:           false,
+			Generation:          curGen,
+			ConfirmedGeneration: curConf,
+			State:               "failed",
+			PathReady:           false,
+		}
+	}
 	prevNs := m.lastRoamNs.Load()
-	if nowNs-prevNs < int64(500*time.Millisecond) {
-		return
+	if prevNs > 0 && nowNs-prevNs < debounceNs {
+		curGen := m.roamGen
+		curConf := m.roamConfirmedGen
+		curCmd := m.roamCommandID
+		curState := m.roamState
+		if curState == "" {
+			curState = "connected"
+		}
+		ready := curState == "connected" && curConf >= curGen
+		m.roamStateMu.Unlock()
+		return NetworkTransitionResult{
+			CommandID:           curCmd,
+			Accepted:            false,
+			Debounced:           true,
+			Generation:          curGen,
+			ConfirmedGeneration: curConf,
+			State:               curState,
+			PathReady:           ready,
+		}
 	}
-	if !m.roaming.CompareAndSwap(false, true) {
-		return
-	}
+	m.roamGen++
+	gen := m.roamGen
+	m.roamCommandID = commandID
+	m.roamState = "reconnecting"
+	m.roaming.Store(true)
 	m.lastRoamNs.Store(nowNs)
+	recoverHook := m.roamRecoverFn
+	curConf := m.roamConfirmedGen
+	m.roamStateMu.Unlock()
+
 	m.idleMode.Store(false)
 	// Single owner of pool eviction & roaming recovery: only evict AFTER admitting a debounced transition!
 	carrier.EvictSharedH3All()
 	carrier.EvictSharedH2All()
 	carrier.ClearCleanDomainCache()
+
+	acceptedRes := NetworkTransitionResult{
+		CommandID:           commandID,
+		Accepted:            true,
+		Debounced:           false,
+		Generation:          gen,
+		ConfirmedGeneration: curConf,
+		State:               "reconnecting",
+		PathReady:           false,
+	}
+
+	if recoverHook != nil {
+		go func(myGen uint64) {
+			defer func() {
+				m.roamStateMu.Lock()
+				if m.roamGen == myGen {
+					m.roaming.Store(false)
+				}
+				m.roamStateMu.Unlock()
+			}()
+			err := recoverHook(m.ctx, myGen)
+			m.finishRoamTransition(myGen, err == nil)
+		}(gen)
+		return acceptedRes
+	}
 
 	m.mu.RLock()
 	s := m.sess
@@ -744,35 +902,48 @@ func (m *ClientManager) TriggerRoaming() {
 		ep = m.cfg.Endpoints[epIdx]
 	}
 	m.mu.RUnlock()
+
+	releaseRoaming := func(myGen uint64) {
+		m.roamStateMu.Lock()
+		if m.roamGen == myGen {
+			m.roaming.Store(false)
+		}
+		m.roamStateMu.Unlock()
+	}
+
 	if ss != nil {
-		go func() {
-			defer m.roaming.Store(false)
-			m.lastRoamNs.Store(time.Now().UnixNano())
+		go func(myGen uint64) {
+			defer releaseRoaming(myGen)
 			ss.TriggerRoaming()
-		}()
-		return
+			m.lastRoamNs.Store(time.Now().UnixNano())
+			m.finishRoamTransition(myGen, !m.closed.Load() && m.ctx.Err() == nil)
+		}(gen)
+		return acceptedRes
 	}
 	if qs != nil {
-		go func() {
-			defer m.roaming.Store(false)
-			m.lastRoamNs.Store(time.Now().UnixNano())
+		go func(myGen uint64) {
+			defer releaseRoaming(myGen)
 			qs.TriggerRoaming()
-		}()
-		return
+			m.lastRoamNs.Store(time.Now().UnixNano())
+			m.finishRoamTransition(myGen, !m.closed.Load() && m.ctx.Err() == nil)
+		}(gen)
+		return acceptedRes
 	}
 	if ps != nil && hasEp {
-		go func() {
-			defer m.roaming.Store(false)
+		go func(myGen uint64) {
+			defer releaseRoaming(myGen)
 			// Make-Before-Break PHANTOM roaming: dial a fresh lane on the new Wi-Fi/5G interface,
 			// verify end-to-end encrypted data plane with PingLane, then immediately retire dead old lanes!
 			firstLaneID, err := m.attachExtraPhantomLaneWithID(ps, ep, 0)
 			if err != nil {
 				if ps.LaneCount() == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-					_ = m.failoverFor(ctx, true, nil, ps, nil, nil)
+					ferr := m.failoverFor(ctx, true, nil, ps, nil, nil)
 					cancel()
+					m.finishRoamTransition(myGen, ferr == nil)
 				} else {
 					ps.PingAllLanes()
+					m.finishRoamTransition(myGen, false)
 				}
 				return
 			}
@@ -780,11 +951,17 @@ func (m *ClientManager) TriggerRoaming() {
 				ps.RetireLane(firstLaneID)
 				if ps.LaneCount() == 0 {
 					ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-					_ = m.failoverFor(ctx, true, nil, ps, nil, nil)
+					ferr := m.failoverFor(ctx, true, nil, ps, nil, nil)
 					cancel()
+					m.finishRoamTransition(myGen, ferr == nil)
 				} else {
 					ps.PingAllLanes()
+					m.finishRoamTransition(myGen, false)
 				}
+				return
+			}
+			if !m.finishRoamTransition(myGen, true) {
+				ps.RetireLane(firstLaneID)
 				return
 			}
 			m.lastRoamNs.Store(time.Now().UnixNano())
@@ -793,26 +970,29 @@ func (m *ClientManager) TriggerRoaming() {
 			for k := 0; k < missing; k++ {
 				go m.attachExtraPhantomLane(ps, ep, k+1)
 			}
-		}()
-		return
+		}(gen)
+		return acceptedRes
 	}
 	if s == nil || !hasEp {
-		m.roaming.Store(false)
-		return
+		releaseRoaming(gen)
+		m.finishRoamTransition(gen, false)
+		return m.RoamingStatus()
 	}
-	go func() {
-		defer m.roaming.Store(false)
+	go func(myGen uint64) {
+		defer releaseRoaming(myGen)
 		// Dial at least one fresh carrier on the new network first so live streams survive seamlessly.
 		firstNewID, err := m.attachExtraCarrierWithID(s, ep)
 		if err != nil {
 			if errors.Is(err, carrier.ErrUnknownSession) || s.ActiveCarriers() == 0 {
 				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-				_ = m.failoverFor(ctx, true, s, nil, nil, nil)
+				ferr := m.failoverFor(ctx, true, s, nil, nil, nil)
 				cancel()
+				m.finishRoamTransition(myGen, ferr == nil)
 				return
 			}
 			// Fall back to probing existing carriers if the new network isn't ready yet (don't stamp lastRoamNs so immediate retry succeeds!).
 			_ = s.Ping()
+			m.finishRoamTransition(myGen, false)
 			return
 		}
 		// Make-Before-Break: verify end-to-end encrypted data plane on the new carrier before retiring old ones!
@@ -820,11 +1000,17 @@ func (m *ClientManager) TriggerRoaming() {
 			s.CloseCarrier(firstNewID)
 			if s.ActiveCarriers() == 0 {
 				ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-				_ = m.failoverFor(ctx, true, s, nil, nil, nil)
+				ferr := m.failoverFor(ctx, true, s, nil, nil, nil)
 				cancel()
+				m.finishRoamTransition(myGen, ferr == nil)
 			} else {
 				_ = s.Ping()
+				m.finishRoamTransition(myGen, false)
 			}
+			return
+		}
+		if !m.finishRoamTransition(myGen, true) {
+			s.CloseCarrier(firstNewID)
 			return
 		}
 		m.lastRoamNs.Store(time.Now().UnixNano())
@@ -837,7 +1023,8 @@ func (m *ClientManager) TriggerRoaming() {
 		for k := 0; k < missing; k++ {
 			go func() { _, _ = m.attachExtraCarrierWithID(s, ep) }()
 		}
-	}()
+	}(gen)
+	return acceptedRes
 }
 
 // Session returns the currently active Session.
@@ -1187,6 +1374,11 @@ func (m *ClientManager) Close() error {
 	if m.closed.Swap(true) {
 		return nil
 	}
+	m.roamStateMu.Lock()
+	m.roamGen++
+	m.roamState = "stopped"
+	m.roaming.Store(false)
+	m.roamStateMu.Unlock()
 	m.cancel()
 	m.mu.Lock()
 	s := m.sess

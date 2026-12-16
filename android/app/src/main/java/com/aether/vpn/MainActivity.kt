@@ -924,7 +924,7 @@ private fun AetherApp(
     var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var serverSyncFailed by remember { mutableStateOf(false) }
     var pendingConfigBannerDismissed by remember { mutableStateOf(false) }
-    var previousSwitchNode by remember { mutableStateOf<ServerNode?>(null) }
+    var pendingRouteSwitch by remember { mutableStateOf(ConfigStore.loadPendingRouteSwitch(context)) }
     var downHistory by remember { mutableStateOf(List(30) { 0f }) }
     var upHistory by remember { mutableStateOf(List(30) { 0f }) }
     var peakMbps by remember { mutableDoubleStateOf(0.0) }
@@ -1204,7 +1204,17 @@ private fun AetherApp(
                 serviceSnapshot = AetherServiceStateStore.snapshot
                 nowElapsedMs = SystemClock.elapsedRealtime()
                 if (isRun) {
-                    horizonTelemetry = parseHorizonTelemetryJson(statsRaw, running = true)
+                    val parsedH = parseHorizonTelemetryJson(statsRaw, running = true)
+                    horizonTelemetry = parsedH
+                    // Confirm pending route switch ONLY when Go reports pathReady on a matching commandId
+                    val pend = pendingRouteSwitch
+                    val svcNow = AetherServiceStateStore.snapshot
+                    if (pend != null && parsedH.pathReady && !svcNow.reconnecting && !svcNow.disconnecting &&
+                        (pend.commandId == 0L || svcNow.commandId >= pend.commandId)
+                    ) {
+                        pendingRouteSwitch = null
+                        ConfigStore.savePendingRouteSwitch(context, null)
+                    }
                 } else {
                     horizonTelemetry = HorizonTelemetrySample(running = false)
                 }
@@ -1690,32 +1700,32 @@ private fun AetherApp(
                         },
                         onSwitchServerConfirmed = { targetNode ->
                             val cur = latestCfg
-                            val prevNode = cur.savedNodes.firstOrNull {
-                                it.url.trim().equals(cur.primaryUrl.trim(), ignoreCase = true)
-                            }
-                            previousSwitchNode = prevNode
-                            val nextP = targetNode.url.trim()
-                            val nextF = when {
-                                cur.primaryUrl.isNotBlank() && !cur.primaryUrl.trim().equals(nextP, ignoreCase = true) -> cur.primaryUrl.trim()
-                                cur.fallbackUrl.isNotBlank() && !cur.fallbackUrl.trim().equals(nextP, ignoreCase = true) -> cur.fallbackUrl.trim()
-                                else -> cur.savedNodes.firstOrNull { !it.url.trim().equals(nextP, ignoreCase = true) }?.url?.trim() ?: ""
-                            }
-                            val updated = cur.copy(primaryUrl = nextP, fallbackUrl = nextF)
+                            val nextCmdId = AetherServiceStateStore.currentCommandId() + 1L
+                            val (updated, pending) = beginRouteSwitch(
+                                cfg = cur,
+                                targetNode = targetNode,
+                                commandId = nextCmdId,
+                                existingPending = pendingRouteSwitch
+                            )
+                            pendingRouteSwitch = pending
+                            ConfigStore.savePendingRouteSwitch(context, pending)
                             cfg = updated
                             onSave(updated)
                             if (displayState.phase in setOf(ConnectionPhase.CONNECTED, ConnectionPhase.CONNECTING, ConnectionPhase.RECONNECTING)) {
                                 reconnectTunnel(updated)
                             }
                         },
-                        onReturnToPreviousServer = { prevNode ->
+                        onReturnToPreviousServer = { _ ->
+                            val pend = pendingRouteSwitch
                             val cur = latestCfg
-                            val updated = cur.copy(primaryUrl = prevNode.url.trim())
-                            previousSwitchNode = null
-                            cfg = updated
-                            onSave(updated)
-                            onConnect(updated)
+                            val restored = if (pend != null) rollbackRouteSwitch(cur, pend) else cur
+                            pendingRouteSwitch = null
+                            ConfigStore.savePendingRouteSwitch(context, null)
+                            cfg = restored
+                            onSave(restored)
+                            onConnect(restored)
                         },
-                        previousServerNode = previousSwitchNode,
+                        previousServerNode = resolvePreviousConfirmedNode(cfg, pendingRouteSwitch),
                         onToggleGamingMode = toggleGamingHorizon,
                         onImportUriConfirmed = { rawUri ->
                             val imported = AetherConfig.fromShareUri(rawUri, latestCfg)

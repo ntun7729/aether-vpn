@@ -291,4 +291,201 @@ class HorizonStateTest {
         // Must show currently APPLIED scope until service confirms replacement!
         assertEquals("All apps · LAN bypassed", st.trafficScopeSummary)
     }
+
+    private fun serializedEndpointUrls(cfg: AetherConfig): List<String> {
+        val j = org.json.JSONObject(cfg.toCoreJson())
+        val eps = j.getJSONArray("endpoints")
+        return List(eps.length()) { i -> eps.getJSONObject(i).getString("url") }
+    }
+
+    @Test
+    fun routeRollbackRestoresBothEndpointsAndOrderAcrossAllEdgeCases() {
+        val nodeA = ServerNode(id = "id_a", name = "Node A", url = "https://a.example.com/ws/sync")
+        val nodeB = ServerNode(id = "id_b", name = "Node B", url = "https://b.example.com/ws/sync")
+        val nodeC = ServerNode(id = "id_c", name = "Node C", url = "https://c.example.com/ws/sync")
+        val initialAB = AetherConfig(
+            psk = "test-secret-psk-123456",
+            primaryUrl = nodeA.url,
+            fallbackUrl = nodeB.url,
+            savedNodes = listOf(nodeA, nodeB, nodeC),
+            cipher = "xchacha20-poly1305",
+            dnsPreset = "adguard"
+        )
+        assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(initialAB))
+
+        // 1. A/B -> C/A -> rollback restores A/B in exact order!
+        val (switchedC, pendingC) = beginRouteSwitch(initialAB, nodeC, commandId = 10L)
+        assertEquals(listOf(nodeC.url, nodeA.url), serializedEndpointUrls(switchedC))
+        val restoredAB = rollbackRouteSwitch(switchedC, pendingC)
+        assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(restoredAB))
+
+        // 2. Switching directly to B: A/B -> B/A -> rollback restores A/B!
+        val (switchedB, pendingB) = beginRouteSwitch(initialAB, nodeB, commandId = 11L)
+        assertEquals(listOf(nodeB.url, nodeA.url), serializedEndpointUrls(switchedB))
+        val restoredFromB = rollbackRouteSwitch(switchedB, pendingB)
+        assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(restoredFromB))
+
+        // 3. Blank fallback: A/"" -> C/A -> rollback restores A/"" (single endpoint, no duplicate!)
+        val initialBlankFb = initialAB.copy(fallbackUrl = "")
+        val (switchedBlank, pendingBlank) = beginRouteSwitch(initialBlankFb, nodeC, commandId = 12L)
+        assertEquals(listOf(nodeC.url, nodeA.url), serializedEndpointUrls(switchedBlank))
+        val restoredBlank = rollbackRouteSwitch(switchedBlank, pendingBlank)
+        assertEquals("", restoredBlank.fallbackUrl)
+        assertEquals(listOf(nodeA.url), serializedEndpointUrls(restoredBlank))
+
+        // 4. Activity recreation / rotation during failure persists pending switch and resolves IDs!
+        val persistedJson = encodePendingRouteSwitch(pendingC)
+        val rehydrated = decodePendingRouteSwitch(persistedJson)
+        assertNotNull(rehydrated)
+        val prevNode = resolvePreviousConfirmedNode(switchedC, rehydrated)
+        assertEquals("Node A", prevNode?.name)
+        val restoredAfterRotation = rollbackRouteSwitch(switchedC, rehydrated!!)
+        assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(restoredAfterRotation))
+
+        // 5. Newer remote revision arriving during failed switch is preserved while restoring A/B!
+        val withRemoteRev = switchedC.copy(
+            cipher = "aes-256-gcm",
+            dnsPreset = "cloudflare_doh",
+            configUpdatedAt = 999_999L
+        )
+        val restoredPreservingRemote = rollbackRouteSwitch(withRemoteRev, rehydrated)
+        assertEquals(listOf(nodeA.url, nodeB.url), serializedEndpointUrls(restoredPreservingRemote))
+        assertEquals("aes-256-gcm", restoredPreservingRemote.cipher)
+        assertEquals("cloudflare_doh", restoredPreservingRemote.dnsPreset)
+        assertEquals(999_999L, restoredPreservingRemote.configUpdatedAt)
+
+        // 6. If fallback connected instead of primary, display shows actual connected route alias!
+        val dispFallback = resolveDisplayState(
+            cfg = switchedC,
+            service = ServiceStateSnapshot(serviceRunning = true, tunnelReady = true, connectedSinceElapsedMs = 100L),
+            telemetry = HorizonTelemetrySample(
+                running = true,
+                endpoint = nodeA.url,
+                activeTransport = "spectra-h2",
+                carriers = 1,
+                rttMs = 45L,
+                pathReady = true
+            ),
+            nowElapsedMs = 5000L
+        )
+        assertEquals("Node A", dispFallback.routeAlias)
+    }
+
+    @Test
+    fun delayedHandoffNeverReportsConnectedUntilMatchingGenerationConfirms() {
+        val cfg = baseConfig()
+
+        // Step 1: Roam accepted (gen=2), replacement handshake blocked; old instance still alive with stale telemetry!
+        val blockedTelemetry = parseHorizonTelemetryJson(
+            """
+            {
+              "active_transport": "spectra-h2",
+              "active_carriers": 1,
+              "rtt_ms": 48,
+              "down_mbps": 22.4,
+              "up_mbps": 3.1,
+              "roam_command_id": 50,
+              "roam_generation": 2,
+              "roam_confirmed_generation": 1,
+              "roam_state": "reconnecting",
+              "path_ready": false,
+              "down_history_60": [15.0, 22.4],
+              "up_history_60": [2.0, 3.1],
+              "history_samples": 2
+            }
+            """.trimIndent(),
+            running = true
+        )
+        val dispBlocked = resolveDisplayState(
+            cfg = cfg,
+            service = ServiceStateSnapshot(
+                commandId = 50L,
+                pendingRoamGen = 2L,
+                confirmedRoamGen = 1L,
+                serviceRunning = true,
+                tunnelReady = false,
+                reconnecting = true,
+                networkHandoffConfirmed = true
+            ),
+            telemetry = blockedTelemetry,
+            nowElapsedMs = 10_000L
+        )
+        assertEquals(ConnectionPhase.RECONNECTING, dispBlocked.phase)
+        assertEquals("Reconnecting", dispBlocked.headline)
+        assertEquals("Switching networks", dispBlocked.subtitle)
+        assertEquals("—", dispBlocked.downRateText)
+        assertTrue(dispBlocked.downHistory60.isEmpty())
+        assertEquals("RECONNECTING", dispBlocked.widgetStatus)
+        assertEquals("Reconnecting", dispBlocked.tileSubtitle)
+
+        // Step 2: Matching generation 2 confirms path_ready=true -> transitions cleanly to Connected!
+        val confirmedTelemetry = parseHorizonTelemetryJson(
+            """
+            {
+              "active_transport": "spectra-h3",
+              "active_carriers": 1,
+              "rtt_ms": 39,
+              "down_mbps": 14.5,
+              "up_mbps": 1.8,
+              "roam_command_id": 50,
+              "roam_generation": 2,
+              "roam_confirmed_generation": 2,
+              "roam_state": "connected",
+              "path_ready": true,
+              "tun_inbound_inject_us": {"available": true, "count": 4, "p95_us": 180},
+              "tun_outbound_write_us": {"available": true, "count": 4, "p95_us": 260}
+            }
+            """.trimIndent(),
+            running = true
+        )
+        val dispConfirmed = resolveDisplayState(
+            cfg = cfg,
+            service = ServiceStateSnapshot(
+                commandId = 50L,
+                pendingRoamGen = 2L,
+                confirmedRoamGen = 2L,
+                serviceRunning = true,
+                tunnelReady = true,
+                reconnecting = false,
+                connectedSinceElapsedMs = 1000L
+            ),
+            telemetry = confirmedTelemetry,
+            nowElapsedMs = 15_000L
+        )
+        assertEquals(ConnectionPhase.CONNECTED, dispConfirmed.phase)
+        assertEquals("Connected", dispConfirmed.headline)
+        assertEquals("14.5", dispConfirmed.downRateText)
+        assertEquals(180L, confirmedTelemetry.tunInboundInjectUs)
+        assertEquals(260L, confirmedTelemetry.tunOutboundWriteUs)
+
+        // Step 3: Failed roam while old instance still alive reports Failed, never Connected!
+        val failedRoamTelemetry = parseHorizonTelemetryJson(
+            """
+            {
+              "active_transport": "spectra-h2",
+              "active_carriers": 1,
+              "rtt_ms": 48,
+              "roam_generation": 3,
+              "roam_confirmed_generation": 2,
+              "roam_state": "failed",
+              "path_ready": false
+            }
+            """.trimIndent(),
+            running = true
+        )
+        val dispRoamFailed = resolveDisplayState(
+            cfg = cfg,
+            service = ServiceStateSnapshot(
+                commandId = 51L,
+                pendingRoamGen = 3L,
+                confirmedRoamGen = 2L,
+                serviceRunning = true,
+                tunnelReady = false
+            ),
+            telemetry = failedRoamTelemetry,
+            nowElapsedMs = 20_000L
+        )
+        assertEquals(ConnectionPhase.FAILED, dispRoamFailed.phase)
+        assertEquals("Couldn't connect", dispRoamFailed.headline)
+    }
 }

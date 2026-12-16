@@ -1614,10 +1614,10 @@ private fun HorizonActivityScreen(
             )
             HorizonKeyValueRow("Selected path", display.compatibility.selectedRow)
             HorizonKeyValueRow("Active now", display.compatibility.activeNowRow)
-            if (isConnected && (telemetry.tunBacklogUs > 0L || telemetry.clientAdmissionUs > 0L)) {
+            if (isConnected && (telemetry.tunInboundInjectUs > 0L || telemetry.tunOutboundWriteUs > 0L || telemetry.clientAdmissionUs > 0L)) {
                 HorizonKeyValueRow(
-                    "TUN backlog / Admission",
-                    "${telemetry.tunBacklogUs} µs · ${telemetry.clientAdmissionUs} µs"
+                    "TUN inject / write / admission",
+                    "${telemetry.tunInboundInjectUs} µs · ${telemetry.tunOutboundWriteUs} µs · ${telemetry.clientAdmissionUs} µs"
                 )
             }
             if (isConnected && telemetry.udpSendErrors.isNotEmpty()) {

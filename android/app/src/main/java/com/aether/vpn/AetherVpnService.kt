@@ -780,24 +780,62 @@ class AetherVpnService : VpnService() {
                 val ulStr = formatShortRate(ulBps)
                 val nextTitle = "AetherVPN · $badges"
                 val nextText = if (localBlocked > 0L) "↓ $dlStr  ↑ $ulStr · $localBlocked blocked" else "↓ $dlStr  ↑ $ulStr"
-                val prevSub = liveTileSubtitle
-                val rateSummary = "↓ $dlStr · ↑ $ulStr"
-                liveTileSubtitle = "$tr · ↓$dlStr"
-                AetherServiceStateStore.update { cur ->
-                    cur.copy(
-                        serviceRunning = true,
-                        tunnelReady = true,
-                        activeTransport = tr,
-                        liveRateLine = rateSummary
-                    )
+                val roamGen = j.optLong("roam_generation", 0L)
+                val roamConfGen = j.optLong("roam_confirmed_generation", 0L)
+                val roamState = j.optNonNullString("roam_state", "")
+                val pathReady = if (j.has("path_ready") && !j.isNull("path_ready")) {
+                    j.optBoolean("path_ready", false)
+                } else {
+                    !roamState.equals("reconnecting", ignoreCase = true) && roamConfGen >= roamGen
                 }
 
-                if (nextTitle != lastNotifTitle || nextText != lastNotifText) {
-                    updateNotificationIfCurrent(gen, nextTitle, nextText)
+                val prevSub = liveTileSubtitle
+                val rateSummary = if (pathReady) "↓ $dlStr · ↑ $ulStr" else ""
+                liveTileSubtitle = when {
+                    roamState.equals("reconnecting", ignoreCase = true) || !pathReady -> "Reconnecting"
+                    roamState.equals("failed", ignoreCase = true) -> "Couldn't connect"
+                    else -> "$tr · ↓$dlStr"
+                }
+                AetherServiceStateStore.update { cur ->
+                    if (cur.disconnecting || sessionGen.get() != gen) {
+                        cur
+                    } else if (pathReady && roamConfGen >= cur.pendingRoamGen) {
+                        cur.copy(
+                            serviceRunning = true,
+                            tunnelReady = true,
+                            reconnecting = false,
+                            networkHandoffConfirmed = false,
+                            confirmedRoamGen = roamConfGen,
+                            activeTransport = tr,
+                            liveRateLine = rateSummary
+                        )
+                    } else {
+                        cur.copy(
+                            serviceRunning = true,
+                            tunnelReady = false,
+                            reconnecting = roamState.equals("reconnecting", ignoreCase = true) || cur.reconnecting,
+                            confirmedRoamGen = roamConfGen,
+                            liveRateLine = ""
+                        )
+                    }
+                }
+
+                val cfgNow = ConfigStore.load(this)
+                val svcSnap = AetherServiceStateStore.snapshot
+                val dispNow = resolveDisplayState(
+                    cfg = cfgNow,
+                    service = svcSnap,
+                    telemetry = parseHorizonTelemetryJson(j.toString(), running = true),
+                    nowElapsedMs = now
+                )
+                val effectiveNotifTitle = if (dispNow.phase == ConnectionPhase.CONNECTED) nextTitle else dispNow.notificationTitle
+                val effectiveNotifText = if (dispNow.phase == ConnectionPhase.CONNECTED) nextText else dispNow.notificationText
+                if (effectiveNotifTitle != lastNotifTitle || effectiveNotifText != lastNotifText) {
+                    updateNotificationIfCurrent(gen, effectiveNotifTitle, effectiveNotifText)
                 }
                 notifTickCount++
                 if (notifTickCount == 1 || notifTickCount % 3 == 0) {
-                    AetherWidgetProvider.updateAllWidgets(this, running = true, connecting = false, speedLine = rateSummary)
+                    AetherWidgetProvider.updateAllWidgets(this, running = true, connecting = !pathReady, speedLine = if (pathReady) rateSummary else dispNow.subtitle)
                     if (liveTileSubtitle != prevSub) {
                         try {
                             TileService.requestListeningState(this, ComponentName(this, AetherTileService::class.java))
@@ -868,24 +906,7 @@ class AetherVpnService : VpnService() {
                     try {
                         Aethermobile.setNetworkProfile(netTag)
                         if (shouldRoam && Aethermobile.isRunning()) {
-                            val roamNetGen = AetherServiceStateStore.nextNetworkGen()
-                            AetherServiceStateStore.update { cur ->
-                                cur.copy(
-                                    networkGen = roamNetGen,
-                                    networkOffline = false,
-                                    reconnecting = true,
-                                    networkHandoffConfirmed = true,
-                                    liveRateLine = ""
-                                )
-                            }
-                            refreshQuickTile()
-                            Aethermobile.onNetworkChanged()
-                            AetherServiceStateStore.update { cur ->
-                                if (cur.networkGen == roamNetGen && Aethermobile.isRunning()) {
-                                    cur.copy(reconnecting = false, networkHandoffConfirmed = false, tunnelReady = true)
-                                } else cur
-                            }
-                            refreshQuickTile()
+                            requestCoreNetworkHandoff()
                         } else if (Aethermobile.isRunning()) {
                             AetherServiceStateStore.update { it.copy(networkOffline = false) }
                         }
@@ -909,24 +930,7 @@ class AetherVpnService : VpnService() {
                     try {
                         Aethermobile.setNetworkProfile(netTag)
                         if (Aethermobile.isRunning()) {
-                            val roamNetGen = AetherServiceStateStore.nextNetworkGen()
-                            AetherServiceStateStore.update { cur ->
-                                cur.copy(
-                                    networkGen = roamNetGen,
-                                    networkOffline = false,
-                                    reconnecting = true,
-                                    networkHandoffConfirmed = true,
-                                    liveRateLine = ""
-                                )
-                            }
-                            refreshQuickTile()
-                            Aethermobile.onNetworkChanged()
-                            AetherServiceStateStore.update { cur ->
-                                if (cur.networkGen == roamNetGen && Aethermobile.isRunning()) {
-                                    cur.copy(reconnecting = false, networkHandoffConfirmed = false, tunnelReady = true)
-                                } else cur
-                            }
-                            refreshQuickTile()
+                            requestCoreNetworkHandoff()
                         }
                     } catch (_: Throwable) {
                     }
@@ -953,7 +957,7 @@ class AetherVpnService : VpnService() {
                     vpnExecutor.execute {
                         try {
                             if (Aethermobile.isRunning()) {
-                                Aethermobile.onNetworkChanged()
+                                requestCoreNetworkHandoff()
                             }
                         } catch (_: Throwable) {
                         }
@@ -996,8 +1000,55 @@ class AetherVpnService : VpnService() {
             networkCallback = cb
         } catch (_: Exception) {
         }
+        registerDozeWakeReceiver()
+    }
 
-        // Doze-exit carrier probe: NAT mappings can silently expire during deep Doze without firing
+    /**
+     * Submits a command-tagged network handoff transition to Go and updates AetherServiceStateStore
+     * ONLY when Go accepts the transition (debounced duplicates leave active telemetry intact).
+     * Never clears reconnecting immediately — readiness is confirmed asynchronously once Go reports
+     * path_ready=true and roam_confirmed_generation >= pendingRoamGen.
+     */
+    private fun requestCoreNetworkHandoff() {
+        if (AetherServiceStateStore.snapshot.disconnecting) return
+        val cmdId = AetherServiceStateStore.nextCommandId()
+        val raw = try {
+            Aethermobile.onNetworkChangedJSON(cmdId)
+        } catch (_: Throwable) {
+            ""
+        }
+        if (raw.isBlank()) return
+        val obj = try { JSONObject(raw) } catch (_: Throwable) { return }
+        val accepted = obj.optBoolean("accepted", false)
+        val debounced = obj.optBoolean("debounced", false)
+        val roamGen = obj.optLong("generation", 0L)
+        val confGen = obj.optLong("confirmed_generation", 0L)
+        val state = obj.optNonNullString("state", "")
+        if (debounced || !accepted) {
+            return
+        }
+        val roamNetGen = AetherServiceStateStore.nextNetworkGen()
+        AetherServiceStateStore.update { cur ->
+            if (cur.disconnecting) {
+                cur
+            } else {
+                cur.copy(
+                    commandId = cmdId,
+                    networkGen = roamNetGen,
+                    pendingRoamGen = roamGen,
+                    confirmedRoamGen = confGen,
+                    networkOffline = false,
+                    reconnecting = state != "connected",
+                    tunnelReady = false,
+                    networkHandoffConfirmed = true,
+                    liveRateLine = ""
+                )
+            }
+        }
+        refreshQuickTile()
+    }
+
+    private fun registerDozeWakeReceiver() {
         // ConnectivityManager callbacks — NEVER nuke healthy pools on normal ACTION_SCREEN_ON!
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
@@ -1012,7 +1063,7 @@ class AetherVpnService : VpnService() {
                 vpnExecutor.execute {
                     try {
                         if (Aethermobile.isRunning()) {
-                            Aethermobile.onNetworkChanged()
+                            requestCoreNetworkHandoff()
                         }
                     } catch (_: Throwable) {
                     }
@@ -1087,6 +1138,8 @@ class AetherVpnService : VpnService() {
                     disconnecting = false,
                     networkOffline = false,
                     networkHandoffConfirmed = false,
+                    pendingRoamGen = 0L,
+                    confirmedRoamGen = 0L,
                     connectedSinceElapsedMs = 0L,
                     liveRateLine = ""
                 )

@@ -1233,6 +1233,22 @@ object ConfigStore {
         )
     }
 
+    fun loadPendingRouteSwitch(context: Context): PendingRouteSwitch? {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("pending_route_switch_json", null)
+        return decodePendingRouteSwitch(raw)
+    }
+
+    fun savePendingRouteSwitch(context: Context, pending: PendingRouteSwitch?) {
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        if (pending == null) {
+            editor.remove("pending_route_switch_json")
+        } else {
+            editor.putString("pending_route_switch_json", encodePendingRouteSwitch(pending))
+        }
+        editor.apply()
+    }
+
     fun save(context: Context, cfg: AetherConfig) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("psk", cfg.psk)
