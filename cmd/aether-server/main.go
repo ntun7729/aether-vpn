@@ -87,7 +87,7 @@ type SyncConfig struct {
 	BlockDoT          bool     `json:"block_dot"`
 	AdblockSNI        bool     `json:"adblock_sni"`
 	AdblockPreset     string   `json:"adblock_preset"` // off | hagezi_light | hagezi_pro | oisd_small | oisd_big
-	AdblockCustomURLs []string `json:"adblock_custom_urls,omitempty"`
+	AdblockCustomURLs []string `json:"adblock_custom_urls"`
 	AdblockDomains    int      `json:"adblock_domains,omitempty"`
 	AdblockBlocked    uint64   `json:"adblock_blocked,omitempty"`
 	AdblockBlock      []string `json:"adblock_block"`
@@ -133,9 +133,9 @@ type SyncConfig struct {
 	AutoHealIP        bool     `json:"auto_heal_ip"`
 	DomainMode        string   `json:"domain_mode"` // "main" | "split"
 	MainDomain        string   `json:"main_domain,omitempty"`
-	UploadDomain      string   `json:"upload_domain,omitempty"`
-	DownloadDomain    string   `json:"download_domain,omitempty"`
-	DomainPool        []string `json:"domain_pool,omitempty"`
+	UploadDomain      string   `json:"upload_domain"`
+	DownloadDomain    string   `json:"download_domain"`
+	DomainPool        []string `json:"domain_pool"`
 	SessionTTLSec     int      `json:"session_ttl_sec"` // 60|90|180
 	DecoyURL          string   `json:"decoy_url"`       // live reverse-proxy decoy website URL
 	IdlePower         bool     `json:"idle_power"`
@@ -627,10 +627,16 @@ func (s *Server) loadPersistedConfig() {
 	if err := json.Unmarshal(raw, &patch); err != nil {
 		return
 	}
-	// Apply loaded state silently without broadcasting or re-writing to storage.
+	// Apply loaded state silently without broadcasting or re-writing to storage,
+	// and mark the loaded revision as already persisted so Pending starts false.
 	s.loadingState.Store(true)
-	_, _ = s.applySyncPatch(patch, [16]byte{}, false, true)
+	loadedCfg, applyErr := s.applySyncPatch(patch, [16]byte{}, false, true)
 	s.loadingState.Store(false)
+	if applyErr == nil && loadedCfg.UpdatedAt > 0 {
+		s.persistStatusMu.Lock()
+		s.lastSavedUpdatedAt = loadedCfg.UpdatedAt
+		s.persistStatusMu.Unlock()
+	}
 }
 
 type ConfigPersistStatus struct {
@@ -900,6 +906,8 @@ func (s *Server) getSyncConfig() SyncConfig {
 	copy(adblockBlock, s.adblockBlock)
 	adblockAllow := make([]string, len(s.adblockAllow))
 	copy(adblockAllow, s.adblockAllow)
+	domainPool := make([]string, len(s.domainPool))
+	copy(domainPool, s.domainPool)
 	var adDomains int
 	var adBlocked uint64
 	if s.adblockMgr != nil {
@@ -964,7 +972,7 @@ func (s *Server) getSyncConfig() SyncConfig {
 		MainDomain:        s.mainDomain,
 		UploadDomain:      s.uploadDomain,
 		DownloadDomain:    s.downloadDomain,
-		DomainPool:        append([]string(nil), s.domainPool...),
+		DomainPool:        domainPool,
 		SessionTTLSec:     s.sessionTTLSec,
 		DecoyURL:          s.decoyURL,
 		IdlePower:         s.idlePower,
@@ -1782,7 +1790,7 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 		tc, ok := s.turboMap[key]
 		s.xhttpMu.Unlock()
 		if !ok {
-			w.WriteHeader(http.StatusGone)
+			s.serveDecoy(w, r)
 			return
 		}
 		batchSeq, _ := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
@@ -1812,7 +1820,7 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 		tc, exists := s.turboMap[key]
 		s.xhttpMu.Unlock()
 		if !exists {
-			w.WriteHeader(http.StatusGone)
+			s.serveDecoy(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", prof.ContentType)
@@ -1834,7 +1842,7 @@ func (s *Server) serveTurboRoute(w http.ResponseWriter, r *http.Request, prof ca
 	if _, dup := s.turboMap[key]; !dup && len(s.turboMap) >= maxActiveCarriers {
 		s.xhttpMu.Unlock()
 		_ = tc.Close()
-		w.WriteHeader(http.StatusServiceUnavailable)
+		s.serveDecoy(w, r)
 		return
 	}
 	prev := s.turboMap[key]
@@ -1886,7 +1894,7 @@ func (s *Server) serveBurstRoute(w http.ResponseWriter, r *http.Request, prof ca
 		if _, dup := s.burstMap[key]; !dup && len(s.burstMap) >= maxActiveCarriers {
 			s.xhttpMu.Unlock()
 			_ = bc.Close()
-			w.WriteHeader(http.StatusServiceUnavailable)
+			s.serveDecoy(w, r)
 			return
 		}
 		prev := s.burstMap[key]
@@ -1916,7 +1924,7 @@ func (s *Server) serveBurstRoute(w http.ResponseWriter, r *http.Request, prof ca
 	bc, ok := s.burstMap[key]
 	s.xhttpMu.Unlock()
 	if !ok || bc.IsClosed() {
-		w.WriteHeader(http.StatusGone)
+		s.serveDecoy(w, r)
 		return
 	}
 

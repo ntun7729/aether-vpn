@@ -1038,7 +1038,7 @@ func (l *h3ServerLane) WriteFrame(data []byte) error {
 	}
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
-	if l.closed.Load() {
+	if l.closed.Load() || l.w == nil {
 		return net.ErrClosed
 	}
 	var hdr [4]byte
@@ -1052,8 +1052,23 @@ func (l *h3ServerLane) WriteFrame(data []byte) error {
 		_ = l.Close()
 		return err
 	}
-	l.flusher.Flush()
+	if l.flusher != nil {
+		l.flusher.Flush()
+	}
 	return nil
+}
+
+// DetachWriter aborts any blocked HTTP write and detaches ResponseWriter under writeMu
+// before ServeHTTP returns so writerLoop never touches recycled net/http state.
+func (l *h3ServerLane) DetachWriter() {
+	_ = l.Close()
+	if l.w != nil {
+		_ = http.NewResponseController(l.w).SetWriteDeadline(time.Now().Add(-time.Second))
+	}
+	l.writeMu.Lock()
+	l.w = nil
+	l.flusher = nil
+	l.writeMu.Unlock()
 }
 
 func (l *h3ServerLane) ingestPost(r io.Reader, seq uint64) error {

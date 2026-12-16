@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aether-vpn/aether/core/carrier"
 )
@@ -43,7 +44,7 @@ func (s *Server) serveVortexRoute(w http.ResponseWriter, r *http.Request) {
 		if _, dup := s.vortexMap[key]; !dup && len(s.vortexMap) >= maxActiveCarriers {
 			s.xhttpMu.Unlock()
 			_ = vc.Close()
-			w.WriteHeader(http.StatusServiceUnavailable)
+			s.serveDecoy(w, r)
 			return
 		}
 		prev := s.vortexMap[key]
@@ -67,7 +68,6 @@ func (s *Server) serveVortexRoute(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store, no-transform")
 		w.Header().Set("X-Accel-Buffering", "no")
-		w.Header().Set("X-Vortex-Mode", "stream-one")
 		if vc.WireMasked() {
 			w.Header().Set("X-Wire-Mask", "1")
 		}
@@ -76,11 +76,17 @@ func (s *Server) serveVortexRoute(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 
 		vc.StartDownlink()
+		feedDone := make(chan struct{})
 		go func() {
+			defer close(feedDone)
 			_ = vc.FeedStream(r.Context(), r.Body, "one", true)
 			_ = vc.Close()
 		}()
 		s.serveCarrier(vc)
+		_ = vc.Close()
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(-time.Second))
+		_ = r.Body.Close()
+		<-feedDone
 
 	case mode == "dl" && r.Method == http.MethodGet:
 		flusher, ok := w.(http.Flusher)
@@ -103,7 +109,7 @@ func (s *Server) serveVortexRoute(w http.ResponseWriter, r *http.Request) {
 		if _, dup := s.vortexMap[key]; !dup && len(s.vortexMap) >= maxActiveCarriers {
 			s.xhttpMu.Unlock()
 			_ = vc.Close()
-			w.WriteHeader(http.StatusServiceUnavailable)
+			s.serveDecoy(w, r)
 			return
 		}
 		prev := s.vortexMap[key]
@@ -125,7 +131,6 @@ func (s *Server) serveVortexRoute(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store, no-transform")
 		w.Header().Set("X-Accel-Buffering", "no")
-		w.Header().Set("X-Vortex-Mode", "split")
 		if vc.WireMasked() {
 			w.Header().Set("X-Wire-Mask", "1")
 		}
@@ -141,7 +146,7 @@ func (s *Server) serveVortexRoute(w http.ResponseWriter, r *http.Request) {
 		vc, ok := s.vortexMap[key]
 		s.xhttpMu.Unlock()
 		if !ok || vc.IsClosed() {
-			w.WriteHeader(http.StatusGone)
+			s.serveDecoy(w, r)
 			return
 		}
 		seqLabel := strings.TrimSpace(r.URL.Query().Get("s"))
@@ -160,7 +165,7 @@ func (s *Server) serveVortexRoute(w http.ResponseWriter, r *http.Request) {
 		vc, ok := s.vortexMap[key]
 		s.xhttpMu.Unlock()
 		if !ok || vc.IsClosed() {
-			w.WriteHeader(http.StatusGone)
+			s.serveDecoy(w, r)
 			return
 		}
 		nonce := strings.TrimSpace(r.URL.Query().Get("n"))

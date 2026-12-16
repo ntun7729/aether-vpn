@@ -780,6 +780,14 @@ func runLoadedBenchmarkProbe(
 			if _, rerr := io.ReadFull(pingSt, rb); rerr != nil {
 				select {
 				case <-dlDone:
+					// Do not silently discard a severely stalled in-flight probe when bulk transfer finishes:
+					// record its elapsed wait as a conservative lower-bound latency sample!
+					stalledMs := time.Since(tp).Milliseconds()
+					if stalledMs > opts.probeInterval.Milliseconds() {
+						pmu.Lock()
+						samples = append(samples, stalledMs)
+						pmu.Unlock()
+					}
 					return
 				default:
 				}

@@ -124,6 +124,7 @@ type laneConn struct {
 	closed        atomic.Bool
 	closeOnce     sync.Once
 	closeCh       chan struct{}
+	writerDone    chan struct{}
 	onClose       func(*laneConn)
 }
 
@@ -180,6 +181,7 @@ func newLaneConn(laneID uint32, raw RawLane, sendC, recvC *CellCipher, laneRoot 
 		pacer:       newLanePacer(),
 		sessTx:      sessTx,
 		closeCh:     make(chan struct{}),
+		writerDone:  make(chan struct{}),
 		onClose:     onClose,
 	}
 	lc.winStartNs.Store(time.Now().UnixNano())
@@ -221,6 +223,7 @@ func (lc *laneConn) enqueue(prio int, oc outboundCell) error {
 }
 
 func (lc *laneConn) writerLoop() {
+	defer close(lc.writerDone)
 	sendOne := func(oc outboundCell) bool {
 		t0 := time.Now()
 		frame, err := lc.sendCipher.SealCell(oc.cell, oc.padLen)
@@ -313,9 +316,16 @@ func (lc *laneConn) close() {
 	lc.closeOnce.Do(func() {
 		lc.closed.Store(true)
 		close(lc.closeCh)
-		_ = lc.raw.Close()
+		if dw, ok := lc.raw.(interface{ DetachWriter() }); ok {
+			dw.DetachWriter()
+		} else {
+			_ = lc.raw.Close()
+		}
 		if lc.onClose != nil {
-			go lc.onClose(lc)
+			go func() {
+				<-lc.writerDone
+				lc.onClose(lc)
+			}()
 		}
 	})
 }
@@ -2692,9 +2702,10 @@ type Server struct {
 	onSessionStart func(sess *Session)
 	sessionTTL     func() time.Duration
 
-	mu       sync.RWMutex
-	sessions map[[16]byte]*Session
-	h3Lanes  map[string]*h3ServerLane
+	mu             sync.RWMutex
+	sessions       map[[16]byte]*Session
+	h3Lanes        map[string]*h3ServerLane
+	activeOneLanes atomic.Int32
 
 	archivedTx atomic.Uint64
 	archivedRx atomic.Uint64
@@ -2953,7 +2964,18 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		const maxActivePhantomLanes = 512
 		sv.mu.Lock()
+		if _, dup := sv.h3Lanes[token]; !dup && len(sv.h3Lanes) >= maxActivePhantomLanes {
+			sv.mu.Unlock()
+			_ = lane.Close()
+			if sv.serveDecoy != nil {
+				sv.serveDecoy(w, r)
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+			}
+			return
+		}
 		prev := sv.h3Lanes[token]
 		sv.h3Lanes[token] = lane
 		sv.mu.Unlock()
@@ -2966,7 +2988,7 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				delete(sv.h3Lanes, token)
 			}
 			sv.mu.Unlock()
-			_ = lane.Close()
+			lane.DetachWriter()
 		}()
 
 		w.Header().Set("Content-Type", "application/octet-stream")
@@ -2992,6 +3014,18 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost:
 		if r.URL.Query().Get("m") == "one" {
+			const maxActivePhantomOneLanes = 512
+			if sv.activeOneLanes.Add(1) > maxActivePhantomOneLanes {
+				sv.activeOneLanes.Add(-1)
+				if sv.serveDecoy != nil {
+					sv.serveDecoy(w, r)
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+				}
+				return
+			}
+			defer sv.activeOneLanes.Add(-1)
+
 			flusher, ok := w.(http.Flusher)
 			if !ok {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -3002,7 +3036,7 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
-			defer func() { _ = lane.Close() }()
+			defer lane.DetachWriter()
 			// Keep application/octet-stream response MIME so Cloudflare's H2 proxy streams raw binary PHANTOM cells
 			// immediately without enforcing 5-byte gRPC protobuf response framing.
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -3014,11 +3048,17 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			flusher.Flush()
 
+			feedDone := make(chan struct{})
 			go func() {
+				defer close(feedDone)
 				_ = lane.ingestPost(r.Body, 0)
 				_ = lane.Close()
 			}()
 			sv.handleRawLane(lane, r.RemoteAddr)
+			lane.DetachWriter()
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(-time.Second))
+			_ = r.Body.Close()
+			<-feedDone
 			return
 		}
 		sv.mu.RLock()

@@ -166,9 +166,8 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) bool {
 
 	case subPath == "/api/adblock/refresh" && r.Method == http.MethodPost:
 		if s.adblockMgr != nil {
-			go func() {
-				_ = s.adblockMgr.RefreshNow(r.Context())
-			}()
+			// Signal Start()'s background worker (detached server-scoped context; never r.Context()!).
+			s.adblockMgr.TriggerRefresh()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "adblock_stats": s.adblockMgr.Stats()})
 		return true
@@ -587,6 +586,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 			"totp_paths":          sc.TOTPPaths,
 			"zero_rtt":            sc.ZeroRTT,
 			"asymmetric_swarm":    sc.AsymmetricSwarm,
+			"direct_zero_copy":    sc.DirectZeroCopy,
 			"ua_profile":          sc.UAProfile,
 			"custom_referer":      sc.CustomReferer,
 			"alpn_mode":           sc.ALPNMode,
@@ -3131,6 +3131,13 @@ const dashboardHTML = `<!doctype html>
                 </span>
                 <input type="checkbox" role="switch" id="chkAutoHealIp" class="toggle-switch" checked>
               </label>
+              <label class="switch-row" for="chkDirectZeroCopy">
+                <span class="switch-copy">
+                  <span class="switch-title">Direct VPS Vision Zero-Copy</span>
+                  <span class="switch-desc">Opt-in splice for Spectra Direct VPS (Edge always enforces E2E AEAD)</span>
+                </span>
+                <input type="checkbox" role="switch" id="chkDirectZeroCopy" class="toggle-switch">
+              </label>
             </div>
           </div>
 
@@ -3293,6 +3300,15 @@ const dashboardHTML = `<!doctype html>
             class="text-input"
             style="flex:1 1 200px"
             placeholder="Custom AdBlock Allowlist (e.g. ok.example.com)"
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <input
+            type="text"
+            id="adblockCustomUrlsInput"
+            class="text-input"
+            style="flex:1 1 260px"
+            placeholder="Custom Filter List URLs (https://... comma-separated)"
             autocomplete="off"
             spellcheck="false"
           >
@@ -4263,6 +4279,10 @@ const dashboardHTML = `<!doctype html>
     if (ahChk && typeof sc.auto_heal_ip === 'boolean') {
       ahChk.checked = sc.auto_heal_ip;
     }
+    var dzcChk = document.getElementById('chkDirectZeroCopy');
+    if (dzcChk && typeof sc.direct_zero_copy === 'boolean') {
+      dzcChk.checked = sc.direct_zero_copy;
+    }
     if (sc.adblock_preset) {
       setRadioGroup('adblock_preset', sc.adblock_preset);
     }
@@ -4434,7 +4454,10 @@ const dashboardHTML = `<!doctype html>
     var gamingMode = typeof sc.gaming_mode === 'boolean' ? sc.gaming_mode : Boolean(gmChkEl && gmChkEl.checked);
     var ahChkEl = document.getElementById('chkAutoHealIp');
     var autoHealIp = typeof sc.auto_heal_ip === 'boolean' ? sc.auto_heal_ip : (ahChkEl ? Boolean(ahChkEl.checked) : true);
+    var dzcChkEl = document.getElementById('chkDirectZeroCopy');
+    var directZeroCopy = typeof sc.direct_zero_copy === 'boolean' ? sc.direct_zero_copy : Boolean(dzcChkEl && dzcChkEl.checked);
     var adblockPreset = sc.adblock_preset || getCheckedVal('adblock_preset', 'hagezi_light');
+    var adblockCustomUrls = Array.isArray(sc.adblock_custom_urls) ? sc.adblock_custom_urls : [];
     var domainMode = sc.domain_mode || getCheckedVal('domain_mode', 'main');
     var mainDomain = (typeof sc.main_domain === 'string' ? sc.main_domain : ((document.getElementById('mainDomainInput') || {}).value || '')).trim();
     var uploadDomain = (typeof sc.upload_domain === 'string' ? sc.upload_domain : ((document.getElementById('uploadDomainInput') || {}).value || '')).trim();
@@ -4539,6 +4562,7 @@ const dashboardHTML = `<!doctype html>
       block_dot: blockDot,
       adblock_sni: adblockSni,
       adblock_preset: adblockPreset,
+      adblock_custom_urls: adblockCustomUrls,
       adblock_block: adblockBlock,
       adblock_allow: adblockAllow,
       gaming_mode: gamingMode,
@@ -4558,6 +4582,7 @@ const dashboardHTML = `<!doctype html>
       totp_paths: totpPaths,
       zero_rtt: zeroRtt,
       asymmetric_swarm: asymmetricSwarm,
+      direct_zero_copy: directZeroCopy,
       ua_profile: uaProfile,
       alpn_mode: alpnMode,
       quic_mode: quicMode,
@@ -4658,6 +4683,7 @@ const dashboardHTML = `<!doctype html>
     totp_paths: true,
     zero_rtt: true,
     asymmetric_swarm: true,
+    direct_zero_copy: true,
     filter_aaaa: true,
     auto_return_primary: true,
     ech_enabled: true,
@@ -5067,6 +5093,10 @@ const dashboardHTML = `<!doctype html>
         if (adbAlwInp && document.activeElement !== adbAlwInp && Array.isArray(sc.adblock_allow)) {
           adbAlwInp.value = sc.adblock_allow.join(', ');
         }
+        var adbUrlsInp = document.getElementById('adblockCustomUrlsInput');
+        if (adbUrlsInp && document.activeElement !== adbUrlsInp && Array.isArray(sc.adblock_custom_urls)) {
+          adbUrlsInp.value = sc.adblock_custom_urls.join(', ');
+        }
 
         document.getElementById('chkBlockDot').checked = Boolean(sc.block_dot);
         document.getElementById('chkAdblockSni').checked = Boolean(sc.adblock_sni);
@@ -5146,6 +5176,7 @@ const dashboardHTML = `<!doctype html>
           sc.main_domain || '',
           sc.upload_domain || '',
           sc.download_domain || '',
+          Array.isArray(sc.adblock_custom_urls) ? sc.adblock_custom_urls.join(',') : '',
           Array.isArray(sc.adblock_block) ? sc.adblock_block.join(',') : '',
           Array.isArray(sc.adblock_allow) ? sc.adblock_allow.join(',') : '',
           sc.dns_preset || '',
@@ -5162,6 +5193,7 @@ const dashboardHTML = `<!doctype html>
           sc.totp_paths ? '1' : '0',
           sc.zero_rtt ? '1' : '0',
           sc.asymmetric_swarm ? '1' : '0',
+          sc.direct_zero_copy ? '1' : '0',
           sc.ua_profile || '',
           sc.custom_referer || '',
           sc.alpn_mode || '',
@@ -5255,10 +5287,14 @@ const dashboardHTML = `<!doctype html>
       ev.preventDefault();
       var blkRaw = (document.getElementById('adblockBlockInput').value || '').trim();
       var alwRaw = (document.getElementById('adblockAllowInput').value || '').trim();
+      var urlsRaw = ((document.getElementById('adblockCustomUrlsInput') || {}).value || '').trim();
       var parseList = function (s) {
         return s ? s.split(/[\s,;]+/).map(function (x) { return x.trim().toLowerCase(); }).filter(Boolean) : [];
       };
-      var payload = { adblock_block: parseList(blkRaw), adblock_allow: parseList(alwRaw) };
+      var parseUrlList = function (s) {
+        return s ? s.split(/[\s,;]+/).map(function (x) { return x.trim(); }).filter(Boolean) : [];
+      };
+      var payload = { adblock_block: parseList(blkRaw), adblock_allow: parseList(alwRaw), adblock_custom_urls: parseUrlList(urlsRaw) };
       fetch(base + '/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5374,6 +5410,13 @@ const dashboardHTML = `<!doctype html>
   document.getElementById('chkAutoHealIp').addEventListener('change', function (ev) {
     setSyncField('auto_heal_ip', ev.target.checked, 'Silent Clean-IP Auto-Heal (' + (ev.target.checked ? 'On' : 'Off') + ')');
   });
+
+  var dzcEl = document.getElementById('chkDirectZeroCopy');
+  if (dzcEl) {
+    dzcEl.addEventListener('change', function (ev) {
+      setSyncField('direct_zero_copy', ev.target.checked, 'Direct VPS Vision Zero-Copy (' + (ev.target.checked ? 'On' : 'Off') + ')');
+    });
+  }
 
   var adbPresetRadios = document.querySelectorAll('input[name="adblock_preset"]');
   for (var ap = 0; ap < adbPresetRadios.length; ap++) {

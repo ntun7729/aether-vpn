@@ -84,6 +84,11 @@ func (s *Server) serveHelixRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.xhttpMu.Lock()
+	if _, dup := s.helixMap[hid]; !dup && len(s.helixMap) >= maxActiveCarriers {
+		s.xhttpMu.Unlock()
+		_ = hc.Close()
+		return
+	}
 	if prev := s.helixMap[hid]; prev != nil {
 		go func(old *carrier.HelixCarrier) { _ = old.Close() }(prev)
 	}

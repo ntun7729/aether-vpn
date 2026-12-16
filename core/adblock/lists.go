@@ -347,6 +347,18 @@ func (m *ListManager) refreshBackground(stopCh <-chan struct{}) {
 	_ = m.RefreshNow(ctx)
 }
 
+// TriggerRefresh queues a serialized background filter-list refresh on Start()'s loop
+// using a detached context tied to server shutdown (never an HTTP request context).
+func (m *ListManager) TriggerRefresh() {
+	if m == nil {
+		return
+	}
+	select {
+	case m.refreshCh <- struct{}{}:
+	default:
+	}
+}
+
 // RefreshNow fetches active preset + custom URLs and atomically swaps the live Blocker.
 func (m *ListManager) RefreshNow(ctx context.Context) error {
 	if m == nil {
@@ -369,10 +381,14 @@ func (m *ListManager) RefreshNow(ctx context.Context) error {
 	m.refreshing = true
 	m.mu.Unlock()
 
+	retrigger := false
 	defer func() {
 		m.mu.Lock()
 		m.refreshing = false
 		m.mu.Unlock()
+		if retrigger {
+			m.TriggerRefresh()
+		}
 	}()
 
 	combined := make([]string, 0, 8192)
@@ -426,8 +442,9 @@ func (m *ListManager) RefreshNow(ctx context.Context) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Discard stale result if user switched presets while we were fetching.
+	// Discard stale result if user switched presets while we were fetching, and re-queue a fresh fetch!
 	if sourceCacheKey(m.preset, m.customURLs) != srcKey {
+		retrigger = true
 		return nil
 	}
 	if len(combined) > 0 {
