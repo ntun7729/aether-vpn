@@ -817,7 +817,8 @@ class HorizonStateTest {
         val dispConfirmed = resolveDisplayState(cfg, svcConfirmed, tileTeleConfirmed, nowElapsedMs = 10_000L)
         assertEquals(ConnectionPhase.CONNECTED, dispConfirmed.phase)
         assertEquals("Disconnect", dispConfirmed.primaryActionLabel)
-        assertEquals("Stop", dispConfirmed.widgetAction)
+        assertEquals("CONNECTED", dispConfirmed.widgetStatus)
+        assertEquals("DISCONNECT", dispConfirmed.widgetAction)
 
         // Negative control: unconfirmed roam stays RECONNECTING.
         val svcPending = svcConfirmed.copy(reconnecting = true, tunnelReady = false, confirmedRoamGen = 2L)
@@ -830,6 +831,7 @@ class HorizonStateTest {
         )
         val dispPending = resolveDisplayState(cfg, svcPending, tileTelePending, nowElapsedMs = 10_500L)
         assertEquals(ConnectionPhase.RECONNECTING, dispPending.phase)
+        assertEquals("CANCEL", dispPending.widgetAction)
     }
 
     @Test
