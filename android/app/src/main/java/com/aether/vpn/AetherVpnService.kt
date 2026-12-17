@@ -389,6 +389,7 @@ class AetherVpnService : VpnService() {
                         commandId = cmdId,
                         connecting = true,
                         reconnecting = false,
+                        roamFailed = false,
                         disconnecting = false,
                         networkOffline = isBootStart,
                         networkHandoffConfirmed = false,
@@ -713,6 +714,7 @@ class AetherVpnService : VpnService() {
                     tunnelReady = true,
                     connecting = false,
                     reconnecting = false,
+                    roamFailed = false,
                     disconnecting = false,
                     networkOffline = false,
                     networkHandoffConfirmed = false,
@@ -748,6 +750,7 @@ class AetherVpnService : VpnService() {
                         tunnelReady = false,
                         connecting = false,
                         reconnecting = false,
+                        roamFailed = false,
                         disconnecting = false,
                         networkOffline = false,
                         networkHandoffConfirmed = false,
@@ -851,8 +854,8 @@ class AetherVpnService : VpnService() {
                 val prevSub = liveTileSubtitle
                 val rateSummary = if (pathReady) "↓ $dlStr · ↑ $ulStr" else ""
                 liveTileSubtitle = when {
-                    roamState.equals("reconnecting", ignoreCase = true) || !pathReady -> "Reconnecting"
                     roamState.equals("failed", ignoreCase = true) -> "Couldn't connect"
+                    roamState.equals("reconnecting", ignoreCase = true) || !pathReady -> "Reconnecting"
                     else -> "$tr · ↓$dlStr"
                 }
                 AetherServiceStateStore.update { cur ->
@@ -863,16 +866,19 @@ class AetherVpnService : VpnService() {
                             serviceRunning = true,
                             tunnelReady = true,
                             reconnecting = false,
+                            roamFailed = false,
                             networkHandoffConfirmed = false,
                             confirmedRoamGen = roamConfGen,
                             activeTransport = tr,
                             liveRateLine = rateSummary
                         )
                     } else {
+                        val isFailed = roamState.equals("failed", ignoreCase = true)
                         cur.copy(
                             serviceRunning = true,
                             tunnelReady = false,
-                            reconnecting = roamState.equals("reconnecting", ignoreCase = true) || cur.reconnecting,
+                            reconnecting = !isFailed && (roamState.equals("reconnecting", ignoreCase = true) || cur.reconnecting),
+                            roamFailed = isFailed,
                             confirmedRoamGen = roamConfGen,
                             liveRateLine = ""
                         )
@@ -1146,6 +1152,7 @@ class AetherVpnService : VpnService() {
                     confirmedRoamGen = confGen,
                     networkOffline = false,
                     reconnecting = state != "connected",
+                    roamFailed = false,
                     tunnelReady = false,
                     networkHandoffConfirmed = true,
                     liveRateLine = ""
@@ -1242,6 +1249,7 @@ class AetherVpnService : VpnService() {
                     tunnelReady = false,
                     connecting = false,
                     reconnecting = false,
+                    roamFailed = false,
                     disconnecting = false,
                     networkOffline = false,
                     networkHandoffConfirmed = false,

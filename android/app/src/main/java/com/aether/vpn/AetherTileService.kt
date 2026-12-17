@@ -122,6 +122,7 @@ class AetherTileService : TileService() {
                     activeTransport = svc.activeTransport,
                     roamConfirmedGeneration = svc.confirmedRoamGen,
                     roamState = when {
+                        svc.roamFailed -> "failed"
                         svc.reconnecting -> "reconnecting"
                         running && svc.tunnelReady -> "connected"
                         else -> ""

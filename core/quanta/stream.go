@@ -489,6 +489,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 		s.openMu.Unlock()
 
 		// Launch Download leg (feeds st.Read)
+		dialGen := s.clientSess.netGen.Load()
 		go func() {
 			var resp *http.Response
 			var rtErr error
@@ -509,7 +510,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 				s.setResp(nil, rtErr)
 				return
 			}
-			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) {
+			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) && s.clientSess.netGen.Load() == dialGen {
 				s.clientSess.splitDownloadConfirmed.Store(true)
 			}
 			s.setResp(resp, nil)
@@ -535,7 +536,7 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 				_ = ap.CloseWithError(rtErr)
 				return
 			}
-			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) {
+			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) && s.clientSess.netGen.Load() == dialGen {
 				s.clientSess.splitUploadConfirmed.Store(true)
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

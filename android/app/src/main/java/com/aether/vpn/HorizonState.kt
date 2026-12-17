@@ -477,6 +477,7 @@ data class ServiceStateSnapshot(
     val tunnelReady: Boolean = false,
     val connecting: Boolean = false,
     val reconnecting: Boolean = false,
+    val roamFailed: Boolean = false,
     val disconnecting: Boolean = false,
     val networkOffline: Boolean = false,
     val networkHandoffConfirmed: Boolean = false,

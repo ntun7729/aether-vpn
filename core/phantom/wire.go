@@ -994,18 +994,20 @@ func DialH3Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 // ---------------------------------------------------------------------------
 
 type h3ServerLane struct {
-	token     string
-	psk       []byte
-	w         http.ResponseWriter
-	flusher   http.Flusher
-	dlMask    *chacha20.Cipher
-	ulMask    *chacha20.Cipher
-	writeMu   sync.Mutex
-	ulMu      sync.Mutex
-	inCh      chan []byte
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeCh   chan struct{}
+	token      string
+	psk        []byte
+	w          http.ResponseWriter
+	flusher    http.Flusher
+	rc         *http.ResponseController
+	dlMask     *chacha20.Cipher
+	ulMask     *chacha20.Cipher
+	writeMu    sync.Mutex
+	ulMu       sync.Mutex
+	inCh       chan []byte
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	detachOnce sync.Once
+	closeCh    chan struct{}
 }
 
 func newH3ServerLane(token string, psk []byte, w http.ResponseWriter, flusher http.Flusher) (*h3ServerLane, error) {
@@ -1017,11 +1019,16 @@ func newH3ServerLane(token string, psk []byte, w http.ResponseWriter, flusher ht
 	if err != nil {
 		return nil, err
 	}
+	var rc *http.ResponseController
+	if w != nil {
+		rc = http.NewResponseController(w)
+	}
 	return &h3ServerLane{
 		token:   token,
 		psk:     append([]byte(nil), psk...),
 		w:       w,
 		flusher: flusher,
+		rc:      rc,
 		dlMask:  dlMask,
 		ulMask:  ulMask,
 		inCh:    make(chan []byte, 256),
@@ -1061,14 +1068,16 @@ func (l *h3ServerLane) WriteFrame(data []byte) error {
 // DetachWriter aborts any blocked HTTP write and detaches ResponseWriter under writeMu
 // before ServeHTTP returns so writerLoop never touches recycled net/http state.
 func (l *h3ServerLane) DetachWriter() {
-	_ = l.Close()
-	if l.w != nil {
-		_ = http.NewResponseController(l.w).SetWriteDeadline(time.Now().Add(-time.Second))
-	}
-	l.writeMu.Lock()
-	l.w = nil
-	l.flusher = nil
-	l.writeMu.Unlock()
+	l.detachOnce.Do(func() {
+		_ = l.Close()
+		if l.rc != nil {
+			_ = l.rc.SetWriteDeadline(time.Now().Add(-time.Second))
+		}
+		l.writeMu.Lock()
+		l.w = nil
+		l.flusher = nil
+		l.writeMu.Unlock()
+	})
 }
 
 func (l *h3ServerLane) ingestPost(r io.Reader, seq uint64) error {

@@ -120,6 +120,7 @@ type ClientSession struct {
 	isCleartext bool
 	isDirect    bool
 	splitDomain            bool
+	netGen                 atomic.Uint64
 	splitUploadConfirmed   atomic.Bool
 	splitDownloadConfirmed atomic.Bool
 	ulEp        carrier.Endpoint
@@ -1546,6 +1547,7 @@ func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
 	}
+	s.netGen.Add(1)
 	s.splitUploadConfirmed.Store(false)
 	s.splitDownloadConfirmed.Store(false)
 	s.lastH3WarmNs.Store(0)

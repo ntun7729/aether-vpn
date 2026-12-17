@@ -832,6 +832,20 @@ class HorizonStateTest {
         val dispPending = resolveDisplayState(cfg, svcPending, tileTelePending, nowElapsedMs = 10_500L)
         assertEquals(ConnectionPhase.RECONNECTING, dispPending.phase)
         assertEquals("CANCEL", dispPending.widgetAction)
+
+        // Failed roam surfaces FAILED ("RETRY") on Tile and Widget rather than staying stuck in RECONNECTING.
+        val svcFailed = svcConfirmed.copy(reconnecting = false, roamFailed = true, tunnelReady = false, confirmedRoamGen = 2L)
+        val tileTeleFailed = HorizonTelemetrySample(
+            running = true,
+            activeTransport = svcFailed.activeTransport,
+            roamConfirmedGeneration = svcFailed.confirmedRoamGen,
+            roamState = "failed",
+            pathReady = false
+        )
+        val dispFailed = resolveDisplayState(cfg, svcFailed, tileTeleFailed, nowElapsedMs = 11_000L)
+        assertEquals(ConnectionPhase.FAILED, dispFailed.phase)
+        assertEquals("RETRY", dispFailed.widgetAction)
+        assertEquals("Couldn't connect", dispFailed.tileSubtitle)
     }
 
     @Test

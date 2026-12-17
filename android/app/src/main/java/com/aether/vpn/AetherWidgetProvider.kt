@@ -99,6 +99,7 @@ class AetherWidgetProvider : AppWidgetProvider() {
                         activeTransport = effectiveSvc.activeTransport,
                         roamConfirmedGeneration = effectiveSvc.confirmedRoamGen,
                         roamState = when {
+                            effectiveSvc.roamFailed -> "failed"
                             effectiveSvc.reconnecting -> "reconnecting"
                             isRun && effectiveSvc.tunnelReady -> "connected"
                             else -> ""
