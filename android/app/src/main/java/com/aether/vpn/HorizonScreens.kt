@@ -4,12 +4,20 @@ import aethermobile.Aethermobile
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.widget.Toast
+import androidx.activity.BackEventCompat
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -28,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -54,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,8 +79,11 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -86,10 +99,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -106,23 +122,34 @@ enum class HorizonTab(val label: String) {
 enum class HorizonSettingsDestination(val title: String, val group: String) {
     PROTOCOL("Protocol & transport", "Connection"),
     APPS_ROUTING("Apps & routing", "Connection"),
-    DNS_ADBLOCK("DNS & ad blocking", "Connection"),
-    ENCRYPTION("Encryption & privacy", "Connection"),
+    DNS_ADBLOCK("DNS & ad blocking", "Privacy"),
+    ENCRYPTION("Encryption & privacy", "Privacy"),
     ACCESS_KEYS("Access keys", "App"),
     APPEARANCE("Appearance", "App"),
     UPDATES("Updates", "App")
 }
+
+data class RouteProbeEntry(
+    val rttMs: Long? = null,
+    val failed: Boolean = false,
+    val sampledAtMs: Long = 0L
+)
+
+private const val ROUTE_PROBE_STALE_MS = 10L * 60L * 1000L
 
 @Composable
 fun AetherHorizonScaffold(
     cfg: AetherConfig,
     display: AetherDisplayState,
     telemetry: HorizonTelemetrySample,
+    sessionHistory: List<ThroughputHistoryPoint> = emptyList(),
+    timelineEvents: List<SessionTimelineEvent> = emptyList(),
     liveCarriers: List<HomeCarrierPulse>,
     diagState: DiagSessionState,
     updateState: UpdateUiState,
     appVersionName: String,
     appVersionCode: Long,
+    onTogglePinRoute: (String) -> Unit = {},
     hasDirtySettingsDraft: Boolean,
     floatingSaveLabel: String?,
     onApplyFloatingSave: (() -> Unit)?,
@@ -154,13 +181,20 @@ fun AetherHorizonScaffold(
     encryptionSettingsContent: @Composable () -> Unit
 ) {
     val hc = LocalHorizonColors.current
+    val view = LocalView.current
+    val reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion)
+    val tapGuard = remember { HorizonTapGuard(350L) }
+
     var activeTab by remember { mutableStateOf(HorizonTab.HOME) }
     var settingsDetail by remember { mutableStateOf<HorizonSettingsDestination?>(null) }
     var showImportDialog by remember { mutableStateOf(false) }
-    var showWhyDialog by remember { mutableStateOf(false) }
+    var showWhySheet by remember { mutableStateOf(false) }
+    var showConnectionDetailsSheet by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
     var pendingBackAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingSwitchNode by remember { mutableStateOf<ServerNode?>(null) }
+    var routeProbesByUrl by remember { mutableStateOf<Map<String, RouteProbeEntry>>(emptyMap()) }
+    var detailBackProgress by remember { mutableFloatStateOf(0f) }
 
     // Preserve independent scroll state per destination
     val homeScroll = rememberScrollState()
@@ -178,19 +212,31 @@ fun AetherHorizonScaffold(
         }
     }
 
-    // Back dismisses open dialogs first, then navigates Settings detail -> hub -> Home
+    // Predictive Back for Settings detail -> hub (cancellation restores original detail screen cleanly!)
+    val predictiveDetailBackEnabled = !showImportDialog && !showWhySheet && !showConnectionDetailsSheet &&
+        pendingSwitchNode == null && activeTab == HorizonTab.SETTINGS && settingsDetail != null
+    PredictiveBackHandler(enabled = predictiveDetailBackEnabled) { progress: Flow<BackEventCompat> ->
+        try {
+            progress.collect { event ->
+                detailBackProgress = if (reducedMotion) 0f else event.progress.coerceIn(0f, 1f)
+            }
+            detailBackProgress = 0f
+            guardDirtyNavigation { settingsDetail = null }
+        } catch (_: CancellationException) {
+            detailBackProgress = 0f
+        }
+    }
+
+    // Standard Back for sheets, dialogs, and non-Home tabs
     BackHandler(
-        enabled = showImportDialog || showWhyDialog || pendingSwitchNode != null ||
-            (activeTab == HorizonTab.SETTINGS && settingsDetail != null) ||
-            activeTab != HorizonTab.HOME
+        enabled = showImportDialog || showWhySheet || showConnectionDetailsSheet || pendingSwitchNode != null ||
+            (!predictiveDetailBackEnabled && activeTab != HorizonTab.HOME)
     ) {
         when {
             showImportDialog -> showImportDialog = false
-            showWhyDialog -> showWhyDialog = false
+            showWhySheet -> showWhySheet = false
+            showConnectionDetailsSheet -> showConnectionDetailsSheet = false
             pendingSwitchNode != null -> pendingSwitchNode = null
-            activeTab == HorizonTab.SETTINGS && settingsDetail != null -> guardDirtyNavigation {
-                settingsDetail = null
-            }
             activeTab != HorizonTab.HOME -> activeTab = HorizonTab.HOME
         }
     }
@@ -209,132 +255,193 @@ fun AetherHorizonScaffold(
         val useSideRail = maxWidth >= 600.dp
         val useTwoPane = maxWidth >= 840.dp
         val isShortScreen = maxHeight < 700.dp
+        val activeUrl = cfg.primaryUrl.trim().ifBlank { cfg.fallbackUrl.trim() }
+        val activeRouteProbe = routeProbesByUrl[activeUrl]
 
         val mainContent: @Composable (Modifier) -> Unit = { contentMod ->
             Column(modifier = contentMod) {
                 HorizonTopBar(
                     updateTag = updateAvailableTag,
+                    showDetailsButton = activeTab == HorizonTab.HOME && display.phase != ConnectionPhase.NO_PROFILE,
+                    onTapDetails = { showConnectionDetailsSheet = true },
                     onTapUpdate = onOpenUpdateDialog
                 )
 
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    when (activeTab) {
-                        HorizonTab.HOME -> HorizonHomeScreen(
-                            display = display,
-                            isShortScreen = isShortScreen,
-                            reducedMotion = cfg.reducedMotion,
-                            scrollState = homeScroll,
-                            onPrimaryAction = {
-                                if (display.phase == ConnectionPhase.NO_PROFILE) {
-                                    showImportDialog = true
-                                } else {
-                                    onPrimaryAction()
+                    // Keyed strictly by destination (activeTab), NEVER by throughput samples!
+                    val density = LocalDensity.current
+                    val tabSettlePx = with(density) { 6.dp.roundToPx() }
+                    AnimatedContent(
+                        targetState = activeTab,
+                        transitionSpec = {
+                            if (reducedMotion) {
+                                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                            } else {
+                                (fadeIn(tween(HorizonMotion.TAB_SWITCH_MS, easing = HorizonMotion.StandardEasing)) +
+                                    slideInVertically(tween(HorizonMotion.TAB_SWITCH_MS, easing = HorizonMotion.StandardEasing)) { tabSettlePx }) togetherWith
+                                    fadeOut(tween(HorizonMotion.TAB_SWITCH_MS, easing = HorizonMotion.StandardEasing))
+                            }
+                        },
+                        label = "horizonTabSwitch"
+                    ) { tab ->
+                        when (tab) {
+                            HorizonTab.HOME -> HorizonHomeScreen(
+                                display = display,
+                                activeRouteProbe = activeRouteProbe,
+                                isShortScreen = isShortScreen,
+                                reducedMotion = reducedMotion,
+                                scrollState = homeScroll,
+                                onPrimaryAction = {
+                                    if (!tapGuard.allow()) return@HorizonHomeScreen
+                                    performSubtleConfirmHaptic(view)
+                                    if (display.phase == ConnectionPhase.NO_PROFILE) {
+                                        showImportDialog = true
+                                    } else {
+                                        onPrimaryAction()
+                                    }
+                                },
+                                onManualSetup = {
+                                    activeTab = HorizonTab.ROUTES
+                                },
+                                onChooseServer = { activeTab = HorizonTab.ROUTES },
+                                onOpenRoutes = { activeTab = HorizonTab.ROUTES },
+                                onOpenConnectionDetails = { showConnectionDetailsSheet = true },
+                                onOpenActivity = { activeTab = HorizonTab.ACTIVITY },
+                                onOpenTrafficScope = {
+                                    activeTab = HorizonTab.SETTINGS
+                                    settingsDetail = HorizonSettingsDestination.APPS_ROUTING
+                                },
+                                onReconnectNow = {
+                                    if (!tapGuard.allow()) return@HorizonHomeScreen
+                                    performSubtleConfirmHaptic(view)
+                                    onReconnectNow()
+                                },
+                                onDismissPendingReconnect = onDismissPendingReconnect,
+                                onRetrySync = {
+                                    if (!tapGuard.allow()) return@HorizonHomeScreen
+                                    onRetryServerSync()
                                 }
-                            },
-                            onChooseServer = { activeTab = HorizonTab.ROUTES },
-                            onOpenRoutes = { activeTab = HorizonTab.ROUTES },
-                            onOpenActivity = { activeTab = HorizonTab.ACTIVITY },
-                            onOpenTrafficScope = {
-                                activeTab = HorizonTab.SETTINGS
-                                settingsDetail = HorizonSettingsDestination.APPS_ROUTING
-                            },
-                            onReconnectNow = onReconnectNow,
-                            onDismissPendingReconnect = onDismissPendingReconnect,
-                            onRetrySync = onRetryServerSync
-                        )
+                            )
 
-                        HorizonTab.ROUTES -> HorizonRoutesScreen(
-                            cfg = cfg,
-                            display = display,
-                            twoPane = useTwoPane,
-                            scrollState = routesScroll,
-                            previousServerNode = previousServerNode,
-                            onRequestSwitchServer = { targetNode ->
-                                val activeUrl = cfg.primaryUrl.trim()
-                                if (targetNode.url.trim().equals(activeUrl, ignoreCase = true)) {
-                                    // Already selected
-                                } else if (display.phase in setOf(
-                                        ConnectionPhase.CONNECTED,
-                                        ConnectionPhase.CONNECTING,
-                                        ConnectionPhase.RECONNECTING
-                                    )
-                                ) {
-                                    pendingSwitchNode = targetNode
-                                } else {
-                                    onSwitchServerConfirmed(targetNode)
-                                }
-                            },
-                            onReturnToPreviousServer = onReturnToPreviousServer,
-                            onOpenImport = { showImportDialog = true },
-                            onToggleGamingMode = onToggleGamingMode,
-                            onOpenProtocol = {
-                                activeTab = HorizonTab.SETTINGS
-                                settingsDetail = HorizonSettingsDestination.PROTOCOL
-                            },
-                            advancedFleetContent = routesAdvancedContent
-                        )
+                            HorizonTab.ROUTES -> HorizonRoutesScreen(
+                                cfg = cfg,
+                                display = display,
+                                twoPane = useTwoPane,
+                                reducedMotion = reducedMotion,
+                                scrollState = routesScroll,
+                                probesByUrl = routeProbesByUrl,
+                                onProbesUpdated = { routeProbesByUrl = it },
+                                previousServerNode = previousServerNode,
+                                onTogglePinRoute = { routeId ->
+                                    performSubtleConfirmHaptic(view)
+                                    onTogglePinRoute(routeId)
+                                },
+                                onRequestSwitchServer = { targetNode ->
+                                    val curUrl = cfg.primaryUrl.trim()
+                                    if (routeUrlsEqual(targetNode.url, curUrl)) {
+                                        // Already selected
+                                    } else if (display.phase in setOf(
+                                            ConnectionPhase.CONNECTED,
+                                            ConnectionPhase.CONNECTING,
+                                            ConnectionPhase.RECONNECTING
+                                        )
+                                    ) {
+                                        pendingSwitchNode = targetNode
+                                    } else {
+                                        performSubtleConfirmHaptic(view)
+                                        onSwitchServerConfirmed(targetNode)
+                                    }
+                                },
+                                onReturnToPreviousServer = { prevNode ->
+                                    performSubtleConfirmHaptic(view)
+                                    onReturnToPreviousServer(prevNode)
+                                },
+                                onRetryCurrentRoute = {
+                                    if (tapGuard.allow()) {
+                                        performSubtleConfirmHaptic(view)
+                                        onReconnectNow()
+                                    }
+                                },
+                                onOpenImport = { showImportDialog = true },
+                                onToggleGamingMode = {
+                                    performSubtleConfirmHaptic(view)
+                                    onToggleGamingMode()
+                                },
+                                onOpenProtocol = {
+                                    activeTab = HorizonTab.SETTINGS
+                                    settingsDetail = HorizonSettingsDestination.PROTOCOL
+                                },
+                                advancedFleetContent = routesAdvancedContent
+                            )
 
-                        HorizonTab.ACTIVITY -> HorizonActivityScreen(
-                            cfg = cfg,
-                            display = display,
-                            telemetry = telemetry,
-                            liveCarriers = liveCarriers,
-                            diagState = diagState,
-                            scrollState = activityScroll,
-                            onOpenWhyConnection = { showWhyDialog = true },
-                            onOpenRouting = {
-                                activeTab = HorizonTab.SETTINGS
-                                settingsDetail = HorizonSettingsDestination.APPS_ROUTING
-                            },
-                            onRunSpeedTest = onRunSpeedTest,
-                            onCancelSpeedTest = onCancelSpeedTest,
-                            onRunSecurityCheck = onRunSecurityCheck,
-                            onRunBenchmark = onRunBenchmark,
-                            onSelectTransport = onSelectTransport
-                        )
+                            HorizonTab.ACTIVITY -> HorizonActivityScreen(
+                                cfg = cfg,
+                                display = display,
+                                telemetry = telemetry,
+                                sessionHistory = sessionHistory,
+                                timelineEvents = timelineEvents,
+                                liveCarriers = liveCarriers,
+                                diagState = diagState,
+                                appVersion = "v$appVersionName ($appVersionCode)",
+                                scrollState = activityScroll,
+                                onOpenWhyConnection = { showWhySheet = true },
+                                onOpenConnectionDetails = { showConnectionDetailsSheet = true },
+                                onOpenRouting = {
+                                    activeTab = HorizonTab.SETTINGS
+                                    settingsDetail = HorizonSettingsDestination.APPS_ROUTING
+                                },
+                                onRunSpeedTest = onRunSpeedTest,
+                                onCancelSpeedTest = onCancelSpeedTest,
+                                onRunSecurityCheck = onRunSecurityCheck,
+                                onRunBenchmark = onRunBenchmark,
+                                onSelectTransport = onSelectTransport
+                            )
 
-                        HorizonTab.SETTINGS -> HorizonSettingsScreen(
-                            cfg = cfg,
-                            display = display,
-                            telemetry = telemetry,
-                            updateState = updateState,
-                            appVersionName = appVersionName,
-                            appVersionCode = appVersionCode,
-                            twoPane = useTwoPane,
-                            selectedDetail = settingsDetail,
-                            listScrollState = settingsScroll,
-                            detailScrollState = settingsDetailScroll,
-                            onSelectDetail = { dest ->
-                                guardDirtyNavigation { settingsDetail = dest }
-                            },
-                            onBackFromDetail = {
-                                guardDirtyNavigation { settingsDetail = null }
-                            },
-                            onRetrySync = onRetryServerSync,
-                            onOpenImport = { showImportDialog = true },
-                            onSaveKey = onSaveKey,
-                            onUpdateAppearance = onUpdateAppearance,
-                            onCheckUpdates = onCheckUpdates,
-                            onStartUpdateDownload = onStartUpdateDownload,
-                            onInstallVerifiedApk = onInstallVerifiedApk,
-                            protocolContent = protocolSettingsContent,
-                            appsRoutingContent = appsRoutingSettingsContent,
-                            dnsContent = dnsSettingsContent,
-                            encryptionContent = encryptionSettingsContent
-                        )
+                            HorizonTab.SETTINGS -> HorizonSettingsScreen(
+                                cfg = cfg,
+                                display = display,
+                                telemetry = telemetry,
+                                updateState = updateState,
+                                appVersionName = appVersionName,
+                                appVersionCode = appVersionCode,
+                                twoPane = useTwoPane,
+                                reducedMotion = reducedMotion,
+                                predictiveBackProgress = detailBackProgress,
+                                selectedDetail = settingsDetail,
+                                listScrollState = settingsScroll,
+                                detailScrollState = settingsDetailScroll,
+                                onSelectDetail = { dest ->
+                                    guardDirtyNavigation { settingsDetail = dest }
+                                },
+                                onBackFromDetail = {
+                                    guardDirtyNavigation { settingsDetail = null }
+                                },
+                                onRetrySync = onRetryServerSync,
+                                onOpenImport = { showImportDialog = true },
+                                onSaveKey = onSaveKey,
+                                onUpdateAppearance = onUpdateAppearance,
+                                onCheckUpdates = onCheckUpdates,
+                                onStartUpdateDownload = onStartUpdateDownload,
+                                onInstallVerifiedApk = onInstallVerifiedApk,
+                                protocolContent = protocolSettingsContent,
+                                appsRoutingContent = appsRoutingSettingsContent,
+                                dnsContent = dnsSettingsContent,
+                                encryptionContent = encryptionSettingsContent
+                            )
+                        }
                     }
 
-                    // Bottom Apply bar shown ONLY while a settings screen has unsaved dirty edits
+                    // Bottom sticky Apply + Cancel bar shown ONLY while a settings screen has unsaved dirty edits
                     val applyDisabledReason = if (activeTab == HorizonTab.SETTINGS &&
                         settingsDetail == HorizonSettingsDestination.APPS_ROUTING
                     ) {
                         display.compatibility.applyDisabledReason
                     } else null
 
-                    androidx.compose.animation.AnimatedVisibility(
+                    AnimatedVisibility(
                         visible = hasDirtySettingsDraft && floatingSaveLabel != null && onApplyFloatingSave != null,
-                        enter = fadeIn(tween(150)),
-                        exit = fadeOut(tween(120)),
+                        enter = fadeIn(tween(if (reducedMotion) 0 else HorizonMotion.TAB_SWITCH_MS)),
+                        exit = fadeOut(tween(if (reducedMotion) 0 else 120)),
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(horizontal = HorizonSpacing.OuterMargin, vertical = 12.dp)
@@ -342,7 +449,14 @@ fun AetherHorizonScaffold(
                         HorizonDirtyApplyBar(
                             label = floatingSaveLabel ?: "Apply",
                             disabledReason = applyDisabledReason,
-                            onApply = { onApplyFloatingSave?.invoke() }
+                            onApply = {
+                                if (!tapGuard.allow()) return@HorizonDirtyApplyBar
+                                performSubtleConfirmHaptic(view)
+                                onApplyFloatingSave?.invoke()
+                            },
+                            onCancel = {
+                                onDiscardFloatingSave()
+                            }
                         )
                     }
                 }
@@ -369,6 +483,7 @@ fun AetherHorizonScaffold(
                 mainContent(Modifier.weight(1f).fillMaxWidth())
                 HorizonBottomNavBar(
                     selectedTab = activeTab,
+                    reducedMotion = reducedMotion,
                     onSelectTab = { target ->
                         guardDirtyNavigation {
                             if (target == HorizonTab.SETTINGS && activeTab == HorizonTab.SETTINGS) {
@@ -382,45 +497,44 @@ fun AetherHorizonScaffold(
         }
     }
 
-    // Route switch confirmation modal while connected
+    // Native draggable Connection details sheet
+    if (showConnectionDetailsSheet) {
+        HorizonConnectionDetailsSheet(
+            cfg = cfg,
+            display = display,
+            telemetry = telemetry,
+            lastTimelineEvent = timelineEvents.firstOrNull(),
+            onDismiss = { showConnectionDetailsSheet = false },
+            onEditProtocol = {
+                activeTab = HorizonTab.SETTINGS
+                settingsDetail = HorizonSettingsDestination.PROTOCOL
+            }
+        )
+    }
+
+    // Native draggable Route switch preview sheet while connected
     val switchTarget = pendingSwitchNode
     if (switchTarget != null) {
-        AlertDialog(
-            onDismissRequest = { pendingSwitchNode = null },
-            containerColor = hc.surface,
-            titleContentColor = hc.textPrimary,
-            textContentColor = hc.textSecondary,
-            title = {
-                Text(
-                    text = "Switch to ${switchTarget.name}?",
-                    fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
-                Text(
-                    text = "The tunnel will reconnect. Calls and downloads may pause."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingSwitchNode = null
-                        onSwitchServerConfirmed(switchTarget)
-                        activeTab = HorizonTab.HOME
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = hc.connectedAccent,
-                        contentColor = hc.connectedOnAccent
-                    )
-                ) {
-                    Text("Switch and reconnect", fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingSwitchNode = null }) {
-                    Text("Keep current", color = hc.textSecondary)
-                }
+        val targetProbe = routeProbesByUrl[switchTarget.url.trim()]
+        val probeSummary = targetProbe?.let { p ->
+            when {
+                p.failed -> "Last probe failed"
+                p.rttMs != null -> "${p.rttMs} ms · tested ${formatSampleAge(p.sampledAtMs, System.currentTimeMillis())}"
+                else -> null
             }
+        }
+        HorizonRouteSwitchPreviewSheet(
+            targetNode = switchTarget,
+            currentRouteAlias = display.routeAlias,
+            trafficScopeSummary = display.trafficScopeSummary,
+            probeSummary = probeSummary,
+            onConfirmSwitch = {
+                pendingSwitchNode = null
+                performSubtleConfirmHaptic(view)
+                onSwitchServerConfirmed(switchTarget)
+                activeTab = HorizonTab.HOME
+            },
+            onDismiss = { pendingSwitchNode = null }
         )
     }
 
@@ -471,6 +585,7 @@ fun AetherHorizonScaffold(
             onDismiss = { showImportDialog = false },
             onConfirmImport = { uri ->
                 showImportDialog = false
+                performSubtleConfirmHaptic(view)
                 onImportUriConfirmed(uri)
             },
             onManualSetup = {
@@ -480,36 +595,12 @@ fun AetherHorizonScaffold(
         )
     }
 
-    // "Why this connection?" plain-language sheet
-    if (showWhyDialog) {
-        AlertDialog(
-            onDismissRequest = { showWhyDialog = false },
-            containerColor = hc.surface,
-            titleContentColor = hc.textPrimary,
-            textContentColor = hc.textSecondary,
-            title = { Text("Why this connection?", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = display.compatibility.whyThisConnectionSummary,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = hc.textPrimary
-                    )
-                    HorizontalDivider(color = hc.border)
-                    HorizonKeyValueRow("Selected", display.compatibility.selectedRow)
-                    HorizonKeyValueRow("Active now", display.compatibility.activeNowRow)
-                    HorizonKeyValueRow(
-                        "Native app datagrams",
-                        if (telemetry.nativeDatagramsActive) "Active" else "Unavailable"
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showWhyDialog = false }) {
-                    Text("Close", color = hc.navAccent, fontWeight = FontWeight.SemiBold)
-                }
-            }
+    // Native draggable "Why this connection?" plain-language sheet
+    if (showWhySheet) {
+        HorizonWhyConnectionSheet(
+            display = display,
+            telemetry = telemetry,
+            onDismiss = { showWhySheet = false }
         )
     }
 }
@@ -517,6 +608,8 @@ fun AetherHorizonScaffold(
 @Composable
 private fun HorizonTopBar(
     updateTag: String?,
+    showDetailsButton: Boolean,
+    onTapDetails: () -> Unit,
     onTapUpdate: () -> Unit
 ) {
     val hc = LocalHorizonColors.current
@@ -533,36 +626,53 @@ private fun HorizonTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            HorizonBrandMark(color = hc.navAccent, modifier = Modifier.size(22.dp))
+            HorizonBrandMark(color = hc.navAccent, modifier = Modifier.size(20.dp))
             Text(
                 text = "Aether",
-                fontSize = 21.sp,
+                fontSize = 19.sp,
                 fontWeight = FontWeight.SemiBold,
-                letterSpacing = (-0.6).sp,
+                letterSpacing = (-0.5).sp,
                 color = hc.textPrimary
             )
         }
-        if (!updateTag.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .heightIn(min = HorizonSpacing.MinTouchTarget)
-                    .clickable(role = Role.Button, onClick = onTapUpdate)
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (!updateTag.isNullOrBlank()) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(hc.workingAccent.copy(alpha = 0.16f))
-                        .border(1.dp, hc.workingAccent.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .heightIn(min = HorizonSpacing.MinTouchTarget)
+                        .clickable(role = Role.Button, onClick = onTapUpdate)
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "Update $updateTag",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = hc.workingAccent
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(hc.workingAccent.copy(alpha = 0.16f))
+                            .border(1.dp, hc.workingAccent.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "Update $updateTag",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = hc.workingAccent
+                        )
+                    }
+                }
+            }
+            if (showDetailsButton) {
+                Box(
+                    modifier = Modifier
+                        .size(HorizonSpacing.MinTouchTarget)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = "Connection details" }
+                        .clickable(role = Role.Button, onClick = onTapDetails),
+                    contentAlignment = Alignment.Center
+                ) {
+                    HorizonIconInfo(color = hc.textSecondary, modifier = Modifier.size(20.dp))
                 }
             }
         }
@@ -572,55 +682,82 @@ private fun HorizonTopBar(
 @Composable
 private fun HorizonBottomNavBar(
     selectedTab: HorizonTab,
+    reducedMotion: Boolean,
     onSelectTab: (HorizonTab) -> Unit
 ) {
     val hc = LocalHorizonColors.current
-    Row(
+    val tabs = HorizonTab.entries
+    val selectedIdx = tabs.indexOf(selectedTab).coerceAtLeast(0)
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .background(hc.navBackground)
             .border(width = 1.dp, color = hc.border)
             .navigationBarsPadding()
             .heightIn(min = HorizonSpacing.NavBarMinHeight)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = 8.dp, vertical = 8.dp)
     ) {
-        HorizonTab.entries.forEach { tab ->
-            val isSelected = tab == selectedTab
-            val fg = if (isSelected) hc.navAccent else hc.textSecondary
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = HorizonSpacing.MinTouchTarget)
-                    .clip(RoundedCornerShape(14.dp))
-                    .semantics {
-                        selected = isSelected
-                        role = Role.Tab
-                    }
-                    .clickable { onSelectTab(tab) }
-                    .padding(vertical = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Box(
+        val slotWidth = maxWidth / tabs.size
+        val pillWidth = 54.dp
+        val targetOffset = slotWidth * selectedIdx + ((slotWidth - pillWidth) / 2f).coerceAtLeast(0.dp)
+        val indicatorOffset by animateDpAsState(
+            targetValue = targetOffset,
+            animationSpec = tween(
+                durationMillis = if (reducedMotion) 0 else HorizonMotion.NAV_INDICATOR_MS,
+                easing = HorizonMotion.StandardEasing
+            ),
+            label = "navPillSlide"
+        )
+
+        // Single sliding soft indicator pill behind the selected icon
+        Box(
+            modifier = Modifier
+                .padding(top = 4.dp)
+                .offset(x = indicatorOffset)
+                .size(width = pillWidth, height = 32.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(hc.navPill)
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            tabs.forEach { tab ->
+                val isSelected = tab == selectedTab
+                val fg = if (isSelected) hc.navAccent else hc.textSecondary
+                Column(
                     modifier = Modifier
-                        .size(width = 54.dp, height = 32.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(if (isSelected) hc.navPill else Color.Transparent),
-                    contentAlignment = Alignment.Center
+                        .weight(1f)
+                        .heightIn(min = HorizonSpacing.MinTouchTarget)
+                        .clip(RoundedCornerShape(14.dp))
+                        .semantics {
+                            selected = isSelected
+                            role = Role.Tab
+                        }
+                        .clickable { onSelectTab(tab) }
+                        .padding(vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    HorizonTabIcon(tab = tab, color = fg, modifier = Modifier.size(21.dp))
+                    Box(
+                        modifier = Modifier.size(width = pillWidth, height = 32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        HorizonTabIcon(tab = tab, color = fg, modifier = Modifier.size(21.dp))
+                    }
+                    Text(
+                        text = tab.label,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
-                Text(
-                    text = tab.label,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = fg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
         }
     }
@@ -687,12 +824,15 @@ private fun HorizonTabIcon(tab: HorizonTab, color: Color, modifier: Modifier = M
 @Composable
 private fun HorizonHomeScreen(
     display: AetherDisplayState,
+    activeRouteProbe: RouteProbeEntry?,
     isShortScreen: Boolean,
     reducedMotion: Boolean,
     scrollState: androidx.compose.foundation.ScrollState,
     onPrimaryAction: () -> Unit,
+    onManualSetup: () -> Unit,
     onChooseServer: () -> Unit,
     onOpenRoutes: () -> Unit,
+    onOpenConnectionDetails: () -> Unit,
     onOpenActivity: () -> Unit,
     onOpenTrafficScope: () -> Unit,
     onReconnectNow: () -> Unit,
@@ -701,16 +841,44 @@ private fun HorizonHomeScreen(
 ) {
     val hc = LocalHorizonColors.current
     val (stateAccent, stateOnAccent) = hc.accentFor(display.phase)
-    val heroHeight = if (isShortScreen) 232.dp else 284.dp
+    val heroHeight = if (isShortScreen) 216.dp else 258.dp
     val actionTopSpacer by animateDpAsState(
         targetValue = if (display.phase == ConnectionPhase.CONNECTED) {
-            if (isShortScreen) 48.dp else 72.dp
+            if (isShortScreen) 32.dp else 46.dp
         } else {
-            if (isShortScreen) 44.dp else 66.dp
+            if (isShortScreen) 28.dp else 42.dp
         },
-        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 220),
+        animationSpec = tween(
+            durationMillis = if (reducedMotion) 0 else HorizonMotion.SUNRISE_CONFIRM_MS,
+            easing = HorizonMotion.StandardEasing
+        ),
         label = "ctaSettle"
     )
+
+    val heroTitle = when {
+        display.phase == ConnectionPhase.CONNECTED && display.compactDurationText.isNotBlank() ->
+            "Connected · ${display.compactDurationText}"
+        else -> display.headline
+    }
+    val heroSupporting = when (display.phase) {
+        ConnectionPhase.CONNECTED -> if (display.usingFallbackLabel != null) display.usingFallbackLabel else ""
+        else -> display.subtitle
+    }
+
+    val nowMs = System.currentTimeMillis()
+    val routeRowSubtitle = when {
+        display.phase == ConnectionPhase.NO_PROFILE -> "Add or import a server"
+        activeRouteProbe != null && activeRouteProbe.rttMs != null -> {
+            val age = formatSampleAge(activeRouteProbe.sampledAtMs, nowMs)
+            val staleTag = if (nowMs - activeRouteProbe.sampledAtMs > ROUTE_PROBE_STALE_MS) " · stale" else ""
+            "${activeRouteProbe.rttMs} ms · tested $age$staleTag"
+        }
+        display.phase == ConnectionPhase.CONNECTED && display.routeRttText.isNotBlank() ->
+            "Live tunnel RTT ${display.routeRttText}"
+        display.phase == ConnectionPhase.RECONNECTING && !display.previousRouteAlias.isNullOrBlank() ->
+            "Previous: ${display.previousRouteAlias}"
+        else -> "Tap to choose or test latency"
+    }
 
     Column(
         modifier = Modifier
@@ -718,7 +886,7 @@ private fun HorizonHomeScreen(
             .verticalScroll(scrollState)
             .padding(bottom = 24.dp)
     ) {
-        // Full-bleed Horizon Header + Status + Primary CTA
+        // Layered Horizon Landscape + State Headline + Wide Pill Primary CTA
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -729,44 +897,56 @@ private fun HorizonHomeScreen(
                 tintColor = stateAccent,
                 isDark = hc.isDark,
                 reducedMotion = reducedMotion,
+                phase = display.phase,
                 modifier = Modifier.matchParentSize()
             )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = HorizonSpacing.OuterMargin)
-                    .padding(top = if (isShortScreen) 10.dp else 20.dp, bottom = 20.dp),
+                    .padding(top = if (isShortScreen) 10.dp else 18.dp, bottom = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                if (display.phase == ConnectionPhase.RECONNECTING) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(hc.workingAccent.copy(alpha = 0.16f))
+                            .border(1.dp, hc.workingAccent.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "Reconnecting",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = hc.workingAccent
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
                 Text(
-                    text = display.eyebrow.uppercase(Locale.US),
-                    fontSize = 11.sp,
-                    letterSpacing = 1.6.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = stateAccent
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = display.headline,
-                    fontSize = 36.sp,
-                    lineHeight = 42.sp,
+                    text = heroTitle,
+                    fontSize = 32.sp,
+                    lineHeight = 38.sp,
                     fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-1.1).sp,
+                    letterSpacing = (-0.9).sp,
                     color = hc.textPrimary,
                     textAlign = TextAlign.Center,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
                     modifier = Modifier.semantics {
                         liveRegion = LiveRegionMode.Polite
                     }
                 )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = display.subtitle,
-                    fontSize = 16.sp,
-                    lineHeight = 22.sp,
-                    color = hc.textSecondary,
-                    textAlign = TextAlign.Center,
-                    style = TextStyle(fontFeatureSettings = "tnum")
-                )
+                if (heroSupporting.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = heroSupporting,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = hc.textSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                }
 
                 Spacer(Modifier.height(actionTopSpacer))
 
@@ -774,13 +954,14 @@ private fun HorizonHomeScreen(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                    val targetWidth = maxOf(maxWidth * 0.65f, 200.dp).coerceAtMost(maxWidth)
+                    val targetWidth = maxOf(maxWidth * 0.68f, 208.dp).coerceAtMost(maxWidth)
                     Button(
                         onClick = onPrimaryAction,
                         enabled = display.primaryActionEnabled,
                         modifier = Modifier
                             .width(targetWidth)
-                            .heightIn(min = HorizonSpacing.PrimaryActionHeight),
+                            .heightIn(min = HorizonSpacing.PrimaryActionHeight)
+                            .horizonPressScale(reducedMotion = reducedMotion, enabled = display.primaryActionEnabled),
                         shape = RoundedCornerShape(HorizonSpacing.PillRadius),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = stateAccent,
@@ -790,10 +971,17 @@ private fun HorizonHomeScreen(
                         ),
                         contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp)
                     ) {
-                        HorizonIconPower(
-                            color = stateOnAccent,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        if (display.phase == ConnectionPhase.CONNECTED) {
+                            HorizonIconCheck(
+                                color = stateOnAccent,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        } else {
+                            HorizonIconPower(
+                                color = stateOnAccent,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
                         Spacer(Modifier.width(10.dp))
                         Text(
                             text = display.primaryActionLabel,
@@ -805,18 +993,34 @@ private fun HorizonHomeScreen(
                     }
                 }
 
-                if (!display.secondaryActionLabel.isNullOrBlank()) {
-                    Spacer(Modifier.height(8.dp))
-                    TextButton(
-                        onClick = onChooseServer,
-                        modifier = Modifier.heightIn(min = HorizonSpacing.MinTouchTarget)
-                    ) {
-                        Text(
-                            text = display.secondaryActionLabel,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = hc.textPrimary
-                        )
+                when {
+                    display.phase == ConnectionPhase.NO_PROFILE -> {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(
+                            onClick = onManualSetup,
+                            modifier = Modifier.heightIn(min = HorizonSpacing.MinTouchTarget)
+                        ) {
+                            Text(
+                                text = "Set up manually",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = hc.textPrimary
+                            )
+                        }
+                    }
+                    !display.secondaryActionLabel.isNullOrBlank() -> {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(
+                            onClick = onChooseServer,
+                            modifier = Modifier.heightIn(min = HorizonSpacing.MinTouchTarget)
+                        ) {
+                            Text(
+                                text = display.secondaryActionLabel,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = hc.textPrimary
+                            )
+                        }
                     }
                 }
             }
@@ -828,10 +1032,9 @@ private fun HorizonHomeScreen(
                 .padding(horizontal = HorizonSpacing.OuterMargin),
             verticalArrangement = Arrangement.spacedBy(HorizonSpacing.RelatedGap)
         ) {
-            // Pending config changes banner ("Changes saved · Reconnect now" + "Later")
             if (display.hasPendingConfigChanges) {
                 HorizonBannerCard(
-                    title = "Changes saved",
+                    title = "Saved · reconnect to apply",
                     body = display.pendingChangesDetail,
                     accent = hc.workingAccent,
                     primaryLabel = "Reconnect now",
@@ -841,7 +1044,6 @@ private fun HorizonHomeScreen(
                 )
             }
 
-            // Server sync failure banner ("Saved on this phone. Server sync failed." + "Retry sync")
             if (display.serverSyncFailed) {
                 HorizonBannerCard(
                     title = "Saved on this phone. Server sync failed.",
@@ -852,34 +1054,72 @@ private fun HorizonHomeScreen(
                 )
             }
 
-            // Route Summary Row (>= 76 dp)
-            HorizonNavRowCard(
-                title = display.routeAlias,
-                subtitle = display.routeSubtitle,
-                trailingText = display.routeRttText,
-                accentColor = stateAccent,
-                minHeight = HorizonSpacing.RouteRowMinHeight,
-                leadingIcon = { tint -> HorizonIconGlobe(tint, Modifier.size(21.dp)) },
-                onClick = onOpenRoutes
-            )
+            // Single calm grouped surface with subtle dividers: Route, Transport, Transfer strip, Scope
+            if (display.phase != ConnectionPhase.NO_PROFILE) {
+                HorizonGroupedPanel {
+                    // 1. Route row
+                    HorizonGroupItemRow(
+                        title = display.routeAlias,
+                        subtitle = routeRowSubtitle,
+                        trailing = { HorizonIconChevronRight(hc.textSecondary, Modifier.size(18.dp)) },
+                        onClick = onOpenRoutes
+                    )
+                    HorizontalDivider(color = hc.border.copy(alpha = 0.65f))
 
-            // Live Transfer Card (60s real history graph, never invented)
-            HorizonLiveTransferCard(
-                display = display,
-                compactGraph = isShortScreen,
-                onClick = onOpenActivity
-            )
+                    // 2. Live transport + independent policy secondary line -> opens Connection details sheet
+                    HorizonGroupItemRow(
+                        title = display.liveTransport.primaryWording,
+                        subtitle = display.liveTransport.policySecondaryLine,
+                        trailing = { HorizonIconChevronRight(hc.textSecondary, Modifier.size(18.dp)) },
+                        onClick = onOpenConnectionDetails
+                    )
+                    HorizontalDivider(color = hc.border.copy(alpha = 0.65f))
 
-            // Traffic Scope Summary Row
-            HorizonNavRowCard(
-                title = "Traffic routing",
-                subtitle = display.trafficScopeSummary,
-                trailingText = if (display.hasPendingConfigChanges) "Pending" else "",
-                accentColor = if (display.hasPendingConfigChanges) hc.workingAccent else stateAccent,
-                minHeight = 72.dp,
-                leadingIcon = { tint -> HorizonIconRoutes(tint, Modifier.size(21.dp)) },
-                onClick = onOpenTrafficScope
-            )
+                    // 3. Compact tabular transfer strip (fixed width, no whole-card animation) -> opens Activity
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clickable(role = Role.Button, onClick = onOpenActivity)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "↓ ${display.downRateText} Mbps",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (display.phase == ConnectionPhase.CONNECTED) hc.connectedAccent else hc.textSecondary,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "↑ ${display.upRateText} Mbps",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (display.phase == ConnectionPhase.CONNECTED) hc.uploadSeries else hc.textSecondary,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                maxLines = 1
+                            )
+                        }
+                        HorizonIconChevronRight(hc.textSecondary, Modifier.size(18.dp))
+                    }
+                    HorizontalDivider(color = hc.border.copy(alpha = 0.65f))
+
+                    // 4. Scope row -> opens Apps & routing
+                    HorizonGroupItemRow(
+                        title = display.trafficScopeSummary,
+                        subtitle = if (display.hasPendingConfigChanges) "Saved · reconnect to apply" else "App & LAN routing scope",
+                        trailing = { HorizonIconChevronRight(hc.textSecondary, Modifier.size(18.dp)) },
+                        onClick = onOpenTrafficScope
+                    )
+                }
+            }
         }
     }
 }
@@ -1183,14 +1423,12 @@ private fun HorizonThroughputSparkline(
 // 2. PROMOTED ROUTES TAB
 // ---------------------------------------------------------------------------
 
-private data class MeasuredNodeRtt(val rttMs: Long, val sampledAtMs: Long)
-
 private fun formatSampleAge(sampledAtMs: Long, nowMs: Long): String {
     val diffSec = ((nowMs - sampledAtMs) / 1000L).coerceAtLeast(0L)
     return when {
         diffSec < 15L -> "just now"
         diffSec < 60L -> "${diffSec}s ago"
-        diffSec < 3600L -> "${diffSec / 60}m ago"
+        diffSec < 3600L -> "${diffSec / 60} min ago"
         else -> "${diffSec / 3600}h ago"
     }
 }
@@ -1200,10 +1438,15 @@ private fun HorizonRoutesScreen(
     cfg: AetherConfig,
     display: AetherDisplayState,
     twoPane: Boolean,
+    reducedMotion: Boolean,
     scrollState: androidx.compose.foundation.ScrollState,
+    probesByUrl: Map<String, RouteProbeEntry>,
+    onProbesUpdated: (Map<String, RouteProbeEntry>) -> Unit,
     previousServerNode: ServerNode?,
+    onTogglePinRoute: (String) -> Unit,
     onRequestSwitchServer: (ServerNode) -> Unit,
     onReturnToPreviousServer: (ServerNode) -> Unit,
+    onRetryCurrentRoute: () -> Unit,
     onOpenImport: () -> Unit,
     onToggleGamingMode: () -> Unit,
     onOpenProtocol: () -> Unit,
@@ -1215,15 +1458,16 @@ private fun HorizonRoutesScreen(
     var showAdvancedFleet by remember { mutableStateOf(false) }
     var racingJob by remember { mutableStateOf<Job?>(null) }
     var racing by remember { mutableStateOf(false) }
-    var rttByUrl by remember { mutableStateOf<Map<String, MeasuredNodeRtt>>(emptyMap()) }
+    var probeToken by remember { mutableLongStateOf(0L) }
     var lastTestTimestampMs by remember { mutableLongStateOf(0L) }
 
     val activeUrl = cfg.primaryUrl.trim()
+    val pinnedIds = remember(cfg.pinnedRouteIds) { cfg.pinnedRouteSet() }
     val allNodes = remember(cfg.savedNodes, cfg.primaryUrl, cfg.fallbackUrl) {
         val list = cfg.savedNodes.toMutableList()
         fun ensure(u: String, fallbackName: String) {
             val clean = u.trim()
-            if (clean.isNotBlank() && list.none { it.url.trim().equals(clean, ignoreCase = true) }) {
+            if (clean.isNotBlank() && list.none { routeUrlsEqual(it.url, clean) }) {
                 list.add(ServerNode(id = "auto_${clean.hashCode()}", name = fallbackName, url = clean))
             }
         }
@@ -1232,27 +1476,42 @@ private fun HorizonRoutesScreen(
         list
     }
 
-    // Current server first, followed by saved servers filtered by alias
-    val orderedNodes = remember(allNodes, activeUrl, searchQuery) {
+    // Group stably into Current, Pinned, and Remaining (order NEVER jumps during latency measurements!)
+    val filteredNodes = remember(allNodes, searchQuery) {
         val q = searchQuery.trim().lowercase(Locale.US)
-        allNodes
-            .filter { q.isEmpty() || it.name.lowercase(Locale.US).contains(q) }
-            .sortedByDescending { it.url.trim().equals(activeUrl, ignoreCase = true) }
+        allNodes.filter { q.isEmpty() || it.name.lowercase(Locale.US).contains(q) }
+    }
+    val currentNodes = remember(filteredNodes, activeUrl) {
+        filteredNodes.filter { routeUrlsEqual(it.url, activeUrl) }
+    }
+    val pinnedNodes = remember(filteredNodes, activeUrl, pinnedIds) {
+        filteredNodes.filter { node ->
+            !routeUrlsEqual(node.url, activeUrl) && node.id in pinnedIds
+        }
+    }
+    val remainingNodes = remember(filteredNodes, activeUrl, pinnedIds) {
+        filteredNodes.filter { node ->
+            !routeUrlsEqual(node.url, activeUrl) && node.id !in pinnedIds
+        }
     }
 
     fun startManualProbe() {
         if (racing) {
+            probeToken += 1L
             racingJob?.cancel()
             racingJob = null
             racing = false
             return
         }
         if (allNodes.isEmpty()) return
+        val thisToken = probeToken + 1L
+        probeToken = thisToken
         racing = true
+        val snapshotNodes = allNodes.toList()
         racingJob = scope.launch {
             val results = withContext(Dispatchers.IO) {
                 val req = JSONArray()
-                allNodes.forEach { n ->
+                snapshotNodes.forEach { n ->
                     val useIp = if (!n.url.contains("railway.app", true) && !n.url.contains("onrender.com", true)) {
                         n.cfCleanIp.ifBlank { cfg.cfCleanIp }.trim()
                     } else ""
@@ -1268,25 +1527,144 @@ private fun HorizonRoutesScreen(
                 }
                 val raw = try { Aethermobile.probeEndpoints(req.toString()) } catch (_: Throwable) { "[]" }
                 val now = System.currentTimeMillis()
-                val out = mutableMapOf<String, MeasuredNodeRtt>()
+                val out = mutableMapOf<String, RouteProbeEntry>()
+                snapshotNodes.forEach { n ->
+                    out[n.url.trim()] = RouteProbeEntry(rttMs = null, failed = true, sampledAtMs = now)
+                }
                 try {
                     val arr = JSONArray(raw)
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
                         val idx = o.optInt("index", i)
                         val ms = o.optLong("rtt_ms", -1L)
-                        if (o.optBoolean("ok", false) && ms >= 0L && idx in allNodes.indices) {
-                            out[allNodes[idx].url.trim()] = MeasuredNodeRtt(ms, now)
+                        if (idx in snapshotNodes.indices) {
+                            val key = snapshotNodes[idx].url.trim()
+                            if (o.optBoolean("ok", false) && ms >= 0L) {
+                                out[key] = RouteProbeEntry(rttMs = ms, failed = false, sampledAtMs = now)
+                            } else {
+                                out[key] = RouteProbeEntry(rttMs = null, failed = true, sampledAtMs = now)
+                            }
                         }
                     }
                 } catch (_: Throwable) {}
                 out to now
             }
-            // Manual test NEVER auto-switches servers!
-            rttByUrl = rttByUrl + results.first
+            // Discard obsolete probe results if canceled or superseded!
+            if (probeToken != thisToken) return@launch
+            onProbesUpdated(probesByUrl + results.first)
             lastTestTimestampMs = results.second
             racing = false
             racingJob = null
+        }
+    }
+
+    @Composable
+    fun RenderRouteGroup(title: String, nodes: List<ServerNode>, nowMs: Long) {
+        if (nodes.isEmpty()) return
+        HorizonSectionHeader(title)
+        HorizonGroupedPanel {
+            nodes.forEachIndexed { idx, node ->
+                val isCurrent = routeUrlsEqual(node.url, activeUrl)
+                val isPinned = node.id in pinnedIds
+                val sample = probesByUrl[node.url.trim()]
+                val probeStatusText = when {
+                    racing -> "Testing…"
+                    sample == null -> "Untested"
+                    sample.failed -> "Failed · ${formatSampleAge(sample.sampledAtMs, nowMs)}"
+                    sample.rttMs != null -> {
+                        val stale = (nowMs - sample.sampledAtMs) > ROUTE_PROBE_STALE_MS
+                        val age = formatSampleAge(sample.sampledAtMs, nowMs)
+                        if (stale) "${sample.rttMs} ms · Stale ($age)" else "${sample.rttMs} ms · tested $age"
+                    }
+                    else -> "Untested"
+                }
+                val sub = buildString {
+                    append(probeStatusText)
+                    if (node.transport.isNotBlank()) {
+                        append(" · ")
+                        append(humanTransportName(node.transport))
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 64.dp)
+                        .clickable(role = Role.Button) { onRequestSwitchServer(node) }
+                        .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = node.name,
+                            fontSize = 16.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = hc.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = sub,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            color = when {
+                                sample?.failed == true && !racing -> hc.errorAccent
+                                racing -> hc.workingAccent
+                                else -> hc.textSecondary
+                            },
+                            style = TextStyle(fontFeatureSettings = "tnum")
+                        )
+                    }
+                    if (!isCurrent) {
+                        Box(
+                            modifier = Modifier
+                                .size(HorizonSpacing.MinTouchTarget)
+                                .clip(CircleShape)
+                                .semantics {
+                                    contentDescription = if (isPinned) "Unpin ${node.name}" else "Pin ${node.name}"
+                                }
+                                .clickable(role = Role.Button) { onTogglePinRoute(node.id) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            HorizonIconPin(
+                                color = if (isPinned) hc.navAccent else hc.textMuted,
+                                filled = isPinned,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    if (isCurrent) {
+                        Row(
+                            modifier = Modifier.padding(end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            HorizonIconCheck(hc.connectedAccent, Modifier.size(18.dp))
+                            Text(
+                                text = "Active",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = hc.connectedAccent
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Switch",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = hc.navAccent,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                    }
+                }
+                if (idx < nodes.lastIndex) {
+                    HorizontalDivider(color = hc.border.copy(alpha = 0.65f))
+                }
+            }
         }
     }
 
@@ -1303,7 +1681,7 @@ private fun HorizonRoutesScreen(
                 color = hc.textPrimary
             )
             Text(
-                text = "Choose a saved server. Times are sample round trips.",
+                text = "Sample round-trip probes are manual and never switch routes automatically.",
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
                 color = hc.textSecondary
@@ -1314,15 +1692,17 @@ private fun HorizonRoutesScreen(
                 (display.phase == ConnectionPhase.FAILED || display.usingFallbackLabel != null)
             ) {
                 HorizonBannerCard(
-                    title = display.usingFallbackLabel ?: "Couldn't reach ${display.routeAlias}",
+                    title = display.usingFallbackLabel ?: "Couldn't verify ${display.routeAlias}",
                     body = if (display.usingFallbackLabel != null) {
-                        "The requested server was unavailable, so Aether connected via fallback. Restore your previous server pair anytime."
+                        "The requested route was unavailable, so Aether connected via fallback. Restore your previous verified route anytime."
                     } else {
-                        display.sanitizedError ?: "The previous route is still available."
+                        display.sanitizedError ?: "The previous verified route is still available."
                     },
                     accent = if (display.usingFallbackLabel != null) hc.workingAccent else hc.errorAccent,
                     primaryLabel = "Return to ${previousServerNode.name}",
-                    onPrimary = { onReturnToPreviousServer(previousServerNode) }
+                    onPrimary = { onReturnToPreviousServer(previousServerNode) },
+                    secondaryLabel = "Retry",
+                    onSecondary = onRetryCurrentRoute
                 )
             }
 
@@ -1330,7 +1710,8 @@ private fun HorizonRoutesScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search saved servers by alias", color = hc.textMuted) },
+                placeholder = { Text("Search saved routes by alias", color = hc.textMuted) },
+                leadingIcon = { HorizonIconSearch(color = hc.textMuted, modifier = Modifier.size(18.dp)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -1344,7 +1725,7 @@ private fun HorizonRoutesScreen(
                 )
             )
 
-            // Explicit visible actions (Import + cancelable Race Fastest)
+            // Explicit visible actions (Import + cancelable manual probe)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1376,72 +1757,24 @@ private fun HorizonRoutesScreen(
                 }
             }
 
-            HorizonSectionHeader("Saved servers")
-            if (orderedNodes.isEmpty()) {
+            val nowMs = System.currentTimeMillis()
+            if (filteredNodes.isEmpty()) {
                 HorizonPanel {
                     Text(
-                        text = "No saved servers match your filter. Add a server or import an aether:// link.",
+                        text = "No saved routes match your filter. Add a server below or import an aether:// link.",
                         fontSize = 14.sp,
                         color = hc.textSecondary
                     )
                 }
             } else {
-                HorizonGroupedPanel {
-                    val nowMs = System.currentTimeMillis()
-                    orderedNodes.forEachIndexed { idx, node ->
-                        val isCurrent = node.url.trim().equals(activeUrl, ignoreCase = true)
-                        val sample = rttByUrl[node.url.trim()]
-                        val rttDesc = if (sample != null) {
-                            "${sample.rttMs} ms · ${formatSampleAge(sample.sampledAtMs, nowMs)}"
-                        } else {
-                            "Untested"
-                        }
-                        val sub = buildString {
-                            if (isCurrent) append("Current · ")
-                            append(rttDesc)
-                            if (node.transport.isNotBlank()) {
-                                append(" · ")
-                                append(humanTransportName(node.transport))
-                            }
-                        }
-                        HorizonGroupItemRow(
-                            title = node.name,
-                            subtitle = sub,
-                            trailing = {
-                                if (isCurrent) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        HorizonIconCheck(hc.connectedAccent, Modifier.size(18.dp))
-                                        Text(
-                                            text = "Active",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = hc.connectedAccent
-                                        )
-                                    }
-                                } else {
-                                    Text(
-                                        text = "Switch",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = hc.navAccent
-                                    )
-                                }
-                            },
-                            onClick = { onRequestSwitchServer(node) }
-                        )
-                        if (idx < orderedNodes.lastIndex) {
-                            HorizontalDivider(color = hc.border.copy(alpha = 0.7f))
-                        }
-                    }
-                }
+                RenderRouteGroup("Current", currentNodes, nowMs)
+                RenderRouteGroup("Pinned", pinnedNodes, nowMs)
+                RenderRouteGroup("Remaining", remainingNodes, nowMs)
             }
 
             if (lastTestTimestampMs > 0L) {
                 Text(
-                    text = "Manual test never switches servers automatically. Tap any server above to switch.",
+                    text = "Probe latency was last measured ${formatSampleAge(lastTestTimestampMs, nowMs)}. Tap any route to preview switching.",
                     fontSize = 12.sp,
                     color = hc.textSecondary
                 )
@@ -1451,14 +1784,19 @@ private fun HorizonRoutesScreen(
 
     val optionsColumn: @Composable (Modifier) -> Unit = { mod ->
         Column(
-            modifier = mod,
+            modifier = mod.animateContentSize(
+                animationSpec = tween(
+                    durationMillis = if (reducedMotion) 0 else HorizonMotion.EXPAND_MS,
+                    easing = HorizonMotion.StandardEasing
+                )
+            ),
             verticalArrangement = Arrangement.spacedBy(HorizonSpacing.RelatedGap)
         ) {
             HorizonSectionHeader("Route options")
             HorizonGroupedPanel {
                 HorizonGroupItemRow(
-                    title = "Protocol",
-                    subtitle = humanTransportName(cfg.transport),
+                    title = "Protocol & preference",
+                    subtitle = "${humanTransportName(cfg.transport)} · ${display.policyCapability.policyShortLabel}",
                     trailing = { HorizonIconChevronRight(hc.textSecondary, Modifier.size(18.dp)) },
                     onClick = onOpenProtocol
                 )
@@ -1568,10 +1906,14 @@ private fun HorizonActivityScreen(
     cfg: AetherConfig,
     display: AetherDisplayState,
     telemetry: HorizonTelemetrySample,
+    sessionHistory: List<ThroughputHistoryPoint>,
+    timelineEvents: List<SessionTimelineEvent>,
     liveCarriers: List<HomeCarrierPulse>,
     diagState: DiagSessionState,
+    appVersion: String,
     scrollState: androidx.compose.foundation.ScrollState,
     onOpenWhyConnection: () -> Unit,
+    onOpenConnectionDetails: () -> Unit,
     onOpenRouting: () -> Unit,
     onRunSpeedTest: () -> Unit,
     onCancelSpeedTest: () -> Unit,
@@ -1580,9 +1922,11 @@ private fun HorizonActivityScreen(
     onSelectTransport: (String) -> Unit
 ) {
     val hc = LocalHorizonColors.current
+    val context = LocalContext.current
     val isConnected = display.phase == ConnectionPhase.CONNECTED
     val isStatefulOrFecPath = telemetry.fecRecovered > 0L || telemetry.sackRetransmits > 0L ||
         normalizeTransport(cfg.transport) in setOf("phantom", "strata", "helix", "ws")
+    var showDiagnosticPreview by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -1600,26 +1944,45 @@ private fun HorizonActivityScreen(
             color = hc.textPrimary
         )
 
-        HorizonLiveTransferCard(display = display)
+        // Scrub-to-inspect live transfer graph with 1m/5m toggle and explicit gap rendering
+        HorizonScrubbableTransferCard(
+            display = display,
+            sessionHistory = sessionHistory
+        )
 
-        // Session totals, latency, jitter & selected vs actual path
+        // Compact session summary sharing the exact same immutable LiveTransportSnapshot as Home
         HorizonPanel {
-            Text(
-                text = "Live session",
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = hc.textPrimary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Live session",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = hc.textPrimary
+                )
+                TextButton(onClick = onOpenConnectionDetails) {
+                    Text("Details", color = hc.navAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            HorizonKeyValueRow("Live transport", display.liveTransport.primaryWording)
+            HorizonKeyValueRow("Preference", display.liveTransport.policySecondaryLine)
             HorizonKeyValueRow(
                 "Transfer totals",
                 if (isConnected) "${horizonFmtBytes(telemetry.rxBytes)} received · ${horizonFmtBytes(telemetry.txBytes)} sent" else "No active transfer"
             )
             HorizonKeyValueRow(
-                "Latency / Jitter",
+                "Live tunnel RTT / Jitter",
                 if (isConnected && telemetry.rttMs > 0L) "${telemetry.rttMs} ms · ${telemetry.jitterMs} ms jitter" else "Unavailable"
             )
-            HorizonKeyValueRow("Selected path", display.compatibility.selectedRow)
-            HorizonKeyValueRow("Active now", display.compatibility.activeNowRow)
+            if (isConnected && (display.liveTransport.activeH3Streams > 0 || display.liveTransport.activeH2Streams > 0)) {
+                HorizonKeyValueRow(
+                    "Active streams",
+                    "H3: ${display.liveTransport.activeH3Streams} · H2: ${display.liveTransport.activeH2Streams}"
+                )
+            }
             if (isConnected && (telemetry.tunInboundInjectUs > 0L || telemetry.tunOutboundWriteUs > 0L || telemetry.clientAdmissionUs > 0L)) {
                 HorizonKeyValueRow(
                     "TUN inject / write / admission",
@@ -1638,14 +2001,15 @@ private fun HorizonActivityScreen(
             }
         }
 
+        // Confirmed deduplicated session timeline (zero domains, addresses, keys, or payloads)
+        HorizonSessionTimelinePanel(events = timelineEvents)
+
         HorizonGroupedPanel {
             HorizonGroupItemRow(
                 title = "Why this connection?",
-                subtitle = if (display.compatibility.notices.isNotEmpty()) {
-                    display.compatibility.notices.first().title
-                } else {
-                    "Explain selected protocol, active carrier, and app QUIC behavior"
-                },
+                subtitle = display.liveTransport.fallbackExplanation
+                    ?: display.compatibility.notices.firstOrNull()?.title
+                    ?: "Explain selected protocol, live transport, and app QUIC behavior",
                 trailing = { HorizonIconChevronRight(hc.textSecondary, Modifier.size(18.dp)) },
                 onClick = onOpenWhyConnection
             )
@@ -1656,11 +2020,18 @@ private fun HorizonActivityScreen(
                 trailing = { HorizonIconChevronRight(hc.textSecondary, Modifier.size(18.dp)) },
                 onClick = onOpenRouting
             )
+            HorizontalDivider(color = hc.border.copy(alpha = 0.7f))
+            HorizonGroupItemRow(
+                title = "Preview redacted diagnostics",
+                subtitle = "Inspect and copy a redacted snapshot (no keys or visited domains)",
+                trailing = { HorizonIconChevronRight(hc.textSecondary, Modifier.size(18.dp)) },
+                onClick = { showDiagnosticPreview = true }
+            )
         }
 
         HorizonSectionHeader("Diagnostics & tests")
         Text(
-            text = "Speed tests transfer data over your connection and only run when you start them.",
+            text = "Tests only run when you start them and can be canceled anytime. No data is uploaded automatically.",
             fontSize = 13.sp,
             lineHeight = 18.sp,
             color = hc.textSecondary
@@ -1691,10 +2062,53 @@ private fun HorizonActivityScreen(
             onSelectTransport = onSelectTransport
         )
     }
+
+    if (showDiagnosticPreview) {
+        val redacted = remember(cfg, telemetry, display, appVersion) {
+            buildRedactedDiagnosticsExport(cfg, telemetry, display, appVersion)
+        }
+        AlertDialog(
+            onDismissRequest = { showDiagnosticPreview = false },
+            containerColor = hc.surface,
+            titleContentColor = hc.textPrimary,
+            textContentColor = hc.textSecondary,
+            title = { Text("Redacted diagnostic preview", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    text = redacted,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = hc.textPrimary,
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cm = context.getSystemService(ClipboardManager::class.java)
+                        cm?.setPrimaryClip(ClipData.newPlainText("Aether Diagnostics", redacted))
+                        Toast.makeText(context, "Copied redacted diagnostics", Toast.LENGTH_SHORT).show()
+                        showDiagnosticPreview = false
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = hc.connectedAccent,
+                        contentColor = hc.connectedOnAccent
+                    )
+                ) {
+                    Text("Copy redacted report", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiagnosticPreview = false }) {
+                    Text("Close", color = hc.textSecondary)
+                }
+            }
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 4. GROUPED SETTINGS TAB
+// 4. GROUPED SETTINGS TAB (with Local Search + Aliases + RTL Detail Slide)
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -1706,6 +2120,8 @@ private fun HorizonSettingsScreen(
     appVersionName: String,
     appVersionCode: Long,
     twoPane: Boolean,
+    reducedMotion: Boolean,
+    predictiveBackProgress: Float,
     selectedDetail: HorizonSettingsDestination?,
     listScrollState: androidx.compose.foundation.ScrollState,
     detailScrollState: androidx.compose.foundation.ScrollState,
@@ -1724,6 +2140,55 @@ private fun HorizonSettingsScreen(
     encryptionContent: @Composable () -> Unit
 ) {
     val hc = LocalHorizonColors.current
+    val layoutDirection = LocalLayoutDirection.current
+    val density = LocalDensity.current
+    var searchQuery by remember { mutableStateOf("") }
+    val matchingDestinations = remember(searchQuery) { filterSettingsDestinations(searchQuery).toSet() }
+
+    fun subtitleFor(dest: HorizonSettingsDestination): String = when (dest) {
+        HorizonSettingsDestination.PROTOCOL ->
+            "${humanTransportName(cfg.transport)} · ${display.policyCapability.policyShortLabel}"
+        HorizonSettingsDestination.APPS_ROUTING -> display.trafficScopeSummary
+        HorizonSettingsDestination.DNS_ADBLOCK ->
+            "${cfg.dnsPreset.uppercase(Locale.US)} · AdBlock ${cfg.adblockPreset}"
+        HorizonSettingsDestination.ENCRYPTION ->
+            "${cfg.cipher} · PQ ${if (cfg.pqEnabled) cfg.pqLevel else "off"}"
+        HorizonSettingsDestination.ACCESS_KEYS -> "Secret key, import link, redacted diagnostics"
+        HorizonSettingsDestination.APPEARANCE ->
+            "${cfg.themeMode.replaceFirstChar { it.uppercase() }} · ${cfg.accentTheme.replaceFirstChar { it.uppercase() }}"
+        HorizonSettingsDestination.UPDATES -> "v$appVersionName (Build $appVersionCode)"
+    }
+
+    @Composable
+    fun RenderSettingsGroup(groupTitle: String, items: List<HorizonSettingsDestination>) {
+        val visible = items.filter { it in matchingDestinations }
+        if (visible.isEmpty()) return
+        HorizonSectionHeader(groupTitle)
+        HorizonGroupedPanel {
+            visible.forEachIndexed { idx, dest ->
+                val showPendingBadge = display.hasPendingConfigChanges &&
+                    dest in setOf(
+                        HorizonSettingsDestination.PROTOCOL,
+                        HorizonSettingsDestination.APPS_ROUTING,
+                        HorizonSettingsDestination.ENCRYPTION
+                    )
+                val sub = if (showPendingBadge) {
+                    "${subtitleFor(dest)} · Saved, reconnect to apply"
+                } else {
+                    subtitleFor(dest)
+                }
+                HorizonSettingsRow(
+                    title = dest.title,
+                    subtitle = sub,
+                    selected = twoPane && selectedDetail == dest,
+                    onClick = { onSelectDetail(dest) }
+                )
+                if (idx < visible.lastIndex) {
+                    HorizontalDivider(color = hc.border.copy(alpha = 0.65f))
+                }
+            }
+        }
+    }
 
     val settingsList: @Composable (Modifier) -> Unit = { mod ->
         Column(
@@ -1738,6 +2203,25 @@ private fun HorizonSettingsScreen(
                 color = hc.textPrimary
             )
 
+            // Local settings search supporting aliases such as ALPN, QUIC, HTTP/3, split, DNS, SNI
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search settings (ALPN, QUIC, split, DNS…)", color = hc.textMuted) },
+                leadingIcon = { HorizonIconSearch(color = hc.textMuted, modifier = Modifier.size(18.dp)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = hc.navAccent,
+                    unfocusedBorderColor = hc.border,
+                    focusedTextColor = hc.textPrimary,
+                    unfocusedTextColor = hc.textPrimary,
+                    focusedContainerColor = hc.surface,
+                    unfocusedContainerColor = hc.surface
+                )
+            )
+
             if (display.serverSyncFailed) {
                 HorizonBannerCard(
                     title = "Saved on this phone. Server sync failed.",
@@ -1748,58 +2232,30 @@ private fun HorizonSettingsScreen(
                 )
             }
 
-            HorizonSectionHeader("Connection")
-            HorizonGroupedPanel {
-                HorizonSettingsRow(
-                    title = "Protocol & transport",
-                    subtitle = "${humanTransportName(cfg.transport)} · ${cfg.carriers}C",
-                    selected = twoPane && selectedDetail == HorizonSettingsDestination.PROTOCOL,
-                    onClick = { onSelectDetail(HorizonSettingsDestination.PROTOCOL) }
+            if (matchingDestinations.isEmpty()) {
+                HorizonPanel {
+                    Text(
+                        text = "No settings match \"$searchQuery\". Try searching for ALPN, QUIC, split, DNS, or theme.",
+                        fontSize = 14.sp,
+                        color = hc.textSecondary
+                    )
+                }
+            } else {
+                RenderSettingsGroup(
+                    "Connection",
+                    listOf(HorizonSettingsDestination.PROTOCOL, HorizonSettingsDestination.APPS_ROUTING)
                 )
-                HorizontalDivider(color = hc.border.copy(alpha = 0.7f))
-                HorizonSettingsRow(
-                    title = "Apps & routing",
-                    subtitle = display.trafficScopeSummary,
-                    selected = twoPane && selectedDetail == HorizonSettingsDestination.APPS_ROUTING,
-                    onClick = { onSelectDetail(HorizonSettingsDestination.APPS_ROUTING) }
+                RenderSettingsGroup(
+                    "Privacy",
+                    listOf(HorizonSettingsDestination.DNS_ADBLOCK, HorizonSettingsDestination.ENCRYPTION)
                 )
-                HorizontalDivider(color = hc.border.copy(alpha = 0.7f))
-                HorizonSettingsRow(
-                    title = "DNS & ad blocking",
-                    subtitle = "${cfg.dnsPreset.uppercase(Locale.US)} · AdBlock ${cfg.adblockPreset}",
-                    selected = twoPane && selectedDetail == HorizonSettingsDestination.DNS_ADBLOCK,
-                    onClick = { onSelectDetail(HorizonSettingsDestination.DNS_ADBLOCK) }
-                )
-                HorizontalDivider(color = hc.border.copy(alpha = 0.7f))
-                HorizonSettingsRow(
-                    title = "Encryption & privacy",
-                    subtitle = "${cfg.cipher} · PQ ${if (cfg.pqEnabled) cfg.pqLevel else "off"}",
-                    selected = twoPane && selectedDetail == HorizonSettingsDestination.ENCRYPTION,
-                    onClick = { onSelectDetail(HorizonSettingsDestination.ENCRYPTION) }
-                )
-            }
-
-            HorizonSectionHeader("App")
-            HorizonGroupedPanel {
-                HorizonSettingsRow(
-                    title = "Access keys",
-                    subtitle = "Secret key, import link, redacted diagnostics",
-                    selected = twoPane && selectedDetail == HorizonSettingsDestination.ACCESS_KEYS,
-                    onClick = { onSelectDetail(HorizonSettingsDestination.ACCESS_KEYS) }
-                )
-                HorizontalDivider(color = hc.border.copy(alpha = 0.7f))
-                HorizonSettingsRow(
-                    title = "Appearance",
-                    subtitle = "${cfg.themeMode.replaceFirstChar { it.uppercase() }} · ${cfg.accentTheme.replaceFirstChar { it.uppercase() }}",
-                    selected = twoPane && selectedDetail == HorizonSettingsDestination.APPEARANCE,
-                    onClick = { onSelectDetail(HorizonSettingsDestination.APPEARANCE) }
-                )
-                HorizontalDivider(color = hc.border.copy(alpha = 0.7f))
-                HorizonSettingsRow(
-                    title = "Updates",
-                    subtitle = "v$appVersionName (Build $appVersionCode)",
-                    selected = twoPane && selectedDetail == HorizonSettingsDestination.UPDATES,
-                    onClick = { onSelectDetail(HorizonSettingsDestination.UPDATES) }
+                RenderSettingsGroup(
+                    "App",
+                    listOf(
+                        HorizonSettingsDestination.ACCESS_KEYS,
+                        HorizonSettingsDestination.APPEARANCE,
+                        HorizonSettingsDestination.UPDATES
+                    )
                 )
             }
         }
@@ -1843,7 +2299,6 @@ private fun HorizonSettingsScreen(
             }
 
             if (dest == HorizonSettingsDestination.APPS_ROUTING) {
-                // Dedicated non-scrollable container so LazyColumn inside BypassAppsSubScreen scrolls smoothly
                 Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     if (display.compatibility.applyDisabledReason != null) {
                         HorizonCompatibilityCard(report = display.compatibility)
@@ -1859,7 +2314,7 @@ private fun HorizonSettingsScreen(
                         .weight(1f)
                         .fillMaxWidth()
                         .verticalScroll(detailScrollState)
-                        .padding(bottom = 84.dp),
+                        .padding(bottom = 92.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     when (dest) {
@@ -1879,6 +2334,7 @@ private fun HorizonSettingsScreen(
                         )
                         HorizonSettingsDestination.APPEARANCE -> HorizonAppearancePanel(
                             cfg = cfg,
+                            effectiveReducedMotion = reducedMotion,
                             onUpdateAppearance = onUpdateAppearance
                         )
                         HorizonSettingsDestination.UPDATES -> HorizonUpdatesPanel(
@@ -1918,21 +2374,52 @@ private fun HorizonSettingsScreen(
                     .fillMaxHeight()
             )
         }
-    } else if (selectedDetail != null) {
-        detailPane(
-            selectedDetail,
-            Modifier
-                .fillMaxSize()
-                .padding(horizontal = HorizonSpacing.OuterMargin)
-        )
     } else {
-        settingsList(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(listScrollState)
-                .padding(horizontal = HorizonSpacing.OuterMargin)
-                .padding(bottom = 28.dp)
-        )
+        val slidePx = with(density) { 20.dp.roundToPx() }
+        val dirSign = if (layoutDirection == LayoutDirection.Rtl) -1 else 1
+        AnimatedContent(
+            targetState = selectedDetail,
+            transitionSpec = {
+                if (reducedMotion) {
+                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                } else if (targetState != null) {
+                    // Opening detail: 220 ms fade + 20 dp forward slide (mirrored in RTL)
+                    (fadeIn(tween(HorizonMotion.DETAIL_OPEN_MS, easing = HorizonMotion.StandardEasing)) +
+                        slideInHorizontally(tween(HorizonMotion.DETAIL_OPEN_MS, easing = HorizonMotion.StandardEasing)) { dirSign * slidePx }) togetherWith
+                        fadeOut(tween(HorizonMotion.DETAIL_OPEN_MS, easing = HorizonMotion.StandardEasing))
+                } else {
+                    // Returning to hub: reverse slide
+                    fadeIn(tween(HorizonMotion.DETAIL_OPEN_MS, easing = HorizonMotion.StandardEasing)) togetherWith
+                        (fadeOut(tween(HorizonMotion.DETAIL_OPEN_MS, easing = HorizonMotion.StandardEasing)) +
+                            slideOutHorizontally(tween(HorizonMotion.DETAIL_OPEN_MS, easing = HorizonMotion.StandardEasing)) { dirSign * slidePx })
+                }
+            },
+            label = "horizonSettingsDetail"
+        ) { dest ->
+            if (dest != null) {
+                val backScale = (1f - predictiveBackProgress * 0.04f).coerceIn(0.95f, 1f)
+                val backShift = dirSign * predictiveBackProgress * slidePx * 1.4f
+                detailPane(
+                    dest,
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = backScale
+                            scaleY = backScale
+                            translationX = backShift
+                        }
+                        .padding(horizontal = HorizonSpacing.OuterMargin)
+                )
+            } else {
+                settingsList(
+                    Modifier
+                        .fillMaxSize()
+                        .verticalScroll(listScrollState)
+                        .padding(horizontal = HorizonSpacing.OuterMargin)
+                        .padding(bottom = 28.dp)
+                )
+            }
+        }
     }
 }
 
@@ -2152,12 +2639,13 @@ private fun HorizonAccessKeysPanel(
 @Composable
 private fun HorizonAppearancePanel(
     cfg: AetherConfig,
+    effectiveReducedMotion: Boolean,
     onUpdateAppearance: (AetherConfig) -> Unit
 ) {
     val hc = LocalHorizonColors.current
     val modes = listOf("system" to "System", "dark" to "Dark", "light" to "Light")
     val accents = listOf(
-        Triple("emerald", "Seafoam", Color(0xFF8AF0D2)),
+        Triple("emerald", "Mint", Color(0xFF77E4C2)),
         Triple("cyan", "Cyan", Color(0xFF7CE8FF)),
         Triple("amber", "Amber", Color(0xFFFFD17A)),
         Triple("violet", "Lilac", Color(0xFFCBB6FF)),
@@ -2165,6 +2653,13 @@ private fun HorizonAppearancePanel(
         Triple("titanium", "Slate", Color(0xFFC5D5E4)),
         Triple("dynamic", "Wallpaper", Color(0xFF38BDF8)),
         Triple("monochrome", "Mono", Color(0xFFE4ECF2))
+    )
+
+    HorizonAppearanceLivePreview(
+        themeMode = cfg.themeMode,
+        accentTheme = cfg.accentTheme,
+        amoledBlack = cfg.amoledBlack,
+        reducedMotion = effectiveReducedMotion
     )
 
     HorizonPanel {
@@ -2654,7 +3149,8 @@ private fun HorizonKeyValueRow(label: String, value: String) {
 private fun HorizonDirtyApplyBar(
     label: String,
     disabledReason: String?,
-    onApply: () -> Unit
+    onApply: () -> Unit,
+    onCancel: () -> Unit
 ) {
     val hc = LocalHorizonColors.current
     Row(
@@ -2663,17 +3159,25 @@ private fun HorizonDirtyApplyBar(
             .clip(RoundedCornerShape(18.dp))
             .background(hc.surfaceElevated)
             .border(1.dp, hc.navAccent.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
             text = disabledReason ?: "Unsaved changes",
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
             color = if (disabledReason != null) hc.workingAccent else hc.textPrimary,
-            modifier = Modifier.weight(1f).padding(end = 12.dp)
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
         )
+        TextButton(
+            onClick = onCancel,
+            modifier = Modifier.heightIn(min = HorizonSpacing.MinTouchTarget)
+        ) {
+            Text("Cancel", fontSize = 13.5.sp, color = hc.textSecondary)
+        }
         Button(
             onClick = onApply,
             enabled = disabledReason == null,

@@ -46,7 +46,20 @@ type EngineStats struct {
 	TxBytes       uint64 `json:"tx_bytes"`
 	RxBytes       uint64 `json:"rx_bytes"`
 	Failovers     uint64 `json:"failovers"`
-	WindowProfile string `json:"window_profile,omitempty"`
+	WindowProfile          string `json:"window_profile,omitempty"`
+	ActiveH3Streams        int    `json:"active_h3_streams,omitempty"`
+	ActiveH2Streams        int    `json:"active_h2_streams,omitempty"`
+	DataTransport          string `json:"data_transport,omitempty"`
+	LastDataTransport      string `json:"last_data_transport,omitempty"`
+	LastDataAtMs           int64  `json:"last_data_at_ms,omitempty"`
+	DataOpensH3            uint64 `json:"data_opens_h3,omitempty"`
+	DataOpensH2            uint64 `json:"data_opens_h2,omitempty"`
+	DataFallbacksToH2      uint64 `json:"data_fallbacks_to_h2,omitempty"`
+	H3FallbackReason       string `json:"h3_fallback_reason,omitempty"`
+	ResolvedOuterPolicy    string `json:"resolved_outer_policy,omitempty"`
+	NetworkGeneration      uint64 `json:"network_generation,omitempty"`
+	SplitUploadTransport   string `json:"split_upload_transport,omitempty"`
+	SplitDownloadTransport string `json:"split_download_transport,omitempty"`
 }
 
 type ctrlPipe struct {
@@ -123,6 +136,14 @@ type ClientSession struct {
 	netGen                 atomic.Uint64
 	splitUploadConfirmed   atomic.Bool
 	splitDownloadConfirmed atomic.Bool
+	lastDataTransport      atomic.Value // "" | "h3" | "h2"
+	lastDataAtUnixMs       atomic.Int64
+	h3FallbackReason       atomic.Value // "" | "policy_require_h2" | "endpoint_cleartext" | "endpoint_tcp_only_paas" | "h3_dial_failed" | "control_resume_h2_fallback"
+	splitUploadTransport   atomic.Value // "" | "h3" | "h2"
+	splitDownloadTransport atomic.Value // "" | "h3" | "h2"
+	dataOpensH3            atomic.Uint64
+	dataOpensH2            atomic.Uint64
+	dataFallbacksToH2      atomic.Uint64
 	ulEp        carrier.Endpoint
 	ulBaseURL   string
 	ulHost      string
@@ -440,6 +461,7 @@ func DialSession(
 	candidates := plan.CandidateTryH3()
 	var lastErr error
 	var sawEdgeReject bool
+	var h3DialFailed bool
 	t0 := time.Now()
 
 	for _, tryH3 := range candidates {
@@ -450,6 +472,9 @@ func DialSession(
 		// Skip cached-unsupported edge mode if another candidate exists
 		if len(candidates) > 1 && carrier.StreamOneState(host, protoTag) < 0 {
 			sawEdgeReject = true
+			if tryH3 {
+				h3DialFailed = true
+			}
 			continue
 		}
 		cp, master, pqAct, edgeRejected, derr := sess.dialControl(ctx, tryH3, ModeNewSession)
@@ -461,6 +486,18 @@ func DialSession(
 			sess.pqActive = pqAct
 			sess.useH3.Store(tryH3)
 			sess.activeTransport.Store(protoTag)
+			switch {
+			case tryH3:
+				sess.h3FallbackReason.Store("")
+			case h3DialFailed:
+				sess.h3FallbackReason.Store("h3_dial_failed")
+			case plan.RequireH2:
+				sess.h3FallbackReason.Store("policy_require_h2")
+			case sess.isCleartext:
+				sess.h3FallbackReason.Store("endpoint_cleartext")
+			case strings.HasSuffix(strings.ToLower(sess.host), ".railway.app") || strings.HasSuffix(strings.ToLower(sess.host), ".onrender.com"):
+				sess.h3FallbackReason.Store("endpoint_tcp_only_paas")
+			}
 			sess.ctrl = cp
 			sess.lastCtrlRxNs.Store(time.Now().UnixNano())
 
@@ -482,6 +519,9 @@ func DialSession(
 		// NEVER negative-cache edge capability when the caller cancelled/timed out!
 		if ctx.Err() != nil {
 			break
+		}
+		if tryH3 {
+			h3DialFailed = true
 		}
 		if edgeRejected {
 			sawEdgeReject = true
@@ -949,6 +989,8 @@ func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.E
 		if !plan.AllowsH2Fallback() {
 			return "", ep, nil, nil, false, -1, err
 		}
+		s.dataFallbacksToH2.Add(1)
+		s.h3FallbackReason.Store("h3_dial_failed")
 	}
 	if !plan.AllowH2 {
 		return "", ep, nil, nil, false, -1, fmt.Errorf("%w: h2 forbidden under %s", ErrInvalidPolicy, plan.OuterPolicy)
@@ -1000,6 +1042,8 @@ func (s *ClientSession) acquireSplitLease(ctx context.Context, isUL bool) (strin
 		if ctx.Err() != nil || !legPlan.AllowsH2Fallback() {
 			return "", ep, nil, nil, err
 		}
+		s.dataFallbacksToH2.Add(1)
+		s.h3FallbackReason.Store("h3_dial_failed")
 	}
 	if !legPlan.AllowH2 {
 		return "", ep, nil, nil, fmt.Errorf("%w: split leg requires h3 under %s", ErrInvalidPolicy, legPlan.OuterPolicy)
@@ -1417,7 +1461,7 @@ func (s *ClientSession) reconnectControlSync(ctx context.Context, makeBeforeBrea
 			}
 		}
 		plan := s.effectivePolicy()
-		tryH3 := plan.RequireH3 || (plan.AllowsH3Probe() && s.useH3.Load())
+		tryH3 := plan.RequireH3 || plan.AllowsH3Probe()
 		dialFn := s.dialControl
 		if s.dialControlFn != nil {
 			dialFn = s.dialControlFn
@@ -1425,6 +1469,11 @@ func (s *ClientSession) reconnectControlSync(ctx context.Context, makeBeforeBrea
 		dctx, dcancel := context.WithTimeout(opCtx, dialTimeout)
 		cp, _, _, _, err := dialFn(dctx, tryH3, ModeResume)
 		dcancel()
+		if err == nil && tryH3 {
+			s.useH3.Store(true)
+			s.activeTransport.Store("quanta-h3")
+			s.h3FallbackReason.Store("")
+		}
 		if err != nil && tryH3 && !errors.Is(err, ErrUnknownSession) && opCtx.Err() == nil && plan.AllowsH2Fallback() {
 			// Fallback to H2 only when permitted by effective policy and context is live.
 			dctx2, dcancel2 := context.WithTimeout(opCtx, dialTimeout)
@@ -1433,6 +1482,7 @@ func (s *ClientSession) reconnectControlSync(ctx context.Context, makeBeforeBrea
 			if err == nil {
 				s.useH3.Store(false)
 				s.activeTransport.Store("quanta-h2")
+				s.h3FallbackReason.Store("control_resume_h2_fallback")
 			}
 		}
 		if err == nil && cp != nil {
@@ -1547,9 +1597,20 @@ func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
 	}
-	s.netGen.Add(1)
+	newGen := s.netGen.Add(1)
 	s.splitUploadConfirmed.Store(false)
 	s.splitDownloadConfirmed.Store(false)
+	s.splitUploadTransport.Store("")
+	s.splitDownloadTransport.Store("")
+	s.lastDataTransport.Store("")
+	s.lastDataAtUnixMs.Store(0)
+	s.h3FallbackReason.Store("")
+	s.dataOpensH3.Store(0)
+	s.dataOpensH2.Store(0)
+	s.dataFallbacksToH2.Store(0)
+	if s.hybridBrain != nil {
+		s.hybridBrain.ResetForGeneration(newGen)
+	}
 	s.lastH3WarmNs.Store(0)
 	s.lastH2WarmNs.Store(0)
 	if err := s.reconnectControlSync(ctx, false); err != nil {
@@ -1709,21 +1770,61 @@ func (s *ClientSession) Stats(failovers uint64) EngineStats {
 	s.knobMu.RLock()
 	wp := s.windowProfile
 	s.knobMu.RUnlock()
+	var activeH3, activeH2 int
+	for i := 0; i < 3; i++ {
+		if n := s.laneStreams[i].Load(); n > 0 {
+			activeH3 += int(n)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		if n := s.h2LaneStreams[i].Load(); n > 0 {
+			activeH2 += int(n)
+		}
+	}
+	var dataTr string
+	switch {
+	case activeH3 > 0 && activeH2 > 0:
+		dataTr = "h3+h2"
+	case activeH3 > 0:
+		dataTr = "h3"
+	case activeH2 > 0:
+		dataTr = "h2"
+	default:
+		dataTr = "idle"
+	}
+	lastDataTr, _ := s.lastDataTransport.Load().(string)
+	fbReason, _ := s.h3FallbackReason.Load().(string)
+	splitULTr, _ := s.splitUploadTransport.Load().(string)
+	splitDLTr, _ := s.splitDownloadTransport.Load().(string)
+	plan := s.effectivePolicy()
 	return EngineStats{
-		Endpoint:      s.currentEndpoint().Name,
-		Transport:     s.ActiveTransport(),
-		Cipher:        CipherName(s.cipherID),
-		PQActive:      s.pqActive,
-		PQLevel:       s.pqLevel,
-		RatchetEpoch:  s.CurrentEpoch(),
-		HandshakeMs:   s.handshakeMs,
-		ActiveStreams: int(s.activeStreams.Load()),
-		RTTMs:         s.rttMs.Load(),
-		JitterMs:      s.jitterMs.Load(),
-		TxBytes:       s.txBytes.Load(),
-		RxBytes:       s.rxBytes.Load(),
-		Failovers:     failovers,
-		WindowProfile: wp,
+		Endpoint:               s.currentEndpoint().Name,
+		Transport:              s.ActiveTransport(),
+		Cipher:                 CipherName(s.cipherID),
+		PQActive:               s.pqActive,
+		PQLevel:                s.pqLevel,
+		RatchetEpoch:           s.CurrentEpoch(),
+		HandshakeMs:            s.handshakeMs,
+		ActiveStreams:          int(s.activeStreams.Load()),
+		RTTMs:                  s.rttMs.Load(),
+		JitterMs:               s.jitterMs.Load(),
+		TxBytes:                s.txBytes.Load(),
+		RxBytes:                s.rxBytes.Load(),
+		Failovers:              failovers,
+		WindowProfile:          wp,
+		ActiveH3Streams:        activeH3,
+		ActiveH2Streams:        activeH2,
+		DataTransport:          dataTr,
+		LastDataTransport:      lastDataTr,
+		LastDataAtMs:           s.lastDataAtUnixMs.Load(),
+		DataOpensH3:            s.dataOpensH3.Load(),
+		DataOpensH2:            s.dataOpensH2.Load(),
+		DataFallbacksToH2:      s.dataFallbacksToH2.Load(),
+		H3FallbackReason:       fbReason,
+		ResolvedOuterPolicy:    plan.OuterPolicy,
+		NetworkGeneration:      s.netGen.Load(),
+		SplitUploadTransport:   splitULTr,
+		SplitDownloadTransport: splitDLTr,
 	}
 }
 

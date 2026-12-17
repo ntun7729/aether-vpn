@@ -203,11 +203,14 @@ func (b *HybridTransportBrain) RecordErrorForGen(gen uint64, isH3 bool) {
 // PickTransport decides per-stream whether to use HTTP/3 (true) or Multi-Lane Kernel-TCP HTTP/2 (false).
 func (b *HybridTransportBrain) PickTransport(alpnMode string, h3Available, h2Warm bool, activeStreams, h3Bulk, h2Bulk int32) bool {
 	alpn := strings.ToLower(strings.TrimSpace(alpnMode))
+	preferH3 := false
 	switch alpn {
 	case "require_h2", "require-h2", "strict_h2", "h2_only", "h2", "http/1.1", "http1", "h1":
 		return false
 	case "require_h3", "require-h3", "strict_h3", "h3_only", "h3", "http/3", "http3", "quic":
 		return h3Available
+	case "prefer_h3", "prefer-h3":
+		preferH3 = true
 	}
 	if !h3Available {
 		return false
@@ -225,6 +228,9 @@ func (b *HybridTransportBrain) PickTransport(alpnMode string, h3Available, h2War
 	h2Sick := b.h2Errors >= 2 && now.Sub(b.h2LastErr) < 15*time.Second
 	if h3Sick && !h2Sick {
 		return false
+	}
+	if preferH3 {
+		return true
 	}
 	if h2Sick && !h3Sick {
 		return true

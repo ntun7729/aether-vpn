@@ -308,6 +308,7 @@ data class AetherConfig(
     val uaProfile: String = "auto", // auto | chrome | firefox | safari | ios | api_sdk | random
     val customReferer: String = "",
     val alpnMode: String = "auto", // auto | http/1.1 | h2 | h3
+    val outerPolicy: String = "", // "" (legacy/auto) | adaptive | require_h2 | prefer_h3 | require_h3
     val quicMode: String = "auto", // auto | full | force_tcp | dns_only
     val windowProfile: String = "auto", // auto | max | balanced | gaming
     val stripedMode: String = "smart", // smart | pinned | striped
@@ -349,6 +350,7 @@ data class AetherConfig(
     val proxyCidrs: String = "", // comma/newline-separated IP/CIDRs forced PROXY
     val blockCidrs: String = "", // comma/newline-separated IP/CIDRs BLOCKED locally
     val savedNodes: List<ServerNode> = emptyList(),
+    val pinnedRouteIds: String = "", // comma-separated opaque route IDs pinned by user
     val cfScanCidrs: String = "", // optional custom CIDRs for CF scanner (blank = all 14 official CF CIDRs)
     val cfScanCount: Int = 50,    // number of IPs to sample across CIDRs (10..500)
     val accentTheme: String = "emerald", // emerald | cyan | amber | violet | crimson | titanium | dynamic | monochrome
@@ -520,6 +522,7 @@ data class AetherConfig(
         val fm = fragmentMode.trim().ifBlank { "off" }
         val ua = uaProfile.trim().ifBlank { "auto" }
         val alpn = alpnMode.trim().ifBlank { "auto" }
+        val outer = outerPolicy.trim().lowercase(Locale.US)
         val ref = customReferer.trim()
         val cp = customPath.trim()
             .let { if (it.isNotBlank() && !it.startsWith("/")) "/$it" else it }
@@ -565,6 +568,7 @@ data class AetherConfig(
                 if (ua != "auto") put("ua_profile", ua)
                 if (ref.isNotBlank()) put("custom_referer", ref)
                 if (alpn != "auto") put("alpn_mode", alpn)
+                if (outer.isNotBlank()) put("outer_policy", outer)
                 if (effectivePath.isNotBlank()) put("custom_path", effectivePath)
                 val nodeSpectraMode = matchedNode?.spectraMode?.trim()?.lowercase(Locale.US).orEmpty()
                 if (nodeSpectraMode.isNotBlank() && nodeSpectraMode != "auto") {
@@ -676,6 +680,7 @@ data class AetherConfig(
         put("ua_profile", uaProfile.ifBlank { "auto" })
         put("custom_referer", customReferer.trim())
         put("alpn_mode", alpnMode.ifBlank { "auto" })
+        put("outer_policy", outerPolicy.trim().lowercase(Locale.US))
         put("quic_mode", quicMode.ifBlank { "auto" })
         put("window_profile", windowProfile.ifBlank { "auto" })
         put("striped_mode", stripedMode.ifBlank { "smart" })
@@ -730,6 +735,7 @@ data class AetherConfig(
             uaProfile == other.uaProfile &&
             customReferer == other.customReferer &&
             alpnMode == other.alpnMode &&
+            outerPolicy == other.outerPolicy &&
             quicMode == other.quicMode &&
             windowProfile == other.windowProfile &&
             stripedMode == other.stripedMode &&
@@ -804,6 +810,12 @@ data class AetherConfig(
             val nextUa = j.optNonNullString("ua_profile", uaProfile).ifBlank { uaProfile }
             val nextRef = if (!j.isNull("custom_referer")) j.optNonNullString("custom_referer", customReferer).trim() else customReferer
             val nextAlpn = j.optNonNullString("alpn_mode", alpnMode).ifBlank { alpnMode }
+            val hasRemoteOuterPolicy = !j.isNull("outer_policy") && j.optNonNullString("outer_policy", "").isNotBlank()
+            val nextOuterPolicy = when {
+                hasRemoteOuterPolicy -> j.optNonNullString("outer_policy", "").trim().lowercase(Locale.US)
+                nextAlpn != alpnMode -> ""
+                else -> outerPolicy
+            }
             val nextQuic = j.optNonNullString("quic_mode", quicMode).ifBlank { quicMode }
             val nextWindow = j.optNonNullString("window_profile", windowProfile).ifBlank { windowProfile }
             val nextStriped = j.optNonNullString("striped_mode", stripedMode).ifBlank { stripedMode }
@@ -878,6 +890,7 @@ data class AetherConfig(
                 nextUa != uaProfile ||
                 nextRef != customReferer ||
                 nextAlpn != alpnMode ||
+                nextOuterPolicy != outerPolicy ||
                 nextPathNorm != curPathNorm ||
                 nextSni != sniHost ||
                 nextHostHeader != hostHeader ||
@@ -916,6 +929,7 @@ data class AetherConfig(
                 uaProfile = nextUa,
                 customReferer = nextRef,
                 alpnMode = nextAlpn,
+                outerPolicy = nextOuterPolicy,
                 quicMode = nextQuic,
                 windowProfile = nextWindow,
                 stripedMode = nextStriped,
@@ -1036,6 +1050,7 @@ data class AetherConfig(
             put("ua_profile", uaProfile)
             if (customReferer.isNotBlank()) put("custom_referer", customReferer.trim())
             put("alpn_mode", alpnMode)
+            if (outerPolicy.isNotBlank()) put("outer_policy", outerPolicy.trim().lowercase(Locale.US))
             put("quic_mode", quicMode)
             put("window_profile", windowProfile)
             put("striped_mode", stripedMode)
@@ -1075,6 +1090,45 @@ data class AetherConfig(
         .map { it.trim() }
         .filter { it.isNotEmpty() }
         .toSet()
+
+    fun pinnedRouteSet(): Set<String> = pinnedRouteIds
+        .split(",")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .toSet()
+
+    /**
+     * Compact non-secret signature of protocol/privacy settings that require a tunnel reconnect
+     * to take effect when changed while connected.
+     */
+    fun protocolSignature(): String = listOf(
+        normalizeTransport(transport),
+        outerPolicy.trim().lowercase(Locale.US),
+        alpnMode.trim().lowercase(Locale.US),
+        cipher.trim().lowercase(Locale.US),
+        pqEnabled.toString(),
+        pqLevel.trim().lowercase(Locale.US),
+        echEnabled.toString(),
+        echDomain.trim().lowercase(Locale.US),
+        fingerprint.trim().lowercase(Locale.US),
+        fragmentMode.trim().lowercase(Locale.US),
+        fragDelayMs.toString(),
+        recordSplit.toString(),
+        wireMask.toString(),
+        uaProfile.trim().lowercase(Locale.US),
+        customReferer.trim(),
+        normalizeCustomPath(customPath),
+        sniHost.trim(),
+        hostHeader.trim(),
+        rotatePaths.toString(),
+        totpPaths.toString(),
+        zeroRtt.toString(),
+        directZeroCopy.toString(),
+        domainMode.trim().lowercase(Locale.US),
+        uploadDomain.trim(),
+        downloadDomain.trim(),
+        carriers.toString()
+    ).joinToString("|")
 
     companion object {
         fun fromShareUri(uri: String, current: AetherConfig): AetherConfig? {
@@ -1219,6 +1273,12 @@ data class AetherConfig(
                     uaProfile = j.optNonNullString("ua_profile", current.uaProfile).ifBlank { current.uaProfile },
                     customReferer = if (!j.isNull("custom_referer")) j.optNonNullString("custom_referer", current.customReferer).trim() else current.customReferer,
                     alpnMode = j.optNonNullString("alpn_mode", current.alpnMode).ifBlank { current.alpnMode },
+                    outerPolicy = when {
+                        !j.isNull("outer_policy") && j.optNonNullString("outer_policy", "").isNotBlank() ->
+                            j.optNonNullString("outer_policy", "").trim().lowercase(Locale.US)
+                        !j.isNull("alpn_mode") -> ""
+                        else -> current.outerPolicy
+                    },
                     quicMode = j.optNonNullString("quic_mode", current.quicMode).ifBlank { current.quicMode },
                     windowProfile = j.optNonNullString("window_profile", current.windowProfile).ifBlank { current.windowProfile },
                     stripedMode = j.optNonNullString("striped_mode", current.stripedMode).ifBlank { current.stripedMode },
@@ -1305,6 +1365,7 @@ object ConfigStore {
             uaProfile = p.getString("ua_profile", "auto") ?: "auto",
             customReferer = p.getString("custom_referer", "") ?: "",
             alpnMode = p.getString("alpn_mode", "auto") ?: "auto",
+            outerPolicy = p.getString("outer_policy", "") ?: "",
             quicMode = p.getString("quic_mode", "auto") ?: "auto",
             windowProfile = p.getString("window_profile", "auto") ?: "auto",
             stripedMode = p.getString("striped_mode", "smart") ?: "smart",
@@ -1346,6 +1407,7 @@ object ConfigStore {
             proxyCidrs = p.getString("proxy_cidrs", "") ?: "",
             blockCidrs = p.getString("block_cidrs", "") ?: "",
             savedNodes = savedNodes,
+            pinnedRouteIds = p.getString("pinned_route_ids", "") ?: "",
             cfScanCidrs = p.getString("cf_scan_cidrs", "") ?: "",
             cfScanCount = p.getInt("cf_scan_count", 50).coerceIn(10, 500),
             accentTheme = p.getString("accent_theme", "emerald") ?: "emerald",
@@ -1485,6 +1547,7 @@ object ConfigStore {
             .putString("ua_profile", cfg.uaProfile)
             .putString("custom_referer", cfg.customReferer)
             .putString("alpn_mode", cfg.alpnMode)
+            .putString("outer_policy", cfg.outerPolicy.trim().lowercase(Locale.US))
             .putString("quic_mode", cfg.quicMode)
             .putString("window_profile", cfg.windowProfile)
             .putString("striped_mode", cfg.stripedMode)
@@ -1526,6 +1589,7 @@ object ConfigStore {
             .putString("proxy_cidrs", cfg.proxyCidrs)
             .putString("block_cidrs", cfg.blockCidrs)
             .putString("saved_nodes_json", encodeSavedNodes(cfg.savedNodes))
+            .putString("pinned_route_ids", cfg.pinnedRouteIds)
             .putString("cf_scan_cidrs", cfg.cfScanCidrs)
             .putInt("cf_scan_count", cfg.cfScanCount.coerceIn(10, 500))
             .putString("accent_theme", cfg.accentTheme)

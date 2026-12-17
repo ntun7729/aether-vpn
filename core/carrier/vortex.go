@@ -404,11 +404,30 @@ func DialVortex(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, 
 	}
 
 	alpn := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
+	outer := strings.ToLower(strings.TrimSpace(ep.OuterPolicy))
 	direct := isLikelyDirectOrigin(host, u.Scheme)
+	h3Capable := u.Scheme == "https" && !strings.HasSuffix(strings.ToLower(host), ".railway.app") && !strings.HasSuffix(strings.ToLower(host), ".onrender.com")
+
+	switch outer {
+	case "require_h3", "require-h3", "strict_h3", "h3_only":
+		if !h3Capable {
+			return nil, fmt.Errorf("aether/vortex: require_h3 unsupported on TCP-only host %s", host)
+		}
+		return dialVortexH3Auto(ctx, ep, u, host, port, timeout)
+	case "require_h2", "require-h2", "strict_h2", "h2_only":
+		return dialVortexH2Auto(ctx, ep, u, host, port, direct, timeout)
+	case "prefer_h3", "prefer-h3":
+		if h3Capable {
+			if c, herr := dialVortexH3Auto(ctx, ep, u, host, port, timeout); herr == nil {
+				return c, nil
+			}
+		}
+		return dialVortexH2Auto(ctx, ep, u, host, port, direct, timeout)
+	}
 
 	switch alpn {
 	case "h3", "http/3", "http3", "quic":
-		if u.Scheme != "https" || (strings.HasSuffix(strings.ToLower(host), ".railway.app") || strings.HasSuffix(strings.ToLower(host), ".onrender.com")) {
+		if !h3Capable {
 			return nil, fmt.Errorf("aether/vortex: strict ALPN=h3 unsupported on TCP-only host %s", host)
 		}
 		return dialVortexH3Auto(ctx, ep, u, host, port, timeout)
@@ -416,7 +435,7 @@ func DialVortex(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, 
 		return dialVortexSplitH1(ctx, ep, u, host, port, timeout)
 	case "h2":
 		return dialVortexH2Auto(ctx, ep, u, host, port, direct, timeout)
-	default: // "auto"
+	default: // "auto" / "adaptive"
 		if direct {
 			// Direct Railway / h2c origin: true full-duplex HTTP/2 stream-one (1 socket, 0 per-packet POSTs!)
 			if c, derr := dialVortexStreamOneH2(ctx, ep, u, host, port, timeout); derr == nil {
@@ -437,8 +456,10 @@ func DialVortex(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, 
 func DialVortexH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn, error) {
 	ep = ResolveEndpointPersona(ep)
 	alpn := strings.ToLower(strings.TrimSpace(ep.ALPNMode))
-	// Respect explicit non-H3 ALPN override instead of hard-failing or silently ignoring!
-	if alpn == "h2" || alpn == "http/1.1" || alpn == "http1" || alpn == "h1" {
+	outer := strings.ToLower(strings.TrimSpace(ep.OuterPolicy))
+	// Respect explicit non-H3 outer policy or ALPN override instead of hard-failing or silently ignoring!
+	if outer == "require_h2" || outer == "require-h2" || outer == "strict_h2" || outer == "h2_only" ||
+		(outer == "" && (alpn == "h2" || alpn == "http/1.1" || alpn == "http1" || alpn == "h1")) {
 		epCopy := ep
 		epCopy.Transport = "vortex"
 		return DialVortex(ctx, epCopy, timeout)
@@ -451,7 +472,8 @@ func DialVortexH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn
 	if err != nil {
 		return nil, err
 	}
-	strictH3 := alpn == "h3" || alpn == "http/3" || alpn == "http3" || alpn == "quic"
+	strictH3 := outer == "require_h3" || outer == "require-h3" || outer == "strict_h3" || outer == "h3_only" ||
+		(outer == "" && (alpn == "h3" || alpn == "http/3" || alpn == "http3" || alpn == "quic"))
 	lowHost := strings.ToLower(host)
 	if u.Scheme != "https" || strings.HasSuffix(lowHost, ".railway.app") || strings.HasSuffix(lowHost, ".onrender.com") {
 		if strictH3 {
@@ -459,6 +481,7 @@ func DialVortexH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn
 		}
 		// Clean fallback to Vortex auto (H2 stream-one -> H2 split -> H1 split) on TCP-only Railway/local origins!
 		epFB := ep
+		epFB.OuterPolicy = ""
 		epFB.ALPNMode = "auto"
 		return DialVortex(ctx, epFB, timeout)
 	}
@@ -466,6 +489,7 @@ func DialVortexH3(ctx context.Context, ep Endpoint, timeout time.Duration) (Conn
 	if derr != nil && !strictH3 && ctx.Err() == nil {
 		// Graceful fallback to Vortex H2 if Wi-Fi/ISP blocks UDP/443
 		epFB := ep
+		epFB.OuterPolicy = "require_h2"
 		epFB.ALPNMode = "h2"
 		return DialVortex(ctx, epFB, timeout)
 	}

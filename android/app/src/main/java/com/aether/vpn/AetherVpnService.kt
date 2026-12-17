@@ -79,6 +79,9 @@ class AetherVpnService : VpnService() {
         var appliedBypassLan: Boolean? = null
 
         @Volatile
+        var appliedProtocolSignature: String? = null
+
+        @Volatile
         var liveTileSubtitle: String = ""
 
         @Volatile
@@ -698,6 +701,7 @@ class AetherVpnService : VpnService() {
             appliedBypassApps = cfg.bypassApps
             appliedSplitAppMode = cfg.splitAppMode
             appliedBypassLan = cfg.bypassLan
+            appliedProtocolSignature = cfg.protocolSignature()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 systemLockdownEnabled = try { isLockdownEnabled } catch (_: Throwable) { false }
                 systemAlwaysOnEnabled = try { isAlwaysOn } catch (_: Throwable) { false }
@@ -1240,6 +1244,7 @@ class AetherVpnService : VpnService() {
         appliedBypassApps = null
         appliedSplitAppMode = null
         appliedBypassLan = null
+        appliedProtocolSignature = null
         systemLockdownEnabled = false
         systemAlwaysOnEnabled = false
         if (removeForeground) {

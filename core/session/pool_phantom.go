@@ -230,9 +230,19 @@ func (m *ClientManager) phantomStatsSnapshot(ps *phantom.Session) Stats {
 	es := ps.Stats(m.phantomFailovers.Load())
 	cList := make([]CarrierStat, 0, len(es.Lanes))
 	var maxJitter int64
+	var hasH3, hasH2, hasWS bool
 	for _, l := range es.Lanes {
 		if l.JitterMs > maxJitter {
 			maxJitter = l.JitterMs
+		}
+		lk := strings.ToLower(strings.TrimSpace(l.Kind))
+		switch {
+		case strings.Contains(lk, "h3"):
+			hasH3 = true
+		case strings.Contains(lk, "h2"):
+			hasH2 = true
+		default:
+			hasWS = true
 		}
 		cList = append(cList, CarrierStat{
 			ID:        l.ID,
@@ -246,6 +256,21 @@ func (m *ClientManager) phantomStatsSnapshot(ps *phantom.Session) Stats {
 			RxBytes:   l.RxBytes,
 		})
 	}
+	liveOuter := ""
+	switch {
+	case hasH3 && hasH2:
+		liveOuter = "h3+h2"
+	case hasH3:
+		liveOuter = "h3"
+	case hasH2:
+		liveOuter = "h2"
+	case hasWS:
+		liveOuter = "http/1.1"
+	}
+	dataTr := "idle"
+	if es.ActiveStreams > 0 && liveOuter != "" {
+		dataTr = liveOuter
+	}
 	echAcc, echOuter := ps.ECHInfo()
 	sid := ps.ID()
 	pqLvl := es.PQLevel
@@ -257,32 +282,35 @@ func (m *ClientManager) phantomStatsSnapshot(ps *phantom.Session) Stats {
 		}
 	}
 	return Stats{
-		SessionID:       fmt.Sprintf("%x", sid[:6]),
-		ActiveCarriers:  es.ActiveLanes,
-		ActiveStreams:   es.ActiveStreams,
-		TxBytes:         es.TxBytes,
-		RxBytes:         es.RxBytes,
-		RTTMs:           es.RTTMs,
-		JitterMs:        maxJitter,
-		Failovers:       es.Failovers,
-		Endpoint:        es.Endpoint,
-		Cipher:          es.Cipher,
-		ActiveTransport: "phantom",
-		PQActive:        es.PQActive,
-		PQLevel:         pqLvl,
-		TranscriptBound: true,
-		ECHAccepted:     echAcc,
-		ECHOuterSNI:     echOuter,
-		HandshakeMs:     es.HandshakeMs,
-		ProtocolVersion: phantom.ProtocolVersion,
-		RatchetEpoch:    uint64(es.RatchetEpoch),
-		ZeroRTTUsed:     es.ZeroRTTUsed,
-		FECRecovered:    es.FECRecovered,
-		FECActiveK:      es.FECActiveK,
-		WindowProfile:   es.WindowProfile,
-		WindowBDPBytes:  es.WindowBDPBytes,
-		WFQActive:       true,
-		Carriers:        cList,
+		SessionID:         fmt.Sprintf("%x", sid[:6]),
+		ActiveCarriers:    es.ActiveLanes,
+		ActiveStreams:     es.ActiveStreams,
+		TxBytes:           es.TxBytes,
+		RxBytes:           es.RxBytes,
+		RTTMs:             es.RTTMs,
+		JitterMs:          maxJitter,
+		Failovers:         es.Failovers,
+		Endpoint:          es.Endpoint,
+		Cipher:            es.Cipher,
+		ActiveTransport:   "phantom",
+		ControlTransport:  liveOuter,
+		DataTransport:     dataTr,
+		LastDataTransport: liveOuter,
+		PQActive:          es.PQActive,
+		PQLevel:           pqLvl,
+		TranscriptBound:   true,
+		ECHAccepted:       echAcc,
+		ECHOuterSNI:       echOuter,
+		HandshakeMs:       es.HandshakeMs,
+		ProtocolVersion:   phantom.ProtocolVersion,
+		RatchetEpoch:      uint64(es.RatchetEpoch),
+		ZeroRTTUsed:       es.ZeroRTTUsed,
+		FECRecovered:      es.FECRecovered,
+		FECActiveK:        es.FECActiveK,
+		WindowProfile:     es.WindowProfile,
+		WindowBDPBytes:    es.WindowBDPBytes,
+		WFQActive:         true,
+		Carriers:          cList,
 	}
 }
 

@@ -270,7 +270,10 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 		wantQUIC := func(e carrier.Endpoint) bool {
 			tr := strings.ToLower(strings.TrimSpace(e.Transport))
 			al := strings.ToLower(strings.TrimSpace(e.ALPNMode))
-			return tr == "h3" || tr == "quic" || tr == "quic_multi" || al == "h3" || al == "http/3" || al == "http3"
+			op := transportpolicy.NormalizeOuterPolicy(e.OuterPolicy)
+			return tr == "h3" || tr == "quic" || tr == "quic_multi" ||
+				al == "h3" || al == "http/3" || al == "http3" ||
+				op == transportpolicy.OuterRequireH3 || op == transportpolicy.OuterPreferH3
 		}
 		if wantQUIC(eps[0]) {
 			sort.SliceStable(eps, func(i, j int) bool {
@@ -1550,7 +1553,9 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 		// Aether-Spectra: Dual-Mode Adaptive (explicit "spectra" OR first-choice in "auto" mode on clean networks!).
 		// When NetBrain previously observed sustained mobile jitter/loss on this network, "auto" mode skips
 		// 1:1 Zero-Mux Spectra and starts directly on 4-lane bonded PHANTOM (3x-4x faster under packet loss!).
-		preferBonded := normTr == "auto" && carrier.PreferBondedForNetwork(ep.URL)
+		preferBonded := normTr == "auto" &&
+			transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) != transportpolicy.OuterRequireH3 &&
+			carrier.PreferBondedForNetwork(ep.URL)
 		if normTr == "spectra" || (normTr == "auto" && !preferBonded) {
 			spCtx := ctx
 			var spCancel context.CancelFunc
@@ -1598,6 +1603,10 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 			}
 			carrier.RecordNetworkTransportOutcome(ep.URL, "spectra", 0, false)
 			lastErr = serr
+			if normTr == "auto" && transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) == transportpolicy.OuterRequireH3 {
+				log.Printf("[aether] auto endpoint %s (%s) refused TCP fallback under require_h3: %v", ep.Name, ep.URL, serr)
+				continue
+			}
 			if normTr == "spectra" {
 				if !errors.Is(serr, spectra.ErrInvalidPolicy) && errors.Is(serr, spectra.ErrUnsupportedEdge) && transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) != transportpolicy.OuterRequireH3 {
 					ep.Transport = "strata"

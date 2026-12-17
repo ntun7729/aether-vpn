@@ -585,8 +585,207 @@ data class HorizonTelemetrySample(
     val fecRecovered: Long = 0L,
     val sackRetransmits: Long = 0L,
     val splitUploadConfirmed: Boolean = false,
-    val splitDownloadConfirmed: Boolean = false
+    val splitDownloadConfirmed: Boolean = false,
+    val controlTransport: String = "",
+    val dataTransport: String = "",
+    val lastDataTransport: String = "",
+    val lastDataAtMs: Long = 0L,
+    val activeH3Streams: Int = 0,
+    val activeH2Streams: Int = 0,
+    val dataOpensH3: Long = 0L,
+    val dataOpensH2: Long = 0L,
+    val dataFallbacksToH2: Long = 0L,
+    val h3FallbackReason: String = "",
+    val resolvedOuterPolicy: String = "",
+    val sessionGeneration: Long = 0L,
+    val networkGeneration: Long = 0L,
+    val splitUploadTransport: String = "",
+    val splitDownloadTransport: String = "",
+    val statsAtMs: Long = 0L
 )
+
+/**
+ * Single immutable live transport snapshot shared identically across Home,
+ * the Connection details sheet, and Activity. Excludes idle warm pools, probes,
+ * control channels, and retired network generations from live data counts.
+ */
+@Immutable
+data class LiveTransportSnapshot(
+    val sessionGeneration: Long = 0L,
+    val networkGeneration: Long = 0L,
+    val timestampMs: Long = 0L,
+    val engineLabel: String = "",
+    val primaryWording: String = "Transport unavailable",
+    val policySecondaryLine: String = "Auto · HTTP/2 fallback allowed",
+    val controlTransportLabel: String = "",
+    val activeH3Streams: Int = 0,
+    val activeH2Streams: Int = 0,
+    val hasConfirmedH3FailureFallback: Boolean = false,
+    val fallbackExplanation: String? = null,
+    val splitUploadStatus: String? = null,
+    val splitDownloadStatus: String? = null
+)
+
+enum class TimelineEventKind {
+    CONNECTED,
+    NETWORK_CHANGED,
+    FALLBACK,
+    RESTORED,
+    DISCONNECTED
+}
+
+/**
+ * Privacy-preserving session timeline entry (no domains, addresses, access keys, or payloads).
+ */
+@Immutable
+data class SessionTimelineEvent(
+    val id: Long,
+    val timestampMs: Long,
+    val kind: TimelineEventKind,
+    val title: String,
+    val detail: String
+)
+
+/**
+ * Bounded in-memory transfer sample distinguishing measured zero (0f) from unavailable/gap (null).
+ */
+@Immutable
+data class ThroughputHistoryPoint(
+    val timestampMs: Long,
+    val downMbps: Float?,
+    val upMbps: Float?
+)
+
+fun appendBoundedThroughputHistory(
+    existing: List<ThroughputHistoryPoint>,
+    point: ThroughputHistoryPoint,
+    maxPoints: Int = 300
+): List<ThroughputHistoryPoint> {
+    if (maxPoints <= 0) return emptyList()
+    val next = if (existing.size >= maxPoints) {
+        existing.subList(existing.size - maxPoints + 1, existing.size) + point
+    } else {
+        existing + point
+    }
+    return next
+}
+
+/**
+ * Deduplicates consecutive retries of the same kind+title+detail so the session timeline stays calm.
+ */
+fun appendSessionTimelineEvent(
+    existing: List<SessionTimelineEvent>,
+    kind: TimelineEventKind,
+    title: String,
+    detail: String,
+    timestampMs: Long = System.currentTimeMillis(),
+    maxEvents: Int = 24
+): List<SessionTimelineEvent> {
+    val last = existing.firstOrNull()
+    if (last != null && last.kind == kind && last.title == title && last.detail == detail) {
+        return existing
+    }
+    val nextId = (last?.id ?: 0L) + 1L
+    val entry = SessionTimelineEvent(
+        id = nextId,
+        timestampMs = timestampMs,
+        kind = kind,
+        title = title,
+        detail = detail
+    )
+    return (listOf(entry) + existing).take(maxEvents)
+}
+
+@Immutable
+data class SettingsSearchEntry(
+    val destination: HorizonSettingsDestination,
+    val title: String,
+    val group: String,
+    val aliases: List<String>
+)
+
+val HORIZON_SETTINGS_SEARCH_INDEX: List<SettingsSearchEntry> = listOf(
+    SettingsSearchEntry(
+        destination = HorizonSettingsDestination.PROTOCOL,
+        title = "Protocol & transport",
+        group = "Connection",
+        aliases = listOf(
+            "protocol", "transport", "connection preference", "alpn", "quic", "http/3", "http3",
+            "http/2", "http2", "http/1.1", "h3", "h2", "spectra", "quanta", "vortex", "strata",
+            "phantom", "helix", "ws", "websocket", "carriers", "split", "domain", "direct", "edge",
+            "strict", "fallback", "app quic", "udp", "datagram", "window", "gaming", "keepalive"
+        )
+    ),
+    SettingsSearchEntry(
+        destination = HorizonSettingsDestination.APPS_ROUTING,
+        title = "Apps & routing",
+        group = "Connection",
+        aliases = listOf(
+            "apps", "routing", "split", "split tunneling", "bypass", "include", "exclude",
+            "lan", "local network", "per-app", "package", "domains", "cidr", "direct", "proxy", "block"
+        )
+    ),
+    SettingsSearchEntry(
+        destination = HorizonSettingsDestination.DNS_ADBLOCK,
+        title = "DNS & ad blocking",
+        group = "Privacy",
+        aliases = listOf(
+            "dns", "adblock", "ad blocking", "doh", "doq", "dot", "adguard", "cloudflare",
+            "quad9", "fakeip", "aaaa", "ipv6", "hagezi", "oisd", "filter", "allowlist", "blocklist", "sni"
+        )
+    ),
+    SettingsSearchEntry(
+        destination = HorizonSettingsDestination.ENCRYPTION,
+        title = "Encryption & privacy",
+        group = "Privacy",
+        aliases = listOf(
+            "encryption", "privacy", "stealth", "cipher", "xchacha20", "aes", "post-quantum", "pq",
+            "ml-kem", "ech", "sni", "host", "header", "headers", "referer", "user agent", "ua",
+            "fingerprint", "fragment", "record split", "wire mask", "padding", "morph", "path", "totp"
+        )
+    ),
+    SettingsSearchEntry(
+        destination = HorizonSettingsDestination.ACCESS_KEYS,
+        title = "Access keys",
+        group = "App",
+        aliases = listOf(
+            "access", "key", "keys", "psk", "secret", "import", "export", "share", "link",
+            "aether://", "diagnostics", "redacted", "credentials"
+        )
+    ),
+    SettingsSearchEntry(
+        destination = HorizonSettingsDestination.APPEARANCE,
+        title = "Appearance",
+        group = "App",
+        aliases = listOf(
+            "appearance", "theme", "dark", "light", "system", "accent", "color", "amoled",
+            "motion", "reduced motion", "animation", "legacy", "ui"
+        )
+    ),
+    SettingsSearchEntry(
+        destination = HorizonSettingsDestination.UPDATES,
+        title = "Updates",
+        group = "App",
+        aliases = listOf(
+            "updates", "version", "build", "release", "apk", "sha256", "signature", "changelog"
+        )
+    )
+)
+
+fun filterSettingsDestinations(query: String): List<HorizonSettingsDestination> {
+    val q = query.trim().lowercase(Locale.US)
+    if (q.isEmpty()) return HORIZON_SETTINGS_SEARCH_INDEX.map { it.destination }
+    val terms = q.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    return HORIZON_SETTINGS_SEARCH_INDEX
+        .filter { entry ->
+            terms.all { term ->
+                entry.title.lowercase(Locale.US).contains(term) ||
+                    entry.group.lowercase(Locale.US).contains(term) ||
+                    entry.aliases.any { it.contains(term) }
+            }
+        }
+        .map { it.destination }
+}
 
 @Immutable
 data class CompatibilityNotice(
@@ -637,7 +836,13 @@ data class AetherDisplayState(
     val notificationText: String,
     val tileSubtitle: String,
     val widgetStatus: String,
-    val widgetAction: String
+    val widgetAction: String,
+    val compactDurationText: String = "",
+    val liveTransport: LiveTransportSnapshot = LiveTransportSnapshot(),
+    val policyCapability: TransportPolicyCapability = TransportPolicyCapability(
+        engine = "auto",
+        isFixedTransport = false
+    )
 )
 
 fun sanitizeConnectionError(raw: String?): String? {
@@ -675,6 +880,188 @@ fun formatHorizonDuration(sec: Long): String {
     val m = (safe % 3600) / 60
     val s = safe % 60
     return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+}
+
+fun formatCompactSessionDuration(sec: Long): String {
+    val safe = sec.coerceAtLeast(0L)
+    val h = safe / 3600
+    val m = (safe % 3600) / 60
+    return when {
+        h > 0 -> "${h}h ${m}m"
+        m > 0 -> "$m min"
+        else -> "< 1 min"
+    }
+}
+
+fun formatRelativeTimeAgo(eventMs: Long, nowMs: Long): String {
+    if (eventMs <= 0L || nowMs <= 0L) return ""
+    val diffSec = ((nowMs - eventMs) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 15L -> "just now"
+        diffSec < 60L -> "${diffSec}s ago"
+        diffSec < 3600L -> "${diffSec / 60} min ago"
+        else -> "${diffSec / 3600}h ago"
+    }
+}
+
+private fun humanOuterProtoShort(raw: String): String = when (raw.trim().lowercase(Locale.US)) {
+    "h3", "direct-quic", "quic" -> "HTTP/3 (QUIC)"
+    "h2", "reality-h2" -> "HTTP/2"
+    "h3+h2" -> "HTTP/3 + HTTP/2"
+    "http/1.1", "http1", "h1", "ws" -> "HTTP/1.1"
+    else -> raw.trim()
+}
+
+private fun humanOuterProtoBrief(raw: String): String = when (raw.trim().lowercase(Locale.US)) {
+    "h3", "direct-quic", "quic" -> "HTTP/3"
+    "h2", "reality-h2" -> "HTTP/2"
+    "h3+h2" -> "HTTP/3 + HTTP/2"
+    "http/1.1", "http1", "h1", "ws" -> "HTTP/1.1"
+    else -> raw.trim()
+}
+
+private fun confirmedH3FailureExplanation(reason: String, fallbackCount: Long): String? = when (reason.trim().lowercase(Locale.US)) {
+    "h3_dial_failed" -> "An HTTP/3 (QUIC) connection attempt failed on this network, so traffic moved to HTTP/2."
+    "h3_stream_error_rollover" -> "An HTTP/3 stream failed during transfer, so streams rolled over to HTTP/2."
+    "control_resume_h2_fallback" -> "Control session resumed over HTTP/2 after an HTTP/3 resume attempt failed."
+    "endpoint_cleartext" -> "This endpoint uses cleartext HTTP/WS, where HTTP/3 is unavailable."
+    "endpoint_tcp_only_paas" -> "This endpoint is TCP-only (Railway/Render), so HTTP/2 is used."
+    "policy_require_h2" -> "Your preference is set to HTTP/2 only."
+    else -> if (fallbackCount > 0L) {
+        "An HTTP/3 attempt did not succeed, so Aether fell back to HTTP/2."
+    } else null
+}
+
+private fun isConfirmedH3AttemptFailure(reason: String, fallbackCount: Long): Boolean {
+    val norm = reason.trim().lowercase(Locale.US)
+    if (norm == "h3_dial_failed" || norm == "h3_stream_error_rollover" || norm == "control_resume_h2_fallback") {
+        return true
+    }
+    return fallbackCount > 0L && norm != "policy_require_h2" && norm != "endpoint_cleartext" && norm != "endpoint_tcp_only_paas"
+}
+
+/**
+ * Produces the single immutable LiveTransportSnapshot shared by Home, Connection details, and Activity.
+ * Follows the exact Home wording table and clears stale evidence when disconnected or roaming.
+ */
+fun resolveLiveTransportSnapshot(
+    cfg: AetherConfig,
+    telemetry: HorizonTelemetrySample,
+    isConnected: Boolean,
+    policyCapability: TransportPolicyCapability = resolveTransportPolicyCapability(cfg),
+    nowWallMs: Long = System.currentTimeMillis()
+): LiveTransportSnapshot {
+    val activeLower = telemetry.activeTransport.trim().lowercase(Locale.US)
+    val engineName = when {
+        activeLower.startsWith("spectra") -> "Spectra"
+        activeLower.startsWith("quanta") -> "Quanta"
+        activeLower.startsWith("strata") -> "Strata"
+        activeLower.startsWith("phantom") -> "PHANTOM"
+        activeLower.startsWith("vortex") -> "Vortex"
+        activeLower.startsWith("helix") -> "Helix"
+        activeLower == "ws" -> "WebSocket"
+        else -> humanTransportName(policyCapability.engine)
+    }
+
+    if (!isConnected || !telemetry.pathReady) {
+        return LiveTransportSnapshot(
+            sessionGeneration = 0L,
+            networkGeneration = 0L,
+            timestampMs = 0L,
+            engineLabel = engineName,
+            primaryWording = "$engineName · Not connected",
+            policySecondaryLine = policyCapability.policySecondaryLine,
+            controlTransportLabel = "",
+            activeH3Streams = 0,
+            activeH2Streams = 0,
+            hasConfirmedH3FailureFallback = false,
+            fallbackExplanation = null,
+            splitUploadStatus = if (cfg.domainMode.equals("split", ignoreCase = true)) "Not connected" else null,
+            splitDownloadStatus = if (cfg.domainMode.equals("split", ignoreCase = true)) "Not connected" else null
+        )
+    }
+
+    val dataRaw = telemetry.dataTransport.trim().lowercase(Locale.US)
+    val lastRaw = telemetry.lastDataTransport.trim().lowercase(Locale.US)
+    val ctrlRaw = telemetry.controlTransport.trim().lowercase(Locale.US)
+    val h3Streams = telemetry.activeH3Streams.coerceAtLeast(0)
+    val h2Streams = telemetry.activeH2Streams.coerceAtLeast(0)
+    val confirmedH3Fail = isConfirmedH3AttemptFailure(telemetry.h3FallbackReason, telemetry.dataFallbacksToH2)
+    val fallbackExpl = confirmedH3FailureExplanation(telemetry.h3FallbackReason, telemetry.dataFallbacksToH2)
+    val refNowMs = if (telemetry.statsAtMs > 0L) maxOf(telemetry.statsAtMs, nowWallMs) else nowWallMs
+
+    val primaryWording = when {
+        dataRaw == "h3+h2" || (h3Streams > 0 && h2Streams > 0) ->
+            "$engineName · HTTP/3 + HTTP/2"
+
+        dataRaw == "h3" || dataRaw == "direct-quic" || (h3Streams > 0 && h2Streams == 0) ->
+            "$engineName · HTTP/3 (QUIC)"
+
+        (dataRaw == "h2" || dataRaw == "reality-h2" || h2Streams > 0) && confirmedH3Fail ->
+            "$engineName · HTTP/2 · QUIC attempt failed"
+
+        dataRaw == "h2" || dataRaw == "reality-h2" || h2Streams > 0 ->
+            "$engineName · HTTP/2"
+
+        dataRaw == "http/1.1" ->
+            "$engineName · HTTP/1.1"
+
+        dataRaw == "idle" && lastRaw.isNotEmpty() && telemetry.lastDataAtMs > 0L -> {
+            val age = formatRelativeTimeAgo(telemetry.lastDataAtMs, refNowMs)
+            if (age.isNotEmpty()) {
+                "Last used ${humanOuterProtoBrief(lastRaw)} · $age"
+            } else {
+                "Last used ${humanOuterProtoBrief(lastRaw)}"
+            }
+        }
+
+        dataRaw == "idle" -> "Connected · Idle"
+
+        lastRaw.isNotEmpty() && telemetry.lastDataAtMs > 0L -> {
+            val age = formatRelativeTimeAgo(telemetry.lastDataAtMs, refNowMs)
+            if (age.isNotEmpty()) {
+                "Last used ${humanOuterProtoBrief(lastRaw)} · $age"
+            } else {
+                "Last used ${humanOuterProtoBrief(lastRaw)}"
+            }
+        }
+
+        else -> "Transport unavailable"
+    }
+
+    val splitEnabled = cfg.domainMode.equals("split", ignoreCase = true)
+    val splitUpStatus = if (splitEnabled) {
+        val t = humanOuterProtoShort(telemetry.splitUploadTransport)
+        when {
+            telemetry.splitUploadConfirmed && t.isNotBlank() -> "$t · confirmed"
+            telemetry.splitUploadConfirmed -> "Confirmed"
+            else -> "Waiting"
+        }
+    } else null
+    val splitDownStatus = if (splitEnabled) {
+        val t = humanOuterProtoShort(telemetry.splitDownloadTransport)
+        when {
+            telemetry.splitDownloadConfirmed && t.isNotBlank() -> "$t · confirmed"
+            telemetry.splitDownloadConfirmed -> "Confirmed"
+            else -> "Waiting"
+        }
+    } else null
+
+    return LiveTransportSnapshot(
+        sessionGeneration = telemetry.sessionGeneration,
+        networkGeneration = telemetry.networkGeneration,
+        timestampMs = telemetry.statsAtMs,
+        engineLabel = engineName,
+        primaryWording = primaryWording,
+        policySecondaryLine = policyCapability.policySecondaryLine,
+        controlTransportLabel = if (ctrlRaw.isNotEmpty()) humanOuterProtoShort(ctrlRaw) else "",
+        activeH3Streams = h3Streams,
+        activeH2Streams = h2Streams,
+        hasConfirmedH3FailureFallback = confirmedH3Fail,
+        fallbackExplanation = fallbackExpl,
+        splitUploadStatus = splitUpStatus,
+        splitDownloadStatus = splitDownStatus
+    )
 }
 
 fun humanTransportName(raw: String): String = when (normalizeTransport(raw, allowBlank = true)) {
@@ -1073,6 +1460,15 @@ fun resolveDisplayState(
     val upHist = if (isConnected) telemetry.upHistory60 else emptyList()
     val histCount = if (isConnected) telemetry.historySamples.coerceAtMost(minOf(downHist.size, upHist.size)) else 0
 
+    val policyCap = resolveTransportPolicyCapability(cfg)
+    val liveTransport = resolveLiveTransportSnapshot(
+        cfg = cfg,
+        telemetry = telemetry,
+        isConnected = isConnected,
+        policyCapability = policyCap
+    )
+    val compactDuration = elapsedSec?.let { formatCompactSessionDuration(it) }.orEmpty()
+
     val compatibility = resolveCompatibility(
         cfg = cfg,
         telemetry = telemetry,
@@ -1150,7 +1546,10 @@ fun resolveDisplayState(
         notificationText = notifText,
         tileSubtitle = tileSubtitle,
         widgetStatus = widgetStatus,
-        widgetAction = widgetAction
+        widgetAction = widgetAction,
+        compactDurationText = compactDuration,
+        liveTransport = liveTransport,
+        policyCapability = policyCap
     )
 }
 
@@ -1232,8 +1631,12 @@ fun buildRedactedDiagnosticsExport(
         appendLine("Version: $appVersion")
         appendLine("State: ${display.phase.name} (${display.headline})")
         appendLine("Selected route alias: $activeAlias")
-        appendLine("Selected transport: ${humanTransportName(cfg.transport)} · Profile: ${cfg.protocolProfile}")
-        appendLine("Active transport: ${telemetry.activeTransport.ifBlank { "none" }} · Carriers: ${telemetry.carriers}")
+        appendLine("Selected transport: ${humanTransportName(cfg.transport)} · Preference: ${display.policyCapability.policyShortLabel} · Profile: ${cfg.protocolProfile}")
+        appendLine("Live transport: ${display.liveTransport.primaryWording} · Control: ${display.liveTransport.controlTransportLabel.ifBlank { "unknown" }}")
+        appendLine("Active transport: ${telemetry.activeTransport.ifBlank { "none" }} · Carriers: ${telemetry.carriers} · H3/H2 streams: ${telemetry.activeH3Streams}/${telemetry.activeH2Streams}")
+        if (telemetry.h3FallbackReason.isNotBlank()) {
+            appendLine("Fallback reason: ${telemetry.h3FallbackReason}")
+        }
         appendLine("App QUIC selected/effective: ${telemetry.selectedAppQuicMode.ifBlank { cfg.quicMode }} / ${telemetry.effectiveAppQuicMode.ifBlank { "unknown" }}")
         appendLine("Native datagrams active: ${telemetry.nativeDatagramsActive}")
         appendLine("RTT / Jitter: ${if (telemetry.rttMs > 0) "${telemetry.rttMs} ms" else "—"} / ${if (telemetry.jitterMs > 0) "${telemetry.jitterMs} ms" else "—"}")
@@ -1361,7 +1764,23 @@ fun parseHorizonTelemetryJson(raw: String, running: Boolean): HorizonTelemetrySa
             fecRecovered = j.optLong("fec_recovered", 0L),
             sackRetransmits = j.optLong("sack_retransmits", 0L),
             splitUploadConfirmed = j.optBoolean("split_upload_confirmed", false),
-            splitDownloadConfirmed = j.optBoolean("split_download_confirmed", false)
+            splitDownloadConfirmed = j.optBoolean("split_download_confirmed", false),
+            controlTransport = if (parsedPathReady) j.optNonNullString("control_transport", "").trim() else "",
+            dataTransport = if (parsedPathReady) j.optNonNullString("data_transport", "").trim() else "",
+            lastDataTransport = if (parsedPathReady) j.optNonNullString("last_data_transport", "").trim() else "",
+            lastDataAtMs = if (parsedPathReady) j.optLong("last_data_at_ms", 0L) else 0L,
+            activeH3Streams = if (parsedPathReady) j.optInt("active_h3_streams", 0).coerceAtLeast(0) else 0,
+            activeH2Streams = if (parsedPathReady) j.optInt("active_h2_streams", 0).coerceAtLeast(0) else 0,
+            dataOpensH3 = if (parsedPathReady) j.optLong("data_opens_h3", 0L).coerceAtLeast(0L) else 0L,
+            dataOpensH2 = if (parsedPathReady) j.optLong("data_opens_h2", 0L).coerceAtLeast(0L) else 0L,
+            dataFallbacksToH2 = if (parsedPathReady) j.optLong("data_fallbacks_to_h2", 0L).coerceAtLeast(0L) else 0L,
+            h3FallbackReason = if (parsedPathReady) j.optNonNullString("h3_fallback_reason", "").trim() else "",
+            resolvedOuterPolicy = if (parsedPathReady) j.optNonNullString("resolved_outer_policy", "").trim() else "",
+            sessionGeneration = j.optLong("session_generation", 0L).coerceAtLeast(0L),
+            networkGeneration = j.optLong("network_generation", 0L).coerceAtLeast(0L),
+            splitUploadTransport = if (parsedPathReady) j.optNonNullString("split_upload_transport", "").trim() else "",
+            splitDownloadTransport = if (parsedPathReady) j.optNonNullString("split_download_transport", "").trim() else "",
+            statsAtMs = j.optLong("stats_at_ms", 0L).coerceAtLeast(0L)
         )
     } catch (_: Throwable) {
         HorizonTelemetrySample(running = true)

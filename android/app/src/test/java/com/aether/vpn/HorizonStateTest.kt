@@ -897,4 +897,236 @@ class HorizonStateTest {
         val splitReport = resolveCompatibility(splitCfg, parsed, isConnected = true)
         assertFalse(splitReport.notices.any { it.title == "Waiting for the second connection." })
     }
+
+    @Test
+    fun transportPolicyCapabilityMatrixAndStrictH3Preservation() {
+        val cfCfg = baseConfig().copy(
+            transport = "spectra",
+            primaryUrl = "https://edge.example.com/ws/sync",
+            outerPolicy = "",
+            alpnMode = "auto"
+        )
+        // Spectra on HTTPS edge exposes exact 4 choices, omits HTTP/1.1, enables HTTP/3 only.
+        val spectraCap = resolveTransportPolicyCapability(cfCfg)
+        assertFalse(spectraCap.isFixedTransport)
+        assertEquals(
+            listOf(
+                ConnectionPreferenceKind.ADAPTIVE,
+                ConnectionPreferenceKind.REQUIRE_H2,
+                ConnectionPreferenceKind.PREFER_H3,
+                ConnectionPreferenceKind.REQUIRE_H3
+            ),
+            spectraCap.options.map { it.kind }
+        )
+        assertTrue(spectraCap.options.first { it.kind == ConnectionPreferenceKind.REQUIRE_H3 }.enabled)
+
+        // Legacy alpn_mode=h3 preserves prefer_h3; explicit outer_policy takes precedence!
+        val legacyH3Cap = resolveTransportPolicyCapability(cfCfg.copy(outerPolicy = "", alpnMode = "h3"))
+        assertEquals(ConnectionPreferenceKind.PREFER_H3, legacyH3Cap.effectiveKind)
+        val explicitStrictCap = resolveTransportPolicyCapability(cfCfg.copy(outerPolicy = "require_h3", alpnMode = "h2"))
+        assertEquals(ConnectionPreferenceKind.REQUIRE_H3, explicitStrictCap.effectiveKind)
+
+        // Inherited HTTP/1.1 on Spectra is flagged for correction without silent mutation.
+        val inheritedH1 = cfCfg.copy(outerPolicy = "", alpnMode = "http/1.1")
+        val inheritedCap = resolveTransportPolicyCapability(inheritedH1)
+        assertEquals(ConnectionPreferenceKind.HTTP1, inheritedCap.effectiveKind)
+        assertTrue(!inheritedCap.incompatibleNotice.isNullOrBlank())
+        assertEquals(ConnectionPreferenceKind.ADAPTIVE, inheritedCap.suggestedFixKind)
+        assertEquals("http/1.1", inheritedH1.alpnMode)
+
+        // TCP-only PaaS (Railway) disables HTTP/3 only with a permanent reason.
+        val railwayCfg = cfCfg.copy(primaryUrl = "https://my-app.up.railway.app/ws/sync")
+        val railwayCap = resolveTransportPolicyCapability(railwayCfg)
+        val railwayStrict = railwayCap.options.first { it.kind == ConnectionPreferenceKind.REQUIRE_H3 }
+        assertFalse(railwayStrict.enabled)
+        assertTrue(!railwayStrict.disabledReason.isNullOrBlank())
+
+        // Split leg on TCP-only PaaS also disables strict HTTP/3.
+        val splitPaaSCfg = cfCfg.copy(
+            domainMode = "split",
+            uploadDomain = "https://ul.example.com/ws/sync",
+            downloadDomain = "https://dl.up.railway.app/ws/sync"
+        )
+        val splitPaaSCap = resolveTransportPolicyCapability(splitPaaSCfg)
+        assertFalse(splitPaaSCap.options.first { it.kind == ConnectionPreferenceKind.REQUIRE_H3 }.enabled)
+
+        // Fixed transports (Helix, WS) hide meaningless override rows.
+        val helixCap = resolveTransportPolicyCapability(cfCfg.copy(transport = "helix"))
+        assertTrue(helixCap.isFixedTransport)
+        assertTrue(helixCap.options.isEmpty())
+        val wsCap = resolveTransportPolicyCapability(cfCfg.copy(transport = "ws"))
+        assertTrue(wsCap.isFixedTransport)
+        assertTrue(wsCap.options.isEmpty())
+
+        // Vortex keeps HTTP/1.1 selectable; Strata & PHANTOM disable strict HTTP/3.
+        val vortexCap = resolveTransportPolicyCapability(cfCfg.copy(transport = "vortex"))
+        assertTrue(vortexCap.options.any { it.kind == ConnectionPreferenceKind.HTTP1 && it.enabled })
+        val strataCap = resolveTransportPolicyCapability(cfCfg.copy(transport = "strata"))
+        assertFalse(strataCap.options.first { it.kind == ConnectionPreferenceKind.REQUIRE_H3 }.enabled)
+        val phantomCap = resolveTransportPolicyCapability(cfCfg.copy(transport = "phantom"))
+        assertFalse(phantomCap.options.first { it.kind == ConnectionPreferenceKind.REQUIRE_H3 }.enabled)
+
+        // Strict require_h3 survives toCoreJson(), toSyncPatchJson(), and server sync from older Build 69 servers omitting outer_policy!
+        val strictCfg = applyConnectionPreference(cfCfg, ConnectionPreferenceKind.REQUIRE_H3)
+        assertEquals("require_h3", strictCfg.outerPolicy)
+        assertEquals("h3", strictCfg.alpnMode)
+        assertTrue(strictCfg.toCoreJson().contains("\"outer_policy\":\"require_h3\""))
+        assertTrue(strictCfg.toSyncPatchJson().contains("\"outer_policy\":\"require_h3\""))
+        val (mergedFromOlderServer, _) = strictCfg.mergeFromServerSync(
+            """{"transport":"spectra","alpn_mode":"h3","updated_at":999999999}""",
+            force = true
+        )
+        assertEquals("require_h3", mergedFromOlderServer.outerPolicy)
+        assertEquals("h3", mergedFromOlderServer.alpnMode)
+    }
+
+    @Test
+    fun liveTransportSnapshotCoversAllSevenEvidenceWordingRowsAndClearsOnRoam() {
+        val cfg = baseConfig().copy(
+            transport = "spectra",
+            primaryUrl = "https://edge.example.com/ws/sync",
+            outerPolicy = "adaptive",
+            alpnMode = "auto"
+        )
+        val nowMs = 1_750_000_120_000L
+
+        // 1. H3 carrying traffic
+        val snapH3 = resolveLiveTransportSnapshot(
+            cfg = cfg,
+            telemetry = HorizonTelemetrySample(
+                running = true, pathReady = true, activeTransport = "spectra-h3",
+                dataTransport = "h3", activeH3Streams = 3, statsAtMs = nowMs
+            ),
+            isConnected = true,
+            nowWallMs = nowMs
+        )
+        assertEquals("Spectra · HTTP/3 (QUIC)", snapH3.primaryWording)
+        assertEquals("Auto · HTTP/2 fallback allowed", snapH3.policySecondaryLine)
+
+        // 2. H2 carrying traffic
+        val snapH2 = resolveLiveTransportSnapshot(
+            cfg = cfg,
+            telemetry = HorizonTelemetrySample(
+                running = true, pathReady = true, activeTransport = "spectra-h2",
+                dataTransport = "h2", activeH2Streams = 2, statsAtMs = nowMs
+            ),
+            isConnected = true,
+            nowWallMs = nowMs
+        )
+        assertEquals("Spectra · HTTP/2", snapH2.primaryWording)
+
+        // 3. Both simultaneously carrying traffic
+        val snapBoth = resolveLiveTransportSnapshot(
+            cfg = cfg,
+            telemetry = HorizonTelemetrySample(
+                running = true, pathReady = true, activeTransport = "spectra-h3",
+                dataTransport = "h3+h2", activeH3Streams = 1, activeH2Streams = 2, statsAtMs = nowMs
+            ),
+            isConnected = true,
+            nowWallMs = nowMs
+        )
+        assertEquals("Spectra · HTTP/3 + HTTP/2", snapBoth.primaryWording)
+
+        // 4. Confirmed H3 failure and fallback (NEVER claims "QUIC blocked"!)
+        val snapFail = resolveLiveTransportSnapshot(
+            cfg = cfg,
+            telemetry = HorizonTelemetrySample(
+                running = true, pathReady = true, activeTransport = "spectra-h2",
+                dataTransport = "h2", activeH2Streams = 1, h3FallbackReason = "h3_dial_failed", statsAtMs = nowMs
+            ),
+            isConnected = true,
+            nowWallMs = nowMs
+        )
+        assertEquals("Spectra · HTTP/2 · QUIC attempt failed", snapFail.primaryWording)
+        assertFalse(snapFail.primaryWording.contains("blocked", ignoreCase = true))
+        assertFalse((snapFail.fallbackExplanation ?: "").contains("blocked", ignoreCase = true))
+
+        // 5. Connected, no current streams
+        val snapIdle = resolveLiveTransportSnapshot(
+            cfg = cfg,
+            telemetry = HorizonTelemetrySample(
+                running = true, pathReady = true, activeTransport = "spectra-h3",
+                dataTransport = "idle", statsAtMs = nowMs
+            ),
+            isConnected = true,
+            nowWallMs = nowMs
+        )
+        assertEquals("Connected · Idle", snapIdle.primaryWording)
+
+        // 6. Only prior sample known
+        val snapPrior = resolveLiveTransportSnapshot(
+            cfg = cfg,
+            telemetry = HorizonTelemetrySample(
+                running = true, pathReady = true, activeTransport = "spectra-h3",
+                dataTransport = "idle", lastDataTransport = "h3", lastDataAtMs = nowMs - 120_000L, statsAtMs = nowMs
+            ),
+            isConnected = true,
+            nowWallMs = nowMs
+        )
+        assertEquals("Last used HTTP/3 · 2 min ago", snapPrior.primaryWording)
+
+        // 7. Missing evidence
+        val snapMissing = resolveLiveTransportSnapshot(
+            cfg = cfg,
+            telemetry = HorizonTelemetrySample(running = true, pathReady = true, activeTransport = "spectra-h3"),
+            isConnected = true,
+            nowWallMs = nowMs
+        )
+        assertEquals("Transport unavailable", snapMissing.primaryWording)
+
+        // Obsolete evidence cleared when pathReady=false (roaming) or disconnected
+        val parsedRoam = parseHorizonTelemetryJson(
+            """{"active_transport":"spectra-h3","data_transport":"h3","last_data_transport":"h3","h3_fallback_reason":"h3_dial_failed","path_ready":false,"roam_state":"reconnecting"}""",
+            running = true
+        )
+        assertEquals("", parsedRoam.dataTransport)
+        assertEquals("", parsedRoam.lastDataTransport)
+        assertEquals("", parsedRoam.h3FallbackReason)
+
+        // Independent split upload / download legs
+        val splitSnap = resolveLiveTransportSnapshot(
+            cfg = cfg.copy(domainMode = "split", uploadDomain = "https://ul.example.com", downloadDomain = "https://dl.example.com"),
+            telemetry = HorizonTelemetrySample(
+                running = true, pathReady = true, activeTransport = "spectra-h3",
+                dataTransport = "h3", splitUploadConfirmed = true, splitDownloadConfirmed = true,
+                splitUploadTransport = "h3", splitDownloadTransport = "h2", statsAtMs = nowMs
+            ),
+            isConnected = true,
+            nowWallMs = nowMs
+        )
+        assertEquals("HTTP/3 (QUIC) · confirmed", splitSnap.splitUploadStatus)
+        assertEquals("HTTP/2 · confirmed", splitSnap.splitDownloadStatus)
+    }
+
+    @Test
+    fun timelineDeduplicationHistoryGapsAndSettingsSearchAliasesWork() {
+        var events = emptyList<SessionTimelineEvent>()
+        events = appendSessionTimelineEvent(events, TimelineEventKind.CONNECTED, "Connected", "SG · HTTP/3", timestampMs = 1000L)
+        // Duplicate retry must be deduplicated
+        events = appendSessionTimelineEvent(events, TimelineEventKind.CONNECTED, "Connected", "SG · HTTP/3", timestampMs = 2000L)
+        assertEquals(1, events.size)
+        events = appendSessionTimelineEvent(events, TimelineEventKind.FALLBACK, "Fallback to HTTP/2", "QUIC attempt failed", timestampMs = 3000L)
+        assertEquals(2, events.size)
+        assertEquals(TimelineEventKind.FALLBACK, events.first().kind)
+
+        // Bounded history keeps maxPoints and preserves null gaps separate from measured 0f
+        var hist = emptyList<ThroughputHistoryPoint>()
+        hist = appendBoundedThroughputHistory(hist, ThroughputHistoryPoint(1000L, 0f, 0f), maxPoints = 3)
+        hist = appendBoundedThroughputHistory(hist, ThroughputHistoryPoint(2000L, null, null), maxPoints = 3)
+        hist = appendBoundedThroughputHistory(hist, ThroughputHistoryPoint(3000L, 12.5f, 1.2f), maxPoints = 3)
+        hist = appendBoundedThroughputHistory(hist, ThroughputHistoryPoint(4000L, 14.0f, 1.5f), maxPoints = 3)
+        assertEquals(3, hist.size)
+        assertEquals(null, hist[0].downMbps)
+        assertEquals(12.5f, hist[1].downMbps)
+
+        // Settings search aliases
+        assertTrue(HorizonSettingsDestination.PROTOCOL in filterSettingsDestinations("ALPN"))
+        assertTrue(HorizonSettingsDestination.PROTOCOL in filterSettingsDestinations("QUIC"))
+        assertTrue(HorizonSettingsDestination.PROTOCOL in filterSettingsDestinations("http/3"))
+        assertTrue(HorizonSettingsDestination.APPS_ROUTING in filterSettingsDestinations("split"))
+        assertTrue(HorizonSettingsDestination.DNS_ADBLOCK in filterSettingsDestinations("adblock"))
+        assertTrue(HorizonSettingsDestination.ENCRYPTION in filterSettingsDestinations("SNI"))
+        assertTrue(HorizonSettingsDestination.ACCESS_KEYS in filterSettingsDestinations("PSK"))
+        assertTrue(HorizonSettingsDestination.APPEARANCE in filterSettingsDestinations("motion"))
+    }
 }

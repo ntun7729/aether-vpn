@@ -72,6 +72,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -796,11 +797,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "18.3.5"
+    val name = pi.versionName ?: "18.4.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "18.3.5" to 69L
+    "18.4.0" to 70L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -933,6 +934,8 @@ private fun AetherApp(
 
     var telemetry by remember { mutableStateOf(LiveTelemetry()) }
     var horizonTelemetry by remember { mutableStateOf(HorizonTelemetrySample()) }
+    var sessionHistory by remember { mutableStateOf<List<ThroughputHistoryPoint>>(emptyList()) }
+    var timelineEvents by remember { mutableStateOf<List<SessionTimelineEvent>>(emptyList()) }
     var serviceSnapshot by remember { mutableStateOf(AetherServiceStateStore.snapshot) }
     var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var serverSyncFailed by remember { mutableStateOf(false) }
@@ -1193,6 +1196,10 @@ private fun AetherApp(
         var smoothUp = 0.0
         var lastSyncSeq = 0L
         var lastReloadGen = AetherVpnService.configReloadGen
+        var prevConnectedForTimeline = false
+        var prevRoamGenForTimeline = 0L
+        var prevFallbackReasonForTimeline = ""
+        var prevSessionGenForHistory = 0L
 
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
@@ -1224,6 +1231,81 @@ private fun AetherApp(
                 if (isRun) {
                     val parsedH = parseHorizonTelemetryJson(statsRaw, running = true)
                     horizonTelemetry = parsedH
+                    val nowWallMs = System.currentTimeMillis()
+                    if (parsedH.sessionGeneration > 0L && prevSessionGenForHistory > 0L && parsedH.sessionGeneration != prevSessionGenForHistory) {
+                        sessionHistory = emptyList()
+                    }
+                    if (parsedH.sessionGeneration > 0L) {
+                        prevSessionGenForHistory = parsedH.sessionGeneration
+                    }
+                    if (parsedH.pathReady) {
+                        val dPt = parsedH.downMbps?.toFloat()
+                        val uPt = parsedH.upMbps?.toFloat()
+                        sessionHistory = appendBoundedThroughputHistory(
+                            sessionHistory,
+                            ThroughputHistoryPoint(timestampMs = nowWallMs, downMbps = dPt, upMbps = uPt),
+                            maxPoints = 300
+                        )
+                    } else if (sessionHistory.isNotEmpty()) {
+                        // Record explicit gap while reconnecting/path not ready so charts never bridge false data
+                        sessionHistory = appendBoundedThroughputHistory(
+                            sessionHistory,
+                            ThroughputHistoryPoint(timestampMs = nowWallMs, downMbps = null, upMbps = null),
+                            maxPoints = 300
+                        )
+                    }
+
+                    // Confirmed, deduplicated session timeline events (zero domains, addresses, or keys)
+                    val svcNowForEvents = AetherServiceStateStore.snapshot
+                    val readyNow = parsedH.pathReady && svcNowForEvents.tunnelReady && !svcNowForEvents.reconnecting
+                    if (readyNow && !prevConnectedForTimeline) {
+                        val aliasNow = resolveSavedRouteAlias(latestCfg, parsedH.routeId, parsedH.endpoint)
+                        val liveNow = resolveLiveTransportSnapshot(latestCfg, parsedH, isConnected = true, nowWallMs = nowWallMs)
+                        timelineEvents = appendSessionTimelineEvent(
+                            existing = timelineEvents,
+                            kind = TimelineEventKind.CONNECTED,
+                            title = "Connected",
+                            detail = "$aliasNow · ${liveNow.primaryWording}",
+                            timestampMs = nowWallMs
+                        )
+                        prevConnectedForTimeline = true
+                        prevRoamGenForTimeline = parsedH.roamConfirmedGeneration
+                    }
+                    if (readyNow && parsedH.roamConfirmedGeneration > prevRoamGenForTimeline && prevRoamGenForTimeline > 0L) {
+                        timelineEvents = appendSessionTimelineEvent(
+                            existing = timelineEvents,
+                            kind = TimelineEventKind.NETWORK_CHANGED,
+                            title = "Network changed",
+                            detail = "Session migrated cleanly to the active network.",
+                            timestampMs = nowWallMs
+                        )
+                        prevRoamGenForTimeline = parsedH.roamConfirmedGeneration
+                    } else if (parsedH.roamConfirmedGeneration > prevRoamGenForTimeline) {
+                        prevRoamGenForTimeline = parsedH.roamConfirmedGeneration
+                    }
+                    val curFbReason = parsedH.h3FallbackReason.trim().lowercase(Locale.US)
+                    val isFailureFb = curFbReason == "h3_dial_failed" ||
+                        curFbReason == "h3_stream_error_rollover" ||
+                        curFbReason == "control_resume_h2_fallback"
+                    if (readyNow && isFailureFb && curFbReason != prevFallbackReasonForTimeline) {
+                        timelineEvents = appendSessionTimelineEvent(
+                            existing = timelineEvents,
+                            kind = TimelineEventKind.FALLBACK,
+                            title = "Fallback to HTTP/2",
+                            detail = "QUIC attempt failed; traffic moved to HTTP/2.",
+                            timestampMs = nowWallMs
+                        )
+                        prevFallbackReasonForTimeline = curFbReason
+                    } else if (readyNow && prevFallbackReasonForTimeline.isNotEmpty() && parsedH.dataTransport.equals("h3", ignoreCase = true)) {
+                        timelineEvents = appendSessionTimelineEvent(
+                            existing = timelineEvents,
+                            kind = TimelineEventKind.RESTORED,
+                            title = "HTTP/3 restored",
+                            detail = "Data traffic resumed over HTTP/3 (QUIC).",
+                            timestampMs = nowWallMs
+                        )
+                        prevFallbackReasonForTimeline = ""
+                    }
                     // Observe authoritative persisted pending/confirmed route state owned by AetherVpnService.
                     // Never resurrect cleared pending state from stale in-memory Compose state and never
                     // overwrite ConfirmedRoutePair with unverified newer UI drafts (latestCfg).
@@ -1253,6 +1335,20 @@ private fun AetherApp(
                     }
                 } else {
                     horizonTelemetry = HorizonTelemetrySample(running = false)
+                    if (prevConnectedForTimeline) {
+                        timelineEvents = appendSessionTimelineEvent(
+                            existing = timelineEvents,
+                            kind = TimelineEventKind.DISCONNECTED,
+                            title = "Disconnected",
+                            detail = "Tunnel closed.",
+                            timestampMs = System.currentTimeMillis()
+                        )
+                        prevConnectedForTimeline = false
+                        prevFallbackReasonForTimeline = ""
+                    }
+                    if (!AetherVpnService.isConnecting && sessionHistory.isNotEmpty()) {
+                        sessionHistory = emptyList()
+                    }
                 }
 
                 if (isRun) {
@@ -1661,7 +1757,9 @@ private fun AetherApp(
                 appliedBypassApps = AetherVpnService.appliedBypassApps,
                 appliedSplitAppMode = AetherVpnService.appliedSplitAppMode,
                 appliedBypassLan = AetherVpnService.appliedBypassLan,
-                hasOtherPendingConfigChanges = false,
+                hasOtherPendingConfigChanges = AetherVpnService.appliedProtocolSignature?.let {
+                    it != cfg.protocolSignature()
+                } ?: false,
                 serverSyncFailed = serverSyncFailed,
                 pendingRouteSwitch = pendingRouteSwitch
             ).let { st ->
@@ -1700,11 +1798,21 @@ private fun AetherApp(
                         cfg = cfg,
                         display = displayState,
                         telemetry = horizonTelemetry,
+                        sessionHistory = sessionHistory,
+                        timelineEvents = timelineEvents,
                         liveCarriers = telemetry.carrierList,
                         diagState = diagState,
                         updateState = updateState,
                         appVersionName = curAppVersion,
                         appVersionCode = curAppVersionCode,
+                        onTogglePinRoute = { routeId ->
+                            val cur = latestCfg
+                            val curPins = cur.pinnedRouteSet().toMutableSet()
+                            if (routeId in curPins) curPins.remove(routeId) else curPins.add(routeId)
+                            val updated = cur.copy(pinnedRouteIds = curPins.joinToString(","))
+                            cfg = updated
+                            onSave(updated)
+                        },
                         hasDirtySettingsDraft = floatingSave != null,
                         floatingSaveLabel = floatingSave?.label,
                         onApplyFloatingSave = floatingSave?.onApply,
@@ -1879,6 +1987,8 @@ private fun AetherApp(
                                         clearPrimaryNodeTransportOverride(updatedRaw)
                                     } else updatedRaw
                                     val reconnect = updated.transport != cur.transport ||
+                                        updated.outerPolicy != cur.outerPolicy ||
+                                        updated.alpnMode != cur.alpnMode ||
                                         updated.savedNodes != cur.savedNodes ||
                                         updated.carriers != cur.carriers ||
                                         updated.cipher != cur.cipher ||
@@ -1960,7 +2070,6 @@ private fun AetherApp(
                                         updated.fragDelayMs != cfg.fragDelayMs ||
                                         updated.uaProfile != cfg.uaProfile ||
                                         updated.customReferer != cfg.customReferer ||
-                                        updated.alpnMode != cfg.alpnMode ||
                                         updated.customPath != cfg.customPath ||
                                         updated.sniHost != cfg.sniHost ||
                                         updated.hostHeader != cfg.hostHeader ||
@@ -2437,6 +2546,8 @@ private fun AetherApp(
                                                         clearPrimaryNodeTransportOverride(updatedRaw)
                                                     } else updatedRaw
                                                     val reconnect = updated.transport != cur.transport ||
+                                                        updated.outerPolicy != cur.outerPolicy ||
+                                                        updated.alpnMode != cur.alpnMode ||
                                                         updated.savedNodes != cur.savedNodes ||
                                                         updated.carriers != cur.carriers ||
                                                         updated.cipher != cur.cipher ||
@@ -2471,7 +2582,6 @@ private fun AetherApp(
                                                         updated.fragDelayMs != cfg.fragDelayMs ||
                                                         updated.uaProfile != cfg.uaProfile ||
                                                         updated.customReferer != cfg.customReferer ||
-                                                        updated.alpnMode != cfg.alpnMode ||
                                                         updated.customPath != cfg.customPath ||
                                                         updated.sniHost != cfg.sniHost ||
                                                         updated.hostHeader != cfg.hostHeader ||
@@ -3933,6 +4043,8 @@ private fun ProtocolSubScreen(
 ) {
     val activeProfile = cfg.protocolProfile.ifBlank { "mux" }
     var selectedTransport by remember(cfg.transport, pullGen) { mutableStateOf(cfg.transport.ifBlank { "auto" }) }
+    var selectedOuterPolicy by remember(cfg.outerPolicy, pullGen) { mutableStateOf(cfg.outerPolicy.trim().lowercase(Locale.US)) }
+    var selectedAlpnMode by remember(cfg.alpnMode, pullGen) { mutableStateOf(cfg.alpnMode.ifBlank { "auto" }) }
     var selectedCarriers by remember(cfg.carriers, pullGen) { mutableIntStateOf(cfg.carriers.coerceIn(1, 8)) }
     var selectedWindow by remember(cfg.windowProfile, pullGen) { mutableStateOf(cfg.windowProfile.ifBlank { "auto" }) }
     var selectedStriped by remember(cfg.stripedMode, pullGen) { mutableStateOf(cfg.stripedMode.ifBlank { "smart" }) }
@@ -3946,9 +4058,20 @@ private fun ProtocolSubScreen(
     var autoHealIp by remember(cfg.autoHealIp, pullGen) { mutableStateOf(cfg.autoHealIp) }
     var directZeroCopy by remember(cfg.directZeroCopy, pullGen) { mutableStateOf(cfg.directZeroCopy) }
 
+    val policyCap = remember(cfg, selectedTransport, selectedOuterPolicy, selectedAlpnMode) {
+        resolveTransportPolicyCapability(
+            cfg = cfg,
+            overrideTransport = selectedTransport,
+            overrideOuterPolicy = selectedOuterPolicy,
+            overrideAlpnMode = selectedAlpnMode
+        )
+    }
+
     fun buildProtocolConfig(): AetherConfig {
         val next = cfg.copy(
             transport = selectedTransport,
+            outerPolicy = selectedOuterPolicy,
+            alpnMode = selectedAlpnMode,
             carriers = selectedCarriers.coerceIn(1, 8),
             windowProfile = selectedWindow,
             stripedMode = selectedStriped,
@@ -3971,6 +4094,8 @@ private fun ProtocolSubScreen(
     }
 
     val isDirty = !selectedTransport.equals(cfg.transport.ifBlank { "auto" }, ignoreCase = true) ||
+        !selectedOuterPolicy.equals(cfg.outerPolicy.trim(), ignoreCase = true) ||
+        !selectedAlpnMode.equals(cfg.alpnMode.ifBlank { "auto" }, ignoreCase = true) ||
         selectedCarriers != cfg.carriers.coerceIn(1, 8) ||
         !selectedWindow.equals(cfg.windowProfile.ifBlank { "auto" }, ignoreCase = true) ||
         !selectedStriped.equals(cfg.stripedMode.ifBlank { "smart" }, ignoreCase = true) ||
@@ -3984,7 +4109,7 @@ private fun ProtocolSubScreen(
         directZeroCopy != cfg.directZeroCopy
 
     LaunchedEffect(
-        isDirty, selectedTransport, selectedCarriers, selectedWindow,
+        isDirty, selectedTransport, selectedOuterPolicy, selectedAlpnMode, selectedCarriers, selectedWindow,
         selectedStriped, selectedConnRotate, selectedPingSec, idlePower, redundantCtrl,
         selectedFecMode, zeroRtt, autoHealIp, directZeroCopy, cfg
     ) {
@@ -4069,6 +4194,8 @@ private fun ProtocolSubScreen(
                     onClick = {
                         val applied = cfg.withProtocolProfile(key)
                         selectedTransport = applied.transport
+                        selectedOuterPolicy = applied.outerPolicy
+                        selectedAlpnMode = applied.alpnMode
                         selectedCarriers = applied.carriers
                         selectedWindow = applied.windowProfile
                         selectedStriped = applied.stripedMode
@@ -4124,6 +4251,150 @@ private fun ProtocolSubScreen(
                     }
                     if (pair.size == 1) {
                         Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
+        // Connection preference (outer HTTP/ALPN policy) directly below selected transport protocol
+        SectionCard(
+            title = "CONNECTION PREFERENCE",
+            trailing = {
+                Text(
+                    text = policyCap.policyShortLabel,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SignalEmeraldBright
+                )
+            }
+        ) {
+            Text(
+                text = "Controls outer tunnel protocol (ALPN). App QUIC for tunneled traffic is configured separately.",
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                color = TextSecondary
+            )
+            if (policyCap.incompatibleNotice != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SignalAmber.copy(alpha = 0.12f))
+                        .border(1.dp, SignalAmber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = policyCap.incompatibleNotice,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = TextPrimary
+                    )
+                    val fixKind = policyCap.suggestedFixKind
+                    if (fixKind != null) {
+                        OutlinedButton(
+                            onClick = {
+                                val (nextOuter, nextAlpn) = connectionPreferenceToFields(fixKind)
+                                selectedOuterPolicy = nextOuter
+                                selectedAlpnMode = nextAlpn
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SignalAmber.copy(alpha = 0.65f))
+                        ) {
+                            Text(
+                                text = "Switch to ${fixKind.label}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SignalAmber
+                            )
+                        }
+                    }
+                }
+            }
+            if (policyCap.isFixedTransport) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceRecessed)
+                        .border(1.dp, BorderHairline, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 12.dp)
+                ) {
+                    Text(
+                        text = policyCap.fixedSummary ?: "Fixed transport protocol.",
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = TextPrimary
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    policyCap.options.forEach { opt ->
+                        val isSelected = policyCap.effectiveKind == opt.kind
+                        val rowAlpha = if (opt.enabled) 1f else 0.55f
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isSelected) SignalEmerald.copy(alpha = 0.14f) else SurfaceRecessed)
+                                .border(
+                                    width = if (isSelected) 1.25.dp else 1.dp,
+                                    color = if (isSelected) SignalEmeraldBright else BorderHairline,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable(enabled = opt.enabled) {
+                                    val (nextOuter, nextAlpn) = connectionPreferenceToFields(opt.kind)
+                                    selectedOuterPolicy = nextOuter
+                                    selectedAlpnMode = nextAlpn
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .border(
+                                        width = 1.8.dp,
+                                        color = when {
+                                            !opt.enabled -> TextDim
+                                            isSelected -> SignalEmeraldBright
+                                            else -> TextSecondary
+                                        },
+                                        shape = CircleShape
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (isSelected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(9.dp)
+                                            .clip(CircleShape)
+                                            .background(SignalEmeraldBright)
+                                    )
+                                }
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = opt.label,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = TextPrimary.copy(alpha = rowAlpha)
+                                )
+                                Text(
+                                    text = opt.disabledReason ?: opt.description,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    color = if (opt.disabledReason != null) SignalAmber else TextSecondary.copy(alpha = rowAlpha)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -4488,11 +4759,9 @@ private fun EncryptionSubScreen(
     var sniHostDraft by remember(cfg.sniHost, pullGen) { mutableStateOf(cfg.sniHost) }
     var hostHeaderDraft by remember(cfg.hostHeader, pullGen) { mutableStateOf(cfg.hostHeader) }
     var customRefererDraft by remember(cfg.customReferer, pullGen) { mutableStateOf(cfg.customReferer) }
-    var selectedAlpn by remember(cfg.alpnMode, pullGen) { mutableStateOf(cfg.alpnMode.ifBlank { "auto" }) }
     val hasAdvancedOverrides = sniHostDraft.isNotBlank() ||
         hostHeaderDraft.isNotBlank() ||
         customRefererDraft.isNotBlank() ||
-        !selectedAlpn.equals("auto", ignoreCase = true) ||
         !selectedUa.equals("auto", ignoreCase = true)
     var showAdvanced by remember(pullGen) { mutableStateOf(hasAdvancedOverrides) }
 
@@ -4544,7 +4813,6 @@ private fun EncryptionSubScreen(
             fragDelayMs = effDelay,
             uaProfile = overrideUa,
             customReferer = customRefererDraft.trim(),
-            alpnMode = selectedAlpn,
             rekeyIntervalMin = overrideRekey,
             chaffMode = overrideChaff,
             rotatePaths = effRotate,
@@ -4589,13 +4857,12 @@ private fun EncryptionSubScreen(
         normalizedPath(customPathDraft) != normalizedPath(cfg.customPath) ||
         sniHostDraft.trim() != cfg.sniHost.trim() ||
         hostHeaderDraft.trim() != cfg.hostHeader.trim() ||
-        customRefererDraft.trim() != cfg.customReferer.trim() ||
-        !selectedAlpn.equals(cfg.alpnMode.ifBlank { "auto" }, ignoreCase = true)
+        customRefererDraft.trim() != cfg.customReferer.trim()
 
     LaunchedEffect(
         isDirty, selectedCipher, selectedPqLevel, selectedRekeyMin, selectedFingerprint, selectedUa,
         selectedFragment, selectedFragDelay, echEnabled, echDomainDraft, selectedShape, wireMask, selectedChaff,
-        selectedPathMode, customPathDraft, sniHostDraft, hostHeaderDraft, customRefererDraft, selectedAlpn, cfg
+        selectedPathMode, customPathDraft, sniHostDraft, hostHeaderDraft, customRefererDraft, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
@@ -5237,9 +5504,9 @@ private fun EncryptionSubScreen(
             }
         }
 
-        // 6. COLLAPSIBLE ADVANCED OVERRIDES (SNI, Host, Referer, ALPN, Manual UA)
+        // 6. COLLAPSIBLE ADVANCED HEADERS (SNI, Host, Referer, Manual UA)
         SectionCard(
-            title = "ADVANCED HEADERS & ALPN",
+            title = "ADVANCED HEADERS",
             trailing = {
                 Text(
                     text = if (showAdvanced) "HIDE ▴" else if (hasAdvancedOverrides) "ACTIVE ▾" else "SHOW ▾",
@@ -5256,7 +5523,7 @@ private fun EncryptionSubScreen(
         ) {
             if (!showAdvanced) {
                 Text(
-                    text = "Optional domain fronting (Custom SNI, HTTP Host, Referer), manual TLS ALPN override, or decoupled User-Agent.",
+                    text = "Optional domain fronting (Custom SNI, HTTP Host, Referer) or decoupled User-Agent. Outer HTTP/ALPN preference is under Protocol & transport.",
                     fontSize = 10.5.sp,
                     lineHeight = 14.5.sp,
                     color = TextSecondary,
@@ -5281,28 +5548,6 @@ private fun EncryptionSubScreen(
                     label = "Custom Referer / Origin (Optional)",
                     placeholder = "e.g. https://cdn.cloudflare.com/"
                 )
-                HorizontalDivider(color = BorderHairline, thickness = 1.dp)
-                Text(
-                    text = "TLS ALPN OVERRIDE (${alpnModeLabel(selectedAlpn).uppercase(Locale.US)})",
-                    fontSize = 9.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.7.sp,
-                    color = TextDim
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    listOf("auto" to "Auto", "http/1.1" to "HTTP/1.1", "h2" to "H2", "h3" to "H3 QUIC").forEach { (key, label) ->
-                        SelectableChip(
-                            label = label,
-                            selected = selectedAlpn.equals(key, ignoreCase = true),
-                            onClick = { selectedAlpn = key },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
                 HorizontalDivider(color = BorderHairline, thickness = 1.dp)
                 Text(
                     text = "HTTP USER-AGENT OVERRIDE (${if (selectedUa == "auto") "LOCKED TO TLS" else uaProfileLabel(selectedUa).uppercase(Locale.US)})",

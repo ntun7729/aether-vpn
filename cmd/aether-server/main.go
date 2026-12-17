@@ -116,7 +116,8 @@ type SyncConfig struct {
 	DirectZeroCopy    bool     `json:"direct_zero_copy"` // Opt-in Spectra Direct VPS Vision zero-copy
 	UAProfile         string   `json:"ua_profile"`       // auto | chrome | firefox | safari | ios | api_sdk | random
 	CustomReferer     string   `json:"custom_referer"`   // optional custom Referer / Origin
-	ALPNMode          string   `json:"alpn_mode"`        // auto | h2 | http/1.1 | h3
+	ALPNMode          string   `json:"alpn_mode"`                  // auto | h2 | http/1.1 | h3
+	OuterPolicy       string   `json:"outer_policy,omitempty"`     // "" | adaptive | prefer_h3 | require_h3 | require_h2
 	QUICMode          string   `json:"quic_mode"`        // full | force_tcp | dns_only
 	WindowProfile     string   `json:"window_profile"`   // max | balanced | gaming | auto
 	StripedMode       string   `json:"striped_mode"`     // pinned | smart | striped
@@ -199,6 +200,7 @@ type SyncPatch struct {
 	UAProfile         string              `json:"ua_profile"`
 	CustomReferer     *string             `json:"custom_referer"`
 	ALPNMode          string              `json:"alpn_mode"`
+	OuterPolicy       *string             `json:"outer_policy,omitempty"`
 	QUICMode          string              `json:"quic_mode"`
 	WindowProfile     string              `json:"window_profile"`
 	StripedMode       string              `json:"striped_mode"`
@@ -283,6 +285,7 @@ type Server struct {
 	uaProfile         string
 	customReferer     string
 	alpnMode          string
+	outerPolicy       string
 	quicMode          string
 	windowProfile     string
 	stripedMode       string
@@ -954,6 +957,7 @@ func (s *Server) getSyncConfig() SyncConfig {
 		UAProfile:         s.uaProfile,
 		CustomReferer:     s.customReferer,
 		ALPNMode:          s.alpnMode,
+		OuterPolicy:       s.outerPolicy,
 		QUICMode:          s.quicMode,
 		WindowProfile:     s.windowProfile,
 		StripedMode:       s.stripedMode,
@@ -1433,6 +1437,14 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 		switch strings.ToLower(strings.TrimSpace(patch.ALPNMode)) {
 		case "auto", "h2", "http/1.1", "h3":
 			s.alpnMode = strings.ToLower(strings.TrimSpace(patch.ALPNMode))
+		}
+	}
+	if patch.OuterPolicy != nil {
+		switch strings.ToLower(strings.TrimSpace(*patch.OuterPolicy)) {
+		case "":
+			s.outerPolicy = ""
+		case "adaptive", "prefer_h3", "require_h3", "require_h2":
+			s.outerPolicy = strings.ToLower(strings.TrimSpace(*patch.OuterPolicy))
 		}
 	}
 	if patch.QUICMode != "" {

@@ -50,6 +50,7 @@ import (
 	"github.com/aether-vpn/aether/core/routing"
 	"github.com/aether-vpn/aether/core/session"
 	"github.com/aether-vpn/aether/core/spectra"
+	"github.com/aether-vpn/aether/core/transportpolicy"
 )
 
 const (
@@ -1536,6 +1537,7 @@ func GetStatsJSON() string {
 	}
 	instMu.Lock()
 	inst := active
+	sGen := startGen
 	instMu.Unlock()
 	if inst == nil {
 		b, _ := json.Marshal(mobileStats{
@@ -1548,6 +1550,8 @@ func GetStatsJSON() string {
 	st := inst.mgr.Stats()
 	st.TxBytes += inst.directTx.Load()
 	st.RxBytes += inst.directRx.Load()
+	st.SessionGeneration = sGen
+	st.StatsAtMs = time.Now().UnixMilli()
 
 	inst.rateMu.RLock()
 	rxBps := inst.liveRxBps
@@ -3100,12 +3104,17 @@ func BenchmarkProtocols(configJSON string) string {
 				ep.TOTPEnabled = true
 				ep.TOTPSlot = idx % carrier.TOTPSlotCount
 			}
-			// Clear ALPN override when probing incompatible transports so benchmarks test each transport cleanly
-			if tr != "h3" && tr != "quanta" && tr != "spectra" && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") {
+			// Clear ALPN / outer_policy overrides when probing incompatible transports so benchmarks test each transport cleanly
+			if tr != "h3" && tr != "quanta" && tr != "spectra" && tr != "vortex" &&
+				(strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h3") ||
+					transportpolicy.NormalizeOuterPolicy(ep.OuterPolicy) == transportpolicy.OuterRequireH3) {
 				ep.ALPNMode = ""
+				ep.OuterPolicy = ""
 			}
-			if (tr == "ws" || tr == "helix") && strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") {
+			if (tr == "ws" || tr == "helix") &&
+				(strings.EqualFold(strings.TrimSpace(ep.ALPNMode), "h2") || ep.OuterPolicy != "") {
 				ep.ALPNMode = ""
+				ep.OuterPolicy = ""
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
@@ -4368,6 +4377,21 @@ func DownloadFileViaTunnel(rawURL, destPath string, timeoutMs int) (string, erro
 		return "", errors.New("downloaded file unexpectedly small")
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// ResolveTransportPolicyJSON evaluates the authoritative Go transport policy resolver
+// for Android UI preview and validation (gomobile-safe string -> string signature).
+func ResolveTransportPolicyJSON(inputJSON string) string {
+	out, err := transportpolicy.ResolveJSON([]byte(inputJSON))
+	if err != nil {
+		b, _ := json.Marshal(map[string]any{
+			"valid":         false,
+			"error_code":    "invalid_input",
+			"error_message": err.Error(),
+		})
+		return string(b)
+	}
+	return string(out)
 }
 
 var _ net.Conn

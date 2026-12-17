@@ -89,24 +89,24 @@ fun buildHorizonColors(
             val dyn = dynamicPrimary
             if (dyn != null) {
                 QuadColor(
-                    if (isDark) Color(0xFF8AF0D2) else dyn,
-                    Color(0xFF092921),
-                    Color(0xFF006B56),
+                    if (isDark) Color(0xFF77E4C2) else dyn,
+                    Color(0xFF07231C),
+                    Color(0xFF006B59),
                     Color.White
                 )
             } else {
-                QuadColor(Color(0xFF8AF0D2), Color(0xFF092921), Color(0xFF006B56), Color.White)
+                QuadColor(Color(0xFF77E4C2), Color(0xFF07231C), Color(0xFF006B59), Color.White)
             }
         }
-        else -> QuadColor(Color(0xFF8AF0D2), Color(0xFF092921), Color(0xFF006B56), Color.White)
+        else -> QuadColor(Color(0xFF77E4C2), Color(0xFF07231C), Color(0xFF006B59), Color.White)
     }
 
     return if (isDark) {
-        val bg = if (amoledBlack) Color(0xFF000000) else Color(0xFF09131E)
-        val surface = if (amoledBlack) Color(0xFF0B1218) else Color(0xFF14232E)
-        val elevated = if (amoledBlack) Color(0xFF121C24) else Color(0xFF1B2E3C)
-        val recessed = if (amoledBlack) Color(0xFF060A0E) else Color(0xFF0E1B26)
-        val navBg = if (amoledBlack) Color(0xFF060A0F) else Color(0xFF0D1A25)
+        val bg = if (amoledBlack) Color(0xFF000000) else Color(0xFF0C1420)
+        val surface = if (amoledBlack) Color(0xFF0B1218) else Color(0xFF162233)
+        val elevated = if (amoledBlack) Color(0xFF121C24) else Color(0xFF1D2C42)
+        val recessed = if (amoledBlack) Color(0xFF060A0E) else Color(0xFF0A101A)
+        val navBg = if (amoledBlack) Color(0xFF060A0F) else Color(0xFF0F1927)
         HorizonColors(
             isDark = true,
             background = bg,
@@ -114,47 +114,47 @@ fun buildHorizonColors(
             surfaceElevated = elevated,
             surfaceRecessed = recessed,
             navBackground = navBg,
-            navPill = customDarkAccent.copy(alpha = 0.17f),
-            border = Color(0xFF293944),
-            textPrimary = Color(0xFFF3F7FA),
-            textSecondary = Color(0xFFA7B8C6),
-            textMuted = Color(0xFF8CA0B0),
+            navPill = customDarkAccent.copy(alpha = 0.16f),
+            border = Color(0xFF263549),
+            textPrimary = Color(0xFFEDF4FA),
+            textSecondary = Color(0xFFA7B8CA),
+            textMuted = Color(0xFF8396AA),
             connectedAccent = customDarkAccent,
             connectedOnAccent = customDarkOn,
-            disconnectedAccent = Color(0xFFA1C6FF),
-            disconnectedOnAccent = Color(0xFF081F3A),
-            workingAccent = Color(0xFFFFCF84),
-            workingOnAccent = Color(0xFF2C1D04),
-            errorAccent = Color(0xFFFFAB99),
-            errorOnAccent = Color(0xFF330F0A),
+            disconnectedAccent = Color(0xFF9AC2FA),
+            disconnectedOnAccent = Color(0xFF081D38),
+            workingAccent = Color(0xFFFFC970),
+            workingOnAccent = Color(0xFF2B1C03),
+            errorAccent = Color(0xFFFF9E91),
+            errorOnAccent = Color(0xFF330D09),
             uploadSeries = Color(0xFFC3B3FF),
             navAccent = customDarkAccent,
-            iconTileBg = Color(0xFF253E46)
+            iconTileBg = Color(0xFF1E3245)
         )
     } else {
         HorizonColors(
             isDark = false,
-            background = Color(0xFFF3F7F8),
+            background = Color(0xFFF3F7FA),
             surface = Color(0xFFFFFFFF),
-            surfaceElevated = Color(0xFFE7EFF2),
-            surfaceRecessed = Color(0xFFEAF1F4),
-            navBackground = Color(0xFFFAFCFD),
+            surfaceElevated = Color(0xFFE7EFF5),
+            surfaceRecessed = Color(0xFFEAF1F6),
+            navBackground = Color(0xFFFAFDFE),
             navPill = customLightAccent.copy(alpha = 0.14f),
-            border = Color(0xFFD0DCE3),
-            textPrimary = Color(0xFF12212A),
-            textSecondary = Color(0xFF465F6C),
-            textMuted = Color(0xFF536D7A),
+            border = Color(0xFFD1DDE6),
+            textPrimary = Color(0xFF132338),
+            textSecondary = Color(0xFF475D74),
+            textMuted = Color(0xFF5A7086),
             connectedAccent = customLightAccent,
             connectedOnAccent = customLightOn,
-            disconnectedAccent = Color(0xFF245E9C),
+            disconnectedAccent = Color(0xFF205A99),
             disconnectedOnAccent = Color(0xFFFFFFFF),
-            workingAccent = Color(0xFF805100),
+            workingAccent = Color(0xFF8A5400),
             workingOnAccent = Color(0xFFFFFFFF),
-            errorAccent = Color(0xFFA42D26),
+            errorAccent = Color(0xFFB3261E),
             errorOnAccent = Color(0xFFFFFFFF),
             uploadSeries = Color(0xFF6942AB),
             navAccent = customLightAccent,
-            iconTileBg = customLightAccent.copy(alpha = 0.12f)
+            iconTileBg = customLightAccent.copy(alpha = 0.11f)
         )
     }
 }
@@ -167,9 +167,9 @@ val HorizonTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 36.sp,
-        lineHeight = 42.sp,
-        letterSpacing = (-1.1).sp
+        fontSize = 32.sp,
+        lineHeight = 38.sp,
+        letterSpacing = (-0.9).sp
     ),
     headlineMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,

@@ -1,6 +1,7 @@
 package com.aether.vpn
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Spacer
@@ -22,21 +23,41 @@ import kotlin.math.exp
 import kotlin.math.sin
 
 /**
- * Purely decorative luminous contour horizon drawn once via Compose drawWithCache,
- * cached by canvas size and resolved state tint. Zero continuous animation or per-frame blur.
- * Hidden from TalkBack via clearAndSetSemantics.
+ * Calm layered horizon landscape with a clean sun disc, two mountain ridges, and subtle
+ * luminous contour lines. Responds once to confirmed state changes (320 ms sunrise on
+ * confirmed Connected; immediate at zero/reduced motion). Zero continuous animation,
+ * particles, or sensor use. Hidden from TalkBack via clearAndSetSemantics.
  */
 @Composable
 fun HorizonLandscapeCanvas(
     tintColor: Color,
     isDark: Boolean,
     reducedMotion: Boolean,
+    phase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
     modifier: Modifier = Modifier
 ) {
     val resolvedTint by animateColorAsState(
         targetValue = tintColor,
-        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 180),
+        animationSpec = tween(
+            durationMillis = if (reducedMotion) 0 else HorizonMotion.SUNRISE_CONFIRM_MS,
+            easing = HorizonMotion.StandardEasing
+        ),
         label = "horizonTint"
+    )
+    val targetSunProgress = when (phase) {
+        ConnectionPhase.CONNECTED -> 1.0f
+        ConnectionPhase.CONNECTING, ConnectionPhase.RECONNECTING -> 0.52f
+        ConnectionPhase.OFFLINE, ConnectionPhase.DISCONNECTING -> 0.30f
+        ConnectionPhase.FAILED -> 0.14f
+        ConnectionPhase.DISCONNECTED, ConnectionPhase.NO_PROFILE -> 0.16f
+    }
+    val sunProgress by animateFloatAsState(
+        targetValue = targetSunProgress,
+        animationSpec = tween(
+            durationMillis = if (reducedMotion) 0 else HorizonMotion.SUNRISE_CONFIRM_MS,
+            easing = HorizonMotion.StandardEasing
+        ),
+        label = "horizonSunRise"
     )
 
     Spacer(
@@ -49,22 +70,52 @@ fun HorizonLandscapeCanvas(
                 val sy = h / 300f
                 val strokePx = 0.85.dp.toPx()
 
-                // 31 contour lines (i = 0..30), sampled every 4 units in 412 x 300 space
-                val paths = ArrayList<Pair<Path, Float>>(31)
-                val hazeAlpha = if (isDark) 0.23f else 0.14f
-                val maxLineAlpha = if (isDark) 0.60f else 0.45f
-                val minLineAlpha = if (isDark) 0.09f else 0.07f
+                // Far mountain silhouette (layer 1)
+                val farRidge = Path().apply {
+                    moveTo(0f, h)
+                    lineTo(0f, 198f * sy)
+                    var x = 0f
+                    while (x <= 416f) {
+                        val peak = 34f * exp(-((x - 118f) / 76f) * ((x - 118f) / 76f)) +
+                            42f * exp(-((x - 306f) / 86f) * ((x - 306f) / 86f))
+                        val y = 204f - peak + 6f * sin(x / 52f)
+                        lineTo(x * sx, y * sy)
+                        x += 6f
+                    }
+                    lineTo(w, h)
+                    close()
+                }
 
-                for (i in 0..30) {
+                // Near mountain silhouette (layer 2)
+                val nearRidge = Path().apply {
+                    moveTo(0f, h)
+                    lineTo(0f, 224f * sy)
+                    var x = 0f
+                    while (x <= 416f) {
+                        val peak = 36f * exp(-((x - 322f) / 74f) * ((x - 322f) / 74f)) +
+                            22f * exp(-((x - 74f) / 64f) * ((x - 74f) / 64f))
+                        val y = 230f - peak + 5f * cos(x / 44f)
+                        lineTo(x * sx, y * sy)
+                        x += 6f
+                    }
+                    lineTo(w, h)
+                    close()
+                }
+
+                // Subtle luminous contour lines riding the lower ridge
+                val contourPaths = ArrayList<Pair<Path, Float>>(14)
+                val maxLineAlpha = if (isDark) 0.40f else 0.28f
+                val minLineAlpha = if (isDark) 0.06f else 0.04f
+                for (i in 0..13) {
                     val path = Path()
                     var first = true
-                    var x = -5f
-                    while (x < 421f) {
-                        val dx = (x - 308f - 1.8f * i) / 53f
-                        val y = 172f + 3f * i +
-                            22f * sin(x / 55f + 0.08f * i) +
-                            11f * cos(x / 32f - 0.075f * i) -
-                            35f * exp(-(dx * dx))
+                    var x = -4f
+                    while (x < 420f) {
+                        val dx = (x - 314f - 1.6f * i) / 56f
+                        val y = 196f + 5.6f * i +
+                            15f * sin(x / 58f + 0.09f * i) +
+                            7f * cos(x / 34f - 0.07f * i) -
+                            26f * exp(-(dx * dx))
                         val px = x * sx
                         val py = y * sy
                         if (first) {
@@ -73,25 +124,59 @@ fun HorizonLandscapeCanvas(
                         } else {
                             path.lineTo(px, py)
                         }
-                        x += 4f
+                        x += 6f
                     }
-                    val fraction = i / 30f
+                    val fraction = i / 13f
                     val alpha = maxLineAlpha - fraction * (maxLineAlpha - minLineAlpha)
-                    paths.add(path to alpha)
+                    contourPaths.add(path to alpha)
                 }
 
-                val center = Offset(209f * sx, 150f * sy)
-                val radius = maxOf(252f * sx, 148f * sy).coerceAtLeast(1f)
-                val hazeBrush = Brush.radialGradient(
-                    colors = listOf(resolvedTint.copy(alpha = hazeAlpha), Color.Transparent),
-                    center = center,
-                    radius = radius
+                val skyBrush = Brush.verticalGradient(
+                    colors = listOf(
+                        resolvedTint.copy(alpha = if (isDark) 0.16f else 0.12f),
+                        resolvedTint.copy(alpha = if (isDark) 0.05f else 0.04f),
+                        Color.Transparent
+                    ),
+                    startY = 0f,
+                    endY = h
                 )
+
+                val sunX = 206f * sx
+                val sunY = (196f - sunProgress * 56f) * sy
+                val sunRadius = minOf(w, h) * 0.095f
+                val sunHaloRadius = (sunRadius * 3.8f).coerceAtLeast(1f)
+                val sunHalo = Brush.radialGradient(
+                    colors = listOf(
+                        resolvedTint.copy(alpha = if (isDark) 0.30f else 0.22f),
+                        resolvedTint.copy(alpha = if (isDark) 0.08f else 0.05f),
+                        Color.Transparent
+                    ),
+                    center = Offset(sunX, sunY),
+                    radius = sunHaloRadius
+                )
+                val farFill = if (isDark) {
+                    Color(0xFF122033).copy(alpha = 0.84f)
+                } else {
+                    resolvedTint.copy(alpha = 0.13f)
+                }
+                val nearFill = if (isDark) {
+                    Color(0xFF0C1420).copy(alpha = 0.94f)
+                } else {
+                    Color(0xFFE7EFF5).copy(alpha = 0.90f)
+                }
                 val strokeStyle = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
                 onDrawBehind {
-                    drawRect(brush = hazeBrush)
-                    for ((p, alpha) in paths) {
+                    drawRect(brush = skyBrush)
+                    drawCircle(brush = sunHalo, radius = sunHaloRadius, center = Offset(sunX, sunY))
+                    drawCircle(
+                        color = resolvedTint.copy(alpha = if (isDark) 0.85f else 0.72f),
+                        radius = sunRadius,
+                        center = Offset(sunX, sunY)
+                    )
+                    drawPath(path = farRidge, color = farFill)
+                    drawPath(path = nearRidge, color = nearFill)
+                    for ((p, alpha) in contourPaths) {
                         drawPath(
                             path = p,
                             color = resolvedTint.copy(alpha = alpha),
@@ -262,5 +347,51 @@ fun HorizonBrandMark(color: Color, modifier: Modifier = Modifier) {
             close()
         }
         drawPath(p, color = color, style = stroke)
+    }
+}
+
+@Composable
+fun HorizonIconPin(color: Color, filled: Boolean = false, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sx = size.width / 24f
+        val sy = size.height / 24f
+        val stroke = Stroke(width = 1.9f * sx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val head = Path().apply {
+            moveTo(12f * sx, 3.5f * sy)
+            lineTo(17f * sx, 8.5f * sy)
+            lineTo(15.5f * sx, 13.5f * sy)
+            lineTo(8.5f * sx, 13.5f * sy)
+            lineTo(7f * sx, 8.5f * sy)
+            close()
+        }
+        if (filled) {
+            drawPath(head, color = color)
+        } else {
+            drawPath(head, color = color, style = stroke)
+        }
+        drawLine(color, Offset(12f * sx, 13.5f * sy), Offset(12f * sx, 20.5f * sy), strokeWidth = stroke.width, cap = StrokeCap.Round)
+    }
+}
+
+@Composable
+fun HorizonIconInfo(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sx = size.width / 24f
+        val sy = size.height / 24f
+        val stroke = Stroke(width = 1.85f * sx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawCircle(color, radius = 9.5f * sx, center = Offset(12f * sx, 12f * sy), style = stroke)
+        drawCircle(color, radius = 1.2f * sx, center = Offset(12f * sx, 8.2f * sy))
+        drawLine(color, Offset(12f * sx, 11.2f * sy), Offset(12f * sx, 16.5f * sy), strokeWidth = stroke.width, cap = StrokeCap.Round)
+    }
+}
+
+@Composable
+fun HorizonIconSearch(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sx = size.width / 24f
+        val sy = size.height / 24f
+        val stroke = Stroke(width = 1.9f * sx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawCircle(color, radius = 6.8f * sx, center = Offset(10.5f * sx, 10.5f * sy), style = stroke)
+        drawLine(color, Offset(15.6f * sx, 15.6f * sy), Offset(20.5f * sx, 20.5f * sy), strokeWidth = stroke.width, cap = StrokeCap.Round)
     }
 }

@@ -123,6 +123,23 @@ type Stats struct {
 	SACKRetransmits uint64        `json:"sack_retransmits"`
 	WFQActive       bool          `json:"wfq_active"`
 	Carriers        []CarrierStat `json:"carriers,omitempty"`
+	// Additive truthful live transport telemetry fields (all omitempty, 100% backwards-compatible).
+	ControlTransport       string `json:"control_transport,omitempty"`
+	DataTransport          string `json:"data_transport,omitempty"`
+	LastDataTransport      string `json:"last_data_transport,omitempty"`
+	LastDataAtMs           int64  `json:"last_data_at_ms,omitempty"`
+	ActiveH3Streams        int    `json:"active_h3_streams,omitempty"`
+	ActiveH2Streams        int    `json:"active_h2_streams,omitempty"`
+	DataOpensH3            uint64 `json:"data_opens_h3,omitempty"`
+	DataOpensH2            uint64 `json:"data_opens_h2,omitempty"`
+	DataFallbacksToH2      uint64 `json:"data_fallbacks_to_h2,omitempty"`
+	H3FallbackReason       string `json:"h3_fallback_reason,omitempty"`
+	ResolvedOuterPolicy    string `json:"resolved_outer_policy,omitempty"`
+	SessionGeneration      uint64 `json:"session_generation,omitempty"`
+	NetworkGeneration      uint64 `json:"network_generation,omitempty"`
+	SplitUploadTransport   string `json:"split_upload_transport,omitempty"`
+	SplitDownloadTransport string `json:"split_download_transport,omitempty"`
+	StatsAtMs              int64  `json:"stats_at_ms,omitempty"`
 }
 
 // ConfigSyncHandler is invoked when a peer pushes a live encrypted JSON config update.
@@ -3525,9 +3542,34 @@ func (s *Session) Stats() Stats {
 	}
 	s.carrierMu.RLock()
 	carrierStats := make([]CarrierStat, 0, len(s.carriers))
+	var hasH3, hasH2, hasH1 bool
+	var resolvedPolicy string
 	for _, c := range s.carriers {
 		cid := c.CarrierID()
 		cep := c.GetEndpoint()
+		if resolvedPolicy == "" && cep.OuterPolicy != "" {
+			resolvedPolicy = cep.OuterPolicy
+		}
+		if vc, ok := c.(*carrier.VortexCarrier); ok {
+			mode := vc.ActiveMode()
+			switch {
+			case strings.Contains(mode, "h3"):
+				hasH3 = true
+			case strings.Contains(mode, "h1"):
+				hasH1 = true
+			default:
+				hasH2 = true
+			}
+		} else {
+			switch strings.ToLower(strings.TrimSpace(cep.Transport)) {
+			case "h3":
+				hasH3 = true
+			case "vortex":
+				hasH2 = true
+			default:
+				hasH1 = true
+			}
+		}
 		var cTx, cRx uint64
 		if ctr := s.carrierTxBytes[cid]; ctr != nil {
 			cTx = ctr.Load()
@@ -3557,6 +3599,22 @@ func (s *Session) Stats() Stats {
 	}
 	s.carrierMu.RUnlock()
 
+	liveOuter := ""
+	switch {
+	case hasH3 && hasH2:
+		liveOuter = "h3+h2"
+	case hasH3:
+		liveOuter = "h3"
+	case hasH2:
+		liveOuter = "h2"
+	case hasH1:
+		liveOuter = "http/1.1"
+	}
+	dataTr := "idle"
+	if activeStreams > 0 && liveOuter != "" {
+		dataTr = liveOuter
+	}
+
 	var fecRec, sackRet uint64
 	if s.fecDec != nil {
 		fecRec = s.fecDec.RecoveredCount()
@@ -3566,34 +3624,38 @@ func (s *Session) Stats() Stats {
 	}
 
 	return Stats{
-		SessionID:       fmt.Sprintf("%x", s.ID[:6]),
-		ActiveCarriers:  len(carrierStats),
-		ActiveStreams:   activeStreams,
-		TxBytes:         s.txBytes.Load(),
-		RxBytes:         s.rxBytes.Load(),
-		RTTMs:           s.rttMs.Load(),
-		JitterMs:        s.jitterMs.Load(),
-		Replays:         s.replays.Load(),
-		Failovers:       s.failovers.Load(),
-		Endpoint:        ep,
-		Cipher:          cipherName,
-		ActiveTransport: activeTr,
-		PQActive:        pqActive,
-		PQLevel:         pqLevel,
-		TranscriptBound: transcriptBound,
-		ECHAccepted:     s.echAccepted.Load(),
-		ECHOuterSNI:     echOuter,
-		HandshakeMs:     s.handshakeMs.Load(),
-		ProtocolVersion: protoVer,
-		RatchetEpoch:    ratchetEpoch,
-		ZeroRTTUsed:     s.zeroRTTUsed.Load(),
-		FECRecovered:    fecRec,
-		FECActiveK:      s.ActiveFECK(),
-		WindowProfile:   s.getWindowProfile(),
-		WindowBDPBytes:  s.getInitialWindow(),
-		SACKRetransmits: sackRet,
-		WFQActive:       protoVer == acrypto.ProtocolVersionV5,
-		Carriers:        carrierStats,
+		SessionID:           fmt.Sprintf("%x", s.ID[:6]),
+		ActiveCarriers:      len(carrierStats),
+		ActiveStreams:       activeStreams,
+		TxBytes:             s.txBytes.Load(),
+		RxBytes:             s.rxBytes.Load(),
+		RTTMs:               s.rttMs.Load(),
+		JitterMs:            s.jitterMs.Load(),
+		Replays:             s.replays.Load(),
+		Failovers:           s.failovers.Load(),
+		Endpoint:            ep,
+		Cipher:              cipherName,
+		ActiveTransport:     activeTr,
+		ControlTransport:    liveOuter,
+		DataTransport:       dataTr,
+		LastDataTransport:   liveOuter,
+		ResolvedOuterPolicy: resolvedPolicy,
+		PQActive:            pqActive,
+		PQLevel:             pqLevel,
+		TranscriptBound:     transcriptBound,
+		ECHAccepted:         s.echAccepted.Load(),
+		ECHOuterSNI:         echOuter,
+		HandshakeMs:         s.handshakeMs.Load(),
+		ProtocolVersion:     protoVer,
+		RatchetEpoch:        ratchetEpoch,
+		ZeroRTTUsed:         s.zeroRTTUsed.Load(),
+		FECRecovered:        fecRec,
+		FECActiveK:          s.ActiveFECK(),
+		WindowProfile:       s.getWindowProfile(),
+		WindowBDPBytes:      s.getInitialWindow(),
+		SACKRetransmits:     sackRet,
+		WFQActive:           protoVer == acrypto.ProtocolVersionV5,
+		Carriers:            carrierStats,
 	}
 }
 

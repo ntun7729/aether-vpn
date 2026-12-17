@@ -512,6 +512,16 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 			}
 			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) && s.clientSess.netGen.Load() == dialGen {
 				s.clientSess.splitDownloadConfirmed.Store(true)
+				if dlH3 != nil {
+					s.clientSess.splitDownloadTransport.Store("h3")
+					s.clientSess.lastDataTransport.Store("h3")
+					s.clientSess.dataOpensH3.Add(1)
+				} else {
+					s.clientSess.splitDownloadTransport.Store("h2")
+					s.clientSess.lastDataTransport.Store("h2")
+					s.clientSess.dataOpensH2.Add(1)
+				}
+				s.clientSess.lastDataAtUnixMs.Store(time.Now().UnixMilli())
 			}
 			s.setResp(resp, nil)
 		}()
@@ -538,6 +548,11 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 			}
 			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) && s.clientSess.netGen.Load() == dialGen {
 				s.clientSess.splitUploadConfirmed.Store(true)
+				if ulH3 != nil {
+					s.clientSess.splitUploadTransport.Store("h3")
+				} else {
+					s.clientSess.splitUploadTransport.Store("h2")
+				}
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
@@ -601,6 +616,12 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 	close(s.openedCh)
 	s.openMu.Unlock()
 
+	dialGen := s.clientSess.netGen.Load()
+	if isH3 {
+		s.clientSess.dataOpensH3.Add(1)
+	} else {
+		s.clientSess.dataOpensH2.Add(1)
+	}
 	go func() {
 		tRT := time.Now()
 		var resp *http.Response
@@ -625,6 +646,14 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 			return
 		}
 		s.clientSess.hybridBrain.RecordTTFB(isH3, time.Since(tRT))
+		if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) && s.clientSess.netGen.Load() == dialGen {
+			if isH3 {
+				s.clientSess.lastDataTransport.Store("h3")
+			} else {
+				s.clientSess.lastDataTransport.Store("h2")
+			}
+			s.clientSess.lastDataAtUnixMs.Store(time.Now().UnixMilli())
+		}
 		s.setResp(resp, nil)
 	}()
 

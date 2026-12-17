@@ -137,8 +137,22 @@ func (m *ClientManager) quantaStatsSnapshot(qs *quanta.ClientSession) Stats {
 		ProtocolVersion: quanta.ProtocolVersion,
 		RatchetEpoch:    uint64(es.RatchetEpoch),
 		ZeroRTTUsed:     true, // Every 1:1 data stream opens in 0-RTT!
-		WindowProfile:   es.WindowProfile,
-		WFQActive:       false, // Native QUIC/H2 per-stream flow control (zero inner mux!)
+		WindowProfile:          es.WindowProfile,
+		WFQActive:              false, // Native QUIC/H2 per-stream flow control (zero inner mux!)
+		ControlTransport:       es.Transport,
+		DataTransport:          es.DataTransport,
+		LastDataTransport:      es.LastDataTransport,
+		LastDataAtMs:           es.LastDataAtMs,
+		ActiveH3Streams:        es.ActiveH3Streams,
+		ActiveH2Streams:        es.ActiveH2Streams,
+		DataOpensH3:            es.DataOpensH3,
+		DataOpensH2:            es.DataOpensH2,
+		DataFallbacksToH2:      es.DataFallbacksToH2,
+		H3FallbackReason:       es.H3FallbackReason,
+		ResolvedOuterPolicy:    es.ResolvedOuterPolicy,
+		NetworkGeneration:      es.NetworkGeneration,
+		SplitUploadTransport:   es.SplitUploadTransport,
+		SplitDownloadTransport: es.SplitDownloadTransport,
 		Carriers: []CarrierStat{
 			{
 				ID:        1,
