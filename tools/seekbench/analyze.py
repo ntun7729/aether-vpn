@@ -24,10 +24,28 @@ from collections import defaultdict
 RELEASE_PLAN = {
     "matrix4": {
         "profiles": ("100m_60ms", "16m_40ms"),
+        "profile_specs": {
+            "100m_60ms": {"rate_mbps": 100, "rtt_ms": 60},
+            "16m_40ms": {"rate_mbps": 16, "rtt_ms": 40},
+        },
         "losses": (0.0, 0.5, 1.0, 2.0),
         "transports": ("spectra", "quanta"),
+        "transport_carriers": {
+            "spectra": 1,
+            "quanta": 1,
+        },
         "cells": ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"),
+        "cell_lowat_kb": {
+            "C0_BASE": 0,
+            "C1_LOWAT": 128,
+            "C2_IW10": 0,
+            "C3_BOTH": 128,
+        },
         "rep_seeds": {1: 424242, 2: 848484},
+        "rep_order": {
+            1: ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"),
+            2: ("C3_BOTH", "C2_IW10", "C1_LOWAT", "C0_BASE"),
+        },
         "min_reps": 2,
         "expected_ul_startup_attempts": 5,
         "min_sim4": 10,
@@ -36,6 +54,9 @@ RELEASE_PLAN = {
     },
     "transports8": {
         "profiles": ("16m_40ms",),
+        "profile_specs": {
+            "16m_40ms": {"rate_mbps": 16, "rtt_ms": 40},
+        },
         "losses": (0.0, 1.0),
         "transports": (
             "spectra",
@@ -50,8 +71,31 @@ RELEASE_PLAN = {
             "ws",
             "h3_fallback",
         ),
+        "transport_carriers": {
+            "spectra": 1,
+            "spectra_split": 1,
+            "quanta": 1,
+            "spectra_h3": 1,
+            "h3_native": 1,
+            "strata": 4,
+            "phantom": 3,
+            "vortex": 2,
+            "helix": 2,
+            "ws": 4,
+            "h3_fallback": 2,
+        },
         "cells": ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"),
+        "cell_lowat_kb": {
+            "C0_BASE": 0,
+            "C1_LOWAT": 128,
+            "C2_IW10": 0,
+            "C3_BOTH": 128,
+        },
         "rep_seeds": {1: 424242, 2: 848484},
+        "rep_order": {
+            1: ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH"),
+            2: ("C3_BOTH", "C2_IW10", "C1_LOWAT", "C0_BASE"),
+        },
         "min_reps": 2,
         "expected_ul_startup_attempts": 5,
         "min_sim4": 4,
@@ -301,10 +345,69 @@ def validate_records(
         by_key[rk] = r
 
         kind = rk[0]
+        profile = rk[1]
         transport = rk[3]
+        rep_num = rk[4]
         cell = rk[6]
+        suite_spec = plan.get(kind, {})
         if r.get("setup_error"):
             errors.append(f"{rk}: setup_error={r['setup_error']!r}")
+
+        # Release-mode pinned profile (rate_mbps, rtt_ms), requested carrier count, and execution order checks
+        if mode == "release":
+            prof_specs = suite_spec.get("profile_specs") or {}
+            prof_spec = prof_specs.get(profile)
+            if prof_spec is None:
+                errors.append(f"{rk}: unknown profile {profile!r} for release suite {kind!r}")
+            else:
+                want_rate = int(prof_spec["rate_mbps"])
+                want_rtt = int(prof_spec["rtt_ms"])
+                got_rate = r.get("rate_mbps")
+                got_rtt = r.get("rtt_ms")
+                if not is_strict_int(got_rate) or got_rate != want_rate:
+                    errors.append(f"{rk}: release mode requires rate_mbps={want_rate} for {profile!r} (got {got_rate!r})")
+                if not is_strict_int(got_rtt) or got_rtt != want_rtt:
+                    errors.append(f"{rk}: release mode requires rtt_ms={want_rtt} for {profile!r} (got {got_rtt!r})")
+
+            tr_carriers = suite_spec.get("transport_carriers") or {}
+            want_carriers = tr_carriers.get(transport)
+            if want_carriers is None:
+                errors.append(f"{rk}: unknown transport {transport!r} for release suite {kind!r}")
+            else:
+                got_carriers = r.get("carriers")
+                if not is_strict_int(got_carriers) or got_carriers != int(want_carriers):
+                    errors.append(
+                        f"{rk}: release mode requires requested carriers={int(want_carriers)} for {kind}/{transport} (got {got_carriers!r})"
+                    )
+
+            rep_orders = suite_spec.get("rep_order") or {}
+            planned_order = rep_orders.get(rep_num)
+            got_oidx = r.get("order_idx")
+            if planned_order is None:
+                errors.append(f"{rk}: unexpected rep={rep_num} without planned execution order")
+            elif not is_strict_int(got_oidx):
+                errors.append(f"{rk}: missing/non-integer order_idx={got_oidx!r}")
+            elif cell in planned_order:
+                want_oidx = planned_order.index(cell)
+                if got_oidx != want_oidx:
+                    errors.append(
+                        f"{rk}: order_idx={got_oidx} != planned {want_oidx} for {cell} in rep={rep_num}"
+                    )
+        else:
+            if "rate_mbps" in r and (not is_strict_int(r.get("rate_mbps")) or r["rate_mbps"] <= 0):
+                errors.append(f"{rk}: invalid rate_mbps={r.get('rate_mbps')!r}")
+            if "rtt_ms" in r and (not is_strict_int(r.get("rtt_ms")) or r["rtt_ms"] < 0):
+                errors.append(f"{rk}: invalid rtt_ms={r.get('rtt_ms')!r}")
+            if "carriers" in r and (not is_strict_int(r.get("carriers")) or r["carriers"] <= 0):
+                errors.append(f"{rk}: invalid carriers={r.get('carriers')!r}")
+            if "order_idx" in r and (not is_strict_int(r.get("order_idx")) or r["order_idx"] < 0):
+                errors.append(f"{rk}: invalid order_idx={r.get('order_idx')!r}")
+
+        # Validate measured active_carriers separately if present (never conflate with requested carriers).
+        if "active_carriers" in r:
+            ac = r.get("active_carriers")
+            if not is_strict_int(ac) or ac <= 0:
+                errors.append(f"{rk}: invalid active_carriers={ac!r}")
 
         # Positive finite DL & UL goodput required (never treat 0 Mbps as 100% retention!)
         if not is_pos_finite(r.get("dl_mbps")):
@@ -346,15 +449,25 @@ def validate_records(
             want_lowat = treat["lowat"]
             want_iw10 = treat["iw10"]
             lowat_kb = r.get("lowat_kb")
-            if not is_strict_int(lowat_kb) or lowat_kb < 0:
-                errors.append(f"{rk}: missing/invalid lowat_kb={lowat_kb!r}")
-                expected_cfg = 128 * 1024 if want_lowat else 0
+            if mode == "release":
+                pinned_lowat_map = suite_spec.get("cell_lowat_kb") or {}
+                expected_lowat_kb = int(pinned_lowat_map.get(cell, 128 if want_lowat else 0))
+                # Always derive expected byte count independently from the release plan, never from the row!
+                expected_cfg = expected_lowat_kb * 1024
+                if not is_strict_int(lowat_kb) or lowat_kb != expected_lowat_kb:
+                    errors.append(
+                        f"{rk}: release mode requires lowat_kb={expected_lowat_kb} for {cell} in {kind} (got {lowat_kb!r})"
+                    )
             else:
-                if want_lowat and lowat_kb <= 0:
-                    errors.append(f"{rk}: LOWAT cell has disabled lowat_kb={lowat_kb} (must be > 0)")
-                elif not want_lowat and lowat_kb != 0:
-                    errors.append(f"{rk}: non-LOWAT cell has lowat_kb={lowat_kb} != 0")
-                expected_cfg = lowat_kb * 1024
+                if not is_strict_int(lowat_kb) or lowat_kb < 0:
+                    errors.append(f"{rk}: missing/invalid lowat_kb={lowat_kb!r}")
+                    expected_cfg = 128 * 1024 if want_lowat else 0
+                else:
+                    if want_lowat and lowat_kb <= 0:
+                        errors.append(f"{rk}: LOWAT cell has disabled lowat_kb={lowat_kb} (must be > 0)")
+                    elif not want_lowat and lowat_kb != 0:
+                        errors.append(f"{rk}: non-LOWAT cell has lowat_kb={lowat_kb} != 0")
+                    expected_cfg = lowat_kb * 1024
 
             cfg_b = r.get("lowat_configured_bytes", -999)
             eff_b = r.get("lowat_effective_bytes", -999)
@@ -401,7 +514,6 @@ def validate_records(
             errors.append(f"{rk}: non-finite or negative sample in ul_rpc_ms")
 
         # Explicit upload startup evidence & pinned planned attempt count validation (Codex R16 #3)
-        suite_spec = plan.get(kind, {})
         exp = expected_by_key.get(rk)
         planned_ul_attempts = None
         if exp is not None and exp.get("expected_ul_startup_attempts") is not None:
@@ -556,6 +668,21 @@ def validate_records(
         missing_cells = [c for c in req_cells if c not in cell_map]
         if missing_cells:
             errors.append(f"matched pair {pk} missing cells {missing_cells}")
+        elif mode == "release":
+            rep_num = pk[4]
+            planned_order = (plan.get(kind, {}).get("rep_order") or {}).get(rep_num)
+            if planned_order is not None:
+                oidxs = [cell_map[c].get("order_idx") for c in req_cells]
+                if any(not is_strict_int(oi) for oi in oidxs) or set(oidxs) != set(range(len(req_cells))):
+                    errors.append(
+                        f"matched pair {pk} invalid/duplicate order_idx set {oidxs} (want unique 0..{len(req_cells) - 1})"
+                    )
+                else:
+                    actual_order = tuple(c for _, c in sorted((cell_map[c]["order_idx"], c) for c in req_cells))
+                    if actual_order != tuple(planned_order):
+                        errors.append(
+                            f"matched pair {pk} execution order {actual_order} != planned {tuple(planned_order)}"
+                        )
 
     if mode == "release":
         if regression_only:

@@ -125,21 +125,26 @@ import json, sys
 mpath, sha, profiles, losses, transports, reps, s256, s1m = sys.argv[1:]
 runs = []
 for pspec in profiles.split():
-    pname = pspec.split(':')[0]
+    pname, prate, prtt = pspec.split(':')
     for loss in losses.split():
         for tr in transports.split():
             for rep in reps.split():
                 seed = 424242 if rep == "1" else 848484
                 cells = ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH") if rep == "1" else ("C3_BOTH", "C2_IW10", "C1_LOWAT", "C0_BASE")
-                for c in cells:
+                for oidx, c in enumerate(cells):
                     runs.append({
                         "kind": "matrix4",
                         "profile": pname,
+                        "rate_mbps": int(prate),
+                        "rtt_ms": int(prtt),
                         "loss_pct": float(loss),
                         "transport": tr,
+                        "carriers": 1,
                         "rep": int(rep),
                         "seed": seed,
+                        "order_idx": oidx,
                         "cell": c,
+                        "expected_lowat_kb": 128 if c in ("C1_LOWAT", "C3_BOTH") else 0,
                         "expected_proto": "HTTP/3.0" if tr in ("h3_native", "spectra_h3", "quanta_h3") else "",
                         "require_shaped_packets": True,
                         "min_seeks256": int(s256),
@@ -218,22 +223,27 @@ import json, sys
 mpath, sha, profiles, losses, tspecs, reps = sys.argv[1:]
 runs = []
 for pspec in profiles.split():
-    pname = pspec.split(':')[0]
+    pname, prate, prtt = pspec.split(':')
     for loss in losses.split():
         for tspec in tspecs.split():
-            tr = tspec.split(':')[0]
+            tr, ncar = tspec.split(':')
             for rep in reps.split():
                 seed = 424242 if rep == "1" else 848484
                 cells = ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH") if rep == "1" else ("C3_BOTH", "C2_IW10", "C1_LOWAT", "C0_BASE")
-                for c in cells:
+                for oidx, c in enumerate(cells):
                     runs.append({
                         "kind": "transports8",
                         "profile": pname,
+                        "rate_mbps": int(prate),
+                        "rtt_ms": int(prtt),
                         "loss_pct": float(loss),
                         "transport": tr,
+                        "carriers": int(ncar),
                         "rep": int(rep),
                         "seed": seed,
+                        "order_idx": oidx,
                         "cell": c,
+                        "expected_lowat_kb": 128 if c in ("C1_LOWAT", "C3_BOTH") else 0,
                         "expected_proto": "HTTP/3.0" if tr in ("h3_native", "spectra_h3", "quanta_h3") else "",
                         "require_shaped_packets": True,
                         "min_seeks256": 20,

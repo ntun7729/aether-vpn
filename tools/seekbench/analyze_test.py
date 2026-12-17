@@ -25,7 +25,25 @@ def make_valid_row(
     n_seeks=100,
     negotiated_proto="HTTP/2.0",
     netem_packets_shaped=500,
+    rate_mbps=None,
+    rtt_ms=None,
+    carriers=None,
+    order_idx=None,
 ):
+    suite_spec = analyze.RELEASE_PLAN.get(kind, {})
+    prof_spec = (suite_spec.get("profile_specs") or {}).get(profile, {"rate_mbps": 100, "rtt_ms": 60})
+    if rate_mbps is None:
+        rate_mbps = int(prof_spec["rate_mbps"])
+    if rtt_ms is None:
+        rtt_ms = int(prof_spec["rtt_ms"])
+    if carriers is None:
+        carriers = int((suite_spec.get("transport_carriers") or {}).get(transport, 1))
+    if order_idx is None:
+        planned_order = (suite_spec.get("rep_order") or {}).get(
+            rep, ("C0_BASE", "C1_LOWAT", "C2_IW10", "C3_BOTH") if rep == 1 else ("C3_BOTH", "C2_IW10", "C1_LOWAT", "C0_BASE")
+        )
+        order_idx = planned_order.index(cell) if cell in planned_order else 0
+
     is_lowat = cell in ("C1_LOWAT", "C3_BOTH")
     lowat_kb = 128 if is_lowat else 0
     lowat_b = lowat_kb * 1024
@@ -33,10 +51,14 @@ def make_valid_row(
         "build_sha": build_sha,
         "kind": kind,
         "profile": profile,
+        "rate_mbps": rate_mbps,
+        "rtt_ms": rtt_ms,
         "loss_pct": loss_pct,
         "transport": transport,
+        "carriers": carriers,
         "rep": rep,
         "seed": seed,
+        "order_idx": order_idx,
         "cell": cell,
         "lowat_kb": lowat_kb,
         "iw10": cell in ("C2_IW10", "C3_BOTH"),
@@ -664,6 +686,92 @@ class AnalyzeStrictGateTests(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("INCOMPLETE", out)
         self.assertNotIn("PROMOTABLE", out)
+
+    def test_rejects_cross_suite_lowat_drift_profile_carrier_and_order_mismatches_for_c1_and_c3(self):
+        # Valid control must still return 0 and promote C1_LOWAT and C3_BOTH.
+        valid_rows, valid_manifest = make_full_release_dataset()
+        code_ok, out_ok = self.run_analyzer(valid_rows, manifest=valid_manifest, mode="release")
+        self.assertEqual(code_ok, 0, out_ok)
+        self.assertIn("`C1_LOWAT`: matrix4=16/16, transports8=22/22 -> **PROMOTABLE (ALL PROFILES PASS)**", out_ok)
+        self.assertIn("`C3_BOTH`: matrix4=16/16, transports8=22/22 -> **PROMOTABLE (ALL PROFILES PASS)**", out_ok)
+
+        # Separate measured active_carriers must not be conflated with requested carriers.
+        ac_rows, ac_manifest = make_full_release_dataset()
+        for r in ac_rows:
+            if r["kind"] == "transports8" and r["transport"] == "strata":
+                r["active_carriers"] = 3  # requested carriers=4, measured active=3
+        code_ac, out_ac = self.run_analyzer(ac_rows, manifest=ac_manifest, mode="release")
+        self.assertEqual(code_ac, 0, out_ac)
+        self.assertIn("PROMOTABLE (ALL PROFILES PASS)", out_ac)
+
+        # All five negative cases for BOTH C1_LOWAT and C3_BOTH must fail closed with exit 2, INCOMPLETE, no promotion.
+        for target_cell in ("C1_LOWAT", "C3_BOTH"):
+            for key in ("lowat_kb", "rate_mbps", "rtt_ms", "carriers", "order_idx"):
+                rows, manifest = make_full_release_dataset()
+                for r in rows:
+                    if key == "order_idx":
+                        r["order_idx"] = 0
+                    elif r["cell"] == target_cell:
+                        if key != "lowat_kb":
+                            r[key] = 999
+                        elif r["kind"] == "transports8":
+                            r.update(
+                                lowat_kb=64,
+                                lowat_configured_bytes=65536,
+                                lowat_effective_bytes=65536,
+                            )
+                code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+                self.assertEqual(code, 2, f"{target_cell}/{key} unexpectedly returned {code}:\n{out}")
+                self.assertIn("INCOMPLETE", out, f"{target_cell}/{key} missing INCOMPLETE")
+                self.assertNotIn("PROMOTABLE", out, f"{target_cell}/{key} leaked promotion verdict")
+
+        # Unique-but-wrong permutation (swapping C0_BASE and C1_LOWAT order_idx in rep 1) must fail closed.
+        perm_rows, perm_manifest = make_full_release_dataset()
+        for r in perm_rows:
+            if r["kind"] == "matrix4" and r["rep"] == 1:
+                if r["cell"] == "C0_BASE":
+                    r["order_idx"] = 1
+                elif r["cell"] == "C1_LOWAT":
+                    r["order_idx"] = 0
+        code_p, out_p = self.run_analyzer(perm_rows, manifest=perm_manifest, mode="release")
+        self.assertEqual(code_p, 2, out_p)
+        self.assertIn("INCOMPLETE", out_p)
+        self.assertNotIn("PROMOTABLE", out_p)
+
+    def test_rejects_missing_or_non_strict_int_release_metadata_and_preserves_exploratory_lowat(self):
+        # Omitting each required metadata field individually must fail closed in release mode.
+        for field in ("lowat_kb", "rate_mbps", "rtt_ms", "carriers", "order_idx"):
+            rows, manifest = make_full_release_dataset()
+            rows[0].pop(field, None)
+            code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+            self.assertEqual(code, 2, f"missing {field} returned {code}:\n{out}")
+            self.assertIn("INCOMPLETE", out)
+            self.assertNotIn("PROMOTABLE", out)
+
+        # Bool or float values for strict integer metadata fields must fail closed in release mode.
+        for field, bad_val in (
+            ("lowat_kb", 128.0),
+            ("rate_mbps", 100.0),
+            ("rtt_ms", True),
+            ("carriers", True),
+            ("order_idx", False),
+        ):
+            rows, manifest = make_full_release_dataset()
+            target_idx = 1 if field == "lowat_kb" else 0
+            rows[target_idx][field] = bad_val
+            code, out = self.run_analyzer(rows, manifest=manifest, mode="release")
+            self.assertEqual(code, 2, f"bad {field}={bad_val!r} returned {code}:\n{out}")
+            self.assertIn("INCOMPLETE", out)
+            self.assertNotIn("PROMOTABLE", out)
+
+        # Exploratory mode remains configurable (e.g. testing 64 KiB LOWAT without hitting release 128 KiB pin).
+        exp_rows, exp_manifest = make_full_valid_dataset()
+        for r in exp_rows:
+            if r["cell"] in ("C1_LOWAT", "C3_BOTH"):
+                r.update(lowat_kb=64, lowat_configured_bytes=65536, lowat_effective_bytes=65536)
+        code_e, out_e = self.run_analyzer(exp_rows, manifest=exp_manifest, mode="exploratory")
+        self.assertEqual(code_e, 0, out_e)
+        self.assertIn("PROMOTABLE", out_e)
 
 
 if __name__ == "__main__":
