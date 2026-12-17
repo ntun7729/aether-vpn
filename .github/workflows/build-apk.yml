@@ -122,7 +122,6 @@ jobs:
         with:
           name: AetherVPN-Android-APK
           path: |
-            android/app/build/outputs/apk/release/app-release.apk
             android/app/build/outputs/apk/release/AetherVPN-v*-android-arm64.apk
             android/app/build/outputs/apk/release/SHA256SUMS.txt
             android/app/build/outputs/mapping/release/mapping.txt
