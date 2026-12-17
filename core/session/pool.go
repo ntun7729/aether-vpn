@@ -1447,6 +1447,50 @@ func (m *ClientManager) Stats() Stats {
 	return st
 }
 
+// SplitLegsConfirmed reports live confirmation status for split-domain upload and download legs
+// on the active session. Returns (false, false) when the active endpoint is not in split mode.
+func (m *ClientManager) SplitLegsConfirmed() (ul, dl bool) {
+	m.mu.RLock()
+	ss := m.spectraSess
+	qs := m.quantaSess
+	ps := m.phantomSess
+	s := m.sess
+	epIdx := m.epIndex
+	var activeEp carrier.Endpoint
+	hasEp := epIdx >= 0 && epIdx < len(m.cfg.Endpoints)
+	if hasEp {
+		activeEp = m.cfg.Endpoints[epIdx]
+	}
+	m.mu.RUnlock()
+	if !hasEp || !activeEp.IsSplitDomain() {
+		return false, false
+	}
+	switch {
+	case ss != nil:
+		return ss.SplitLegsConfirmed()
+	case qs != nil:
+		return qs.SplitLegsConfirmed()
+	case ps != nil:
+		return ps.HasSplitLanes()
+	case s != nil:
+		for _, c := range s.Stats().Carriers {
+			tr := strings.ToLower(strings.TrimSpace(c.Transport))
+			if tr == "vortex" || tr == "h3" {
+				return true, true
+			}
+			switch strings.ToLower(strings.TrimSpace(c.Role)) {
+			case RoleUL:
+				ul = true
+			case RoleDL:
+				dl = true
+			}
+		}
+		return ul, dl
+	default:
+		return false, false
+	}
+}
+
 // Close shuts down the manager and active session.
 func (m *ClientManager) Close() error {
 	if m.closed.Swap(true) {

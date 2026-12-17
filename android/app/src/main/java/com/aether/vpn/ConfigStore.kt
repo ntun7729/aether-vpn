@@ -850,7 +850,9 @@ data class AetherConfig(
             val nextFallback = if (!j.isNull("fallback_url")) {
                 val rawFb = j.optNonNullString("fallback_url", "").trim()
                 when {
-                    rawFb.isBlank() -> ""
+                    // Server with unset FALLBACK_URL echoes "fallback_url":"" in SyncAck;
+                    // preserve the phone's locally configured failover route instead of wiping it.
+                    rawFb.isBlank() -> fallbackUrl
                     routeUrlsEqual(rawFb, primaryUrl) -> ""
                     else -> rawFb
                 }

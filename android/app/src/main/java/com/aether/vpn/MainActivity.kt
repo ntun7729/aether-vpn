@@ -1447,7 +1447,8 @@ private fun AetherApp(
         buildAetherPalette(cfg.accentTheme, cfg.amoledBlack, dynScheme?.primary, dynScheme?.tertiary)
     }
     // Never read gyroTiltState.value in root AetherApp composition — pass State<GyroTilt> down so tilt only redraws graphicsLayer/Canvas!
-    val gyroTiltState = rememberGyroParallax(enabled = !cfg.reducedMotion && tab == 0)
+    // Only register accelerometer/gravity sensors when Legacy UI is active on the Home tab (default Horizon UI does not consume tilt).
+    val gyroTiltState = rememberGyroParallax(enabled = cfg.useLegacyUi && !cfg.reducedMotion && tab == 0)
     var shockwaveTrigger by remember { mutableIntStateOf(0) }
     var wasRunningPrev by remember { mutableStateOf(false) }
     LaunchedEffect(telemetry.running) {
@@ -1718,10 +1719,17 @@ private fun AetherApp(
                                 ConnectionPhase.CONNECTING,
                                 ConnectionPhase.RECONNECTING,
                                 ConnectionPhase.OFFLINE -> onDisconnect()
-                                ConnectionPhase.DISCONNECTED,
-                                ConnectionPhase.FAILED -> {
+                                ConnectionPhase.DISCONNECTED -> {
                                     pendingConfigBannerDismissed = false
                                     onConnect(latestCfg)
+                                }
+                                ConnectionPhase.FAILED -> {
+                                    pendingConfigBannerDismissed = false
+                                    if (telemetry.running || horizonTelemetry.running || serviceSnapshot.serviceRunning || serviceSnapshot.connecting) {
+                                        reconnectTunnel(latestCfg)
+                                    } else {
+                                        onConnect(latestCfg)
+                                    }
                                 }
                                 else -> Unit
                             }
@@ -1779,7 +1787,11 @@ private fun AetherApp(
                             ConfigStore.savePendingRouteSwitch(context, null)
                             cfg = restored
                             onSave(restored)
-                            onConnect(restored)
+                            if (telemetry.running || horizonTelemetry.running || serviceSnapshot.serviceRunning || serviceSnapshot.connecting) {
+                                reconnectTunnel(restored)
+                            } else {
+                                onConnect(restored)
+                            }
                         },
                         previousServerNode = resolvePreviousConfirmedNode(cfg, pendingRouteSwitch),
                         onToggleGamingMode = toggleGamingHorizon,
@@ -1878,6 +1890,7 @@ private fun AetherApp(
                                         updated.wireMask != cur.wireMask ||
                                         updated.totpPaths != cur.totpPaths ||
                                         updated.zeroRtt != cur.zeroRtt ||
+                                        updated.directZeroCopy != cur.directZeroCopy ||
                                         updated.customPath != cur.customPath
                                     syncToRailway(updated, reconnectIfNeeded = reconnect)
                                 },
@@ -2435,6 +2448,7 @@ private fun AetherApp(
                                                         updated.wireMask != cur.wireMask ||
                                                         updated.totpPaths != cur.totpPaths ||
                                                         updated.zeroRtt != cur.zeroRtt ||
+                                                        updated.directZeroCopy != cur.directZeroCopy ||
                                                         updated.customPath != cur.customPath
                                                     syncToRailway(updated, reconnectIfNeeded = reconnect)
                                                 },
@@ -6128,7 +6142,7 @@ private fun BypassAppsSubScreen(
             }
         }
 
-        if (running && dirtyWhileConnected) {
+        if (running && dirtyWhileConnected && !(isIncludeMode && bypassedSet.isEmpty())) {
             PrimaryActionButton(
                 label = "Apply App Split (Reconnect Tunnel)",
                 onClick = {
@@ -6140,7 +6154,7 @@ private fun BypassAppsSubScreen(
 
         if (isIncludeMode && bypassedSet.isEmpty()) {
             Text(
-                text = "Include-Only active: select at least 1 app below (0 selected routes all apps safely).",
+                text = "Include-Only active: select at least 1 installed app below before reconnecting.",
                 fontSize = 10.5.sp,
                 color = SignalAmber
             )

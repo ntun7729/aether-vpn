@@ -206,8 +206,10 @@ type ClientSession struct {
 	h2LaneBulk      [4]atomic.Int32
 	h2Warming       atomic.Bool
 	lastH2WarmNs    atomic.Int64
-	netGen          atomic.Uint64
-	edgeMetrics     EdgeMetrics
+	netGen                 atomic.Uint64
+	splitUploadConfirmed   atomic.Bool
+	splitDownloadConfirmed atomic.Bool
+	edgeMetrics            EdgeMetrics
 	hybridBrain     *carrier.HybridTransportBrain
 
 	// Direct VPS QUIC state
@@ -1887,6 +1889,7 @@ func (s *ClientSession) launchSplitDownloadStream(st *Stream, dlEnvWire []byte) 
 		hdrDur = time.Since(time.Unix(0, startNs))
 	}
 	if s.netGen.Load() == dialGen {
+		s.splitDownloadConfirmed.Store(true)
 		s.edgeMetrics.recordSplitRespHeaders(dialGen, hdrDur)
 	} else {
 		s.edgeMetrics.recordStaleGenDrop()
@@ -1956,6 +1959,9 @@ func (s *ClientSession) launchSplitUploadStream(st *Stream, body *asyncPipe) {
 		body.CloseBoth()
 		st.abortSplitPair(ErrAuthFailed)
 		return
+	}
+	if s.netGen.Load() == dialGen {
+		s.splitUploadConfirmed.Store(true)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
@@ -2521,6 +2527,8 @@ var ErrDirectRedialRequired = errors.New("spectra: direct mode requires session 
 
 func (s *ClientSession) resetRoamGeneration() {
 	newGen := s.netGen.Add(1)
+	s.splitUploadConfirmed.Store(false)
+	s.splitDownloadConfirmed.Store(false)
 	if s.hybridBrain != nil {
 		s.hybridBrain.ResetForGeneration(newGen)
 	}
@@ -2528,6 +2536,15 @@ func (s *ClientSession) resetRoamGeneration() {
 	s.h3DataErrs.Store(0)
 	s.lastH3WarmNs.Store(0)
 	s.lastH2WarmNs.Store(0)
+}
+
+// SplitLegsConfirmed reports whether split-domain upload and download legs have been confirmed
+// in the active network generation.
+func (s *ClientSession) SplitLegsConfirmed() (ul, dl bool) {
+	if !s.splitDomain {
+		return false, false
+	}
+	return s.splitUploadConfirmed.Load(), s.splitDownloadConfirmed.Load()
 }
 
 func (s *ClientSession) TriggerRoaming() {

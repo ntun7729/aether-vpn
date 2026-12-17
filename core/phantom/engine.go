@@ -1402,6 +1402,24 @@ func (s *Session) LaneCount() int {
 	return n
 }
 
+// HasSplitLanes reports whether active non-closed PHANTOM lanes cover both split roles
+// (odd lane IDs are dialed on UploadURL, even lane IDs on DownloadURL).
+func (s *Session) HasSplitLanes() (ul, dl bool) {
+	s.lanesMu.RLock()
+	for _, lc := range s.lanes {
+		if lc.closed.Load() {
+			continue
+		}
+		if lc.id%2 == 1 {
+			ul = true
+		} else {
+			dl = true
+		}
+	}
+	s.lanesMu.RUnlock()
+	return ul, dl
+}
+
 // Stratum v13 Multi-Path Lane Scheduler:
 //   - Identifies the lowest (EWMA_RTT + 2*Jitter) healthy lane as the Express Lane.
 //   - Control/DNS/Ping/Sync (forControl=true) ALWAYS routes to the Express Lane (zero bulk bufferbloat!).

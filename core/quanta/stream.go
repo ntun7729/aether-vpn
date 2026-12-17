@@ -509,6 +509,9 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 				s.setResp(nil, rtErr)
 				return
 			}
+			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) {
+				s.clientSess.splitDownloadConfirmed.Store(true)
+			}
 			s.setResp(resp, nil)
 		}()
 		// Launch Upload leg (streams ap -> server)
@@ -531,6 +534,9 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 				}
 				_ = ap.CloseWithError(rtErr)
 				return
+			}
+			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) {
+				s.clientSess.splitUploadConfirmed.Store(true)
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()

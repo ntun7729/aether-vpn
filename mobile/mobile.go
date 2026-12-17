@@ -1531,6 +1531,8 @@ func GetStatsJSON() string {
 		RoamConfirmedGeneration uint64                    `json:"roam_confirmed_generation"`
 		RoamState               string                    `json:"roam_state"`
 		PathReady               bool                      `json:"path_ready"`
+		SplitUploadConfirmed    bool                      `json:"split_upload_confirmed"`
+		SplitDownloadConfirmed  bool                      `json:"split_download_confirmed"`
 	}
 	instMu.Lock()
 	inst := active
@@ -1585,6 +1587,7 @@ func GetStatsJSON() string {
 	udpErrs.Total = udpErrs.Closed + udpErrs.NoCarrier + udpErrs.Timeout + udpErrs.Suppressed + udpErrs.Other
 
 	roamSt := inst.mgr.RoamingStatus()
+	splitUL, splitDL := inst.mgr.SplitLegsConfirmed()
 	udpRcvBuf, udpSndBuf := carrier.EffectiveUDPSocketBuffers()
 	b, _ := json.Marshal(mobileStats{
 		Stats:                   st,
@@ -1620,6 +1623,8 @@ func GetStatsJSON() string {
 		RoamConfirmedGeneration: roamSt.ConfirmedGeneration,
 		RoamState:               roamSt.State,
 		PathReady:               roamSt.PathReady,
+		SplitUploadConfirmed:    splitUL,
+		SplitDownloadConfirmed:  splitDL,
 	})
 	return string(b)
 }

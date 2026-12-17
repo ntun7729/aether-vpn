@@ -94,7 +94,17 @@ class AetherWidgetProvider : AppWidgetProvider() {
                 val display = resolveDisplayState(
                     cfg = cfg,
                     service = effectiveSvc,
-                    telemetry = HorizonTelemetrySample(running = isRun, activeTransport = svc.activeTransport),
+                    telemetry = HorizonTelemetrySample(
+                        running = isRun,
+                        activeTransport = effectiveSvc.activeTransport,
+                        roamConfirmedGeneration = effectiveSvc.confirmedRoamGen,
+                        roamState = when {
+                            effectiveSvc.reconnecting -> "reconnecting"
+                            isRun && effectiveSvc.tunnelReady -> "connected"
+                            else -> ""
+                        },
+                        pathReady = isRun && effectiveSvc.tunnelReady && !effectiveSvc.reconnecting
+                    ),
                     nowElapsedMs = android.os.SystemClock.elapsedRealtime()
                 )
                 val statusText = display.widgetStatus

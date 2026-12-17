@@ -783,6 +783,24 @@ fun hasUsableProfile(cfg: AetherConfig): Boolean =
  * Single capability and compatibility model driving Protocol screen rows,
  * Activity "Why this connection?" sheet, and Settings validation.
  */
+fun humanAppQuicMode(raw: String): String = when (raw.trim().lowercase(Locale.US)) {
+    "native_datagrams" -> "Native QUIC datagrams"
+    "tcp_fallback", "force_tcp" -> "App QUIC → TCP/443"
+    "full" -> "App QUIC active"
+    "dns_only" -> "App QUIC DNS-only"
+    else -> raw.trim().replace('_', ' ').replaceFirstChar { ch -> ch.titlecase(Locale.US) }
+}
+
+fun humanAppQuicReason(raw: String): String = when (raw.trim().lowercase(Locale.US)) {
+    "udp_non_dns_disabled" -> "Non-DNS UDP is disabled; only DNS uses UDP."
+    "udp_443_blocked_by_user" -> "App QUIC is forced to TCP on port 443 by your setting."
+    "udp_443_tunneled_explicit" -> "App QUIC UDP/443 is tunneled directly as requested."
+    "native_quic_datagrams_active" -> "Native QUIC datagrams are active for low-latency app UDP."
+    "h3_tunnel_without_app_datagrams" -> "HTTP/3 is active for the tunnel; app QUIC falls back to TCP/443 because this route has no native datagrams."
+    "h2_or_tcp_tunnel_no_datagrams" -> "Tunnel is over HTTP/2 or TCP; app QUIC falls back to TCP/443 to avoid UDP-over-TCP stalls."
+    else -> raw.trim().replace('_', ' ').replaceFirstChar { ch -> ch.titlecase(Locale.US) }
+}
+
 fun resolveCompatibility(
     cfg: AetherConfig,
     telemetry: HorizonTelemetrySample,
@@ -813,14 +831,8 @@ fun resolveCompatibility(
         else -> buildString {
             append(activeCarrier)
             if (telemetry.effectiveAppQuicMode.isNotBlank()) {
-                val effLabel = when (telemetry.effectiveAppQuicMode.lowercase(Locale.US)) {
-                    "full" -> "App QUIC active"
-                    "force_tcp" -> "App QUIC → TCP/443"
-                    "dns_only" -> "App QUIC DNS-only"
-                    else -> telemetry.effectiveAppQuicMode
-                }
                 append(" · ")
-                append(effLabel)
+                append(humanAppQuicMode(telemetry.effectiveAppQuicMode))
             }
         }
     }
@@ -902,7 +914,7 @@ fun resolveCompatibility(
     val whySummary = when {
         !isConnected -> "Start the VPN to see the negotiated transport, carrier, and app QUIC path."
         notices.isNotEmpty() -> notices.joinToString("\n\n") { "${it.title}\n${it.detail}" }
-        telemetry.effectiveAppQuicReason.isNotBlank() -> telemetry.effectiveAppQuicReason
+        telemetry.effectiveAppQuicReason.isNotBlank() -> humanAppQuicReason(telemetry.effectiveAppQuicReason)
         else -> "Selected $selectedProto is active over ${activeCarrier.ifBlank { selectedProto }}."
     }
 

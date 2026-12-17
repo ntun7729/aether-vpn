@@ -379,6 +379,9 @@ func TestEdgeMetricsSplitModeInstrumentationAndErrors(t *testing.T) {
 	if !sess.splitDomain {
 		t.Fatal("expected splitDomain=true")
 	}
+	if ul, dl := sess.SplitLegsConfirmed(); ul || dl {
+		t.Fatalf("expected unconfirmed split legs before first stream, got ul=%v dl=%v", ul, dl)
+	}
 
 	// 1. Clean split EOF echo.
 	stEOF, err := sess.OpenStream(ctx, "split-echo.internal.example", 443)
@@ -399,6 +402,18 @@ func TestEdgeMetricsSplitModeInstrumentationAndErrors(t *testing.T) {
 		t.Fatalf("ReadAll split EOF: got=%q err=%v", string(got), err)
 	}
 	_ = stEOF.Close()
+	// Wait briefly for the paired split upload goroutine to finish reading 200 OK headers.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		ul, dl := sess.SplitLegsConfirmed()
+		if ul && dl {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected SplitLegsConfirmed()=(true,true) after split stream, got (%v,%v)", ul, dl)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	snap := sess.EdgeMetrics()
 	if snap.SplitOpensH2 != 1 || snap.SplitRespHeadersUs.TotalCount != 1 || snap.SplitFirstPayloadUs.TotalCount != 1 {
@@ -456,5 +471,8 @@ func TestEdgeMetricsSplitModeInstrumentationAndErrors(t *testing.T) {
 	snapRoam := sess.EdgeMetrics()
 	if snapRoam.WindowGeneration != 1 || snapRoam.SplitRespHeadersUs.TotalCount != 0 || snapRoam.SplitFirstPayloadUs.TotalCount != 0 {
 		t.Fatalf("roaming did not reset split rolling windows: %+v", snapRoam)
+	}
+	if ul, dl := sess.SplitLegsConfirmed(); ul || dl {
+		t.Fatalf("roaming did not reset SplitLegsConfirmed(): got (%v,%v)", ul, dl)
 	}
 }

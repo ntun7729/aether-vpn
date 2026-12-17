@@ -671,8 +671,23 @@ class AetherVpnService : VpnService() {
                 dialingGen.compareAndSet(gen, 0L)
             }
 
-            if (sessionGen.get() != gen || !AetherServiceStateStore.shouldAcceptCallback(cmdId, AetherServiceStateStore.currentCommandId(), startNetGen, AetherServiceStateStore.currentNetworkGen())) {
-                stopTunnelInternal(removeForeground = false)
+            val supersededByNewerGen = sessionGen.get() != gen
+            val callbackAccepted = AetherServiceStateStore.shouldAcceptCallback(
+                cmdId,
+                AetherServiceStateStore.currentCommandId(),
+                startNetGen,
+                AetherServiceStateStore.currentNetworkGen()
+            )
+            if (supersededByNewerGen || !callbackAccepted) {
+                if (!supersededByNewerGen) {
+                    // Rejected by command/network fence without a superseding sessionGen:
+                    // release foreground notification and clear connecting latch cleanly.
+                    isConnecting = false
+                    stopTunnelInternal(removeForeground = true)
+                    stopSelf(startId)
+                } else {
+                    stopTunnelInternal(removeForeground = false)
+                }
                 return
             }
 
@@ -988,19 +1003,31 @@ class AetherVpnService : VpnService() {
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                val netTag: String
+                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                var netTag: String? = null
+                var shouldTriggerHandoff = false
                 synchronized(cbLock) {
                     val handle = network.networkHandle
-                    if (network != lastNetwork || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) || !networkLostPending || lastRoamedHandle == handle) {
-                        return
+                    if (network == lastNetwork && validated) {
+                        if (networkLostPending && lastRoamedHandle != handle) {
+                            networkLostPending = false
+                            lastRoamedHandle = handle
+                            netTag = buildNetworkProfileTag(cm, network)
+                            shouldTriggerHandoff = true
+                        }
                     }
-                    networkLostPending = false
-                    lastRoamedHandle = handle
-                    netTag = buildNetworkProfileTag(cm, network)
                 }
+                if (validated && AetherServiceStateStore.snapshot.networkOffline) {
+                    AetherServiceStateStore.update { cur ->
+                        if (cur.networkOffline) cur.copy(networkOffline = false) else cur
+                    }
+                    refreshQuickTile()
+                }
+                if (!shouldTriggerHandoff) return
+                val tag = netTag ?: return
                 vpnExecutor.execute {
                     try {
-                        Aethermobile.setNetworkProfile(netTag)
+                        Aethermobile.setNetworkProfile(tag)
                         if (Aethermobile.isRunning()) {
                             requestCoreNetworkHandoff()
                         }
@@ -1097,6 +1124,14 @@ class AetherVpnService : VpnService() {
         val confGen = obj.optLong("confirmed_generation", 0L)
         val state = obj.optNonNullString("state", "")
         if (debounced || !accepted) {
+            // Even when Go debounces a rapid network flap, connectivity has returned:
+            // never leave the service latched in OFFLINE.
+            if (AetherServiceStateStore.snapshot.networkOffline) {
+                AetherServiceStateStore.update { cur ->
+                    if (cur.networkOffline) cur.copy(networkOffline = false) else cur
+                }
+                refreshQuickTile()
+            }
             return
         }
         val roamNetGen = AetherServiceStateStore.nextNetworkGen()

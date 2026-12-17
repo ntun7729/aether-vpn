@@ -117,7 +117,17 @@ class AetherTileService : TileService() {
             val display = resolveDisplayState(
                 cfg = cfg,
                 service = svc,
-                telemetry = HorizonTelemetrySample(running = running, activeTransport = svc.activeTransport),
+                telemetry = HorizonTelemetrySample(
+                    running = running,
+                    activeTransport = svc.activeTransport,
+                    roamConfirmedGeneration = svc.confirmedRoamGen,
+                    roamState = when {
+                        svc.reconnecting -> "reconnecting"
+                        running && svc.tunnelReady -> "connected"
+                        else -> ""
+                    },
+                    pathReady = running && svc.tunnelReady && !svc.reconnecting
+                ),
                 nowElapsedMs = android.os.SystemClock.elapsedRealtime()
             )
             val active = display.phase in setOf(

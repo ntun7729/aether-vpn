@@ -119,7 +119,9 @@ type ClientSession struct {
 	port        string
 	isCleartext bool
 	isDirect    bool
-	splitDomain bool
+	splitDomain            bool
+	splitUploadConfirmed   atomic.Bool
+	splitDownloadConfirmed atomic.Bool
 	ulEp        carrier.Endpoint
 	ulBaseURL   string
 	ulHost      string
@@ -1544,6 +1546,8 @@ func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
 	}
+	s.splitUploadConfirmed.Store(false)
+	s.splitDownloadConfirmed.Store(false)
 	s.lastH3WarmNs.Store(0)
 	s.lastH2WarmNs.Store(0)
 	if err := s.reconnectControlSync(ctx, false); err != nil {
@@ -1553,6 +1557,15 @@ func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
 		go carrier.PrewarmSharedH3Lane(s.currentEndpoint(), s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
 	}
 	return nil
+}
+
+// SplitLegsConfirmed reports whether split-domain upload and download legs have been confirmed
+// since the last session dial or roam.
+func (s *ClientSession) SplitLegsConfirmed() (ul, dl bool) {
+	if !s.splitDomain {
+		return false, false
+	}
+	return s.splitUploadConfirmed.Load(), s.splitDownloadConfirmed.Load()
 }
 
 // NewRoamTestSession builds a minimal Quanta ClientSession with a custom control dial hook for unit tests.

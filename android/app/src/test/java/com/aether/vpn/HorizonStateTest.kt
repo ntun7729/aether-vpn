@@ -768,4 +768,117 @@ class HorizonStateTest {
         assertEquals("id_a", tilePendingD.confirmedFallbackId)
         assertEquals("id_d", tilePendingD.appliedPrimaryId)
     }
+
+    @Test
+    fun serverSyncEmptyFallbackPreservesLocalFallbackUrl() {
+        val local = baseConfig().copy(
+            primaryUrl = "https://primary.example.com/ws/sync",
+            fallbackUrl = "https://local-backup.example.com/ws/sync",
+            configUpdatedAt = 100L
+        )
+        // Server with unset FALLBACK_URL echoes "fallback_url":"" in SyncAck — must preserve local fallback.
+        val (mergedEmpty, _) = local.mergeFromServerSync(
+            """{"updated_at":200,"fallback_url":"","transport":"spectra"}"""
+        )
+        assertEquals("https://local-backup.example.com/ws/sync", mergedEmpty.fallbackUrl)
+
+        // Distinct non-empty server fallback still applies normally.
+        val (mergedNew, _) = local.mergeFromServerSync(
+            """{"updated_at":201,"fallback_url":"https://srv-backup.example.com/ws/sync","transport":"spectra"}"""
+        )
+        assertEquals("https://srv-backup.example.com/ws/sync", mergedNew.fallbackUrl)
+
+        // Fallback matching primary URL is still de-duplicated to empty.
+        val (mergedDup, _) = local.mergeFromServerSync(
+            """{"updated_at":202,"fallback_url":"https://PRIMARY.example.com/ws/sync","transport":"spectra"}"""
+        )
+        assertEquals("", mergedDup.fallbackUrl)
+    }
+
+    @Test
+    fun tileAndWidgetTelemetryResolveConnectedAfterConfirmedRoam() {
+        val cfg = baseConfig()
+        val svcConfirmed = ServiceStateSnapshot(
+            serviceRunning = true,
+            tunnelReady = true,
+            reconnecting = false,
+            pendingRoamGen = 3L,
+            confirmedRoamGen = 3L,
+            activeTransport = "spectra-h2",
+            connectedSinceElapsedMs = 1_000L
+        )
+        val tileTeleConfirmed = HorizonTelemetrySample(
+            running = true,
+            activeTransport = svcConfirmed.activeTransport,
+            roamConfirmedGeneration = svcConfirmed.confirmedRoamGen,
+            roamState = "connected",
+            pathReady = true
+        )
+        val dispConfirmed = resolveDisplayState(cfg, svcConfirmed, tileTeleConfirmed, nowElapsedMs = 10_000L)
+        assertEquals(ConnectionPhase.CONNECTED, dispConfirmed.phase)
+        assertEquals("Disconnect", dispConfirmed.primaryActionLabel)
+        assertEquals("Stop", dispConfirmed.widgetAction)
+
+        // Negative control: unconfirmed roam stays RECONNECTING.
+        val svcPending = svcConfirmed.copy(reconnecting = true, tunnelReady = false, confirmedRoamGen = 2L)
+        val tileTelePending = HorizonTelemetrySample(
+            running = true,
+            activeTransport = svcPending.activeTransport,
+            roamConfirmedGeneration = svcPending.confirmedRoamGen,
+            roamState = "reconnecting",
+            pathReady = false
+        )
+        val dispPending = resolveDisplayState(cfg, svcPending, tileTelePending, nowElapsedMs = 10_500L)
+        assertEquals(ConnectionPhase.RECONNECTING, dispPending.phase)
+    }
+
+    @Test
+    fun appQuicModesAndReasonsRenderHumanReadableCopyAndClearConfirmedSplitNotice() {
+        val modes = listOf("native_datagrams", "tcp_fallback", "full", "force_tcp", "dns_only")
+        for (m in modes) {
+            val label = humanAppQuicMode(m)
+            assertTrue("Expected non-blank label for $m", label.isNotBlank())
+            assertFalse("Raw snake_case leaked for mode $m -> $label", label.contains("_"))
+        }
+
+        val reasons = listOf(
+            "udp_non_dns_disabled",
+            "udp_443_blocked_by_user",
+            "udp_443_tunneled_explicit",
+            "native_quic_datagrams_active",
+            "h3_tunnel_without_app_datagrams",
+            "h2_or_tcp_tunnel_no_datagrams"
+        )
+        val cfg = baseConfig()
+        for (r in reasons) {
+            val report = resolveCompatibility(
+                cfg = cfg.copy(quicMode = "full"),
+                telemetry = HorizonTelemetrySample(
+                    running = true,
+                    activeTransport = "spectra-h2",
+                    effectiveAppQuicMode = "native_datagrams",
+                    effectiveAppQuicReason = r,
+                    nativeDatagramsActive = true
+                ),
+                isConnected = true
+            )
+            assertFalse("Raw snake_case leaked in activeNowRow: ${report.activeNowRow}", report.activeNowRow.contains("_"))
+            assertFalse("Raw snake_case leaked in whySummary for $r: ${report.whyThisConnectionSummary}", report.whyThisConnectionSummary.contains("_"))
+        }
+
+        // Confirmed split upload & download legs in JSON telemetry must NOT trigger "Waiting for the second connection."
+        val splitCfg = cfg.copy(
+            domainMode = "split",
+            uploadDomain = "https://ul.example.com",
+            downloadDomain = "https://dl.example.com"
+        )
+        val parsed = parseHorizonTelemetryJson(
+            """{"active_transport":"spectra-h2","active_carriers":1,"split_upload_confirmed":true,"split_download_confirmed":true,"path_ready":true}""",
+            running = true
+        )
+        assertTrue(parsed.splitUploadConfirmed)
+        assertTrue(parsed.splitDownloadConfirmed)
+        val splitReport = resolveCompatibility(splitCfg, parsed, isConnected = true)
+        assertFalse(splitReport.notices.any { it.title == "Waiting for the second connection." })
+    }
 }
