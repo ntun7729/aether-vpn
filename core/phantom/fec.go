@@ -162,8 +162,8 @@ func (e *phantomFECEncoder) ActiveK(degradedLanes int, maxJitterMs int64) int {
 }
 
 // ActiveKAdaptive returns the adaptive XOR-FEC block size K (0 = disabled / 0% overhead on clean links).
-// Under real multi-lane packet loss or reorder stalls (jitter >= 10ms or >= 2 reorder stalls), engages
-// lightweight K=8 parity sent on a sibling lane so the receiver XOR-recovers single-lane TCP drops in 0ms!
+// Under real multi-lane packet loss or sustained reorder stalls (degradedLanes >= 1, reorderStalls >= 12,
+// or maxJitterMs >= 120ms), engages lightweight K=8 (or K=4 under severe degradation) parity on a sibling lane.
 func (e *phantomFECEncoder) ActiveKAdaptive(degradedLanes int, maxJitterMs int64, reorderStalls int, laneCount int) int {
 	e.mu.Lock()
 	mode := e.mode
@@ -182,10 +182,10 @@ func (e *phantomFECEncoder) ActiveKAdaptive(degradedLanes int, maxJitterMs int64
 		} else {
 			k = 8
 		}
-	default: // "auto": 0% overhead on clean & mild-loss links (avoids overflowing 64KB mobile queues!); engages under severe jitter/degradation!
-		if degradedLanes >= 2 || maxJitterMs >= 70 {
+	default: // "auto": 0% overhead on clean & mild-loss links (aligned with core/session FEC; never triggers on router queue sawtooth jitter alone!)
+		if degradedLanes >= 2 || (degradedLanes >= 1 && maxJitterMs >= 80) {
 			k = 4
-		} else if degradedLanes >= 1 || maxJitterMs >= 45 || reorderStalls >= 12 {
+		} else if degradedLanes >= 1 || reorderStalls >= 12 || maxJitterMs >= 120 {
 			k = 8
 		} else {
 			k = 0

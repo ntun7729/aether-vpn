@@ -356,6 +356,112 @@ func (cc *CellCipher) SealCell(c Cell, padLen int) ([]byte, error) {
 	return out, nil
 }
 
+// SealCellPooled encodes and encrypts a Cell into a pooled Zero-Magic wire frame.
+// The caller MUST return the non-nil *[]byte handle via returnBuf once WriteFrame completes.
+func (cc *CellCipher) SealCellPooled(c Cell, padLen int) ([]byte, *[]byte, error) {
+	if padLen < 0 {
+		padLen = 0
+	}
+	plainLen := cellHdrSize + len(c.Payload) + padLen
+	if plainLen > MaxCellPlain {
+		padLen = MaxCellPlain - cellHdrSize - len(c.Payload)
+		if padLen < 0 {
+			return nil, nil, ErrCellTooLarge
+		}
+		plainLen = cellHdrSize + len(c.Payload) + padLen
+	}
+
+	plainPtr := borrowBuf(plainLen)
+	defer returnBuf(plainPtr)
+	plain := (*plainPtr)[:plainLen]
+
+	plain[0] = c.Type
+	plain[1] = c.Flags
+	binary.BigEndian.PutUint32(plain[2:6], c.StreamID)
+	binary.BigEndian.PutUint16(plain[6:8], uint16(padLen))
+	copy(plain[8:8+len(c.Payload)], c.Payload)
+	if padLen > 0 {
+		_, _ = rand.Read(plain[8+len(c.Payload):])
+	}
+
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+
+	var lenRaw [2]byte
+	var lenMasked [2]byte
+	binary.BigEndian.PutUint16(lenRaw[:], uint16(plainLen))
+	cc.hdrMask.XORKeyStream(lenMasked[:], lenRaw[:])
+
+	if cc.aead == nil {
+		outPtr := borrowBuf(2 + plainLen)
+		out := (*outPtr)[:2+plainLen]
+		copy(out[:2], lenMasked[:])
+		copy(out[2:], plain)
+		return out, outPtr, nil
+	}
+
+	overhead := cc.aead.Overhead()
+	totalLen := 2 + plainLen + overhead
+	outPtr := borrowBuf(totalLen)
+	out := (*outPtr)[:totalLen]
+	copy(out[:2], lenMasked[:])
+	var nonceBuf [24]byte
+	nonce := nonceBuf[:cc.aead.NonceSize()]
+	cc.nextNonce(nonce)
+	cc.aead.Seal(out[2:2], nonce, plain, lenMasked[:])
+	return out, outPtr, nil
+}
+
+// OpenCellInPlace decrypts a Zero-Magic wire frame in place inside frame (zero extra heap
+// allocations or payload copies). The returned Cell.Payload aliases frame; callers must pass
+// a uniquely owned frame slice that is not returned to a pool while Cell.Payload may be retained.
+func (cc *CellCipher) OpenCellInPlace(frame []byte) (Cell, error) {
+	if len(frame) < 2+cellHdrSize {
+		return Cell{}, ErrCellCorrupt
+	}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+
+	var lenRaw [2]byte
+	cc.hdrMask.XORKeyStream(lenRaw[:], frame[:2])
+	plainLen := int(binary.BigEndian.Uint16(lenRaw[:]))
+	if plainLen < cellHdrSize || plainLen > MaxCellPlain {
+		return Cell{}, ErrCellCorrupt
+	}
+
+	var plain []byte
+	if cc.aead == nil {
+		if len(frame) != 2+plainLen {
+			return Cell{}, ErrCellCorrupt
+		}
+		plain = frame[2:]
+	} else {
+		if len(frame) != 2+plainLen+cc.aead.Overhead() {
+			return Cell{}, ErrCellCorrupt
+		}
+		var nonceBuf [24]byte
+		nonce := nonceBuf[:cc.aead.NonceSize()]
+		cc.nextNonce(nonce)
+		var err error
+		plain, err = cc.aead.Open(frame[2:2], nonce, frame[2:], frame[:2])
+		if err != nil || len(plain) != plainLen {
+			return Cell{}, ErrCellCorrupt
+		}
+	}
+
+	padLen := int(binary.BigEndian.Uint16(plain[6:8]))
+	payloadLen := plainLen - cellHdrSize - padLen
+	if payloadLen < 0 {
+		return Cell{}, ErrCellCorrupt
+	}
+	return Cell{
+		Type:     plain[0],
+		Flags:    plain[1],
+		StreamID: binary.BigEndian.Uint32(plain[2:6]),
+		Payload:  plain[8 : 8+payloadLen],
+	}, nil
+}
+
 // OpenCell decrypts a single Zero-Magic wire frame (given the full frame bytes).
 func (cc *CellCipher) OpenCell(frame []byte) (Cell, error) {
 	if len(frame) < 2+cellHdrSize {

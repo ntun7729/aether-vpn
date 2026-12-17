@@ -84,9 +84,10 @@ type EngineStats struct {
 // ---------------------------------------------------------------------------
 
 type outboundCell struct {
-	cell   Cell
-	padLen int
-	rekey  []byte // Optional: rotate lane sendCipher right after sealing this cell!
+	cell          Cell
+	padLen        int
+	rekey         []byte  // Optional: rotate lane sendCipher right after sealing this cell!
+	pooledPayload *[]byte // Optional: cellBufPool buffer backing cell.Payload, returned after sealing
 }
 
 type laneConn struct {
@@ -177,7 +178,7 @@ func newLaneConn(laneID uint32, raw RawLane, sendC, recvC *CellCipher, laneRoot 
 		ratchetRoot: laneRoot,
 		p0Ch:        make(chan outboundCell, 256),
 		p1Ch:        make(chan outboundCell, 128),
-		p2Ch:        make(chan outboundCell, 24),
+		p2Ch:        make(chan outboundCell, 8),
 		pacer:       newLanePacer(),
 		sessTx:      sessTx,
 		closeCh:     make(chan struct{}),
@@ -195,6 +196,9 @@ func (lc *laneConn) queueLen() int {
 
 func (lc *laneConn) enqueue(prio int, oc outboundCell) error {
 	if lc.closed.Load() {
+		if oc.pooledPayload != nil {
+			returnBuf(oc.pooledPayload)
+		}
 		return net.ErrClosed
 	}
 	switch prio {
@@ -203,6 +207,9 @@ func (lc *laneConn) enqueue(prio int, oc outboundCell) error {
 		case lc.p0Ch <- oc:
 			return nil
 		case <-lc.closeCh:
+			if oc.pooledPayload != nil {
+				returnBuf(oc.pooledPayload)
+			}
 			return net.ErrClosed
 		}
 	case 1:
@@ -210,6 +217,9 @@ func (lc *laneConn) enqueue(prio int, oc outboundCell) error {
 		case lc.p1Ch <- oc:
 			return nil
 		case <-lc.closeCh:
+			if oc.pooledPayload != nil {
+				returnBuf(oc.pooledPayload)
+			}
 			return net.ErrClosed
 		}
 	default:
@@ -217,29 +227,62 @@ func (lc *laneConn) enqueue(prio int, oc outboundCell) error {
 		case lc.p2Ch <- oc:
 			return nil
 		case <-lc.closeCh:
+			if oc.pooledPayload != nil {
+				returnBuf(oc.pooledPayload)
+			}
 			return net.ErrClosed
 		}
 	}
 }
 
+func (lc *laneConn) drainPooled() {
+	for {
+		select {
+		case oc := <-lc.p0Ch:
+			if oc.pooledPayload != nil {
+				returnBuf(oc.pooledPayload)
+			}
+		case oc := <-lc.p1Ch:
+			if oc.pooledPayload != nil {
+				returnBuf(oc.pooledPayload)
+			}
+		case oc := <-lc.p2Ch:
+			if oc.pooledPayload != nil {
+				returnBuf(oc.pooledPayload)
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (lc *laneConn) writerLoop() {
-	defer close(lc.writerDone)
+	defer func() {
+		lc.drainPooled()
+		close(lc.writerDone)
+	}()
 	sendOne := func(oc outboundCell) bool {
 		t0 := time.Now()
-		frame, err := lc.sendCipher.SealCell(oc.cell, oc.padLen)
+		frame, frameBuf, err := lc.sendCipher.SealCellPooled(oc.cell, oc.padLen)
+		if oc.pooledPayload != nil {
+			returnBuf(oc.pooledPayload)
+		}
 		if err != nil {
 			lc.close()
 			return false
 		}
-		if err := lc.raw.WriteFrame(frame); err != nil {
+		err = lc.raw.WriteFrame(frame)
+		frameLen := len(frame)
+		returnBuf(frameBuf)
+		if err != nil {
 			lc.close()
 			return false
 		}
-		lc.txBytes.Add(uint64(len(frame)))
+		lc.txBytes.Add(uint64(frameLen))
 		if lc.sessTx != nil {
-			lc.sessTx.Add(uint64(len(frame)))
+			lc.sessTx.Add(uint64(frameLen))
 		}
-		wb := lc.winBytes.Add(uint64(len(frame)))
+		wb := lc.winBytes.Add(uint64(frameLen))
 		nowNs := time.Now().UnixNano()
 		prevStart := lc.winStartNs.Load()
 		if elapsed := nowNs - prevStart; elapsed >= int64(300*time.Millisecond) && lc.winStartNs.CompareAndSwap(prevStart, nowNs) {
@@ -350,15 +393,19 @@ type Stream struct {
 	readBuf      bytes.Buffer
 	nextRecvSeq  uint32
 	finSeq       uint32
-	reorderBuf     map[uint32][]byte
-	reorderBytes   int
-	reorderTimer   *time.Timer
+	reorderBuf         map[uint32][]byte
+	reorderBytes       int
+	reorderGapSinceNs  int64
+	reorderLastStallNs int64
+	reorderTimer       *time.Timer
 	reorderWaitSeq uint32
 	remoteEOF      bool
 	resetErr     error
-	consumed     int
-	recvWindow   int
-	readDead     time.Time
+	consumed         int
+	recvWindow       int
+	rxRateWinStartNs int64
+	rxRateWinBytes   int64
+	readDead         time.Time
 	readTimer    *time.Timer
 
 	writeMu           sync.Mutex
@@ -379,6 +426,7 @@ type Stream struct {
 	// True 0-RTT CellOpen.InitialData piggybacking (first Write within 3ms coalesces with CellOpen!)
 	openMu          sync.Mutex
 	openSent        atomic.Bool
+	openAcked       atomic.Bool
 	pendingOpenAddr []byte
 	openTimer       *time.Timer
 
@@ -476,6 +524,12 @@ func (s *Stream) deliverSeqData(seq uint32, data []byte, fin bool) {
 			}
 			s.nextRecvSeq++
 		}
+		if len(s.reorderBuf) == 0 {
+			s.reorderGapSinceNs = 0
+		} else {
+			// nextRecvSeq advanced; reset gap start for the new missing sequence
+			s.reorderGapSinceNs = time.Now().UnixNano()
+		}
 		if len(s.reorderBuf) == 0 && (s.finSeq == 0 || s.nextRecvSeq > s.finSeq) {
 			s.stopReorderTimerLocked()
 		}
@@ -500,8 +554,21 @@ func (s *Stream) deliverSeqData(seq uint32, data []byte, fin bool) {
 		copy(cp, data)
 		s.reorderBuf[seq] = cp
 		s.reorderBytes += len(cp)
-		if len(s.reorderBuf) >= 3 && s.sess != nil {
-			s.sess.recordReorderStall()
+		nowNs := time.Now().UnixNano()
+		if s.reorderGapSinceNs == 0 {
+			s.reorderGapSinceNs = nowNs
+		}
+		if len(s.reorderBuf) >= 8 && s.sess != nil {
+			stallThreshNs := int64(150 * time.Millisecond)
+			if rttMs := s.sess.bestRTTMs(); rttMs > 0 {
+				if twice := rttMs * 2 * int64(time.Millisecond); twice > stallThreshNs {
+					stallThreshNs = twice
+				}
+			}
+			if nowNs-s.reorderGapSinceNs >= stallThreshNs && nowNs-s.reorderLastStallNs >= int64(150*time.Millisecond) {
+				s.reorderLastStallNs = nowNs
+				s.sess.recordReorderStall()
+			}
 		}
 	}
 	if fin {
@@ -620,15 +687,49 @@ func (s *Stream) Read(p []byte) (int, error) {
 
 	n, _ := s.readBuf.Read(p)
 	s.consumed += n
+	growthDelta := 0
+	wp, _ := s.sess.windowProfile.Load().(string)
+	wpNorm := strings.ToLower(strings.TrimSpace(wp))
+	if wpNorm == "auto" || wpNorm == "adaptive" {
+		nowNs := time.Now().UnixNano()
+		if s.rxRateWinStartNs == 0 {
+			s.rxRateWinStartNs = nowNs
+		}
+		s.rxRateWinBytes += int64(n)
+		if elapsed := nowNs - s.rxRateWinStartNs; elapsed >= int64(200*time.Millisecond) {
+			if elapsed <= int64(2*time.Second) && s.rxRateWinBytes >= 64*1024 {
+				rxBps := (s.rxRateWinBytes * int64(time.Second)) / elapsed
+				rttMs := s.sess.bestRTTMs()
+				if rttMs < 40 {
+					rttMs = 40
+				}
+				targetWin64 := (rxBps * rttMs / 1000) * 105 / 100
+				if targetWin64 > 4<<20 {
+					targetWin64 = 4 << 20
+				}
+				targetWin := int(targetWin64)
+				if targetWin > s.recvWindow+64*1024 {
+					step := targetWin - s.recvWindow
+					if step > 512*1024 {
+						step = 512 * 1024
+					}
+					s.recvWindow += step
+					growthDelta = step
+				}
+			}
+			s.rxRateWinBytes = 0
+			s.rxRateWinStartNs = nowNs
+		}
+	}
 	sendCredit := 0
-	thresh := s.recvWindow / 4
+	thresh := s.recvWindow / 12
 	if thresh < 32*1024 {
 		thresh = 32 * 1024
-	} else if thresh > 256*1024 {
-		thresh = 256 * 1024
+	} else if thresh > 96*1024 {
+		thresh = 96 * 1024
 	}
-	if s.consumed >= thresh && !s.remoteEOF && s.resetErr == nil {
-		sendCredit = s.consumed
+	if (s.consumed >= thresh || growthDelta > 0) && !s.remoteEOF && s.resetErr == nil {
+		sendCredit = s.consumed + growthDelta
 		s.consumed = 0
 	}
 	s.readMu.Unlock()
@@ -737,7 +838,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 
 		// Keep per-stream strict FIFO ordering: priority can only monotonically step down (P0 -> P1 -> P2).
 		prio := 2
-		if !s.bulkMode.Load() && len(chunk) <= 64*1024 && s.txBytes.Load() < 256*1024 {
+		if !s.bulkMode.Load() && len(chunk) <= 64*1024 && s.txBytes.Load() < 64*1024 {
 			prio = 1
 		} else {
 			s.bulkMode.Store(true)
@@ -766,13 +867,16 @@ func (s *Stream) Write(p []byte) (int, error) {
 		multiLane := useSeq && s.shouldUseMultiLaneStripe()
 		var cellFlags byte
 		var payloadCopy []byte
+		var payloadBuf *[]byte
 		if useSeq {
 			cellFlags |= FlagSeq
-			payloadCopy = make([]byte, 4+len(chunk))
+			payloadBuf = borrowBuf(4 + len(chunk))
+			payloadCopy = (*payloadBuf)[:4+len(chunk)]
 			binary.BigEndian.PutUint32(payloadCopy[:4], cellSeq)
 			copy(payloadCopy[4:], chunk)
 		} else {
-			payloadCopy = make([]byte, len(chunk))
+			payloadBuf = borrowBuf(len(chunk))
+			payloadCopy = (*payloadBuf)[:len(chunk)]
 			copy(payloadCopy, chunk)
 		}
 
@@ -781,7 +885,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 			Flags:    cellFlags,
 			StreamID: s.id,
 			Payload:  payloadCopy,
-		}, pads[i], multiLane)
+		}, pads[i], multiLane, payloadBuf)
 		if err != nil {
 			return written, err
 		}
@@ -1073,7 +1177,7 @@ func NewSession(
 // serverPingLoop measures live lane RTT & BDP from the server side (750ms active, 15s idle)
 // so server-side Copa pacing and BDP window sizing are never blind (rttNs == 0).
 func (s *Session) serverPingLoop() {
-	initTimer := time.NewTimer(250 * time.Millisecond)
+	initTimer := time.NewTimer(20 * time.Millisecond)
 	select {
 	case <-initTimer.C:
 	case <-s.ctx.Done():
@@ -1212,12 +1316,15 @@ func (s *Session) targetBloatMs() int64 {
 	wp, _ := s.windowProfile.Load().(string)
 	switch strings.ToLower(strings.TrimSpace(wp)) {
 	case "gaming", "low_latency":
-		return 25
+		return 20
 	case "balanced":
 		return 85
 	case "max":
 		return 200 // Bypasses pacing for raw line rate
 	default:
+		if s.LaneCount() <= 1 {
+			return 25
+		}
 		return 75
 	}
 }
@@ -1420,41 +1527,91 @@ func (s *Session) HasSplitLanes() (ul, dl bool) {
 	return ul, dl
 }
 
+func (s *Session) snapshotLaneStreamLoads() (bulkLoads, interactiveLoads map[uint64]int) {
+	s.streamsMu.RLock()
+	if len(s.streams) > 0 {
+		bulkLoads = make(map[uint64]int, 4)
+		interactiveLoads = make(map[uint64]int, 4)
+		for _, st := range s.streams {
+			if st.closed.Load() {
+				continue
+			}
+			lc := st.activeLane.Load()
+			if lc == nil {
+				lc = st.pinned.Load()
+			}
+			if lc == nil {
+				continue
+			}
+			if st.bulkMode.Load() || st.stripedActive.Load() {
+				bulkLoads[lc.id]++
+			} else {
+				interactiveLoads[lc.id]++
+			}
+		}
+	}
+	s.streamsMu.RUnlock()
+	return bulkLoads, interactiveLoads
+}
+
+// selectExpressLaneLocked chooses a deterministic Express lane (prefers the first healthy
+// lane if its RTT is within 15 ms of the fastest lane so client and server agree on Lane 0
+// instead of oscillating on 1 ms RTT jitter).
+func (s *Session) selectExpressLaneLocked() (express *laneConn, healthyCount int) {
+	var bestHealthy *laneConn
+	bestScore := int64(1 << 60)
+	var firstHealthy *laneConn
+	firstScore := int64(1 << 60)
+	for _, lc := range s.lanes {
+		if lc.closed.Load() {
+			continue
+		}
+		if lc.degraded.Load() {
+			continue
+		}
+		healthyCount++
+		sc := lc.rttNs.Load() + lc.jitterNs.Load()*2
+		if lc.raw.LaneKind() != "p-ws" && lc.raw.LaneKind() != "p-h2" {
+			sc += 35_000_000
+		}
+		if firstHealthy == nil {
+			firstHealthy = lc
+			firstScore = sc
+		}
+		if sc < bestScore {
+			bestScore = sc
+			bestHealthy = lc
+		}
+	}
+	if firstHealthy != nil && (bestHealthy == nil || firstScore <= bestScore+15_000_000) {
+		return firstHealthy, healthyCount
+	}
+	if bestHealthy != nil {
+		return bestHealthy, healthyCount
+	}
+	for _, lc := range s.lanes {
+		if !lc.closed.Load() {
+			return lc, 0
+		}
+	}
+	return nil, 0
+}
+
 // Stratum v13 Multi-Path Lane Scheduler:
-//   - Identifies the lowest (EWMA_RTT + 2*Jitter) healthy lane as the Express Lane.
-//   - Control/DNS/Ping/Sync (forControl=true) ALWAYS routes to the Express Lane (zero bulk bufferbloat!).
-//   - Streams (forControl=false, e.g. 40 parallel Manhua images) spread evenly across Data Lanes using
-//     (activeStreams * 18ms + queueLen * 10ms + rtt + 2*jitter) with a soft +80ms bias away from the
-//     Express Lane whenever >= 2 healthy lanes exist so Ping stays rock-solid flat under heavy load!
+//   - Deterministically reserves a clean Express Lane whenever >= 2 healthy lanes exist.
+//   - Control/DNS/Ping/Sync (forControl=true) routes to the Express Lane.
+//   - New interactive streams prefer a clean Express Lane when stripedMode != "pinned" (and
+//     evacuate onto bulk lanes if they cross 64 KB) while strictly avoiding lanes running bulk!
 func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *laneConn) {
+	bulkLoads, interactiveLoads := s.snapshotLaneStreamLoads()
+
 	s.lanesMu.RLock()
 	defer s.lanesMu.RUnlock()
 	if len(s.lanes) == 0 {
 		return nil, nil
 	}
 
-	var expressLane *laneConn
-	expressScore := int64(1 << 60)
-	healthyCount := 0
-	for _, lc := range s.lanes {
-		if lc.closed.Load() {
-			continue
-		}
-		if !lc.degraded.Load() {
-			healthyCount++
-		}
-		sc := lc.rttNs.Load() + lc.jitterNs.Load()*2 + int64(lc.queueLen())*10_000_000
-		if lc.degraded.Load() {
-			sc += 250_000_000
-		}
-		if lc.raw.LaneKind() != "p-ws" {
-			sc += 35_000_000
-		}
-		if sc < expressScore {
-			expressScore = sc
-			expressLane = lc
-		}
-	}
+	expressLane, healthyCount := s.selectExpressLaneLocked()
 
 	var best *laneConn
 	var second *laneConn
@@ -1468,17 +1625,29 @@ func (s *Session) pickLane(preferFullDuplex bool, forControl bool) (*laneConn, *
 			continue
 		}
 		score := int64(lc.queueLen())*10_000_000 + lc.rttNs.Load() + lc.jitterNs.Load()*2
+		bLoad := bulkLoads[lc.id]
+		iLoad := interactiveLoads[lc.id]
 		if !forControl {
-			// Load-balance parallel image/web streams evenly across all data lanes!
+			if bLoad > 0 {
+				score += int64(bLoad) * 250_000_000
+			}
 			if acts := lc.activeStreams.Load(); acts > 0 {
 				score += int64(acts) * 18_000_000
 			}
-			// Keep the Express Lane free of bulk bufferbloat whenever >= 2 healthy lanes exist.
 			if healthyCount >= 2 && lc == expressLane {
-				score += 80_000_000
+				if mode != "pinned" && bLoad == 0 && lc.queueLen() <= 1 && iLoad < 8 {
+					score -= 90_000_000
+				} else {
+					score += 80_000_000
+				}
 			}
 		} else {
-			// Express control prefers the cleanest lane with fewest active bulk streams.
+			if bLoad > 0 {
+				score += int64(bLoad) * 250_000_000
+			}
+			if lc == expressLane && bLoad == 0 {
+				score -= 80_000_000
+			}
 			if acts := lc.activeStreams.Load(); acts > 0 {
 				score += int64(acts) * 6_000_000
 			}
@@ -1516,6 +1685,11 @@ func (st *Stream) shouldUseMultiLaneStripe() bool {
 	if st.stripedActive.Load() {
 		return true
 	}
+	if !st.openAcked.Load() {
+		// Never stripe CellData onto a sibling lane before the peer has registered the stream
+		// (prevents CellData arriving ahead of CellOpen on Lane 0 and triggering CellReset!).
+		return false
+	}
 	mode, _ := st.sess.stripedMode.Load().(string)
 	if mode == "pinned" || st.sess.LaneCount() < 2 {
 		return false
@@ -1527,40 +1701,26 @@ func (st *Stream) shouldUseMultiLaneStripe() bool {
 		}
 		return false
 	}
-	// "smart": stay pinned for tiny flows (<192 KB); once a stream proves bulk on a high-RTT/jittery
-	// or queued lane, engage multi-lane bonding to multiply the single-TCP Mathis throughput limit!
-	if st.txBytes.Load() >= 192*1024 {
-		if lc := st.pinned.Load(); lc != nil && (lc.queueLen() >= 3 || lc.degraded.Load() || lc.jitterNs.Load() >= int64(4*time.Millisecond) || lc.rttNs.Load() >= int64(35*time.Millisecond)) {
-			st.stripedActive.Store(true)
-			return true
-		}
+	// "smart": graduate bulk streams off the Express lane at 64 KB so interactive flows never
+	// sit behind bulk downloads, and engage multi-lane bonding for sustained streams.
+	if st.txBytes.Load() >= 64*1024 {
+		st.stripedActive.Store(true)
+		return true
 	}
 	return false
 }
 
 func (s *Session) pickStripedLane(cur *laneConn, smart bool) *laneConn {
+	_, interactiveLoads := s.snapshotLaneStreamLoads()
+
 	s.lanesMu.RLock()
 	defer s.lanesMu.RUnlock()
 	if len(s.lanes) <= 1 {
 		return cur
 	}
-	// Protect the lowest-RTT Express Lane from bulk striping whenever >= 3 healthy lanes exist
-	// so YouTube Comments, Timestamp Seeks, DNS, and Page Opens NEVER queue behind bulk video!
-	var expressLane *laneConn
-	expressRTT := int64(1 << 60)
-	healthyCount := 0
-	for _, lc := range s.lanes {
-		if lc.closed.Load() || lc.degraded.Load() {
-			continue
-		}
-		healthyCount++
-		r := lc.rttNs.Load() + lc.jitterNs.Load()*2
-		if r < expressRTT {
-			expressRTT = r
-			expressLane = lc
-		}
-	}
-	wp, _ := s.windowProfile.Load().(string)
+	expressLane, healthyCount := s.selectExpressLaneLocked()
+	wpRaw, _ := s.windowProfile.Load().(string)
+	wp := strings.ToLower(strings.TrimSpace(wpRaw))
 	var best *laneConn
 	bestScore := int64(1 << 60)
 	for _, lc := range s.lanes {
@@ -1582,8 +1742,14 @@ func (s *Session) pickStripedLane(cur *laneConn, smart bool) *laneConn {
 		}
 		// EDT estimated arrival time in ms
 		sc := rttMs + int64(lc.queueLen()+1)*frameMs
-		if healthyCount >= 3 && lc == expressLane && wp != "max" {
-			sc += 120
+		// Hard-protect the Express Lane from bulk striping in smart mode (>= 2 healthy lanes),
+		// and in explicit striped mode whenever >= 3 healthy lanes or an interactive stream shares Express
+		// (only falls back to Express if all non-Express lanes die/degrade, or under windowProfile="max").
+		if healthyCount >= 2 && lc == expressLane && wp != "max" && (smart || healthyCount >= 3 || interactiveLoads[lc.id] > 0) {
+			sc += 100000
+		}
+		if iLoad := interactiveLoads[lc.id]; iLoad > 0 && wp != "max" {
+			sc += 50000 + int64(iLoad)*1000
 		}
 		if cur != nil && lc == cur {
 			if !smart {
@@ -1606,21 +1772,7 @@ func (s *Session) pickStripedLane(cur *laneConn, smart bool) *laneConn {
 func (s *Session) pickBackupLane(primaryID uint64) *laneConn {
 	s.lanesMu.RLock()
 	defer s.lanesMu.RUnlock()
-	// Protect the lowest-RTT Express Lane from bulk FEC parity traffic when >= 3 healthy lanes exist!
-	var expressLane *laneConn
-	expressRTT := int64(1 << 60)
-	healthyCount := 0
-	for _, lc := range s.lanes {
-		if lc.closed.Load() || lc.degraded.Load() {
-			continue
-		}
-		healthyCount++
-		r := lc.rttNs.Load() + lc.jitterNs.Load()*2
-		if r < expressRTT {
-			expressRTT = r
-			expressLane = lc
-		}
-	}
+	expressLane, healthyCount := s.selectExpressLaneLocked()
 	var best *laneConn
 	bestQ := 1 << 30
 	for _, lc := range s.lanes {
@@ -1636,6 +1788,16 @@ func (s *Session) pickBackupLane(primaryID uint64) *laneConn {
 		}
 	}
 	return best
+}
+
+func (s *Session) isExpressLane(lc *laneConn) bool {
+	if lc == nil {
+		return false
+	}
+	s.lanesMu.RLock()
+	express, healthyCount := s.selectExpressLaneLocked()
+	s.lanesMu.RUnlock()
+	return healthyCount >= 2 && lc == express
 }
 
 func (s *Session) paceLaneBulk(lc *laneConn, payloadLen int) error {
@@ -1667,7 +1829,7 @@ func (s *Session) paceLaneBulk(lc *laneConn, payloadLen int) error {
 
 // sendDataCell paces bulk writes via Copa, optionally stripes across healthy lanes (FlagSeq),
 // and optionally attaches cross-lane XOR-FEC parity (CellFEC = 0x0C) when fec_mode is active.
-func (s *Session) sendDataCell(st *Stream, prio int, cell Cell, padLen int, striped bool) error {
+func (s *Session) sendDataCell(st *Stream, prio int, cell Cell, padLen int, striped bool, payloadBuf *[]byte) error {
 	s.lastActiveNs.Store(time.Now().UnixNano())
 	var lc *laneConn
 	if striped {
@@ -1677,11 +1839,13 @@ func (s *Session) sendDataCell(st *Stream, prio int, cell Cell, padLen int, stri
 		}
 		mode, _ := s.stripedMode.Load().(string)
 		smart := mode != "striped"
+		wpRaw, _ := s.windowProfile.Load().(string)
+		wp := strings.ToLower(strings.TrimSpace(wpRaw))
 		burstLim := 4
 		if smart {
 			burstLim = 8
 		}
-		if cur == nil || cur.closed.Load() || cur.degraded.Load() || st.burstCells >= burstLim || cur.queueLen() >= 6 {
+		if cur == nil || cur.closed.Load() || cur.degraded.Load() || st.burstCells >= burstLim || cur.queueLen() >= 4 || (wp != "max" && smart && s.isExpressLane(cur)) {
 			next := s.pickStripedLane(cur, smart)
 			if next != nil {
 				cur = next
@@ -1693,10 +1857,13 @@ func (s *Session) sendDataCell(st *Stream, prio int, cell Cell, padLen int, stri
 		lc = cur
 	}
 	if lc == nil || lc.closed.Load() {
-		return s.sendOnStreamLane(st, prio, cell, padLen)
+		return s.sendOnStreamLanePooled(st, prio, cell, padLen, payloadBuf)
 	}
 	if prio >= 2 {
 		if err := s.paceLaneBulk(lc, len(cell.Payload)); err != nil {
+			if payloadBuf != nil {
+				returnBuf(payloadBuf)
+			}
 			return err
 		}
 	}
@@ -1715,6 +1882,10 @@ func (s *Session) sendDataCell(st *Stream, prio int, cell Cell, padLen int, stri
 				tagged[4] = byte(k)
 				tagged[5] = idx
 				copy(tagged[6:], cell.Payload)
+				if payloadBuf != nil {
+					returnBuf(payloadBuf)
+					payloadBuf = nil
+				}
 				cell.Flags |= FlagFEC
 				cell.Payload = tagged
 				if err := lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen}); err != nil {
@@ -1731,10 +1902,14 @@ func (s *Session) sendDataCell(st *Stream, prio int, cell Cell, padLen int, stri
 			}
 		}
 	}
-	return lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen})
+	return lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen, pooledPayload: payloadBuf})
 }
 
 func (s *Session) sendOnStreamLane(st *Stream, prio int, cell Cell, padLen int) error {
+	return s.sendOnStreamLanePooled(st, prio, cell, padLen, nil)
+}
+
+func (s *Session) sendOnStreamLanePooled(st *Stream, prio int, cell Cell, padLen int, payloadBuf *[]byte) error {
 	s.lastActiveNs.Store(time.Now().UnixNano())
 	lc := st.pinned.Load()
 	// Evacuate off a closed lane, OR off a degraded lane ONLY before CellOpen has been emitted on the wire
@@ -1743,6 +1918,9 @@ func (s *Session) sendOnStreamLane(st *Stream, prio int, cell Cell, padLen int) 
 		next, _ := s.pickLane(true, prio == 0)
 		if next == nil {
 			if lc == nil || lc.closed.Load() {
+				if payloadBuf != nil {
+					returnBuf(payloadBuf)
+				}
 				return net.ErrClosed
 			}
 			next = lc
@@ -1752,15 +1930,19 @@ func (s *Session) sendOnStreamLane(st *Stream, prio int, cell Cell, padLen int) 
 				prev.activeStreams.Add(-1)
 			}
 			next.activeStreams.Add(1)
+			st.activeLane.Store(next)
 			lc = next
 		}
 	}
 	if prio >= 2 && cell.Type == CellData && len(cell.Payload) > 0 {
 		if err := s.paceLaneBulk(lc, len(cell.Payload)); err != nil {
+			if payloadBuf != nil {
+				returnBuf(payloadBuf)
+			}
 			return err
 		}
 	}
-	return lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen})
+	return lc.enqueue(prio, outboundCell{cell: cell, padLen: padLen, pooledPayload: payloadBuf})
 }
 
 func (s *Session) sendControl(cell Cell, allowRedundant bool) error {
@@ -2041,7 +2223,7 @@ func (s *Session) readLaneLoop(lc *laneConn) {
 		}
 		lc.rxBytes.Add(uint64(len(frame)))
 		s.rxBytes.Add(uint64(len(frame)))
-		cell, err := lc.recvCipher.OpenCell(frame)
+		cell, err := lc.recvCipher.OpenCellInPlace(frame)
 		if err != nil {
 			return
 		}
@@ -2067,6 +2249,7 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 		recvWin, _ := s.windowSizes()
 		st := newStream(cell.StreamID, s, lc, recvWin, recvWin, addr.Host, addr.Port)
 		st.openSent.Store(true)
+		st.openAcked.Store(true)
 		s.streamsMu.Lock()
 		if _, dup := s.streams[cell.StreamID]; dup {
 			s.streamsMu.Unlock()
@@ -2078,12 +2261,14 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 		go onStream(s.ctx, st, addr, initData)
 
 	case CellOpenAck:
-		if len(cell.Payload) > 0 && cell.Payload[0] != 0 {
-			s.streamsMu.RLock()
-			st := s.streams[cell.StreamID]
-			s.streamsMu.RUnlock()
-			if st != nil {
+		s.streamsMu.RLock()
+		st := s.streams[cell.StreamID]
+		s.streamsMu.RUnlock()
+		if st != nil {
+			if len(cell.Payload) > 0 && cell.Payload[0] != 0 {
 				st.abort(errors.New("phantom: remote destination refused"))
+			} else {
+				st.openAcked.Store(true)
 			}
 		}
 
@@ -2113,6 +2298,7 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 		st := s.streams[cell.StreamID]
 		s.streamsMu.RUnlock()
 		if st != nil {
+			st.openAcked.Store(true)
 			fin := (flags & FlagFIN) != 0
 			if (flags&FlagSeq) != 0 && len(payload) >= 4 {
 				seq := binary.BigEndian.Uint32(payload[:4])
@@ -2148,6 +2334,7 @@ func (s *Session) handleCell(lc *laneConn, cell Cell) {
 			st := s.streams[cell.StreamID]
 			s.streamsMu.RUnlock()
 			if st != nil {
+				st.openAcked.Store(true)
 				st.addSendCredit(delta)
 			}
 		}

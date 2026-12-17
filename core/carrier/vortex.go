@@ -31,7 +31,9 @@ import (
 const (
 	vortexPathSuffix     = "/vortex"
 	vortexMaxPacketBytes = 256 * 1024
-	vortexFlushCap       = 64 * 1024        // Coalesce queued packets up to 64 KB per flush
+	vortexFlushCap       = 64 * 1024        // Coalesce high-priority queued packets up to 64 KB per flush
+	vortexBulkFlushCap   = 32 * 1024        // Bound bulk coalescing per flush to keep serialization delay shallow
+	vortexBulkQueueCap   = 8                // Bound carrier-local bulk queue (matches WS) to prevent bufferbloat
 	vortexRolloverBytes  = 48 * 1024 * 1024 // Proactive Make-Before-Break rollover well below CF 100 MB cap
 	vortexRolloverAge    = 65 * time.Second // Proactive Make-Before-Break rollover well below CF 100 s cap
 	vortexStreamUpProbe  = 800 * time.Millisecond
@@ -94,16 +96,27 @@ type VortexCarrier struct {
 	streamUpOK    atomic.Bool
 	ulSeq         atomic.Uint64
 
-	highCh    chan []byte
-	bulkCh    chan []byte
-	onWritten atomic.Value // func(int)
-	degraded  atomic.Bool
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeCh      chan struct{}
-	runCtx       context.Context
-	runCancel    context.CancelFunc
-	dgramMetrics H3DatagramMetrics
+	highCh         chan queuedPacket
+	bulkCh         chan queuedPacket
+	onWritten      atomic.Value // func(int)
+	queueTelemetry atomic.Pointer[QueueTelemetry]
+	admitMu        sync.RWMutex
+	inFlightWrites sync.WaitGroup
+	degraded       atomic.Bool
+	closed         atomic.Bool
+	closeOnce      sync.Once
+	closeCh        chan struct{}
+	runCtx         context.Context
+	runCancel      context.CancelFunc
+	dgramMetrics   H3DatagramMetrics
+}
+
+// SetQueueTelemetry attaches an optional passive QueueTelemetry observer (zero behavior change).
+func (c *VortexCarrier) SetQueueTelemetry(qt *QueueTelemetry) {
+	if qt != nil {
+		qt.MarkStageAvailable(StageEnqueueToWriterHigh | StageEnqueueToWriterBulk)
+	}
+	c.queueTelemetry.Store(qt)
 }
 
 func (c *VortexCarrier) CarrierID() uint64     { return c.id }
@@ -196,23 +209,71 @@ func (c *VortexCarrier) WritePacket(data []byte) error {
 }
 
 func (c *VortexCarrier) WritePacketPriority(data []byte, high bool) error {
+	c.admitMu.RLock()
 	if c.closed.Load() {
+		c.admitMu.RUnlock()
 		return net.ErrClosed
+	}
+	c.inFlightWrites.Add(1)
+	c.admitMu.RUnlock()
+	defer c.inFlightWrites.Done()
+
+	qt := c.queueTelemetry.Load()
+	n := int64(len(data))
+	var enqNs int64
+	var enqGen uint64
+	if qt != nil {
+		enqNs = MonotonicNowNs()
+		enqGen = qt.Generation()
+		qt.AddOutstandingBytes(n)
+	}
+	item := queuedPacket{
+		data:      data,
+		enqMonoNs: enqNs,
+		enqGen:    enqGen,
+		qt:        qt,
 	}
 	if high {
 		select {
-		case c.highCh <- data:
+		case c.highCh <- item:
 			return nil
 		case <-c.closeCh:
+			if qt != nil {
+				qt.AddOutstandingBytes(-n)
+			}
 			return net.ErrClosed
 		}
 	}
 	select {
-	case c.bulkCh <- data:
+	case c.bulkCh <- item:
 		return nil
 	case <-c.closeCh:
+		if qt != nil {
+			qt.AddOutstandingBytes(-n)
+		}
 		return net.ErrClosed
 	}
+}
+
+func (c *VortexCarrier) reconcileAbandoned() {
+	drain := func(ch chan queuedPacket) {
+		if ch == nil {
+			return
+		}
+		for {
+			select {
+			case item := <-ch:
+				if item.qt != nil {
+					item.qt.AddOutstandingBytes(-int64(len(item.data)))
+				}
+				ReleaseFrameBuf(item.data)
+			default:
+				return
+			}
+		}
+	}
+	drain(c.highCh)
+	drain(c.bulkCh)
 }
 
 func (c *VortexCarrier) ReadPacket() ([]byte, error) {
@@ -236,8 +297,10 @@ func (c *VortexCarrier) ReadPacket() ([]byte, error) {
 
 func (c *VortexCarrier) Close() error {
 	c.closeOnce.Do(func() {
+		c.admitMu.Lock()
 		c.closed.Store(true)
 		close(c.closeCh)
+		c.admitMu.Unlock()
 		if c.runCancel != nil {
 			c.runCancel()
 		}
@@ -274,6 +337,8 @@ func (c *VortexCarrier) Close() error {
 		if c.udpConn != nil {
 			_ = c.udpConn.Close()
 		}
+		c.inFlightWrites.Wait()
+		c.reconcileAbandoned()
 	})
 	return nil
 }
@@ -544,10 +609,17 @@ func newVortexID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Mode 1: Single full-duplex HTTP/2 POST stream (Direct Railway / CF Tunnel) — Shared-H2 Pool, 0 per-packet POSTs!
+var (
+	vortexH2LaneRR atomic.Uint64
+	vortexH3LaneRR atomic.Uint64
+)
+
+// Mode 1: Single full-duplex HTTP/2 POST stream (Direct Railway / CF Tunnel) — spreads parallel Vortex
+// carriers across independent Shared-H2 TCP lanes (0..3) so bulk carriers never HoL-block interactive carriers!
 func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, port string, timeout time.Duration) (Conn, error) {
 	vid := newVortexID()
-	h2Lease := AcquireSharedH2(ep, host, port, u.Scheme == "http", timeout)
+	lane := int((vortexH2LaneRR.Add(1) - 1) % 4)
+	h2Lease := AcquireSharedH2Lane(ep, host, port, u.Scheme == "http", timeout, maxStreamsPerSharedH2, lane)
 
 	q := u.Query()
 	q.Set("id", vid)
@@ -667,8 +739,8 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		ulMask:         ulMask,
 		onePipeW:       pw,
 		gotDLActivity:  make(chan struct{}),
-		highCh:         make(chan []byte, 256),
-		bulkCh:         make(chan []byte, 32),
+		highCh:         make(chan queuedPacket, 256),
+		bulkCh:         make(chan queuedPacket, vortexBulkQueueCap),
 		closeCh:        make(chan struct{}),
 		runCtx:         runCtx,
 		runCancel:      runCancel,
@@ -677,8 +749,6 @@ func dialVortexStreamOneH2(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	go vc.streamOneWriterLoop()
 	return vc, nil
 }
-
-var vortexH3LaneRR atomic.Uint64
 
 // Mode 1 (H3): Single full-duplex HTTP/3 QUIC bidirectional gRPC stream over Shared-QUIC Pool!
 // Spreads parallel Vortex/H3 carriers across 2 independent QUIC lanes so DL and UL never fight over 1 CWND.
@@ -806,8 +876,8 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 		ulMask:         ulMask,
 		onePipeW:       pw,
 		gotDLActivity:  make(chan struct{}),
-		highCh:         make(chan []byte, 256),
-		bulkCh:         make(chan []byte, 32),
+		highCh:         make(chan queuedPacket, 256),
+		bulkCh:         make(chan queuedPacket, vortexBulkQueueCap),
 		closeCh:        make(chan struct{}),
 		runCtx:         runCtx,
 		runCancel:      runCancel,
@@ -820,12 +890,26 @@ func dialVortexStreamOneH3(ctx context.Context, ep Endpoint, u *url.URL, host, p
 	return vc, true, nil
 }
 
+func recordVortexDequeue(item queuedPacket, high bool) {
+	if item.qt == nil {
+		return
+	}
+	if item.enqMonoNs > 0 {
+		age := time.Duration(MonotonicNowNs() - item.enqMonoNs)
+		if age < 0 {
+			age = 0
+		}
+		item.qt.RecordEnqueueToWriter(item.enqGen, high, age)
+	}
+	item.qt.AddOutstandingBytes(-int64(len(item.data)))
+}
+
 func (c *VortexCarrier) streamOneWriterLoop() {
 	buf := bytes.NewBuffer(make([]byte, 0, vortexFlushCap+1024))
 	keepalive := time.NewTicker(22 * time.Second)
 	defer keepalive.Stop()
 
-	flush := func(payloadBytes int) bool {
+	flush := func(payloadBytes int, high bool, qt *QueueTelemetry, qtGen uint64) bool {
 		if buf.Len() == 0 {
 			return true
 		}
@@ -834,7 +918,15 @@ func (c *VortexCarrier) streamOneWriterLoop() {
 			c.ulMask.XORKeyStream(raw, raw)
 		}
 		t0 := time.Now()
+		writeStartNs := MonotonicNowNs()
 		nW, err := c.onePipeW.Write(raw)
+		if qt != nil {
+			wd := time.Duration(MonotonicNowNs() - writeStartNs)
+			if wd < 0 {
+				wd = 0
+			}
+			qt.RecordSocketWrite(qtGen, high, wd)
+		}
 		if err != nil {
 			_ = c.Close()
 			return false
@@ -849,50 +941,77 @@ func (c *VortexCarrier) streamOneWriterLoop() {
 	for {
 		buf.Reset()
 		payloadBytes := 0
+		hasHigh := false
+		var batchQT *QueueTelemetry
+		var batchGen uint64
+		take := func(item queuedPacket, high bool) {
+			recordVortexDequeue(item, high)
+			if item.qt != nil && batchQT == nil {
+				batchQT = item.qt
+				batchGen = item.enqGen
+			}
+			if high {
+				hasHigh = true
+			}
+			payloadBytes += appendVortexFrameRelease(buf, item.data)
+		}
 		select {
 		case <-c.closeCh:
 			return
 		case <-keepalive.C:
 			appendVortexKeepalive(buf)
-			if !flush(0) {
+			if !flush(0, true, nil, 0) {
 				return
 			}
 			continue
-		case pkt := <-c.highCh:
-			payloadBytes += appendVortexFrameRelease(buf, pkt)
+		case item := <-c.highCh:
+			take(item, true)
 		default:
 			select {
 			case <-c.closeCh:
 				return
 			case <-keepalive.C:
 				appendVortexKeepalive(buf)
-				if !flush(0) {
+				if !flush(0, true, nil, 0) {
 					return
 				}
 				continue
-			case pkt := <-c.highCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
-			case pkt := <-c.bulkCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
+			case item := <-c.highCh:
+				take(item, true)
+			case item := <-c.bulkCh:
+				take(item, false)
 			}
 		}
-		// Coalesce immediately available packets up to 64 KB (strictly draining highCh first!)
-		for buf.Len() < vortexFlushCap {
-			select {
-			case pkt := <-c.highCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
-				continue
-			default:
+		// Express batches drain ONLY immediately queued highCh packets and flush immediately
+		// (never delaying high-priority probes behind bulk frames!). Bulk batches coalesce up to
+		// vortexBulkFlushCap (32 KB) and stop immediately if a high-priority packet arrives.
+		if hasHigh {
+			for buf.Len() < vortexFlushCap {
+				select {
+				case item := <-c.highCh:
+					take(item, true)
+					continue
+				default:
+				}
+				break
 			}
-			select {
-			case pkt := <-c.bulkCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
-				continue
-			default:
+		} else {
+			for buf.Len() < vortexBulkFlushCap {
+				select {
+				case item := <-c.highCh:
+					take(item, true)
+				default:
+					select {
+					case item := <-c.bulkCh:
+						take(item, false)
+						continue
+					default:
+					}
+				}
+				break
 			}
-			break
 		}
-		if !flush(payloadBytes) {
+		if !flush(payloadBytes, hasHigh, batchQT, batchGen) {
 			return
 		}
 	}
@@ -967,7 +1086,8 @@ func dialVortexSplitH2(ctx context.Context, ep Endpoint, u *url.URL, host, port 
 			dlU, dlHost, dlPort = du, dh, dp
 		}
 	}
-	h2Lease := AcquireSharedH2(dlEp, dlHost, dlPort, dlU.Scheme == "http", timeout)
+	lane := int((vortexH2LaneRR.Add(1) - 1) % 4)
+	h2Lease := AcquireSharedH2Lane(dlEp, dlHost, dlPort, dlU.Scheme == "http", timeout, maxStreamsPerSharedH2, lane)
 	var ulH2Lease *SharedH2Lease
 	var ulHC *http.Client
 	var ulEp Endpoint
@@ -975,7 +1095,7 @@ func dialVortexSplitH2(ctx context.Context, ep Endpoint, u *url.URL, host, port 
 	if ep.IsSplitDomain() {
 		ulEp = ep.EndpointForUpload()
 		if uu, uh, up, uerr := buildVortexURL(ulEp); uerr == nil {
-			ulH2Lease = AcquireSharedH2(ulEp, uh, up, uu.Scheme == "http", timeout)
+			ulH2Lease = AcquireSharedH2Lane(ulEp, uh, up, uu.Scheme == "http", timeout, maxStreamsPerSharedH2, lane)
 			ulHC = &http.Client{Transport: ulH2Lease}
 			ulU = uu
 		}
@@ -1161,8 +1281,8 @@ func openVortexSplit(
 		dlReader:      br,
 		dlMask:        dlMask,
 		gotDLActivity: make(chan struct{}),
-		highCh:        make(chan []byte, 256),
-		bulkCh:        make(chan []byte, 32),
+		highCh:        make(chan queuedPacket, 256),
+		bulkCh:        make(chan queuedPacket, vortexBulkQueueCap),
 		closeCh:       make(chan struct{}),
 		runCtx:        runCtx,
 		runCancel:     runCancel,
@@ -1184,13 +1304,17 @@ func openVortexSplit(
 //     so the handshake completes with 0 failed retries!) and switches to Mode 3 (0-HoL Multiplexed H3/H2 Burst).
 func (c *VortexCarrier) splitUplinkLoop(forceBurst bool) {
 	// Wait for the very first packet (ClientHello)
-	var firstPkt []byte
+	var firstItem queuedPacket
+	firstHigh := false
 	select {
 	case <-c.closeCh:
 		return
-	case firstPkt = <-c.highCh:
-	case firstPkt = <-c.bulkCh:
+	case firstItem = <-c.highCh:
+		firstHigh = true
+	case firstItem = <-c.bulkCh:
 	}
+	recordVortexDequeue(firstItem, firstHigh)
+	firstPkt := firstItem.data
 
 	if !forceBurst {
 		if pw, mask, err := c.openStreamUpPipe(); err == nil {
@@ -1365,6 +1489,14 @@ func (c *VortexCarrier) runStreamUpLoop(pw *AsyncPipe, mask *acrypto.WireMask, s
 	for {
 		buf.Reset()
 		payloadBytes := 0
+		hasHigh := false
+		take := func(item queuedPacket, high bool) {
+			recordVortexDequeue(item, high)
+			if high {
+				hasHigh = true
+			}
+			payloadBytes += appendVortexFrameRelease(buf, item.data)
+		}
 		select {
 		case <-c.closeCh:
 			return
@@ -1374,8 +1506,8 @@ func (c *VortexCarrier) runStreamUpLoop(pw *AsyncPipe, mask *acrypto.WireMask, s
 				return
 			}
 			continue
-		case pkt := <-c.highCh:
-			payloadBytes += appendVortexFrameRelease(buf, pkt)
+		case item := <-c.highCh:
+			take(item, true)
 		default:
 			select {
 			case <-c.closeCh:
@@ -1386,26 +1518,37 @@ func (c *VortexCarrier) runStreamUpLoop(pw *AsyncPipe, mask *acrypto.WireMask, s
 					return
 				}
 				continue
-			case pkt := <-c.highCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
-			case pkt := <-c.bulkCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
+			case item := <-c.highCh:
+				take(item, true)
+			case item := <-c.bulkCh:
+				take(item, false)
 			}
 		}
-		for buf.Len() < vortexFlushCap {
-			select {
-			case pkt := <-c.highCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
-				continue
-			default:
+		if hasHigh {
+			for buf.Len() < vortexFlushCap {
+				select {
+				case item := <-c.highCh:
+					take(item, true)
+					continue
+				default:
+				}
+				break
 			}
-			select {
-			case pkt := <-c.bulkCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
-				continue
-			default:
+		} else {
+			for buf.Len() < vortexBulkFlushCap {
+				select {
+				case item := <-c.highCh:
+					take(item, true)
+				default:
+					select {
+					case item := <-c.bulkCh:
+						take(item, false)
+						continue
+					default:
+					}
+				}
+				break
 			}
-			break
 		}
 		if !flush(payloadBytes) {
 			return
@@ -1456,18 +1599,21 @@ func (c *VortexCarrier) runZeroHoLBurstLoop(initialPkt []byte) {
 		select {
 		case <-c.closeCh:
 			return
-		case pkt := <-c.highCh:
-			payloadBytes += appendVortexFrameRelease(buf, pkt)
+		case item := <-c.highCh:
+			recordVortexDequeue(item, true)
+			payloadBytes += appendVortexFrameRelease(buf, item.data)
 			isExpress = true
 		default:
 			select {
 			case <-c.closeCh:
 				return
-			case pkt := <-c.highCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
+			case item := <-c.highCh:
+				recordVortexDequeue(item, true)
+				payloadBytes += appendVortexFrameRelease(buf, item.data)
 				isExpress = true
-			case pkt := <-c.bulkCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
+			case item := <-c.bulkCh:
+				recordVortexDequeue(item, false)
+				payloadBytes += appendVortexFrameRelease(buf, item.data)
 			}
 		}
 
@@ -1483,10 +1629,12 @@ func (c *VortexCarrier) runZeroHoLBurstLoop(initialPkt []byte) {
 				select {
 				case <-c.closeCh:
 					return
-				case pkt := <-c.highCh:
-					payloadBytes += appendVortexFrameRelease(buf, pkt)
-				case pkt := <-c.bulkCh:
-					payloadBytes += appendVortexFrameRelease(buf, pkt)
+				case item := <-c.highCh:
+					recordVortexDequeue(item, true)
+					payloadBytes += appendVortexFrameRelease(buf, item.data)
+				case item := <-c.bulkCh:
+					recordVortexDequeue(item, false)
+					payloadBytes += appendVortexFrameRelease(buf, item.data)
 				case <-coalesce.C:
 					break drain
 				}
@@ -1599,17 +1747,28 @@ type VortexServerCarrier struct {
 	wDetached bool
 	ctx      context.Context
 
-	highCh     chan []byte
-	bulkCh     chan []byte
-	readCh     chan []byte
-	onWritten  atomic.Value // func(int)
-	gotFirst   atomic.Bool
-	started    atomic.Bool
-	degraded   atomic.Bool
-	closed     atomic.Bool
-	closeOnce  sync.Once
-	closeCh    chan struct{}
-	writerDone chan struct{}
+	highCh         chan queuedPacket
+	bulkCh         chan queuedPacket
+	readCh         chan []byte
+	onWritten      atomic.Value // func(int)
+	queueTelemetry atomic.Pointer[QueueTelemetry]
+	admitMu        sync.RWMutex
+	inFlightWrites sync.WaitGroup
+	gotFirst       atomic.Bool
+	started        atomic.Bool
+	degraded       atomic.Bool
+	closed         atomic.Bool
+	closeOnce      sync.Once
+	closeCh        chan struct{}
+	writerDone     chan struct{}
+}
+
+// SetQueueTelemetry attaches an optional passive QueueTelemetry observer (zero behavior change).
+func (c *VortexServerCarrier) SetQueueTelemetry(qt *QueueTelemetry) {
+	if qt != nil {
+		qt.MarkStageAvailable(StageEnqueueToWriterHigh | StageEnqueueToWriterBulk)
+	}
+	c.queueTelemetry.Store(qt)
 }
 
 var vortexBufioPool = sync.Pool{
@@ -1637,8 +1796,8 @@ func NewVortexServerCarrier(ctx context.Context, w http.ResponseWriter, flusher 
 		w:          w,
 		flusher:    flusher,
 		ctx:        ctx,
-		highCh:     make(chan []byte, 256),
-		bulkCh:     make(chan []byte, 32),
+		highCh:     make(chan queuedPacket, 256),
+		bulkCh:     make(chan queuedPacket, vortexBulkQueueCap),
 		readCh:     make(chan []byte, 512),
 		closeCh:    make(chan struct{}),
 		writerDone: make(chan struct{}),
@@ -1668,6 +1827,7 @@ func (c *VortexServerCarrier) WaitWriter() {
 	if c.started.Load() {
 		<-c.writerDone
 	}
+	c.reconcileAbandoned()
 	// Permanently detach the HTTP response writer before the handler returns so Close()
 	// can never race with http2.(*responseWriter).handlerDone() or dereference a released writer!
 	c.wMu.Lock()
@@ -1677,6 +1837,27 @@ func (c *VortexServerCarrier) WaitWriter() {
 	c.wMu.Unlock()
 }
 
+func (c *VortexServerCarrier) reconcileAbandoned() {
+	drain := func(ch chan queuedPacket) {
+		if ch == nil {
+			return
+		}
+		for {
+			select {
+			case item := <-ch:
+				if item.qt != nil {
+					item.qt.AddOutstandingBytes(-int64(len(item.data)))
+				}
+				ReleaseFrameBuf(item.data)
+			default:
+				return
+			}
+		}
+	}
+	drain(c.highCh)
+	drain(c.bulkCh)
+}
+
 func (c *VortexServerCarrier) downlinkLoop() {
 	defer close(c.writerDone)
 	buf := bytes.NewBuffer(make([]byte, 0, vortexFlushCap+1024))
@@ -1684,7 +1865,7 @@ func (c *VortexServerCarrier) downlinkLoop() {
 	defer keepalive.Stop()
 	ctxDone := c.ctx.Done()
 
-	flush := func(payloadBytes int) bool {
+	flush := func(payloadBytes int, high bool, qt *QueueTelemetry, qtGen uint64) bool {
 		if buf.Len() == 0 {
 			return true
 		}
@@ -1693,11 +1874,19 @@ func (c *VortexServerCarrier) downlinkLoop() {
 			c.dlMask.XORKeyStream(raw, raw)
 		}
 		t0 := time.Now()
+		writeStartNs := MonotonicNowNs()
 		if _, err := c.w.Write(raw); err != nil {
 			_ = c.Close()
 			return false
 		}
 		c.flusher.Flush()
+		if qt != nil {
+			wd := time.Duration(MonotonicNowNs() - writeStartNs)
+			if wd < 0 {
+				wd = 0
+			}
+			qt.RecordSocketWrite(qtGen, high, wd)
+		}
 		if payloadBytes > 0 {
 			if fn, ok := c.onWritten.Load().(func(int)); ok && fn != nil {
 				fn(payloadBytes)
@@ -1711,6 +1900,20 @@ func (c *VortexServerCarrier) downlinkLoop() {
 	for {
 		buf.Reset()
 		payloadBytes := 0
+		hasHigh := false
+		var batchQT *QueueTelemetry
+		var batchGen uint64
+		take := func(item queuedPacket, high bool) {
+			recordVortexDequeue(item, high)
+			if item.qt != nil && batchQT == nil {
+				batchQT = item.qt
+				batchGen = item.enqGen
+			}
+			if high {
+				hasHigh = true
+			}
+			payloadBytes += appendVortexFrameRelease(buf, item.data)
+		}
 		select {
 		case <-c.closeCh:
 			return
@@ -1719,12 +1922,12 @@ func (c *VortexServerCarrier) downlinkLoop() {
 			return
 		case <-keepalive.C:
 			appendVortexKeepalive(buf)
-			if !flush(0) {
+			if !flush(0, true, nil, 0) {
 				return
 			}
 			continue
-		case pkt := <-c.highCh:
-			payloadBytes += appendVortexFrameRelease(buf, pkt)
+		case item := <-c.highCh:
+			take(item, true)
 		default:
 			select {
 			case <-c.closeCh:
@@ -1734,32 +1937,43 @@ func (c *VortexServerCarrier) downlinkLoop() {
 				return
 			case <-keepalive.C:
 				appendVortexKeepalive(buf)
-				if !flush(0) {
+				if !flush(0, true, nil, 0) {
 					return
 				}
 				continue
-			case pkt := <-c.highCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
-			case pkt := <-c.bulkCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
+			case item := <-c.highCh:
+				take(item, true)
+			case item := <-c.bulkCh:
+				take(item, false)
 			}
 		}
-		for buf.Len() < vortexFlushCap {
-			select {
-			case pkt := <-c.highCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
-				continue
-			default:
+		if hasHigh {
+			for buf.Len() < vortexFlushCap {
+				select {
+				case item := <-c.highCh:
+					take(item, true)
+					continue
+				default:
+				}
+				break
 			}
-			select {
-			case pkt := <-c.bulkCh:
-				payloadBytes += appendVortexFrameRelease(buf, pkt)
-				continue
-			default:
+		} else {
+			for buf.Len() < vortexBulkFlushCap {
+				select {
+				case item := <-c.highCh:
+					take(item, true)
+				default:
+					select {
+					case item := <-c.bulkCh:
+						take(item, false)
+						continue
+					default:
+					}
+				}
+				break
 			}
-			break
 		}
-		if !flush(payloadBytes) {
+		if !flush(payloadBytes, hasHigh, batchQT, batchGen) {
 			return
 		}
 	}
@@ -1844,21 +2058,48 @@ func (c *VortexServerCarrier) WritePacket(data []byte) error {
 }
 
 func (c *VortexServerCarrier) WritePacketPriority(data []byte, high bool) error {
+	c.admitMu.RLock()
 	if c.closed.Load() {
+		c.admitMu.RUnlock()
 		return net.ErrClosed
+	}
+	c.inFlightWrites.Add(1)
+	c.admitMu.RUnlock()
+	defer c.inFlightWrites.Done()
+
+	qt := c.queueTelemetry.Load()
+	n := int64(len(data))
+	var enqNs int64
+	var enqGen uint64
+	if qt != nil {
+		enqNs = MonotonicNowNs()
+		enqGen = qt.Generation()
+		qt.AddOutstandingBytes(n)
+	}
+	item := queuedPacket{
+		data:      data,
+		enqMonoNs: enqNs,
+		enqGen:    enqGen,
+		qt:        qt,
 	}
 	if high {
 		select {
-		case c.highCh <- data:
+		case c.highCh <- item:
 			return nil
 		case <-c.closeCh:
+			if qt != nil {
+				qt.AddOutstandingBytes(-n)
+			}
 			return net.ErrClosed
 		}
 	}
 	select {
-	case c.bulkCh <- data:
+	case c.bulkCh <- item:
 		return nil
 	case <-c.closeCh:
+		if qt != nil {
+			qt.AddOutstandingBytes(-n)
+		}
 		return net.ErrClosed
 	}
 }
@@ -1894,14 +2135,18 @@ func (c *VortexServerCarrier) ReadPacket() ([]byte, error) {
 
 func (c *VortexServerCarrier) Close() error {
 	c.closeOnce.Do(func() {
+		c.admitMu.Lock()
 		c.closed.Store(true)
 		close(c.closeCh)
+		c.admitMu.Unlock()
 		c.wMu.Lock()
 		if !c.wDetached && c.w != nil {
 			rc := http.NewResponseController(c.w)
 			_ = rc.SetWriteDeadline(time.Now().Add(-time.Second))
 		}
 		c.wMu.Unlock()
+		c.inFlightWrites.Wait()
+		c.reconcileAbandoned()
 	})
 	return nil
 }

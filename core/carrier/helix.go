@@ -664,17 +664,17 @@ func (c *HelixCarrier) scaleControllerLoop() {
 			bps := winBytes * 2 // 500ms window -> bytes/sec
 			qLen := c.QueueLen()
 
-			// Helix v2.1 Socket-Budget Cap: when >= 3 parallel Helix carriers are already open
-			// (e.g. Carriers=4 on 16 Mbps Wi-Fi -> 8 sockets already), only scale up B1/B2 on
-			// high-bandwidth (>30 Mbps) fiber links with genuine per-carrier queue buildup!
+			// Helix v2.1 Socket-Budget Cap: when >= 2 parallel Helix carriers are already open
+			// (e.g. Carriers=2..4 -> 4..8 sockets already), only scale up B1/B2 on high-bandwidth
+			// links with genuine per-carrier queue buildup so parallel carriers never thrash CWND!
 			parallelHelix := int(activeClientHelix.Load())
 			b1ThreshBps := uint64(400 * 1024)
 			b2ThreshBps := uint64(1200 * 1024)
 			b1ThreshQ := 4
 			b2ThreshQ := 8
-			if parallelHelix >= 3 {
-				b1ThreshBps = 1800 * 1024 // Require >14.4 Mbps on THIS carrier alone (>30-50 Mbps link!)
-				b2ThreshBps = 3600 * 1024
+			if parallelHelix >= 2 {
+				b1ThreshBps = 2400 * 1024 // Require >19.2 Mbps on THIS carrier alone
+				b2ThreshBps = 4800 * 1024
 				b1ThreshQ = 8
 				b2ThreshQ = 10
 			}
@@ -888,7 +888,10 @@ func (c *HelixCarrier) WritePacketLane(data []byte, high bool) (uint8, error) {
 		expressMax = 6144
 	}
 
-	if high || len(data) <= expressMax {
+	// Keep Strand A strictly bloat-free: only small packets (<=expressMax) or small high-priority
+	// control/interactive frames (<=8 KB) ride Strand A; large 16-60 KB bulk frames ALWAYS use Bulk Strands
+	// even during a stream's opening 256 KB SeekExpress phase!
+	if len(data) <= expressMax || (high && len(data) <= 8192) {
 		select {
 		case c.expressCh <- data:
 			return 0, nil

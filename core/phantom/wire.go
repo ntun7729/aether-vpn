@@ -140,11 +140,16 @@ func (l *binaryLane) WriteFrame(data []byte) error {
 		l.lastWriteDeadNs = now.UnixNano()
 	}
 	out := data
+	var maskBuf *[]byte
 	if l.sendMask != nil && len(data) > 0 {
-		out = make([]byte, len(data))
+		maskBuf = borrowBuf(len(data))
+		out = (*maskBuf)[:len(data)]
 		l.sendMask.XORKeyStream(out, data)
 	}
 	err := l.conn.WriteMessage(websocket.BinaryMessage, out)
+	if maskBuf != nil {
+		returnBuf(maskBuf)
+	}
 	if err != nil {
 		_ = l.Close()
 	}
@@ -289,7 +294,9 @@ func (l *h2OneClientLane) WriteFrame(data []byte) error {
 	if l.closed.Load() {
 		return net.ErrClosed
 	}
-	buf := make([]byte, 4+len(data))
+	bufPtr := borrowBuf(4 + len(data))
+	defer returnBuf(bufPtr)
+	buf := (*bufPtr)[:4+len(data)]
 	binary.BigEndian.PutUint32(buf[:4], uint32(len(data)))
 	l.ulMask.XORKeyStream(buf[:4], buf[:4])
 	copy(buf[4:], data)
@@ -463,6 +470,8 @@ func openPhantomStreamOne(
 	}, nil
 }
 
+var phantomH2LaneRR atomic.Uint64
+
 // DialH2Lane opens a genuine HTTP/2 ("h2" ALPN) PHANTOM lane — honoring ALPN=h2 natively
 // on both Direct Railway (full-duplex stream-one) and Cloudflare Workers (multiplexed H2 split-stream).
 func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout time.Duration) (RawLane, error) {
@@ -477,7 +486,8 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 	}
 
 	isCleartext := strings.EqualFold(u.Scheme, "http")
-	h2Lease := carrier.AcquireSharedH2(ep, host, port, isCleartext, timeout)
+	h2LaneIdx := int((phantomH2LaneRR.Add(1) - 1) % 4)
+	h2Lease := carrier.AcquireSharedH2Lane(ep, host, port, isCleartext, timeout, 0, h2LaneIdx)
 
 	var tokBytes [16]byte
 	_, _ = rand.Read(tokBytes[:])
@@ -510,7 +520,7 @@ func DialH2Lane(ctx context.Context, ep carrier.Endpoint, psk []byte, timeout ti
 		}
 		h2Lease.MarkBroken()
 		h2Lease.Release()
-		h2Lease = carrier.AcquireSharedH2(ep, host, port, isCleartext, timeout)
+		h2Lease = carrier.AcquireSharedH2Lane(ep, host, port, isCleartext, timeout, 0, h2LaneIdx)
 		_, _ = rand.Read(tokBytes[:])
 		token = hex.EncodeToString(tokBytes[:])
 	}
