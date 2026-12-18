@@ -98,6 +98,8 @@ type mobileConfig struct {
 	DialTimeoutSec    int                `json:"dial_timeout_sec"`
 	AutoReturnPrimary *bool              `json:"auto_return_primary,omitempty"`
 	AutoHealIP        *bool              `json:"auto_heal_ip,omitempty"`
+	ShadowProbe       *bool              `json:"shadow_probe,omitempty"`
+	H2CWNDReuse       *bool              `json:"h2_cwnd_reuse,omitempty"`
 	PQEnabled         *bool              `json:"pq_enabled,omitempty"`
 	PQLevel           string             `json:"pq_level,omitempty"`
 	FakeIP            *bool              `json:"fake_ip,omitempty"`
@@ -369,6 +371,8 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 		DialTimeoutSec:    cfg.DialTimeoutSec,
 		AutoReturnPrimary: cfg.AutoReturnPrimary,
 		AutoHealIP:        cfg.AutoHealIP,
+		ShadowProbe:       cfg.ShadowProbe,
+		H2CWNDReuse:       cfg.H2CWNDReuse,
 		PQEnabled:         cfg.PQEnabled,
 		PQLevel:           cfg.PQLevel,
 		IdlePower:         cfg.IdlePower,
@@ -1779,6 +1783,8 @@ func PushConfigJSON(configJSON string) error {
 		RekeyIntervalMin  *int     `json:"rekey_interval_min"`
 		AutoReturnPrimary *bool    `json:"auto_return_primary"`
 		AutoHealIP        *bool    `json:"auto_heal_ip"`
+		ShadowProbe       *bool    `json:"shadow_probe"`
+		H2CWNDReuse       *bool    `json:"h2_cwnd_reuse"`
 		IdlePower         *bool    `json:"idle_power"`
 		GamingMode        *bool    `json:"gaming_mode"`
 		AutoSync          *bool    `json:"auto_sync"`
@@ -1902,6 +1908,12 @@ func PushConfigJSON(configJSON string) error {
 		}
 		if p.AutoHealIP != nil {
 			inst.mgr.SetAutoHealIP(*p.AutoHealIP)
+		}
+		if p.ShadowProbe != nil {
+			inst.mgr.SetShadowProbe(*p.ShadowProbe)
+		}
+		if p.H2CWNDReuse != nil {
+			inst.mgr.SetH2CWNDReuse(*p.H2CWNDReuse)
 		}
 		if p.IdlePower != nil {
 			inst.mgr.SetIdlePower(*p.IdlePower)
@@ -2035,6 +2047,8 @@ func (inst *vpnInstance) applyLiveSyncPayloadLocked(m *session.ClientManager, pa
 		RekeyIntervalMin  *int     `json:"rekey_interval_min"`
 		AutoReturnPrimary *bool    `json:"auto_return_primary"`
 		AutoHealIP        *bool    `json:"auto_heal_ip"`
+		ShadowProbe       *bool    `json:"shadow_probe"`
+		H2CWNDReuse       *bool    `json:"h2_cwnd_reuse"`
 		IdlePower         *bool    `json:"idle_power"`
 		GamingMode        *bool    `json:"gaming_mode"`
 	}
@@ -2137,6 +2151,12 @@ func (inst *vpnInstance) applyLiveSyncPayloadLocked(m *session.ClientManager, pa
 		}
 		if p.AutoHealIP != nil {
 			m.SetAutoHealIP(*p.AutoHealIP)
+		}
+		if p.ShadowProbe != nil {
+			m.SetShadowProbe(*p.ShadowProbe)
+		}
+		if p.H2CWNDReuse != nil {
+			m.SetH2CWNDReuse(*p.H2CWNDReuse)
 		}
 		if p.IdlePower != nil {
 			m.SetIdlePower(*p.IdlePower)

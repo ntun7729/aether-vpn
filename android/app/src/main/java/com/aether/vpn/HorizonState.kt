@@ -601,7 +601,13 @@ data class HorizonTelemetrySample(
     val networkGeneration: Long = 0L,
     val splitUploadTransport: String = "",
     val splitDownloadTransport: String = "",
-    val statsAtMs: Long = 0L
+    val statsAtMs: Long = 0L,
+    val shadowProbesStartedH3: Long = 0L,
+    val shadowProbesStartedH2: Long = 0L,
+    val shadowProbesSucceeded: Long = 0L,
+    val shadowProbesTimedOut: Long = 0L,
+    val shadowProbesUnsupported: Long = 0L,
+    val shadowProbeBytesRx: Long = 0L
 )
 
 /**
@@ -1781,7 +1787,13 @@ fun parseHorizonTelemetryJson(raw: String, running: Boolean): HorizonTelemetrySa
             networkGeneration = j.optLong("network_generation", 0L).coerceAtLeast(0L),
             splitUploadTransport = if (parsedPathReady) j.optNonNullString("split_upload_transport", "").trim() else "",
             splitDownloadTransport = if (parsedPathReady) j.optNonNullString("split_download_transport", "").trim() else "",
-            statsAtMs = j.optLong("stats_at_ms", 0L).coerceAtLeast(0L)
+            statsAtMs = j.optLong("stats_at_ms", 0L).coerceAtLeast(0L),
+            shadowProbesStartedH3 = if (parsedPathReady) j.optLong("shadow_probes_started_h3", 0L).coerceAtLeast(0L) else 0L,
+            shadowProbesStartedH2 = if (parsedPathReady) j.optLong("shadow_probes_started_h2", 0L).coerceAtLeast(0L) else 0L,
+            shadowProbesSucceeded = if (parsedPathReady) j.optLong("shadow_probes_succeeded", 0L).coerceAtLeast(0L) else 0L,
+            shadowProbesTimedOut = if (parsedPathReady) j.optLong("shadow_probes_timed_out", 0L).coerceAtLeast(0L) else 0L,
+            shadowProbesUnsupported = if (parsedPathReady) j.optLong("shadow_probes_unsupported", 0L).coerceAtLeast(0L) else 0L,
+            shadowProbeBytesRx = if (parsedPathReady) j.optLong("shadow_probe_bytes_rx", 0L).coerceAtLeast(0L) else 0L
         )
     } catch (_: Throwable) {
         HorizonTelemetrySample(running = true)

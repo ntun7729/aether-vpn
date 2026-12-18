@@ -282,6 +282,8 @@ data class AetherConfig(
     val uploadDomain: String = "",   // Upload-leg domain/URL when domainMode == "split"
     val downloadDomain: String = "", // Download-leg domain/URL when domainMode == "split"
     val autoHealIp: Boolean = true,  // Silent Clean-IP Auto-Heal on RTT spike/stall
+    val shadowProbe: Boolean = true, // Bounded internal background H3/H2 shadow probing (Spectra & Quanta)
+    val h2CwndReuse: Boolean = true, // Reuse idle clean-EOF HTTP/2 lane CWND for sequential downloads
     val protocolProfile: String = "mux", // quanta | strata | phantom | mux | fast | ghost | custom
     val transport: String = "auto", // quanta | strata | phantom | auto | vortex | helix | ws | h3
     val echEnabled: Boolean = false, // Genuine TLS 1.3 Encrypted Client Hello (RFC 9849)
@@ -624,6 +626,8 @@ data class AetherConfig(
             put("dial_timeout_sec", dialTimeoutSec.coerceIn(3, 30))
             put("auto_return_primary", autoReturnPrimary)
             put("auto_heal_ip", autoHealIp)
+            put("shadow_probe", shadowProbe)
+            put("h2_cwnd_reuse", h2CwndReuse)
             put("pq_enabled", pqEnabled)
             put("pq_level", pqLevel.trim().ifBlank { if (pqEnabled) "768" else "off" })
             put("fake_ip", fakeIp)
@@ -696,6 +700,8 @@ data class AetherConfig(
         put("dial_timeout_sec", dialTimeoutSec.coerceIn(3, 30))
         put("auto_return_primary", autoReturnPrimary)
         put("auto_heal_ip", autoHealIp)
+        put("shadow_probe", shadowProbe)
+        put("h2_cwnd_reuse", h2CwndReuse)
         put("domain_mode", if (domainMode.equals("split", ignoreCase = true)) "split" else "main")
         put("upload_domain", uploadDomain.trim())
         put("download_domain", downloadDomain.trim())
@@ -750,6 +756,8 @@ data class AetherConfig(
             dialTimeoutSec == other.dialTimeoutSec &&
             autoReturnPrimary == other.autoReturnPrimary &&
             autoHealIp == other.autoHealIp &&
+            shadowProbe == other.shadowProbe &&
+            h2CwndReuse == other.h2CwndReuse &&
             domainMode == other.domainMode &&
             uploadDomain == other.uploadDomain &&
             downloadDomain == other.downloadDomain &&
@@ -830,6 +838,8 @@ data class AetherConfig(
             val nextDialTimeout = if (!j.isNull("dial_timeout_sec")) j.optInt("dial_timeout_sec", dialTimeoutSec).coerceIn(3, 30) else dialTimeoutSec
             val nextAutoReturn = if (!j.isNull("auto_return_primary")) j.optBoolean("auto_return_primary", autoReturnPrimary) else autoReturnPrimary
             val nextAutoHealIp = if (!j.isNull("auto_heal_ip")) j.optBoolean("auto_heal_ip", autoHealIp) else autoHealIp
+            val nextShadowProbe = if (!j.isNull("shadow_probe")) j.optBoolean("shadow_probe", shadowProbe) else shadowProbe
+            val nextH2CwndReuse = if (!j.isNull("h2_cwnd_reuse")) j.optBoolean("h2_cwnd_reuse", h2CwndReuse) else h2CwndReuse
             val nextDomainMode = if (!j.isNull("domain_mode")) {
                 if (j.optNonNullString("domain_mode", domainMode).equals("split", ignoreCase = true)) "split" else "main"
             } else domainMode
@@ -944,6 +954,8 @@ data class AetherConfig(
                 dialTimeoutSec = nextDialTimeout,
                 autoReturnPrimary = nextAutoReturn,
                 autoHealIp = nextAutoHealIp,
+                shadowProbe = nextShadowProbe,
+                h2CwndReuse = nextH2CwndReuse,
                 domainMode = nextDomainMode,
                 uploadDomain = nextUploadDomain,
                 downloadDomain = nextDownloadDomain,
@@ -1065,6 +1077,8 @@ data class AetherConfig(
             put("dial_timeout_sec", dialTimeoutSec)
             put("auto_return_primary", autoReturnPrimary)
             put("auto_heal_ip", autoHealIp)
+            put("shadow_probe", shadowProbe)
+            put("h2_cwnd_reuse", h2CwndReuse)
             put("domain_mode", if (domainMode.equals("split", ignoreCase = true)) "split" else "main")
             if (uploadDomain.isNotBlank()) put("upload_domain", uploadDomain.trim())
             if (downloadDomain.isNotBlank()) put("download_domain", downloadDomain.trim())
@@ -1293,6 +1307,8 @@ data class AetherConfig(
                     dialTimeoutSec = j.optInt("dial_timeout_sec", current.dialTimeoutSec).coerceIn(3, 30),
                     autoReturnPrimary = j.optBoolean("auto_return_primary", current.autoReturnPrimary),
                     autoHealIp = j.optBoolean("auto_heal_ip", current.autoHealIp),
+                    shadowProbe = j.optBoolean("shadow_probe", current.shadowProbe),
+                    h2CwndReuse = j.optBoolean("h2_cwnd_reuse", current.h2CwndReuse),
                     domainMode = if (!j.isNull("domain_mode")) {
                         if (j.optNonNullString("domain_mode", current.domainMode).equals("split", ignoreCase = true)) "split" else "main"
                     } else current.domainMode,
@@ -1337,6 +1353,8 @@ object ConfigStore {
             uploadDomain = p.getString("upload_domain", "") ?: "",
             downloadDomain = p.getString("download_domain", "") ?: "",
             autoHealIp = p.getBoolean("auto_heal_ip", true),
+            shadowProbe = p.getBoolean("shadow_probe", true),
+            h2CwndReuse = p.getBoolean("h2_cwnd_reuse", true),
             protocolProfile = (p.getString("protocol_profile", "mux") ?: "mux").let {
                 if (it.equals("prism", ignoreCase = true)) "strata" else it
             },
@@ -1521,6 +1539,8 @@ object ConfigStore {
             .putString("upload_domain", cfg.uploadDomain.trim())
             .putString("download_domain", cfg.downloadDomain.trim())
             .putBoolean("auto_heal_ip", cfg.autoHealIp)
+            .putBoolean("shadow_probe", cfg.shadowProbe)
+            .putBoolean("h2_cwnd_reuse", cfg.h2CwndReuse)
             .putString("protocol_profile", cfg.protocolProfile)
             .putString("transport", cfg.transport)
             .putBoolean("ech_enabled", cfg.echEnabled)

@@ -235,6 +235,23 @@ fun HorizonConnectionDetailsSheet(
                                 }
                                 HorizonDetailKeyValue("Active data streams", streamSummary)
                             }
+                            val totalShadowProbes = telemetry.shadowProbesStartedH3 + telemetry.shadowProbesStartedH2
+                            if (isConnected && totalShadowProbes > 0L) {
+                                val probeSummary = buildString {
+                                    append("${telemetry.shadowProbesSucceeded}/$totalShadowProbes ok")
+                                    append(" (${telemetry.shadowProbesStartedH3} H3 · ${telemetry.shadowProbesStartedH2} H2)")
+                                    if (telemetry.shadowProbeBytesRx > 0L) {
+                                        append(" · ${(telemetry.shadowProbeBytesRx / 1024L).coerceAtLeast(1L)} KB")
+                                    }
+                                    if (telemetry.shadowProbesTimedOut > 0L) {
+                                        append(" · ${telemetry.shadowProbesTimedOut} timeout")
+                                    }
+                                    if (telemetry.shadowProbesUnsupported > 0L) {
+                                        append(" · unsupported")
+                                    }
+                                }
+                                HorizonDetailKeyValue("Shadow probes", probeSummary)
+                            }
                             if (isConnected && telemetry.realityActive) {
                                 HorizonDetailKeyValue("Outer framing", "REALITY TLS 1.3")
                             }

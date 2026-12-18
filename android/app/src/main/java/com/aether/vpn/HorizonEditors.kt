@@ -199,6 +199,8 @@ fun HorizonProtocolEditor(
     var selectedFecMode by remember(cfg.fecMode, pullGen) { mutableStateOf(cfg.fecMode.ifBlank { "auto" }) }
     var zeroRtt by remember(cfg.zeroRtt, pullGen) { mutableStateOf(cfg.zeroRtt) }
     var autoHealIp by remember(cfg.autoHealIp, pullGen) { mutableStateOf(cfg.autoHealIp) }
+    var shadowProbe by remember(cfg.shadowProbe, pullGen) { mutableStateOf(cfg.shadowProbe) }
+    var h2CwndReuse by remember(cfg.h2CwndReuse, pullGen) { mutableStateOf(cfg.h2CwndReuse) }
     var directZeroCopy by remember(cfg.directZeroCopy, pullGen) { mutableStateOf(cfg.directZeroCopy) }
 
     var showProtocolSheet by remember { mutableStateOf(false) }
@@ -235,6 +237,8 @@ fun HorizonProtocolEditor(
             fecMode = selectedFecMode,
             zeroRtt = zeroRtt,
             autoHealIp = autoHealIp,
+            shadowProbe = shadowProbe,
+            h2CwndReuse = h2CwndReuse,
             directZeroCopy = directZeroCopy
         )
         return next.copy(protocolProfile = inferProtocolProfileInternal(next))
@@ -260,14 +264,16 @@ fun HorizonProtocolEditor(
         idlePower != cfg.idlePower ||
         redundantCtrl != cfg.redundantCtrl ||
         !selectedFecMode.equals(cfg.fecMode.ifBlank { "auto" }, ignoreCase = true) ||
-        autoHealIp != cfg.autoHealIp
+        autoHealIp != cfg.autoHealIp ||
+        shadowProbe != cfg.shadowProbe ||
+        h2CwndReuse != cfg.h2CwndReuse
 
     val saveVerb = resolveSaveBarActionLabel(isConnected = isConnected, requiresReconnect = reconnectFieldsChanged)
 
     LaunchedEffect(
         isDirty, saveVerb, selectedTransport, selectedOuterPolicy, selectedAlpnMode, selectedCarriers,
         selectedWindow, selectedStriped, selectedConnRotate, selectedPingSec, idlePower,
-        redundantCtrl, selectedFecMode, zeroRtt, autoHealIp, directZeroCopy, cfg
+        redundantCtrl, selectedFecMode, zeroRtt, autoHealIp, shadowProbe, h2CwndReuse, directZeroCopy, cfg
     ) {
         if (isDirty) {
             onDirtySaveChange(saveVerb) { onApplyAndSync(buildConfig()) }
@@ -624,6 +630,26 @@ fun HorizonProtocolEditor(
                     onCheckedChange = {
                         autoHealIp = it
                         applyLiveKnob { c -> c.copy(autoHealIp = it) }
+                    }
+                )
+                HorizonInsetDivider()
+                HorizonSwitchRow(
+                    title = "Adaptive shadow probe",
+                    subtitle = "Spectra & Quanta: tests the idle HTTP/3 or HTTP/2 path with a tiny background transfer instead of risking a live download (applies live).",
+                    checked = shadowProbe,
+                    onCheckedChange = {
+                        shadowProbe = it
+                        applyLiveKnob { c -> c.copy(shadowProbe = it) }
+                    }
+                )
+                HorizonInsetDivider()
+                HorizonSwitchRow(
+                    title = "HTTP/2 CWND lane reuse",
+                    subtitle = "Spectra & Quanta: reuses the warm idle HTTP/2 lane after clean downloads to skip cold slow-start on sequential files (applies live).",
+                    checked = h2CwndReuse,
+                    onCheckedChange = {
+                        h2CwndReuse = it
+                        applyLiveKnob { c -> c.copy(h2CwndReuse = it) }
                     }
                 )
                 HorizonInsetDivider()

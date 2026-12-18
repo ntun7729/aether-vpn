@@ -797,11 +797,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "18.5.0"
+    val name = pi.versionName ?: "18.6.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "18.5.0" to 71L
+    "18.6.0" to 72L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -4125,6 +4125,8 @@ private fun ProtocolSubScreen(
     var selectedFecMode by remember(cfg.fecMode, pullGen) { mutableStateOf(cfg.fecMode.ifBlank { "auto" }) }
     var zeroRtt by remember(cfg.zeroRtt, pullGen) { mutableStateOf(cfg.zeroRtt) }
     var autoHealIp by remember(cfg.autoHealIp, pullGen) { mutableStateOf(cfg.autoHealIp) }
+    var shadowProbe by remember(cfg.shadowProbe, pullGen) { mutableStateOf(cfg.shadowProbe) }
+    var h2CwndReuse by remember(cfg.h2CwndReuse, pullGen) { mutableStateOf(cfg.h2CwndReuse) }
     var directZeroCopy by remember(cfg.directZeroCopy, pullGen) { mutableStateOf(cfg.directZeroCopy) }
 
     val policyCap = remember(cfg, selectedTransport, selectedOuterPolicy, selectedAlpnMode) {
@@ -4151,6 +4153,8 @@ private fun ProtocolSubScreen(
             fecMode = selectedFecMode,
             zeroRtt = zeroRtt,
             autoHealIp = autoHealIp,
+            shadowProbe = shadowProbe,
+            h2CwndReuse = h2CwndReuse,
             directZeroCopy = directZeroCopy
         )
         return next.copy(protocolProfile = inferProtocolProfile(next))
@@ -4175,12 +4179,14 @@ private fun ProtocolSubScreen(
         !selectedFecMode.equals(cfg.fecMode.ifBlank { "auto" }, ignoreCase = true) ||
         zeroRtt != cfg.zeroRtt ||
         autoHealIp != cfg.autoHealIp ||
+        shadowProbe != cfg.shadowProbe ||
+        h2CwndReuse != cfg.h2CwndReuse ||
         directZeroCopy != cfg.directZeroCopy
 
     LaunchedEffect(
         isDirty, selectedTransport, selectedOuterPolicy, selectedAlpnMode, selectedCarriers, selectedWindow,
         selectedStriped, selectedConnRotate, selectedPingSec, idlePower, redundantCtrl,
-        selectedFecMode, zeroRtt, autoHealIp, directZeroCopy, cfg
+        selectedFecMode, zeroRtt, autoHealIp, shadowProbe, h2CwndReuse, directZeroCopy, cfg
     ) {
         onFloatingSave(
             if (isDirty) {
@@ -4720,6 +4726,26 @@ private fun ProtocolSubScreen(
                 onCheckedChange = {
                     autoHealIp = it
                     applyLiveKnob { c -> c.copy(autoHealIp = it) }
+                }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "Adaptive Shadow Probe (Live)",
+                subtitle = "Spectra & Quanta: probe the alternate HTTP/3 or HTTP/2 path with a bounded background transfer instead of risking a live download",
+                checked = shadowProbe,
+                onCheckedChange = {
+                    shadowProbe = it
+                    applyLiveKnob { c -> c.copy(shadowProbe = it) }
+                }
+            )
+            HorizontalDivider(color = BorderHairline, thickness = 1.dp)
+            SwitchSettingRow(
+                title = "HTTP/2 CWND Lane Reuse (Live)",
+                subtitle = "Spectra & Quanta: reuse the warm idle HTTP/2 lane after clean downloads to skip slow-start on sequential files",
+                checked = h2CwndReuse,
+                onCheckedChange = {
+                    h2CwndReuse = it
+                    applyLiveKnob { c -> c.copy(h2CwndReuse = it) }
                 }
             )
             HorizontalDivider(color = BorderHairline, thickness = 1.dp)
