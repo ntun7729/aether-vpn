@@ -57,6 +57,8 @@ func (m *ClientManager) applyQuantaRuntimeKnobs(qs *quanta.ClientSession) {
 		rekeyMin = 0
 	}
 	qs.SetRekeyIntervalMin(rekeyMin)
+	qs.SetShadowProbeOverride(decodeFlagMode(m.shadowProbeMode.Load()))
+	qs.SetH2CWNDReuseOverride(decodeFlagMode(m.h2CWNDReuseMode.Load()))
 }
 
 func (m *ClientManager) dialNewQuantaSession(ctx context.Context, ep carrier.Endpoint) (*quanta.ClientSession, error) {

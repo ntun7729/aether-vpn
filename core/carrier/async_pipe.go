@@ -19,6 +19,15 @@ type AsyncPipe struct {
 	readClosed  bool
 	wErr        error
 	rErr        error
+	onRead      func(int)
+}
+
+// SetOnRead installs an optional callback invoked with the byte count each time Read drains
+// bytes from the ring buffer toward the underlying transport (outside the internal mutex).
+func (p *AsyncPipe) SetOnRead(fn func(int)) {
+	p.mu.Lock()
+	p.onRead = fn
+	p.mu.Unlock()
 }
 
 // NewAsyncPipe allocates a bounded AsyncPipe (minimum 16 KiB, recommended 256 KiB).
@@ -39,18 +48,21 @@ func (p *AsyncPipe) Read(dst []byte) (int, error) {
 		return 0, nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 
 	for p.count == 0 {
 		if p.readClosed {
-			if p.rErr != nil {
-				return 0, p.rErr
+			err := p.rErr
+			p.mu.Unlock()
+			if err != nil {
+				return 0, err
 			}
 			return 0, io.ErrClosedPipe
 		}
 		if p.writeClosed {
-			if p.wErr != nil {
-				return 0, p.wErr
+			err := p.wErr
+			p.mu.Unlock()
+			if err != nil {
+				return 0, err
 			}
 			return 0, io.EOF
 		}
@@ -75,7 +87,12 @@ func (p *AsyncPipe) Read(dst []byte) (int, error) {
 		p.r = rem
 	}
 	p.count -= n
+	onRead := p.onRead
 	p.notFull.Signal()
+	p.mu.Unlock()
+	if onRead != nil && n > 0 {
+		onRead(n)
+	}
 	return n, nil
 }
 

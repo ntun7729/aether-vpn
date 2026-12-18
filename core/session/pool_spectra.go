@@ -57,6 +57,8 @@ func (m *ClientManager) applySpectraRuntimeKnobs(ss *spectra.ClientSession) {
 		rekeyMin = 0
 	}
 	ss.SetRekeyIntervalMin(rekeyMin)
+	ss.SetShadowProbeOverride(decodeFlagMode(m.shadowProbeMode.Load()))
+	ss.SetH2CWNDReuseOverride(decodeFlagMode(m.h2CWNDReuseMode.Load()))
 }
 
 func (m *ClientManager) dialNewSpectraSession(ctx context.Context, ep carrier.Endpoint) (*spectra.ClientSession, error) {

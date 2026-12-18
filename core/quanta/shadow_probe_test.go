@@ -163,3 +163,53 @@ func TestQuantaProbeServerBoundsReplayAndOldServerFallback(t *testing.T) {
 		t.Fatalf("unexpected old-server Quanta Stats: %+v", stOld)
 	}
 }
+
+func TestQuantaH2CWNDReuseSetProbeBytesAndGenGuard(t *testing.T) {
+	if H2CWNDReuseEnabled() {
+		t.Fatal("expected Quanta H2CWNDReuseEnabled() default false")
+	}
+	prevBytes := int(shadowProbeBytes.Load())
+	t.Cleanup(func() { shadowProbeBytes.Store(int32(prevBytes)) })
+	SetShadowProbeBytes(1024)
+	if got := int(shadowProbeBytes.Load()); got != MinShadowProbeBytes {
+		t.Fatalf("SetShadowProbeBytes clamp min: got %d, want %d", got, MinShadowProbeBytes)
+	}
+	SetShadowProbeBytes(10 * 1024 * 1024)
+	if got := int(shadowProbeBytes.Load()); got != MaxShadowProbeBytes {
+		t.Fatalf("SetShadowProbeBytes clamp max: got %d, want %d", got, MaxShadowProbeBytes)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := carrier.NewHybridTransportBrain()
+	cs := &ClientSession{ctx: ctx, cancel: cancel, hybridBrain: b}
+	on := true
+	cs.SetH2CWNDReuseOverride(&on)
+	if !cs.h2CWNDReuseActive() || H2CWNDReuseEnabled() {
+		t.Fatal("Quanta per-session H2CWNDReuse override failed")
+	}
+
+	// Clean-EOF bulk stream records warm lane; aborted stream clears it; stale gen does not pollute post-roam brain.
+	st := &Stream{clientSess: cs, laneIdx: -1}
+	st.attachLane(false, 2)
+	st.trackStreamIO(300 * 1024)
+	time.Sleep(25 * time.Millisecond)
+	st.cleanEOF.Store(true)
+	// Simulate roam before detach: stale gen 0 sample must be dropped by HybridTransportBrain (gen 1).
+	cs.netGen.Store(1)
+	b.ResetForGeneration(1)
+	st.detachLane()
+	if _, ok := b.LastMbpsForGen(1, false); ok {
+		t.Fatal("stale pre-roam Quanta stream polluted post-roam HybridTransportBrain")
+	}
+	if cs.h2WarmCWNDLane.Load() != 2 || cs.h2WarmCWNDAtNs.Load() == 0 {
+		t.Fatalf("expected clean-EOF bulk stream to record lane 2, got lane=%d at=%d", cs.h2WarmCWNDLane.Load(), cs.h2WarmCWNDAtNs.Load())
+	}
+	stAbort := &Stream{clientSess: cs, laneIdx: -1}
+	stAbort.attachLane(false, 2)
+	stAbort.trackStreamIO(300 * 1024)
+	stAbort.detachLane()
+	if cs.h2WarmCWNDAtNs.Load() != 0 {
+		t.Fatal("expected !cleanEOF bulk stream to clear h2WarmCWNDAtNs")
+	}
+}

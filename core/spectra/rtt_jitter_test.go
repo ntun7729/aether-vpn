@@ -38,7 +38,12 @@ func TestStartupPongSeedsRTTWithoutArtificialHandshakeJitter(t *testing.T) {
 		hybridBrain: carrier.NewHybridTransportBrain(),
 	}
 	cs.closed.Store(true) // suppress handleCtrlDrop on pipe EOF
+	cs.handshakeMs = 127
 	cs.rttMs.Store(127)   // multi-RTT handshakeMs
+
+	if pre := cs.Stats(0).RTTMs; pre != 0 {
+		t.Fatalf("Stats().RTTMs=%dms before first CtrlPong, want 0 (consistent with Quanta)", pre)
+	}
 
 	cp := &ctrlPipe{
 		ctx:    ctx,
@@ -77,5 +82,8 @@ func TestStartupPongSeedsRTTWithoutArtificialHandshakeJitter(t *testing.T) {
 	}
 	if gotJit > 2 {
 		t.Fatalf("jitterMs=%dms after two clean 60ms pongs, want <=2ms (previously fabricated 16-24ms)", gotJit)
+	}
+	if post := cs.Stats(0).RTTMs; post != gotRTT {
+		t.Fatalf("Stats().RTTMs=%dms after CtrlPong, want %dms", post, gotRTT)
 	}
 }

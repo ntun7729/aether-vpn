@@ -530,6 +530,66 @@ func TestShadowProbeFallbackDefersDuringFastTransfer(t *testing.T) {
 		tmr.Stop()
 	}
 	if !stillPending {
-		t.Fatal("expected fallback timer to keep deferring while active transfer is cruising >=20 Mbps")
+		t.Fatal("expected fallback timer to keep deferring while active transfer is cruising >=8 Mbps")
 	}
+}
+
+func TestPerSessionFlagOverridesAndAsyncPipeTxWarmup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := carrier.NewHybridTransportBrain()
+	cs := &ClientSession{ctx: ctx, cancel: cancel, hybridBrain: b}
+
+	prevSP := ShadowProbeEnabled()
+	prevCW := H2CWNDReuseEnabled()
+	SetShadowProbeEnabled(false)
+	SetH2CWNDReuseEnabled(false)
+	t.Cleanup(func() {
+		SetShadowProbeEnabled(prevSP)
+		SetH2CWNDReuseEnabled(prevCW)
+	})
+
+	if cs.shadowProbeActive() || cs.h2CWNDReuseActive() {
+		t.Fatal("zero-value session should inherit package false defaults")
+	}
+	on := true
+	off := false
+	cs.SetShadowProbeOverride(&on)
+	cs.SetH2CWNDReuseOverride(&on)
+	if !cs.shadowProbeActive() || !cs.h2CWNDReuseActive() {
+		t.Fatal("per-session true override did not activate")
+	}
+	if ShadowProbeEnabled() || H2CWNDReuseEnabled() {
+		t.Fatal("per-session override must not mutate package defaults")
+	}
+	SetShadowProbeEnabled(true)
+	cs.SetShadowProbeOverride(&off)
+	if cs.shadowProbeActive() {
+		t.Fatal("per-session false override must beat package true default")
+	}
+	cs.SetShadowProbeOverride(nil)
+	if !cs.shadowProbeActive() {
+		t.Fatal("nil override should revert to inheriting package default")
+	}
+
+	// Buffered asyncPipe TX queuing must NOT record throughput samples into HybridTransportBrain.
+	st := &Stream{clientSess: cs, laneIdx: -1}
+	st.attachLane(true, 0)
+	st.trackStreamTxQueued(1024 * 1024)
+	if _, ok := b.LastMbpsForGen(0, true); ok {
+		t.Fatal("trackStreamTxQueued must not feed buffered TX bursts into HybridTransportBrain")
+	}
+	// First 256 KiB drained is warmup; draining 256 KiB alone records nothing.
+	st.trackStreamTxDrained(txBrainWarmupBytes)
+	if _, ok := b.LastMbpsForGen(0, true); ok {
+		t.Fatal("warmup TX drain must not record a sample")
+	}
+	// Subsequent >=512 KiB drained over >=15ms records a real upload sample.
+	st.trackStreamTxDrained(64 * 1024)
+	time.Sleep(25 * time.Millisecond)
+	st.trackStreamTxDrained(512 * 1024)
+	if mbps, ok := b.LastMbpsForGen(0, true); !ok || mbps <= 0 {
+		t.Fatalf("expected wire-drained TX sample after warmup, got ok=%v mbps=%v", ok, mbps)
+	}
+	st.detachLane()
 }

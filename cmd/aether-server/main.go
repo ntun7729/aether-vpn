@@ -132,6 +132,8 @@ type SyncConfig struct {
 	DialTimeoutSec    int      `json:"dial_timeout_sec"`   // 5|8|15
 	AutoReturnPrimary bool     `json:"auto_return_primary"`
 	AutoHealIP        bool     `json:"auto_heal_ip"`
+	ShadowProbe       bool     `json:"shadow_probe"`
+	H2CWNDReuse       bool     `json:"h2_cwnd_reuse"`
 	DomainMode        string   `json:"domain_mode"` // "main" | "split"
 	MainDomain        string   `json:"main_domain,omitempty"`
 	UploadDomain      string   `json:"upload_domain"`
@@ -215,6 +217,8 @@ type SyncPatch struct {
 	DialTimeoutSec    *int                `json:"dial_timeout_sec"`
 	AutoReturnPrimary *bool               `json:"auto_return_primary"`
 	AutoHealIP        *bool               `json:"auto_heal_ip"`
+	ShadowProbe       *bool               `json:"shadow_probe"`
+	H2CWNDReuse       *bool               `json:"h2_cwnd_reuse"`
 	DomainMode        string              `json:"domain_mode"`
 	MainDomain        *string             `json:"main_domain"`
 	UploadDomain      *string             `json:"upload_domain"`
@@ -300,6 +304,8 @@ type Server struct {
 	dialTimeoutSec    int
 	autoReturnPrimary bool
 	autoHealIP        bool
+	shadowProbe       bool
+	h2CWNDReuse       bool
 	domainMode        string
 	mainDomain        string
 	uploadDomain      string
@@ -559,6 +565,8 @@ func NewServer(psk, adminKey, tunnelPath string, allowPrivate, adblockSNI, block
 		dialTimeoutSec:    8,
 		autoReturnPrimary: true,
 		autoHealIP:        true,
+		shadowProbe:       true,
+		h2CWNDReuse:       true,
 		domainMode:        normalizeDomainMode(os.Getenv("DOMAIN_MODE")),
 		mainDomain:        cleanDomainValue(os.Getenv("MAIN_DOMAIN")),
 		uploadDomain:      cleanDomainValue(os.Getenv("UPLOAD_DOMAIN")),
@@ -972,6 +980,8 @@ func (s *Server) getSyncConfig() SyncConfig {
 		DialTimeoutSec:    s.dialTimeoutSec,
 		AutoReturnPrimary: s.autoReturnPrimary,
 		AutoHealIP:        s.autoHealIP,
+		ShadowProbe:       s.shadowProbe,
+		H2CWNDReuse:       s.h2CWNDReuse,
 		DomainMode:        s.domainMode,
 		MainDomain:        s.mainDomain,
 		UploadDomain:      s.uploadDomain,
@@ -1532,6 +1542,12 @@ func (s *Server) applySyncPatch(patch SyncPatch, excludeID [16]byte, hasExclude,
 	}
 	if patch.AutoHealIP != nil {
 		s.autoHealIP = *patch.AutoHealIP
+	}
+	if patch.ShadowProbe != nil {
+		s.shadowProbe = *patch.ShadowProbe
+	}
+	if patch.H2CWNDReuse != nil {
+		s.h2CWNDReuse = *patch.H2CWNDReuse
 	}
 	if strings.TrimSpace(patch.DomainMode) != "" {
 		s.domainMode = normalizeDomainMode(patch.DomainMode)

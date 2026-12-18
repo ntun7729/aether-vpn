@@ -246,8 +246,11 @@ type ClientSession struct {
 	probePendingH3    bool
 	probePendingSince time.Time
 	probePendingTimer *time.Timer
-	h2WarmCWNDLane    atomic.Int32
-	h2WarmCWNDAtNs    atomic.Int64
+	h2WarmCWNDLane       atomic.Int32
+	h2WarmCWNDAtNs       atomic.Int64
+	h3PreferLane1UntilNs atomic.Int64
+	shadowProbeMode      atomic.Int32
+	h2CWNDReuseMode      atomic.Int32
 
 	// Direct VPS QUIC state
 	directMu      sync.RWMutex
@@ -529,6 +532,15 @@ func DialSession(ctx context.Context, ep carrier.Endpoint, hsCfg HandshakeConfig
 	if mode == "" {
 		mode = resolveSpectraMode(ep, host, isClear)
 	}
+	if s.splitDomain {
+		s.hybridBrain.SetRouteKey(fmt.Sprintf("spectra|%s:%s|%s|%s|%s",
+			strings.ToLower(s.dlHost), s.dlPort, strings.ToLower(carrier.EffectiveSNI(s.dlEp, s.dlHost)),
+			strings.TrimSpace(s.dlEp.ResolveIP), strings.TrimSpace(s.dlEp.BindInterface)))
+	} else {
+		s.hybridBrain.SetRouteKey(fmt.Sprintf("spectra|%s:%s|%s|%s|%s",
+			strings.ToLower(host), port, strings.ToLower(carrier.EffectiveSNI(ep, host)),
+			strings.TrimSpace(ep.ResolveIP), strings.TrimSpace(ep.BindInterface)))
+	}
 	if s.splitDomain && mode == "auto" {
 		mode = "edge"
 	}
@@ -735,7 +747,6 @@ func (s *ClientSession) dialDirectQUIC(ctx context.Context) error {
 	s.pqLevel = hsState.PQLevel
 	s.zeroCopyActive = zcOK
 	s.handshakeMs = time.Since(t0).Milliseconds()
-	s.rttMs.Store(s.handshakeMs)
 
 	s.epochMu.Lock()
 	s.masterSecret = master
@@ -891,7 +902,6 @@ func (s *ClientSession) dialDirectReality(ctx context.Context) error {
 	s.pqLevel = hsState.PQLevel
 	s.zeroCopyActive = zcOK
 	s.handshakeMs = time.Since(t0).Milliseconds()
-	s.rttMs.Store(s.handshakeMs)
 
 	s.epochMu.Lock()
 	s.masterSecret = master
@@ -1156,7 +1166,6 @@ func (s *ClientSession) dialEdgeControl(ctx context.Context, tryH3 bool, mode by
 		s.pqActive = pqAct
 		s.pqLevel = hsState.PQLevel
 		s.handshakeMs = time.Since(t0).Milliseconds()
-		s.rttMs.Store(s.handshakeMs)
 
 		s.epochMu.Lock()
 		s.masterSecret = master
@@ -1588,6 +1597,9 @@ func (s *ClientSession) pickAdaptiveH3LaneFor(ep carrier.Endpoint, host, port st
 		return 0
 	}
 	totalBulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
+	if nowNs < s.h3PreferLane1UntilNs.Load() && s.laneBulk[1].Load() == 0 {
+		return 1
+	}
 	if totalBulk == 0 && s.activeStreams.Load() <= 2 {
 		return 0
 	}
@@ -1628,6 +1640,34 @@ func (s *ClientSession) ensureH2LanePrewarmed(ep carrier.Endpoint) {
 	})
 }
 
+func (s *ClientSession) sampleQUICLossFor(ep carrier.Endpoint, host, port string, gen uint64) {
+	if s == nil || s.hybridBrain == nil || s.directMode || !s.useH3.Load() {
+		return
+	}
+	var sent, lost uint64
+	if !s.splitDomain {
+		s.ctrlMu.Lock()
+		cp := s.ctrl
+		var hl *carrier.SharedH3Lease
+		if cp != nil {
+			hl = cp.h3Lease
+		}
+		s.ctrlMu.Unlock()
+		if hl != nil {
+			if qc := hl.QUICConn(); qc != nil {
+				st := qc.ConnectionStats()
+				sent = st.PacketsSent
+				lost = st.PacketsLost
+			}
+		}
+	}
+	if st, ok := carrier.SharedH3LaneConnStats(ep, host, port, 0); ok && st.PacketsSent > sent {
+		sent = st.PacketsSent
+		lost = st.PacketsLost
+	}
+	s.hybridBrain.UpdateQUICLossForGen(gen, sent, lost)
+}
+
 func (s *ClientSession) pickAdaptiveH2Lane() int {
 	return s.pickAdaptiveH2LaneFor(s.currentEndpoint(), s.host, s.port, s.isCleartext)
 }
@@ -1666,7 +1706,7 @@ func (s *ClientSession) pickAdaptiveH2LaneFor(ep carrier.Endpoint, host, port st
 	// idle, reuse the most recently warmed clean-EOF bulk H2 lane so sequential downloads skip
 	// cold IW10 slow-start. Aborted/!cleanEOF streams are NOT penalized; they simply keep the
 	// existing round-robin tie-breaker below to dodge draining SO_SNDBUF queues.
-	if h2CWNDReuseEnabled.Load() && h2Bulk == 0 {
+	if s.h2CWNDReuseActive() && h2Bulk == 0 {
 		if lastAt := s.h2WarmCWNDAtNs.Load(); lastAt > 0 && nowNs-lastAt <= int64(h2CWNDReuseTTL) {
 			wl := int(s.h2WarmCWNDLane.Load())
 			warms := [4]bool{warm0, warm1, warm2, warm3}
@@ -1728,7 +1768,8 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 		case plan.RequireH2 || !plan.AllowH3:
 			wantH3 = false
 		default:
-			useShadow := shadowProbeEnabled.Load() && !s.probeUnsupported.Load()
+			s.sampleQUICLossFor(ep, s.host, s.port, dialGen)
+			useShadow := s.shadowProbeActive() && !s.probeUnsupported.Load()
 			dec := s.hybridBrain.PickTransportWithProbe(plan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
 			wantH3 = dec.UseH3
 			if dec.ShadowProbe {
@@ -1911,7 +1952,36 @@ func (s *ClientSession) acquireSplitTransport(st *Stream, ep carrier.Endpoint, h
 	if !legPlan.Valid {
 		return nil, nil, nil, fmt.Errorf("%w (%s): %s", ErrInvalidPolicy, legPlan.ErrorCode, legPlan.ErrorMessage)
 	}
-	if legPlan.AllowH3 && (legPlan.RequireH3 || s.useH3.Load()) && !isClear {
+	wantH3 := legPlan.AllowH3 && (legPlan.RequireH3 || s.useH3.Load()) && !isClear
+	if !isUL && wantH3 && legPlan.AllowH2 && !legPlan.RequireH3 && !legPlan.RequireH2 && legPlan.OuterPolicy != transportpolicy.OuterPreferH3 && s.hybridBrain != nil {
+		dialGen := st.netGen
+		h3Bulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
+		h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
+		h2Warm := false
+		for lane := 0; lane < 4; lane++ {
+			if carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, lane) {
+				h2Warm = true
+				break
+			}
+		}
+		if !h2Warm {
+			nowNs := time.Now().UnixNano()
+			if nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
+				s.lastH2WarmNs.Store(nowNs)
+				carrier.PrewarmSharedH2Lane(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn, 0, func() {
+					s.h2Warming.Store(false)
+				})
+			}
+		}
+		s.sampleQUICLossFor(ep, host, port, dialGen)
+		useShadow := s.shadowProbeActive() && !s.probeUnsupported.Load()
+		dec := s.hybridBrain.PickTransportWithProbe(legPlan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
+		wantH3 = dec.UseH3
+		if dec.ShadowProbe {
+			s.startShadowProbe(dialGen, dec.ShadowProbeH3)
+		}
+	}
+	if wantH3 {
 		lane := 0
 		if !isUL {
 			lane = s.pickAdaptiveH3LaneFor(ep, host, port)
@@ -2258,6 +2328,12 @@ func (s *ClientSession) ctrlReadLoop(cp *ctrlPipe, r io.Reader) {
 						}
 					}
 					s.hybridBrain.UpdateControlHealthForGen(cp.netGen, s.rttMs.Load(), s.jitterMs.Load())
+					if cp.h3Lease != nil {
+						if qc := cp.h3Lease.QUICConn(); qc != nil {
+							qst := qc.ConnectionStats()
+							s.hybridBrain.UpdateQUICLossForGen(cp.netGen, qst.PacketsSent, qst.PacketsLost)
+						}
+					}
 				}
 			}
 		case CtrlUDP:
@@ -2314,6 +2390,7 @@ func (s *ClientSession) ctrlReadLoop(cp *ctrlPipe, r io.Reader) {
 // if H3 stalls/drops mid-session (e.g. ISP UDP/443 throttling), seamlessly switches in-place to H2
 // without killing the active session or running a new ML-KEM handshake!
 func (s *ClientSession) dialEdgeResumeAdaptive(ctx context.Context, preferH3 bool) error {
+	startGen := s.netGen.Load()
 	plan := s.effectivePolicy()
 	if preferH3 && plan.AllowsH3Probe() {
 		h3Ctx, h3Cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -2321,6 +2398,9 @@ func (s *ClientSession) dialEdgeResumeAdaptive(ctx context.Context, preferH3 boo
 		h3Cancel()
 		if err == nil {
 			return nil
+		}
+		if s.netGen.Load() != startGen {
+			return context.Canceled
 		}
 		// Seamless in-place H3 -> H2 fallback only when allowed by effective policy.
 		if !s.closed.Load() && plan.AllowsH2Fallback() {
@@ -2698,8 +2778,12 @@ var ErrDirectRedialRequired = errors.New("spectra: direct mode requires session 
 func (s *ClientSession) resetRoamGeneration() {
 	newGen := s.netGen.Add(1)
 	s.rttPingSeen.Store(false)
+	s.rttMs.Store(0)
+	s.jitterMs.Store(0)
 	s.h2WarmCWNDAtNs.Store(0)
+	s.h3PreferLane1UntilNs.Store(0)
 	s.cancelShadowProbe()
+	carrier.InvalidateRecentTransportWinners()
 	s.splitUploadConfirmed.Store(false)
 	s.splitDownloadConfirmed.Store(false)
 	s.splitUploadTransport.Store("")
@@ -2868,6 +2952,18 @@ func (s *ClientSession) triggerRoamingSync(ctx context.Context, alreadyReset boo
 		return resErr
 	}
 	if s.edgeResumeFn == nil {
+		s.sendPingNow()
+		go func() {
+			t := time.NewTimer(120 * time.Millisecond)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				if !s.closed.Load() {
+					s.sendPingNow()
+				}
+			case <-s.ctx.Done():
+			}
+		}()
 		go s.openPriorityUDPLane(0)
 		go s.openPriorityUDPLane(1)
 		if !s.splitDomain && plan.AllowH3 && s.useH3.Load() {
@@ -3022,6 +3118,10 @@ func (s *ClientSession) Stats(failovers uint64) EngineStats {
 	fbReason, _ := s.h3FallbackReason.Load().(string)
 	splitULTr, _ := s.splitUploadTransport.Load().(string)
 	splitDLTr, _ := s.splitDownloadTransport.Load().(string)
+	rttMs := s.rttMs.Load()
+	if !s.rttPingSeen.Load() {
+		rttMs = 0
+	}
 	plan := s.effectivePolicy()
 	return EngineStats{
 		Endpoint:               epName,
@@ -3035,7 +3135,7 @@ func (s *ClientSession) Stats(failovers uint64) EngineStats {
 		RatchetEpoch:           epNum,
 		HandshakeMs:            s.handshakeMs,
 		ActiveStreams:          activeStreams,
-		RTTMs:                  s.rttMs.Load(),
+		RTTMs:                  rttMs,
 		JitterMs:               s.jitterMs.Load(),
 		TxBytes:                s.txBytes.Load(),
 		RxBytes:                s.rxBytes.Load(),

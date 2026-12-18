@@ -123,8 +123,11 @@ type Stream struct {
 	cleanEOF             atomic.Bool
 	openFailed           atomic.Bool
 	sampleBytes          int64
-	sampleStart  time.Time
-	totalIO      atomic.Int64
+	sampleStart          time.Time
+	txWarmupBytes        int64
+	txSampleBytes        int64
+	txSampleStart        time.Time
+	totalIO              atomic.Int64
 
 	respReady chan struct{}
 	respOnce  sync.Once
@@ -459,6 +462,9 @@ func (st *Stream) ensureOpened(initialPayload []byte) (bool, error) {
 
 	// Branch 3: HTTP/3, HTTP/2, or REALITY H2 full-duplex streaming POST with 256KB buffered upload pipe
 	ap := newAsyncPipe(256 * 1024)
+	ap.SetOnRead(func(n int) {
+		st.trackStreamTxDrained(int64(n))
+	})
 	st.pipe = ap
 	st.opened = true
 	st.openedFlag.Store(true)
@@ -629,6 +635,69 @@ func (st *Stream) attachLane(isH3 bool, lane int) {
 	st.laneMu.Unlock()
 }
 
+func (st *Stream) trackStreamTxQueued(n int64) {
+	if st.isServer || st.clientSess == nil || n <= 0 {
+		return
+	}
+	tot := st.totalIO.Add(n)
+	if tot < 256*1024 {
+		return
+	}
+	st.laneMu.Lock()
+	if !st.laneClosed && !st.laneBulk {
+		st.laneBulk = true
+		if st.laneIdx >= 0 {
+			if st.laneIsH3 && st.laneIdx < 3 {
+				st.clientSess.laneBulk[st.laneIdx].Add(1)
+			} else if !st.laneIsH3 && st.laneIdx < 4 {
+				st.clientSess.h2LaneBulk[st.laneIdx].Add(1)
+			}
+		}
+	}
+	st.laneMu.Unlock()
+}
+
+const txBrainWarmupBytes = 256 * 1024
+
+func (st *Stream) trackStreamTxDrained(n int64) {
+	if st.isServer || st.clientSess == nil || st.isSplit || n <= 0 {
+		return
+	}
+	st.laneMu.Lock()
+	if st.laneClosed || st.laneIdx < 0 {
+		st.laneMu.Unlock()
+		return
+	}
+	// Skip the initial 256 KiB asyncPipe/socket burst so buffered writes never fabricate
+	// artificially inflated upload throughput samples in HybridTransportBrain.
+	if st.txWarmupBytes < txBrainWarmupBytes {
+		st.txWarmupBytes += n
+		if st.txWarmupBytes <= txBrainWarmupBytes {
+			st.laneMu.Unlock()
+			return
+		}
+		n = st.txWarmupBytes - txBrainWarmupBytes
+	}
+	if st.txSampleStart.IsZero() {
+		st.txSampleStart = time.Now()
+	}
+	st.txSampleBytes += n
+	if st.txSampleBytes >= 512*1024 {
+		elapsed := time.Since(st.txSampleStart)
+		if elapsed >= 15*time.Millisecond {
+			sb := st.txSampleBytes
+			isH3 := st.laneIsH3
+			gen := st.netGen
+			st.txSampleBytes = 0
+			st.txSampleStart = time.Now()
+			st.laneMu.Unlock()
+			st.clientSess.hybridBrain.RecordThroughputForGen(gen, isH3, sb, elapsed)
+			return
+		}
+	}
+	st.laneMu.Unlock()
+}
+
 func (st *Stream) trackStreamIO(n int64) {
 	if st.isServer || st.clientSess == nil || n <= 0 {
 		return
@@ -759,7 +828,7 @@ func (st *Stream) writeFramedBytesLocked(wire []byte, flush bool) error {
 	}
 	n, err := st.pipe.Write(wire)
 	if n > 0 {
-		st.trackStreamIO(int64(n))
+		st.trackStreamTxQueued(int64(n))
 		if st.onTx != nil {
 			st.onTx(int64(n))
 		}

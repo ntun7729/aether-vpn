@@ -19,7 +19,7 @@ const (
 	shadowProbeTimeout       = 2500 * time.Millisecond
 	shadowProbeDeferFallback = 2500 * time.Millisecond
 	shadowProbeDeferMax      = 10 * time.Second
-	shadowProbeFastMbps      = 20.0
+	shadowProbeFastMbps      = 8.0
 	shadowProbeWarmupBytes   = 128 * 1024
 	shadowProbeMidBytes      = 256 * 1024
 	h2CWNDReuseTTL           = 10 * time.Second
@@ -76,6 +76,63 @@ func SetShadowProbeBytes(n int) {
 	shadowProbeBytes.Store(int32(n))
 }
 
+// Per-session override encoding: 0 = inherit package/env default, 1 = force off, 2 = force on.
+const (
+	flagInherit int32 = 0
+	flagOff     int32 = 1
+	flagOn      int32 = 2
+)
+
+func encodeFlagOverride(v *bool) int32 {
+	if v == nil {
+		return flagInherit
+	}
+	if *v {
+		return flagOn
+	}
+	return flagOff
+}
+
+// SetShadowProbeOverride sets a per-session override (nil inherits package/env default).
+func (s *ClientSession) SetShadowProbeOverride(enabled *bool) {
+	if s == nil {
+		return
+	}
+	s.shadowProbeMode.Store(encodeFlagOverride(enabled))
+}
+
+// SetH2CWNDReuseOverride sets a per-session override (nil inherits package/env default).
+func (s *ClientSession) SetH2CWNDReuseOverride(enabled *bool) {
+	if s == nil {
+		return
+	}
+	s.h2CWNDReuseMode.Store(encodeFlagOverride(enabled))
+}
+
+func (s *ClientSession) shadowProbeActive() bool {
+	if s != nil {
+		switch s.shadowProbeMode.Load() {
+		case flagOff:
+			return false
+		case flagOn:
+			return true
+		}
+	}
+	return shadowProbeEnabled.Load()
+}
+
+func (s *ClientSession) h2CWNDReuseActive() bool {
+	if s != nil {
+		switch s.h2CWNDReuseMode.Load() {
+		case flagOff:
+			return false
+		case flagOn:
+			return true
+		}
+	}
+	return h2CWNDReuseEnabled.Load()
+}
+
 func (s *ClientSession) activeBulkCount() int32 {
 	return s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load() +
 		s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
@@ -106,13 +163,26 @@ func (s *ClientSession) cancelShadowProbe() {
 // or stale outer transport while live user traffic continues uninterrupted on the known-good path.
 // If another bulk download is actively saturating the shared radio/bottleneck, the probe is
 // deferred to the next idle gap (detachLane) with a bounded fallback timer.
+func (s *ClientSession) shadowProbeTarget() (carrier.Endpoint, string, string, bool, string) {
+	if s.splitDomain {
+		_, dlEp := s.currentSplitEndpoints()
+		return dlEp, s.dlHost, s.dlPort, s.dlCleartext, s.nextEdgeURLFor(s.dlBaseURL, dlEp)
+	}
+	ep := s.currentEndpoint()
+	return ep, s.host, s.port, s.isCleartext, s.nextEdgeURL()
+}
+
 func (s *ClientSession) startShadowProbe(gen uint64, probeH3 bool) {
-	if s.closed.Load() || s.directMode || s.splitDomain || s.probeUnsupported.Load() || s.netGen.Load() != gen {
+	if s.closed.Load() || s.directMode || s.probeUnsupported.Load() || s.netGen.Load() != gen {
 		s.hybridBrain.FinishShadowProbeForGen(gen)
 		return
 	}
+	ep, host, _, isClear, _ := s.shadowProbeTarget()
 	plan := s.effectivePolicy()
-	if (probeH3 && (!plan.AllowsH3Probe() || !s.useH3.Load())) || (!probeH3 && !plan.AllowH2) {
+	if s.splitDomain {
+		plan = resolveSpectraLegPlan(plan, ep, host, isClear)
+	}
+	if (probeH3 && (!plan.AllowsH3Probe() || !s.useH3.Load() || isClear)) || (!probeH3 && !plan.AllowH2) {
 		s.hybridBrain.FinishShadowProbeForGen(gen)
 		return
 	}
@@ -159,7 +229,7 @@ func (s *ClientSession) flushPendingShadowProbe(force bool) {
 	}
 	gen := s.probePendingGen
 	probeH3 := s.probePendingH3
-	// When the fallback timer fires while a stream is still actively cruising fast (>=20 Mbps),
+	// When the fallback timer fires while a stream is still actively cruising fast (>=8 Mbps),
 	// keep deferring up to shadowProbeDeferMax (10s) so healthy multi-second downloads finish
 	// without radio contention. Slow/stalled transfers (<20 Mbps) still trigger at 2.5s.
 	if force && (s.activeStreams.Load() > 0 || s.activeBulkCount() > 0) && time.Since(s.probePendingSince) < shadowProbeDeferMax {
@@ -249,16 +319,36 @@ func (s *ClientSession) runShadowProbe(ctx context.Context, gen uint64, probeH3 
 		return
 	}
 
-	ep := s.currentEndpoint()
+	ep, host, port, isClear, targetURL := s.shadowProbeTarget()
 	var rt http.RoundTripper
 	var h3Lease *carrier.SharedH3Lease
 	var h2Lease *carrier.SharedH2Lease
+	var h3ProbeLane int
+	var h3RecoveryProbe bool
+	var prevH3Mbps float64
 	if probeH3 {
 		lane := 0
-		if carrier.IsSharedH3LaneWarm(ep, s.host, s.port, MaxStreamsPerSharedConn, 1) {
+		if p, ok := s.hybridBrain.LastMbpsForGen(gen, true); ok {
+			prevH3Mbps = p
+			if p < 20.0 {
+				h3RecoveryProbe = true
+			}
+		}
+		if !h3RecoveryProbe {
+			if st0, ok := carrier.SharedH3LaneConnStats(ep, host, port, 0); ok && st0.PacketsLost >= 2 {
+				h3RecoveryProbe = true
+			}
+		}
+		if h3RecoveryProbe {
+			// Evict any idle loss-scarred lane 1 so recovery probing gets a fresh quic-go
+			// NewReno ssthresh/CWND instead of crawling on the old control lane 0.
+			carrier.EvictIdleSharedH3Lane(ep, host, port, 1)
+			lane = 1
+		} else if carrier.IsSharedH3LaneWarm(ep, host, port, MaxStreamsPerSharedConn, 1) {
 			lane = 1
 		}
-		l, lerr := carrier.AcquireSharedH3Lane(ctx, ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
+		h3ProbeLane = lane
+		l, lerr := carrier.AcquireSharedH3Lane(ctx, ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		if lerr != nil {
 			if s.netGen.Load() == gen && !s.closed.Load() {
 				s.edgeMetrics.recordShadowProbeStart(true)
@@ -270,8 +360,8 @@ func (s *ClientSession) runShadowProbe(ctx context.Context, gen uint64, probeH3 
 		h3Lease = l
 		rt = l
 	} else {
-		h2Lane := s.pickAdaptiveH2Lane()
-		l := carrier.AcquireSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
+		h2Lane := s.pickAdaptiveH2LaneFor(ep, host, port, isClear)
+		l := carrier.AcquireSharedH2Lane(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
 		h2Lease = l
 		rt = l
 	}
@@ -284,7 +374,7 @@ func (s *ClientSession) runShadowProbe(ctx context.Context, gen uint64, probeH3 
 		}
 	}()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.nextEdgeURL(), bytes.NewReader(envWire))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(envWire))
 	if err != nil {
 		return
 	}
@@ -438,6 +528,9 @@ func (s *ClientSession) runShadowProbe(ctx context.Context, gen uint64, probeH3 
 						effectiveMbps = capped
 					}
 				}
+			}
+			if probeH3 && h3RecoveryProbe && h3ProbeLane == 1 && !stalled && effectiveMbps > prevH3Mbps*1.15 {
+				s.h3PreferLane1UntilNs.Store(doneAt.Add(45 * time.Second).UnixNano())
 			}
 			s.hybridBrain.RecordProbeMbpsForGen(gen, probeH3, effectiveMbps, stalled)
 			return

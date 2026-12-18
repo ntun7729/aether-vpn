@@ -193,6 +193,11 @@ type ClientSession struct {
 	probePendingH3          bool
 	probePendingSince       time.Time
 	probePendingTimer       *time.Timer
+	h2WarmCWNDLane          atomic.Int32
+	h2WarmCWNDAtNs          atomic.Int64
+	h3PreferLane1UntilNs    atomic.Int64
+	shadowProbeMode         atomic.Int32
+	h2CWNDReuseMode         atomic.Int32
 	shadowProbesStartedH3   atomic.Uint64
 	shadowProbesStartedH2   atomic.Uint64
 	shadowProbesSucceeded   atomic.Uint64
@@ -481,6 +486,15 @@ func DialSession(
 		}
 	}
 
+	if splitDom {
+		sess.hybridBrain.SetRouteKey(fmt.Sprintf("quanta|%s:%s|%s|%s|%s",
+			strings.ToLower(dlHost), dlPort, strings.ToLower(carrier.EffectiveSNI(dlEp, dlHost)),
+			strings.TrimSpace(dlEp.ResolveIP), strings.TrimSpace(dlEp.BindInterface)))
+	} else {
+		sess.hybridBrain.SetRouteKey(fmt.Sprintf("quanta|%s:%s|%s|%s|%s",
+			strings.ToLower(host), port, strings.ToLower(carrier.EffectiveSNI(ep, host)),
+			strings.TrimSpace(ep.ResolveIP), strings.TrimSpace(ep.BindInterface)))
+	}
 	candidates := plan.CandidateTryH3()
 	var lastErr error
 	var sawEdgeReject bool
@@ -634,7 +648,11 @@ func (s *ClientSession) dataURL() string {
 
 func (s *ClientSession) probeURL() string {
 	ep := s.currentEndpoint()
-	u := s.baseURL
+	return s.probeURLFor(s.baseURL, ep)
+}
+
+func (s *ClientSession) probeURLFor(base string, ep carrier.Endpoint) string {
+	u := base
 	if ep.TOTPEnabled {
 		u = carrier.RefreshTOTPURL(u, ep, "/q")
 	}
@@ -911,6 +929,9 @@ func (s *ClientSession) pickAdaptiveH3Lane() int {
 		return 0
 	}
 	totalBulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
+	if nowNs < s.h3PreferLane1UntilNs.Load() && s.laneBulk[1].Load() == 0 {
+		return 1
+	}
 	if totalBulk == 0 && s.activeStreams.Load() <= 2 {
 		return 0
 	}
@@ -951,12 +972,43 @@ func (s *ClientSession) ensureH2LanePrewarmed(ep carrier.Endpoint) {
 	})
 }
 
+func (s *ClientSession) sampleQUICLossFor(ep carrier.Endpoint, host, port string, gen uint64) {
+	if s == nil || s.hybridBrain == nil || !s.useH3.Load() {
+		return
+	}
+	var sent, lost uint64
+	if !s.splitDomain {
+		s.ctrlMu.Lock()
+		cp := s.ctrl
+		var hl *carrier.SharedH3Lease
+		if cp != nil {
+			hl = cp.h3Lease
+		}
+		s.ctrlMu.Unlock()
+		if hl != nil {
+			if qc := hl.QUICConn(); qc != nil {
+				st := qc.ConnectionStats()
+				sent = st.PacketsSent
+				lost = st.PacketsLost
+			}
+		}
+	}
+	if st, ok := carrier.SharedH3LaneConnStats(ep, host, port, 0); ok && st.PacketsSent > sent {
+		sent = st.PacketsSent
+		lost = st.PacketsLost
+	}
+	s.hybridBrain.UpdateQUICLossForGen(gen, sent, lost)
+}
+
 func (s *ClientSession) pickAdaptiveH2Lane() int {
-	ep := s.currentEndpoint()
-	warm0 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0)
-	warm1 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1)
-	warm2 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 2)
-	warm3 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 3)
+	return s.pickAdaptiveH2LaneFor(s.currentEndpoint(), s.host, s.port, s.isCleartext)
+}
+
+func (s *ClientSession) pickAdaptiveH2LaneFor(ep carrier.Endpoint, host, port string, isClear bool) int {
+	warm0 := carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, 0)
+	warm1 := carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, 1)
+	warm2 := carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, 2)
+	warm3 := carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, 3)
 
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
 	active := s.activeStreams.Load()
@@ -970,8 +1022,8 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 				s.h2Warming.Store(false)
 			}
 		}
-		carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 2, onDone)
-		carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 3, onDone)
+		carrier.PrewarmSharedH2Lane(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn, 2, onDone)
+		carrier.PrewarmSharedH2Lane(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn, 3, onDone)
 	}
 
 	cands := [4]bool{
@@ -979,6 +1031,15 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 		warm1 || !warm0 || s.h2LaneStreams[0].Load() > 0 || s.h2LaneBulk[0].Load() > 0,
 		warm2 || h2Bulk > 0 || active >= 2,
 		warm3 || h2Bulk > 0 || active >= 3,
+	}
+	if s.h2CWNDReuseActive() && h2Bulk == 0 {
+		if lastAt := s.h2WarmCWNDAtNs.Load(); lastAt > 0 && nowNs-lastAt <= int64(h2CWNDReuseTTL) {
+			wl := int(s.h2WarmCWNDLane.Load())
+			warms := [4]bool{warm0, warm1, warm2, warm3}
+			if wl >= 0 && wl < 4 && cands[wl] && warms[wl] && s.h2LaneStreams[wl].Load() == 0 && s.h2LaneBulk[wl].Load() == 0 {
+				return wl
+			}
+		}
 	}
 	start := int(s.h2LaneRR.Add(1) % 4)
 	bestLane := 0
@@ -1024,7 +1085,8 @@ func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.E
 		wantH3 = false
 	default:
 		dialGen := s.netGen.Load()
-		useShadow := shadowProbeEnabled.Load() && !s.probeUnsupported.Load()
+		s.sampleQUICLossFor(ep, s.host, s.port, dialGen)
+		useShadow := s.shadowProbeActive() && !s.probeUnsupported.Load()
 		dec := s.hybridBrain.PickTransportWithProbe(plan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
 		wantH3 = dec.UseH3
 		if dec.ShadowProbe {
@@ -1089,7 +1151,36 @@ func (s *ClientSession) acquireSplitLease(ctx context.Context, isUL bool) (strin
 		return "", ep, nil, nil, fmt.Errorf("%w (%s): %s", ErrInvalidPolicy, legPlan.ErrorCode, legPlan.ErrorMessage)
 	}
 	reqURL := carrier.RefreshTOTPURL(base, ep, "/q") + "?m=" + modeQ
-	if legPlan.AllowH3 && (legPlan.RequireH3 || s.useH3.Load()) && !isClear {
+	wantH3 := legPlan.AllowH3 && (legPlan.RequireH3 || s.useH3.Load()) && !isClear
+	if !isUL && wantH3 && legPlan.AllowH2 && !legPlan.RequireH3 && !legPlan.RequireH2 && legPlan.OuterPolicy != transportpolicy.OuterPreferH3 && s.hybridBrain != nil {
+		dialGen := s.netGen.Load()
+		h3Bulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
+		h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
+		h2Warm := false
+		for lane := 0; lane < 4; lane++ {
+			if carrier.IsSharedH2LaneWarm(ep, host, port, isClear, MaxStreamsPerSharedConn, lane) {
+				h2Warm = true
+				break
+			}
+		}
+		if !h2Warm && s.acquireH2SplitFn == nil {
+			nowNs := time.Now().UnixNano()
+			if nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
+				s.lastH2WarmNs.Store(nowNs)
+				carrier.PrewarmSharedH2Lane(ep, host, port, isClear, s.dialTimeout, MaxStreamsPerSharedConn, 0, func() {
+					s.h2Warming.Store(false)
+				})
+			}
+		}
+		s.sampleQUICLossFor(ep, host, port, dialGen)
+		useShadow := s.shadowProbeActive() && !s.probeUnsupported.Load()
+		dec := s.hybridBrain.PickTransportWithProbe(legPlan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
+		wantH3 = dec.UseH3
+		if dec.ShadowProbe {
+			s.startShadowProbe(dialGen, dec.ShadowProbeH3)
+		}
+	}
+	if wantH3 {
 		var h3l *carrier.SharedH3Lease
 		var err error
 		if s.acquireH3SplitFn != nil {
@@ -1288,7 +1379,11 @@ func (s *ClientSession) handleCtrlMessage(msgType byte, body []byte) {
 				pj := s.jitterMs.Load()
 				s.jitterMs.Store((pj*3 + diff) / 4)
 			}
-			s.hybridBrain.UpdateControlHealth(s.rttMs.Load(), s.jitterMs.Load())
+			gen := s.netGen.Load()
+			s.hybridBrain.UpdateControlHealthForGen(gen, s.rttMs.Load(), s.jitterMs.Load())
+			if !s.splitDomain {
+				s.sampleQUICLossFor(s.currentEndpoint(), s.host, s.port, gen)
+			}
 		}
 	case CtrlUDP:
 		if len(body) < 8 || s.onUDP == nil {
@@ -1661,7 +1756,12 @@ func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
 		return ErrSessionClosed
 	}
 	newGen := s.netGen.Add(1)
+	s.rttMs.Store(0)
+	s.jitterMs.Store(0)
+	s.h2WarmCWNDAtNs.Store(0)
+	s.h3PreferLane1UntilNs.Store(0)
 	s.cancelShadowProbe()
+	carrier.InvalidateRecentTransportWinners()
 	s.splitUploadConfirmed.Store(false)
 	s.splitDownloadConfirmed.Store(false)
 	s.splitUploadTransport.Store("")
@@ -1681,6 +1781,12 @@ func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
 		return err
 	}
 	if !s.closed.Load() && !s.splitDomain {
+		_ = s.sendPingNow()
+		time.AfterFunc(120*time.Millisecond, func() {
+			if !s.closed.Load() {
+				_ = s.sendPingNow()
+			}
+		})
 		ep := s.currentEndpoint()
 		plan := s.effectivePolicy()
 		if s.useH3.Load() && plan.AllowH3 {

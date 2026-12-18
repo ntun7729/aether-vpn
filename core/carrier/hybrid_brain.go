@@ -37,7 +37,37 @@ type HybridTransportBrain struct {
 	h2LossStreak        int
 	h3PeakMbps          float64
 	h2PeakMbps          float64
+	routeKey            string
+	h3EarlyLoss         bool
 	nowFn               func() time.Time
+}
+
+const (
+	recentWinnerTTL     = 5 * time.Minute
+	recentWinnerMaxKeys = 64
+	earlyQUICMinSent    = 20
+	earlyQUICMinLost    = 2
+	earlyQUICLossRatio  = 0.008
+	earlyQUICClearSent  = 200
+	earlyQUICClearRatio = 0.003
+)
+
+type recentWinnerEntry struct {
+	useH3     bool
+	updatedAt time.Time
+}
+
+var (
+	recentWinnerMu sync.Mutex
+	recentWinners  = make(map[string]recentWinnerEntry)
+)
+
+// InvalidateRecentTransportWinners clears all cached cross-reconnect transport hints.
+// Call on network roaming so an old Wi-Fi/cellular link never biases a new network.
+func InvalidateRecentTransportWinners() {
+	recentWinnerMu.Lock()
+	clear(recentWinners)
+	recentWinnerMu.Unlock()
 }
 
 // TransportDecision describes which outer transport a live data stream should use and
@@ -58,6 +88,74 @@ func (b *HybridTransportBrain) now() time.Time {
 
 func NewHybridTransportBrain() *HybridTransportBrain {
 	return &HybridTransportBrain{}
+}
+
+// SetRouteKey enables TTL-bounded cross-reconnect recent-winner hints keyed by a non-secret
+// endpoint identifier (e.g. "spectra|host:port|sni|resolveIP|iface"). Leave empty to disable.
+func (b *HybridTransportBrain) SetRouteKey(key string) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.routeKey = strings.TrimSpace(key)
+	b.mu.Unlock()
+}
+
+func (b *HybridTransportBrain) recordRecentWinnerLocked(now time.Time, useH3 bool) {
+	if b.routeKey == "" {
+		return
+	}
+	recentWinnerMu.Lock()
+	if len(recentWinners) >= recentWinnerMaxKeys {
+		for k, v := range recentWinners {
+			if now.Sub(v.updatedAt) > recentWinnerTTL || v.updatedAt.After(now.Add(time.Minute)) {
+				delete(recentWinners, k)
+			}
+		}
+		if len(recentWinners) >= recentWinnerMaxKeys {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range recentWinners {
+				if oldestKey == "" || v.updatedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.updatedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(recentWinners, oldestKey)
+			}
+		}
+	}
+	recentWinners[b.routeKey] = recentWinnerEntry{useH3: useH3, updatedAt: now}
+	recentWinnerMu.Unlock()
+}
+
+func (b *HybridTransportBrain) lookupRecentWinnerLocked(now time.Time) (bool, bool) {
+	if b.routeKey == "" {
+		return false, false
+	}
+	recentWinnerMu.Lock()
+	e, ok := recentWinners[b.routeKey]
+	if ok && (now.Sub(e.updatedAt) > recentWinnerTTL || e.updatedAt.After(now.Add(time.Minute))) {
+		delete(recentWinners, b.routeKey)
+		ok = false
+	}
+	recentWinnerMu.Unlock()
+	if !ok {
+		return false, false
+	}
+	return e.useH3, true
+}
+
+func (b *HybridTransportBrain) maybeUpdateRecentWinnerLocked(now time.Time) {
+	if b.routeKey == "" || b.h2Samples == 0 || b.h3Samples == 0 {
+		return
+	}
+	if b.h2Mbps > b.h3Mbps*1.35 {
+		b.recordRecentWinnerLocked(now, false)
+	} else if b.h3Mbps > b.h2Mbps*1.35 {
+		b.recordRecentWinnerLocked(now, true)
+	}
 }
 
 // Generation returns the current network generation observed by this brain.
@@ -101,6 +199,12 @@ func (b *HybridTransportBrain) ResetForGeneration(gen uint64) {
 		b.h2LossStreak = 0
 		b.h3PeakMbps = 0
 		b.h2PeakMbps = 0
+		b.h3EarlyLoss = false
+		if b.routeKey != "" {
+			recentWinnerMu.Lock()
+			delete(recentWinners, b.routeKey)
+			recentWinnerMu.Unlock()
+		}
 	}
 	b.mu.Unlock()
 }
@@ -117,6 +221,25 @@ func (b *HybridTransportBrain) UpdateControlHealthForGen(gen uint64, rttMs, jitt
 	if gen == b.gen {
 		b.ctrlRTTMs = rttMs
 		b.ctrlJitMs = jitterMs
+	}
+	b.mu.Unlock()
+}
+
+// UpdateQUICLossForGen ingests cumulative lock-free QUIC packet counters (e.g. from
+// quic.ConnectionStats) for gen so cold-start selection can prefer warm H2 on UDP-lossy links
+// before sacrificing the first bulk download.
+func (b *HybridTransportBrain) UpdateQUICLossForGen(gen, packetsSent, packetsLost uint64) {
+	if b == nil || packetsSent < earlyQUICMinSent {
+		return
+	}
+	ratio := float64(packetsLost) / float64(packetsSent)
+	b.mu.Lock()
+	if gen == b.gen {
+		if packetsLost >= earlyQUICMinLost && ratio >= earlyQUICLossRatio {
+			b.h3EarlyLoss = true
+		} else if b.h3EarlyLoss && packetsSent >= earlyQUICClearSent && ratio < earlyQUICClearRatio {
+			b.h3EarlyLoss = false
+		}
 	}
 	b.mu.Unlock()
 }
@@ -243,6 +366,7 @@ func (b *HybridTransportBrain) RecordThroughputForGen(gen uint64, isH3 bool, byt
 			b.maybeWakeAlternateLocked(now, false)
 		}
 	}
+	b.maybeUpdateRecentWinnerLocked(now)
 	b.mu.Unlock()
 }
 
@@ -289,6 +413,9 @@ func (b *HybridTransportBrain) RecordProbeMbpsForGen(gen uint64, isH3 bool, mbps
 			}
 		} else {
 			b.h3LossStreak = 0
+			if !stalled && b.h2Samples > 0 && b.h3Mbps > b.h2Mbps*1.15 {
+				b.h3EarlyLoss = false
+			}
 		}
 	} else {
 		if b.h2Samples == 0 || b.h2Mbps <= 0 || b.h2LastAt.IsZero() || now.Sub(b.h2LastAt) >= 25*time.Second || stalled {
@@ -312,6 +439,7 @@ func (b *HybridTransportBrain) RecordProbeMbpsForGen(gen uint64, isH3 bool, mbps
 			b.h2LossStreak = 0
 		}
 	}
+	b.maybeUpdateRecentWinnerLocked(now)
 	b.mu.Unlock()
 }
 
@@ -361,6 +489,7 @@ func (b *HybridTransportBrain) RecordProbeTimeoutForGen(gen uint64, isH3 bool, b
 			b.h2LossStreak++
 		}
 	}
+	b.maybeUpdateRecentWinnerLocked(now)
 	b.mu.Unlock()
 }
 
@@ -463,6 +592,9 @@ func (b *HybridTransportBrain) PickTransport(alpnMode string, h3Available, h2War
 	// Never let an expired pre-dial socket (sharedH2PreDialTTL) permanently lock traffic onto a
 	// measured slow H3 path or block switching back to a proven-faster H2 winner.
 	if !h2Warm && b.h3Samples == 0 && b.h2Samples == 0 {
+		if winH3, ok := b.lookupRecentWinnerLocked(now); ok && !winH3 {
+			return false
+		}
 		return true
 	}
 
@@ -489,7 +621,10 @@ func (b *HybridTransportBrain) PickTransport(alpnMode string, h3Available, h2War
 	// On jittery / lossy mobile links (jitter >= 6ms), prefer Multi-Lane Kernel-TCP H2 upfront;
 	// on clean low-jitter links, keep Express on H3 unless H3 already has a bulk stream running.
 	if b.h3Samples == 0 && b.h2Samples == 0 {
-		if b.ctrlJitMs >= 6 {
+		if b.ctrlJitMs >= 6 || b.h3EarlyLoss {
+			return false
+		}
+		if winH3, ok := b.lookupRecentWinnerLocked(now); ok && !winH3 {
 			return false
 		}
 		if h3Bulk > 0 && h2Bulk == 0 {
@@ -580,12 +715,16 @@ func (b *HybridTransportBrain) PickTransportWithProbe(alpnMode string, h3Availab
 	// on H3 so it never blocks on a cold TCP dial, and schedule a deferred H2 shadow probe.
 	// Once H3 has been measured (or H2 is already proven faster), never let !h2Warm trap on H3.
 	if !h2Warm && b.h3Samples == 0 && b.h2Samples == 0 {
+		useH3 := true
+		if winH3, ok := b.lookupRecentWinnerLocked(now); ok && !winH3 {
+			useH3 = false
+		}
 		if !b.shadowProbeInFlight && now.Sub(b.lastProbe) >= 3*time.Second {
 			b.lastProbe = now
 			b.shadowProbeInFlight = true
-			return TransportDecision{UseH3: true, ShadowProbe: true, ShadowProbeH3: false}
+			return TransportDecision{UseH3: useH3, ShadowProbe: true, ShadowProbeH3: !useH3}
 		}
-		return TransportDecision{UseH3: true}
+		return TransportDecision{UseH3: useH3}
 	}
 
 	// Unmeasured H2 while H3 already has samples: keep live user stream on H3 (unless high jitter)
@@ -620,7 +759,9 @@ func (b *HybridTransportBrain) PickTransportWithProbe(alpnMode string, h3Availab
 	//   and shadow-probe H2 in the background so File 2 is never sacrificed to a slower path.
 	if b.h3Samples == 0 && b.h2Samples == 0 {
 		useH3 := true
-		if b.ctrlJitMs >= 6 || (h3Bulk > 0 && h2Bulk == 0) {
+		if b.ctrlJitMs >= 6 || b.h3EarlyLoss || (h3Bulk > 0 && h2Bulk == 0) {
+			useH3 = false
+		} else if winH3, ok := b.lookupRecentWinnerLocked(now); ok && !winH3 {
 			useH3 = false
 		}
 		if !b.shadowProbeInFlight && now.Sub(b.lastProbe) >= 3*time.Second {

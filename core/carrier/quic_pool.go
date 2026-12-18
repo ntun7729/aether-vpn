@@ -348,6 +348,69 @@ func IsSharedH3LaneWarm(ep Endpoint, host, port string, maxStreams int, lane int
 	return false
 }
 
+// SharedH3LaneConnStats returns lock-free quic.ConnectionStats for the first healthy pooled
+// QUIC/HTTP3 connection on lane without dialing or acquiring a lease.
+func SharedH3LaneConnStats(ep Endpoint, host, port string, lane int) (quic.ConnectionStats, bool) {
+	if lane < 0 {
+		lane = 0
+	}
+	key := sharedH3KeyLane(ep, host, port, lane)
+	sharedH3Mu.Lock()
+	defer sharedH3Mu.Unlock()
+	for _, c := range sharedH3Conns[key] {
+		c.mu.Lock()
+		qc := c.qc
+		ok := qc != nil && !c.broken && !c.closed.Load() && qc.Context().Err() == nil
+		c.mu.Unlock()
+		if ok {
+			return qc.ConnectionStats(), true
+		}
+	}
+	return quic.ConnectionStats{}, false
+}
+
+// EvictIdleSharedH3Lane closes and removes any idle (refs == 0) pooled QUIC/HTTP3 connections
+// on lane so a recovery shadow probe can obtain a fresh congestion window / ssthresh without
+// disturbing active streams or the control connection on lane 0.
+func EvictIdleSharedH3Lane(ep Endpoint, host, port string, lane int) {
+	if lane <= 0 {
+		return
+	}
+	key := sharedH3KeyLane(ep, host, port, lane)
+	var toClose []*sharedH3Conn
+	sharedH3Mu.Lock()
+	list := sharedH3Conns[key]
+	if len(list) > 0 {
+		keep := list[:0]
+		for _, c := range list {
+			c.mu.Lock()
+			if c.refs == 0 && !c.closed.Load() {
+				c.closed.Store(true)
+				if c.idleTimer != nil {
+					c.idleTimer.Stop()
+					c.idleTimer = nil
+				}
+				toClose = append(toClose, c)
+			} else {
+				keep = append(keep, c)
+			}
+			c.mu.Unlock()
+		}
+		for i := len(keep); i < len(list); i++ {
+			list[i] = nil
+		}
+		if len(keep) == 0 {
+			delete(sharedH3Conns, key)
+		} else {
+			sharedH3Conns[key] = keep
+		}
+	}
+	sharedH3Mu.Unlock()
+	for _, c := range toClose {
+		c.finishClose()
+	}
+}
+
 // AcquireSharedH3Lane returns a leased stream slot on a specific numbered QUIC/HTTP3 connection lane (0, 1, ...)
 // for the target endpoint, isolating independent congestion windows across parallel streams and UL/DL carriers.
 func AcquireSharedH3Lane(ctx context.Context, ep Endpoint, host, port string, timeout time.Duration, maxStreams int, lane int) (*SharedH3Lease, error) {

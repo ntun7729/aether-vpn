@@ -236,3 +236,88 @@ func TestHybridTransportBrainDoesNotTrapOnH3WhenH2WarmExpires(t *testing.T) {
 		t.Fatalf("expired h2Warm overrode proven-faster H2 winner in PickTransportWithProbe: %+v", decWin)
 	}
 }
+
+func TestHybridBrainRecentWinnerHintTTLAndRoamInvalidation(t *testing.T) {
+	InvalidateRecentTransportWinners()
+	t.Cleanup(InvalidateRecentTransportWinners)
+
+	now := time.Unix(1_700_000_000, 0)
+	const key = "spectra|edge.test:443|edge.test||eth0"
+
+	b1 := NewHybridTransportBrain()
+	b1.nowFn = func() time.Time { return now }
+	b1.SetRouteKey(key)
+	// Narrow win (<1.35x) must NOT write a recent-winner hint.
+	b1.RecordThroughput(true, 10*1024*1024, time.Second)          // ~83.9 Mbps
+	b1.RecordThroughput(false, 12*1024*1024, time.Second)         // ~100.7 Mbps (1.20x)
+
+	b2 := NewHybridTransportBrain()
+	b2.nowFn = func() time.Time { return now }
+	b2.SetRouteKey(key)
+	if !b2.PickTransport("adaptive", true, true, 0, 0, 0) {
+		t.Fatal("expected narrow (<1.35x) H2 win not to bias cold H3 start")
+	}
+
+	// Clear H2 win (>=1.35x) records hint so a fresh reconnect starts on H2 (even if H2 is cold)
+	// and schedules an H3 shadow probe instead of sacrificing File 1.
+	b1.RecordProbeMbpsForGen(0, true, 5.0, true)
+	b3 := NewHybridTransportBrain()
+	b3.nowFn = func() time.Time { return now.Add(10 * time.Second) }
+	b3.SetRouteKey(key)
+	dec := b3.PickTransportWithProbe("adaptive", true, false, 0, 0, 0, true)
+	if dec.UseH3 || !dec.ShadowProbe || !dec.ShadowProbeH3 {
+		t.Fatalf("expected fresh reconnect to use cached H2 winner and shadow-probe H3, got %+v", dec)
+	}
+	b3.FinishShadowProbeForGen(0)
+
+	// TTL expiry (5m) restores neutral cold start.
+	b4 := NewHybridTransportBrain()
+	b4.nowFn = func() time.Time { return now.Add(recentWinnerTTL + time.Second) }
+	b4.SetRouteKey(key)
+	if !b4.PickTransport("adaptive", true, true, 0, 0, 0) {
+		t.Fatal("expected expired recent-winner hint to be ignored")
+	}
+
+	// Re-record and verify ResetForGeneration clears the cached route key on roam.
+	b1.RecordProbeMbpsForGen(0, true, 4.0, true)
+	b1.ResetForGeneration(1)
+	b5 := NewHybridTransportBrain()
+	b5.nowFn = func() time.Time { return now.Add(2 * time.Second) }
+	b5.SetRouteKey(key)
+	if !b5.PickTransport("adaptive", true, true, 0, 0, 0) {
+		t.Fatal("expected ResetForGeneration to clear cached recent-winner hint for route key")
+	}
+}
+
+func TestHybridBrainEarlyQUICLossSignal(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := NewHybridTransportBrain()
+	b.nowFn = func() time.Time { return now }
+
+	// Below minimum packet threshold or single lost packet must NOT trigger early loss.
+	b.UpdateQUICLossForGen(0, 10, 1)
+	b.UpdateQUICLossForGen(0, 200, 1) // 0.5% < 0.8% and < 2 lost
+	if !b.PickTransport("adaptive", true, true, 0, 0, 0) {
+		t.Fatal("expected low/insufficient QUIC loss counters not to flip cold start off H3")
+	}
+
+	// Stale generation must be ignored.
+	b.UpdateQUICLossForGen(99, 50, 5)
+	if !b.PickTransport("adaptive", true, true, 0, 0, 0) {
+		t.Fatal("expected stale-generation QUIC loss update to be ignored")
+	}
+
+	// >=20 sent, >=2 lost, >=0.8% triggers early loss: cold start with warm H2 picks H2 and probes H3.
+	b.UpdateQUICLossForGen(0, 50, 2) // 4%
+	dec := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if dec.UseH3 || !dec.ShadowProbe || !dec.ShadowProbeH3 {
+		t.Fatalf("expected early QUIC loss to pick warm H2 and shadow-probe H3, got %+v", dec)
+	}
+	b.FinishShadowProbeForGen(0)
+
+	// Clearing after >=200 packets with <0.3% loss restores neutral start on a clean brain.
+	b.UpdateQUICLossForGen(0, 500, 1) // 0.2%
+	if !b.PickTransport("adaptive", true, true, 0, 0, 0) {
+		t.Fatal("expected recovered QUIC loss ratio (<0.3% over >=200 pkts) to clear early-loss flag")
+	}
+}

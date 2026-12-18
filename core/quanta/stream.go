@@ -99,14 +99,20 @@ type Stream struct {
 	ulH3Lease     *carrier.SharedH3Lease
 	ulH2Lease     *carrier.SharedH2Lease
 
-	laneMu      sync.Mutex
-	laneIsH3    bool
-	laneIdx     int
-	laneBulk    bool
-	laneClosed  bool
-	sampleBytes int64
-	sampleStart time.Time
-	totalIO     atomic.Int64
+	laneMu        sync.Mutex
+	laneIsH3      bool
+	laneIdx       int
+	laneBulk      bool
+	laneClosed    bool
+	netGen        uint64
+	isSplit       bool
+	cleanEOF      atomic.Bool
+	sampleBytes   int64
+	sampleStart   time.Time
+	txWarmupBytes int64
+	txSampleBytes int64
+	txSampleStart time.Time
+	totalIO       atomic.Int64
 
 	respReady    chan struct{}
 	respOnce     sync.Once
@@ -237,6 +243,7 @@ func (s *Stream) attachLane(isH3 bool, lane int) {
 	}
 	s.laneIsH3 = isH3
 	s.laneIdx = lane
+	s.netGen = s.clientSess.netGen.Load()
 	s.sampleStart = time.Now()
 	if isH3 {
 		s.clientSess.laneStreams[lane].Add(1)
@@ -247,6 +254,67 @@ func (s *Stream) attachLane(isH3 bool, lane int) {
 		s.clientSess.h2LaneStreams[lane].Add(1)
 		if s.laneBulk {
 			s.clientSess.h2LaneBulk[lane].Add(1)
+		}
+	}
+	s.laneMu.Unlock()
+}
+
+const txBrainWarmupBytes = 256 * 1024
+
+func (s *Stream) trackStreamTxQueued(n int64) {
+	if s.isServer || s.clientSess == nil || n <= 0 {
+		return
+	}
+	tot := s.totalIO.Add(n)
+	if tot < 256*1024 {
+		return
+	}
+	s.laneMu.Lock()
+	if !s.laneClosed && !s.laneBulk {
+		s.laneBulk = true
+		if s.laneIdx >= 0 {
+			if s.laneIsH3 && s.laneIdx < 3 {
+				s.clientSess.laneBulk[s.laneIdx].Add(1)
+			} else if !s.laneIsH3 && s.laneIdx < 4 {
+				s.clientSess.h2LaneBulk[s.laneIdx].Add(1)
+			}
+		}
+	}
+	s.laneMu.Unlock()
+}
+
+func (s *Stream) trackStreamTxDrained(n int64) {
+	if s.isServer || s.clientSess == nil || s.isSplit || n <= 0 {
+		return
+	}
+	s.laneMu.Lock()
+	if s.laneClosed || s.laneIdx < 0 {
+		s.laneMu.Unlock()
+		return
+	}
+	if s.txWarmupBytes < txBrainWarmupBytes {
+		s.txWarmupBytes += n
+		if s.txWarmupBytes <= txBrainWarmupBytes {
+			s.laneMu.Unlock()
+			return
+		}
+		n = s.txWarmupBytes - txBrainWarmupBytes
+	}
+	if s.txSampleStart.IsZero() {
+		s.txSampleStart = time.Now()
+	}
+	s.txSampleBytes += n
+	if s.txSampleBytes >= 512*1024 {
+		elapsed := time.Since(s.txSampleStart)
+		if elapsed >= 15*time.Millisecond {
+			sb := s.txSampleBytes
+			isH3 := s.laneIsH3
+			gen := s.netGen
+			s.txSampleBytes = 0
+			s.txSampleStart = time.Now()
+			s.laneMu.Unlock()
+			s.clientSess.hybridBrain.RecordThroughputForGen(gen, isH3, sb, elapsed)
+			return
 		}
 	}
 	s.laneMu.Unlock()
@@ -283,10 +351,11 @@ func (s *Stream) trackStreamIO(n int64) {
 			if elapsed >= 15*time.Millisecond {
 				sb := s.sampleBytes
 				isH3 := s.laneIsH3
+				gen := s.netGen
 				s.sampleBytes = 0
 				s.sampleStart = time.Now()
 				s.laneMu.Unlock()
-				s.clientSess.hybridBrain.RecordThroughput(isH3, sb, elapsed)
+				s.clientSess.hybridBrain.RecordThroughputForGen(gen, isH3, sb, elapsed)
 				return
 			}
 		}
@@ -301,6 +370,7 @@ func (s *Stream) detachLane() {
 	var finalBytes int64
 	var finalElapsed time.Duration
 	var finalH3 bool
+	var finalGen uint64
 	s.laneMu.Lock()
 	s.laneClosed = true
 	if s.laneIdx >= 0 {
@@ -308,6 +378,7 @@ func (s *Stream) detachLane() {
 			finalBytes = s.sampleBytes
 			finalElapsed = time.Since(s.sampleStart)
 			finalH3 = s.laneIsH3
+			finalGen = s.netGen
 		}
 		if s.laneIsH3 && s.laneIdx < 3 {
 			s.clientSess.laneStreams[s.laneIdx].Add(-1)
@@ -318,13 +389,19 @@ func (s *Stream) detachLane() {
 			s.clientSess.h2LaneStreams[s.laneIdx].Add(-1)
 			if s.laneBulk {
 				s.clientSess.h2LaneBulk[s.laneIdx].Add(-1)
+				if s.cleanEOF.Load() {
+					s.clientSess.h2WarmCWNDLane.Store(int32(s.laneIdx))
+					s.clientSess.h2WarmCWNDAtNs.Store(time.Now().UnixNano())
+				} else if s.clientSess.h2WarmCWNDLane.Load() == int32(s.laneIdx) {
+					s.clientSess.h2WarmCWNDAtNs.Store(0)
+				}
 			}
 		}
 		s.laneIdx = -1
 	}
 	s.laneMu.Unlock()
 	if finalBytes > 0 {
-		s.clientSess.hybridBrain.RecordThroughput(finalH3, finalBytes, finalElapsed)
+		s.clientSess.hybridBrain.RecordThroughputForGen(finalGen, finalH3, finalBytes, finalElapsed)
 	}
 	s.clientSess.maybeFlushPendingShadowProbe()
 }
@@ -479,10 +556,12 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 
 		initDone := make(chan struct{})
 		s.pipe = ap
+		s.isSplit = true
 		s.h3Lease = dlH3
 		s.h2Lease = dlH2
 		s.ulH3Lease = ulH3
 		s.ulH2Lease = ulH2
+		s.attachLane(dlH3 != nil, 0)
 		s.initWriteDone = initDone
 		s.opened = true
 		s.openedFlag.Store(true)
@@ -582,6 +661,9 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 	}
 
 	ap := carrier.NewAsyncPipe(256 * 1024)
+	ap.SetOnRead(func(n int) {
+		s.trackStreamTxDrained(int64(n))
+	})
 	req, rerr := http.NewRequestWithContext(s.ctx, http.MethodPost, reqURL, ap)
 	if rerr != nil {
 		ap.CloseBoth()
@@ -752,7 +834,11 @@ func (s *Stream) Write(p []byte) (int, error) {
 			}
 		}
 		writtenPayload += len(chunks[i])
-		s.trackStreamIO(int64(len(chunks[i])))
+		if s.isServer {
+			s.trackStreamIO(int64(len(chunks[i])))
+		} else {
+			s.trackStreamTxQueued(int64(len(chunks[i])))
+		}
 		if s.onTx != nil {
 			s.onTx(int64(len(chunks[i])))
 		}
@@ -963,6 +1049,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 			}
 			if errors.Is(err, io.EOF) {
 				s.eof = true
+				s.cleanEOF.Store(true)
 				return 0, io.EOF
 			}
 			return 0, err
@@ -975,6 +1062,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 		}
 		if flags&FlagFIN != 0 {
 			s.eof = true
+			s.cleanEOF.Store(true)
 			if len(payload) == 0 {
 				return 0, io.EOF
 			}

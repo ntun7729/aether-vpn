@@ -19,6 +19,13 @@ type asyncPipe struct {
 	readClosed  bool
 	wErr        error
 	rErr        error
+	onRead      func(int)
+}
+
+func (p *asyncPipe) SetOnRead(fn func(int)) {
+	p.mu.Lock()
+	p.onRead = fn
+	p.mu.Unlock()
 }
 
 func newAsyncPipe(capacity int) *asyncPipe {
@@ -38,18 +45,21 @@ func (p *asyncPipe) Read(dst []byte) (int, error) {
 		return 0, nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 
 	for p.count == 0 {
 		if p.readClosed {
-			if p.rErr != nil {
-				return 0, p.rErr
+			err := p.rErr
+			p.mu.Unlock()
+			if err != nil {
+				return 0, err
 			}
 			return 0, io.ErrClosedPipe
 		}
 		if p.writeClosed {
-			if p.wErr != nil {
-				return 0, p.wErr
+			err := p.wErr
+			p.mu.Unlock()
+			if err != nil {
+				return 0, err
 			}
 			return 0, io.EOF
 		}
@@ -74,7 +84,12 @@ func (p *asyncPipe) Read(dst []byte) (int, error) {
 		p.r = rem
 	}
 	p.count -= n
+	onRead := p.onRead
 	p.notFull.Signal()
+	p.mu.Unlock()
+	if onRead != nil && n > 0 {
+		onRead(n)
+	}
 	return n, nil
 }
 

@@ -129,6 +129,8 @@ type ClientConfig struct {
 	DialTimeoutSec    int                `json:"dial_timeout_sec"`           // 5 | 8 (default) | 15
 	AutoReturnPrimary *bool              `json:"auto_return_primary"`        // Auto-switch back to primary when it recovers (default true)
 	AutoHealIP        *bool              `json:"auto_heal_ip,omitempty"`     // Silent background Clean-IP auto-heal on RTT spike/stall (default true)
+	ShadowProbe       *bool              `json:"shadow_probe,omitempty"`     // Bounded internal background shadow probe for adaptive H3/H2 (nil inherits env/package default)
+	H2CWNDReuse       *bool              `json:"h2_cwnd_reuse,omitempty"`    // Reuse idle clean-EOF H2 lane CWND for sequential downloads (nil inherits env/package default)
 	PQEnabled         *bool              `json:"pq_enabled"`                 // Post-Quantum Hybrid X25519 + ML-KEM-768/1024 (default true)
 	PQLevel           string             `json:"pq_level,omitempty"`         // "768" (default) | "1024" | "off"
 	IdlePower         bool               `json:"idle_power"`                 // Auto-scale carriers N->1 when idle >60s
@@ -174,6 +176,8 @@ type ClientManager struct {
 	idlePower         atomic.Bool
 	autoReturnPrimary atomic.Bool
 	autoHealIP        atomic.Bool
+	shadowProbeMode   atomic.Int32 // 0=inherit, 1=off, 2=on
+	h2CWNDReuseMode   atomic.Int32 // 0=inherit, 1=off, 2=on
 	autoHealing       atomic.Bool
 	autoHeals         atomic.Uint64
 	healedIP          atomic.Value // string
@@ -297,6 +301,20 @@ func NewClientManager(cfg ClientConfig, onUDP UDPHandler) (*ClientManager, error
 	cm.idlePower.Store(cfg.IdlePower)
 	cm.autoReturnPrimary.Store(cfg.AutoReturnPrimary == nil || *cfg.AutoReturnPrimary)
 	cm.autoHealIP.Store(cfg.AutoHealIP == nil || *cfg.AutoHealIP)
+	if cfg.ShadowProbe != nil {
+		if *cfg.ShadowProbe {
+			cm.shadowProbeMode.Store(2)
+		} else {
+			cm.shadowProbeMode.Store(1)
+		}
+	}
+	if cfg.H2CWNDReuse != nil {
+		if *cfg.H2CWNDReuse {
+			cm.h2CWNDReuseMode.Store(2)
+		} else {
+			cm.h2CWNDReuseMode.Store(1)
+		}
+	}
 	cm.connRotateSec.Store(int64(cfg.ConnRotateSec))
 	pingSec := cfg.PingIntervalSec
 	if pingSec <= 0 {
@@ -433,6 +451,59 @@ func (m *ClientManager) SetAsymmetricSwarm(enabled bool) {
 // SetAutoHealIP toggles Silent Clean-IP Auto-Heal live.
 func (m *ClientManager) SetAutoHealIP(enabled bool) {
 	m.autoHealIP.Store(enabled)
+}
+
+func decodeFlagMode(mode int32) *bool {
+	switch mode {
+	case 1:
+		v := false
+		return &v
+	case 2:
+		v := true
+		return &v
+	default:
+		return nil
+	}
+}
+
+// SetShadowProbe toggles bounded internal adaptive H3/H2 shadow probing live.
+func (m *ClientManager) SetShadowProbe(enabled bool) {
+	if enabled {
+		m.shadowProbeMode.Store(2)
+	} else {
+		m.shadowProbeMode.Store(1)
+	}
+	v := enabled
+	m.mu.RLock()
+	ss := m.spectraSess
+	qs := m.quantaSess
+	m.mu.RUnlock()
+	if ss != nil {
+		ss.SetShadowProbeOverride(&v)
+	}
+	if qs != nil {
+		qs.SetShadowProbeOverride(&v)
+	}
+}
+
+// SetH2CWNDReuse toggles idle clean-EOF H2 lane CWND reuse live.
+func (m *ClientManager) SetH2CWNDReuse(enabled bool) {
+	if enabled {
+		m.h2CWNDReuseMode.Store(2)
+	} else {
+		m.h2CWNDReuseMode.Store(1)
+	}
+	v := enabled
+	m.mu.RLock()
+	ss := m.spectraSess
+	qs := m.quantaSess
+	m.mu.RUnlock()
+	if ss != nil {
+		ss.SetH2CWNDReuseOverride(&v)
+	}
+	if qs != nil {
+		qs.SetH2CWNDReuseOverride(&v)
+	}
 }
 
 // AutoHealCount returns how many times Silent Clean-IP Auto-Heal rotated to a healthier edge IP.
@@ -880,6 +951,7 @@ func (m *ClientManager) TriggerRoamingWithResult(commandID int64) NetworkTransit
 	// Single owner of pool eviction & roaming recovery: only evict AFTER admitting a debounced transition!
 	carrier.EvictSharedH3All()
 	carrier.EvictSharedH2All()
+	carrier.InvalidateRecentTransportWinners()
 	carrier.ClearCleanDomainCache()
 
 	acceptedRes := NetworkTransitionResult{
