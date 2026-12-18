@@ -295,6 +295,7 @@ type ClientSession struct {
 	activeStreams atomic.Int32
 	rttMs         atomic.Int64
 	jitterMs      atomic.Int64
+	rttPingSeen   atomic.Bool
 	streamSeq     atomic.Uint32
 
 	recMu   sync.Mutex
@@ -2177,17 +2178,24 @@ func (s *ClientSession) ctrlReadLoop(cp *ctrlPipe, r io.Reader) {
 				sentNs := int64(binary.BigEndian.Uint64(body[:8]))
 				rtt := (time.Now().UnixNano() - sentNs) / int64(time.Millisecond)
 				if rtt >= 0 && rtt < 30000 {
-					prev := s.rttMs.Load()
-					if prev > 0 {
-						diff := rtt - prev
-						if diff < 0 {
-							diff = -diff
-						}
-						oldJit := s.jitterMs.Load()
-						s.jitterMs.Store((oldJit*3 + diff) / 4)
-						s.rttMs.Store((prev*3 + rtt) / 4)
-					} else {
+					// Seed RTT from the first genuine 1-RTT CtrlPong so multi-RTT handshakeMs
+					// does not inject artificial startup jitter into HybridTransportBrain.
+					if s.rttPingSeen.CompareAndSwap(false, true) {
 						s.rttMs.Store(rtt)
+						s.jitterMs.Store(0)
+					} else {
+						prev := s.rttMs.Load()
+						if prev > 0 {
+							diff := rtt - prev
+							if diff < 0 {
+								diff = -diff
+							}
+							oldJit := s.jitterMs.Load()
+							s.jitterMs.Store((oldJit*3 + diff) / 4)
+							s.rttMs.Store((prev*3 + rtt) / 4)
+						} else {
+							s.rttMs.Store(rtt)
+						}
 					}
 					s.hybridBrain.UpdateControlHealthForGen(cp.netGen, s.rttMs.Load(), s.jitterMs.Load())
 				}
@@ -2627,6 +2635,7 @@ var ErrDirectRedialRequired = errors.New("spectra: direct mode requires session 
 
 func (s *ClientSession) resetRoamGeneration() {
 	newGen := s.netGen.Add(1)
+	s.rttPingSeen.Store(false)
 	s.splitUploadConfirmed.Store(false)
 	s.splitDownloadConfirmed.Store(false)
 	s.splitUploadTransport.Store("")
