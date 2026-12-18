@@ -929,6 +929,27 @@ func (s *ClientSession) pickAdaptiveH3Lane() int {
 	return bestLane
 }
 
+func (s *ClientSession) hasWarmH2Lane(ep carrier.Endpoint) bool {
+	for lane := 0; lane < 4; lane++ {
+		if carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, lane) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ClientSession) ensureH2LanePrewarmed(ep carrier.Endpoint) {
+	nowNs := time.Now().UnixNano()
+	prev := s.lastH2WarmNs.Load()
+	if nowNs-prev < int64(5*time.Second) || !s.h2Warming.CompareAndSwap(false, true) {
+		return
+	}
+	s.lastH2WarmNs.Store(nowNs)
+	carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 0, func() {
+		s.h2Warming.Store(false)
+	})
+}
+
 func (s *ClientSession) pickAdaptiveH2Lane() int {
 	ep := s.currentEndpoint()
 	warm0 := carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0)
@@ -990,8 +1011,10 @@ func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.E
 	reqURL := s.dataURL()
 	h3Bulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
-	h2Warm := plan.AllowH2 && (carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0) ||
-		carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1))
+	h2Warm := plan.AllowH2 && s.hasWarmH2Lane(ep)
+	if plan.AllowH2 && !h2Warm && !s.splitDomain && s.acquireH2LaneFn == nil {
+		s.ensureH2LanePrewarmed(ep)
+	}
 	var wantH3 bool
 	switch {
 	case plan.RequireH3:
@@ -1656,8 +1679,16 @@ func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
 	if err := s.reconnectControlSync(ctx, false); err != nil {
 		return err
 	}
-	if !s.closed.Load() && !s.splitDomain && s.useH3.Load() {
-		go carrier.PrewarmSharedH3Lane(s.currentEndpoint(), s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+	if !s.closed.Load() && !s.splitDomain {
+		ep := s.currentEndpoint()
+		plan := s.effectivePolicy()
+		if s.useH3.Load() && plan.AllowH3 {
+			go carrier.PrewarmSharedH3Lane(ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+		}
+		if plan.AllowH2 && s.acquireH2LaneFn == nil {
+			carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 0)
+			carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+		}
 	}
 	return nil
 }

@@ -423,7 +423,7 @@ func (b *HybridTransportBrain) PickTransport(alpnMode string, h3Available, h2War
 	if !h3Available {
 		return false
 	}
-	if b == nil || !h2Warm {
+	if b == nil {
 		return true
 	}
 
@@ -441,6 +441,12 @@ func (b *HybridTransportBrain) PickTransport(alpnMode string, h3Available, h2War
 		return true
 	}
 	if h2Sick && !h3Sick {
+		return true
+	}
+	// Only defer to H3 while H2 is cold on a brand-new session with zero samples on either path.
+	// Never let an expired pre-dial socket (sharedH2PreDialTTL) permanently lock traffic onto a
+	// measured slow H3 path or block switching back to a proven-faster H2 winner.
+	if !h2Warm && b.h3Samples == 0 && b.h2Samples == 0 {
 		return true
 	}
 
@@ -535,7 +541,7 @@ func (b *HybridTransportBrain) PickTransportWithProbe(alpnMode string, h3Availab
 	if !h3Available {
 		return TransportDecision{UseH3: false}
 	}
-	if b == nil || !h2Warm {
+	if b == nil {
 		return TransportDecision{UseH3: true}
 	}
 
@@ -552,6 +558,17 @@ func (b *HybridTransportBrain) PickTransportWithProbe(alpnMode string, h3Availab
 		return TransportDecision{UseH3: true}
 	}
 	if h2Sick && !h3Sick {
+		return TransportDecision{UseH3: true}
+	}
+	// When H2 is cold on a fresh session (no samples yet on either side), keep the first stream
+	// on H3 so it never blocks on a cold TCP dial, and schedule a deferred H2 shadow probe.
+	// Once H3 has been measured (or H2 is already proven faster), never let !h2Warm trap on H3.
+	if !h2Warm && b.h3Samples == 0 && b.h2Samples == 0 {
+		if !b.shadowProbeInFlight && now.Sub(b.lastProbe) >= 3*time.Second {
+			b.lastProbe = now
+			b.shadowProbeInFlight = true
+			return TransportDecision{UseH3: true, ShadowProbe: true, ShadowProbeH3: false}
+		}
 		return TransportDecision{UseH3: true}
 	}
 

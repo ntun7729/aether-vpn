@@ -1604,6 +1604,27 @@ func (s *ClientSession) pickAdaptiveH3LaneFor(ep carrier.Endpoint, host, port st
 	return bestLane
 }
 
+func (s *ClientSession) hasWarmH2Lane(ep carrier.Endpoint) bool {
+	for lane := 0; lane < 4; lane++ {
+		if carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, lane) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ClientSession) ensureH2LanePrewarmed(ep carrier.Endpoint) {
+	nowNs := time.Now().UnixNano()
+	prev := s.lastH2WarmNs.Load()
+	if nowNs-prev < int64(5*time.Second) || !s.h2Warming.CompareAndSwap(false, true) {
+		return
+	}
+	s.lastH2WarmNs.Store(nowNs)
+	carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 0, func() {
+		s.h2Warming.Store(false)
+	})
+}
+
 func (s *ClientSession) pickAdaptiveH2Lane() int {
 	return s.pickAdaptiveH2LaneFor(s.currentEndpoint(), s.host, s.port, s.isCleartext)
 }
@@ -1680,8 +1701,10 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 	} else {
 		h3Bulk := s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load()
 		h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
-		h2Warm := plan.AllowH2 && (carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 0) ||
-			carrier.IsSharedH2LaneWarm(ep, s.host, s.port, s.isCleartext, MaxStreamsPerSharedConn, 1))
+		h2Warm := plan.AllowH2 && s.hasWarmH2Lane(ep)
+		if plan.AllowH2 && !h2Warm && !s.splitDomain && !s.directMode {
+			s.ensureH2LanePrewarmed(ep)
+		}
 		var wantH3 bool
 		switch {
 		case plan.RequireH3:
@@ -2832,6 +2855,10 @@ func (s *ClientSession) triggerRoamingSync(ctx context.Context, alreadyReset boo
 		go s.openPriorityUDPLane(1)
 		if !s.splitDomain && plan.AllowH3 && s.useH3.Load() {
 			go carrier.PrewarmSharedH3Lane(ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, 1)
+		}
+		if !s.splitDomain && plan.AllowH2 {
+			carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 0)
+			carrier.PrewarmSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, 1)
 		}
 	}
 	resErr = nil

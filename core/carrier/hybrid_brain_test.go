@@ -201,3 +201,38 @@ func TestHybridTransportBrainShadowProbeBackoffAndWinnerDropWake(t *testing.T) {
 	}
 	b.FinishShadowProbeForGen(0)
 }
+
+func TestHybridTransportBrainDoesNotTrapOnH3WhenH2WarmExpires(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := NewHybridTransportBrain()
+	b.nowFn = func() time.Time { return now }
+
+	// Brand-new session with zero samples and cold H2 stays on H3 (no cold TCP stall on File 1),
+	// while shadow-probe mode schedules a deferred H2 probe.
+	if !b.PickTransport("adaptive", true, false, 0, 0, 0) {
+		t.Fatal("fresh cold-H2 session: PickTransport should stay on H3 initially")
+	}
+	decCold := b.PickTransportWithProbe("adaptive", true, false, 0, 0, 0, true)
+	if !decCold.UseH3 || !decCold.ShadowProbe || decCold.ShadowProbeH3 {
+		t.Fatalf("fresh cold-H2 shadow probe: got %+v, want UseH3=true ShadowProbe=true ShadowProbeH3=false", decCold)
+	}
+	b.FinishShadowProbeForGen(0)
+
+	// After H3 finishes slowly (e.g. 21.9s > sharedH2PreDialTTL), h2Warm is now false.
+	// PickTransport MUST NOT stay trapped on H3 — it must probe H2 (return false).
+	now = now.Add(22 * time.Second)
+	b.RecordThroughput(true, 8*1024*1024, 22*time.Second) // ~3.0 Mbps
+	if b.PickTransport("adaptive", true, false, 0, 0, 0) {
+		t.Fatal("expired h2Warm after slow H3 sample trapped PickTransport on H3")
+	}
+
+	// Once H2 is proven faster (90 Mbps vs 3 Mbps) and later goes idle (h2Warm=false),
+	// BOTH PickTransport and PickTransportWithProbe must still select H2.
+	b.RecordThroughput(false, 8*1024*1024, 735*time.Millisecond)
+	if b.PickTransport("adaptive", true, false, 0, 0, 0) {
+		t.Fatal("expired h2Warm overrode proven-faster H2 winner in PickTransport")
+	}
+	if decWin := b.PickTransportWithProbe("adaptive", true, false, 0, 0, 0, true); decWin.UseH3 {
+		t.Fatalf("expired h2Warm overrode proven-faster H2 winner in PickTransportWithProbe: %+v", decWin)
+	}
+}
