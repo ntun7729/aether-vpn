@@ -706,6 +706,7 @@ func (st *Stream) detachLane() {
 	if finalBytes > 0 {
 		st.clientSess.hybridBrain.RecordThroughputForGen(finalGen, finalH3, finalBytes, finalElapsed)
 	}
+	st.clientSess.maybeFlushPendingShadowProbe()
 }
 
 // abortSplitPair tears down both legs of a split 2-domain stream atomically when either leg fails.

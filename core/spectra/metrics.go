@@ -113,6 +113,14 @@ type EdgeMetrics struct {
 	streamsClosedPreOpen    atomic.Uint64
 	streamsAbortedWithLease atomic.Uint64
 	streamsOpenFailed       atomic.Uint64
+
+	// Opt-in bounded shadow probe counters (zero when experiment disabled)
+	shadowProbesStartedH3   atomic.Uint64
+	shadowProbesStartedH2   atomic.Uint64
+	shadowProbesSucceeded   atomic.Uint64
+	shadowProbesTimedOut    atomic.Uint64
+	shadowProbesUnsupported atomic.Uint64
+	shadowProbeBytesRx      atomic.Uint64
 }
 
 func (m *EdgeMetrics) activeWindow() *metricsGenWindow {
@@ -310,6 +318,39 @@ func (m *EdgeMetrics) recordAbortLeaseRelease(gen uint64, d time.Duration) {
 	w.abortRelease.record(d)
 }
 
+func (m *EdgeMetrics) recordShadowProbeStart(isH3 bool) {
+	if m == nil {
+		return
+	}
+	if isH3 {
+		m.shadowProbesStartedH3.Add(1)
+	} else {
+		m.shadowProbesStartedH2.Add(1)
+	}
+}
+
+func (m *EdgeMetrics) recordShadowProbeSuccess(bytesRx uint64) {
+	if m == nil {
+		return
+	}
+	m.shadowProbesSucceeded.Add(1)
+	m.shadowProbeBytesRx.Add(bytesRx)
+}
+
+func (m *EdgeMetrics) recordShadowProbeTimeout(bytesRx uint64) {
+	if m == nil {
+		return
+	}
+	m.shadowProbesTimedOut.Add(1)
+	m.shadowProbeBytesRx.Add(bytesRx)
+}
+
+func (m *EdgeMetrics) recordShadowProbeUnsupported() {
+	if m != nil {
+		m.shadowProbesUnsupported.Add(1)
+	}
+}
+
 // EdgeMetricsSnapshot is an aggregate-only telemetry snapshot for baseline measurement.
 // Event counts are session-lifetime totals; all DurationSummary windows come atomically
 // from the single metricsGenWindow identified by WindowGeneration.
@@ -336,6 +377,13 @@ type EdgeMetricsSnapshot struct {
 	StreamsClosedPreOpen    uint64 `json:"streams_closed_pre_open"`
 	StreamsAbortedWithLease uint64 `json:"streams_aborted_with_lease"`
 	StreamsOpenFailed       uint64 `json:"streams_open_failed"`
+
+	ShadowProbesStartedH3   uint64 `json:"shadow_probes_started_h3,omitempty"`
+	ShadowProbesStartedH2   uint64 `json:"shadow_probes_started_h2,omitempty"`
+	ShadowProbesSucceeded   uint64 `json:"shadow_probes_succeeded,omitempty"`
+	ShadowProbesTimedOut    uint64 `json:"shadow_probes_timed_out,omitempty"`
+	ShadowProbesUnsupported uint64 `json:"shadow_probes_unsupported,omitempty"`
+	ShadowProbeBytesRx      uint64 `json:"shadow_probe_bytes_rx,omitempty"`
 
 	ControlHandshakeUs    DurationSummary `json:"control_handshake_us"`
 	DataRespHeadersUs     DurationSummary `json:"data_resp_headers_us"`
@@ -381,6 +429,12 @@ func (m *EdgeMetrics) Snapshot(
 		StreamsClosedPreOpen:    m.streamsClosedPreOpen.Load(),
 		StreamsAbortedWithLease: m.streamsAbortedWithLease.Load(),
 		StreamsOpenFailed:       m.streamsOpenFailed.Load(),
+		ShadowProbesStartedH3:   m.shadowProbesStartedH3.Load(),
+		ShadowProbesStartedH2:   m.shadowProbesStartedH2.Load(),
+		ShadowProbesSucceeded:   m.shadowProbesSucceeded.Load(),
+		ShadowProbesTimedOut:    m.shadowProbesTimedOut.Load(),
+		ShadowProbesUnsupported: m.shadowProbesUnsupported.Load(),
+		ShadowProbeBytesRx:      m.shadowProbeBytesRx.Load(),
 		ControlHandshakeUs:      w.controlHandshake.snapshot(),
 		DataRespHeadersUs:       w.dataRespHeaders.snapshot(),
 		DataFirstPayloadUs:      w.dataFirstPayload.snapshot(),

@@ -78,6 +78,12 @@ type EngineStats struct {
 	NetworkGeneration      uint64 `json:"network_generation,omitempty"`
 	SplitUploadTransport   string `json:"split_upload_transport,omitempty"`
 	SplitDownloadTransport string `json:"split_download_transport,omitempty"`
+	ShadowProbesStartedH3   uint64 `json:"shadow_probes_started_h3,omitempty"`
+	ShadowProbesStartedH2   uint64 `json:"shadow_probes_started_h2,omitempty"`
+	ShadowProbesSucceeded   uint64 `json:"shadow_probes_succeeded,omitempty"`
+	ShadowProbesTimedOut    uint64 `json:"shadow_probes_timed_out,omitempty"`
+	ShadowProbesUnsupported uint64 `json:"shadow_probes_unsupported,omitempty"`
+	ShadowProbeBytesRx      uint64 `json:"shadow_probe_bytes_rx,omitempty"`
 }
 
 type ctrlMsg struct {
@@ -229,6 +235,16 @@ type ClientSession struct {
 	splitDownloadTransport atomic.Value // "" | "h3" | "h2"
 	edgeMetrics            EdgeMetrics
 	hybridBrain     *carrier.HybridTransportBrain
+
+	// Opt-in bounded internal shadow probe state (zero activity when disabled)
+	probeUnsupported  atomic.Bool
+	probeMu           sync.Mutex
+	probeID           uint64
+	probeCancel       context.CancelFunc
+	probePending      bool
+	probePendingGen   uint64
+	probePendingH3    bool
+	probePendingTimer *time.Timer
 
 	// Direct VPS QUIC state
 	directMu      sync.RWMutex
@@ -1673,7 +1689,12 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 		case plan.RequireH2 || !plan.AllowH3:
 			wantH3 = false
 		default:
-			wantH3 = s.hybridBrain.PickTransport(plan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk)
+			useShadow := shadowProbeEnabled.Load() && !s.probeUnsupported.Load()
+			dec := s.hybridBrain.PickTransportWithProbe(plan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
+			wantH3 = dec.UseH3
+			if dec.ShadowProbe {
+				s.startShadowProbe(dialGen, dec.ShadowProbeH3)
+			}
 		}
 		if wantH3 {
 			lane := s.pickAdaptiveH3Lane()
@@ -2479,11 +2500,13 @@ func (s *ClientSession) OpenStream(ctx context.Context, host string, port uint16
 		func() {
 			s.activeStreams.Add(-1)
 			rec.status.Store(1)
+			s.maybeFlushPendingShadowProbe()
 		},
 	)
 	if err != nil {
 		s.activeStreams.Add(-1)
 		rec.status.Store(1)
+		s.maybeFlushPendingShadowProbe()
 		return nil, err
 	}
 	return st, nil
@@ -2636,6 +2659,7 @@ var ErrDirectRedialRequired = errors.New("spectra: direct mode requires session 
 func (s *ClientSession) resetRoamGeneration() {
 	newGen := s.netGen.Add(1)
 	s.rttPingSeen.Store(false)
+	s.cancelShadowProbe()
 	s.splitUploadConfirmed.Store(false)
 	s.splitDownloadConfirmed.Store(false)
 	s.splitUploadTransport.Store("")
@@ -2986,12 +3010,19 @@ func (s *ClientSession) Stats(failovers uint64) EngineStats {
 		NetworkGeneration:      s.netGen.Load(),
 		SplitUploadTransport:   splitULTr,
 		SplitDownloadTransport: splitDLTr,
+		ShadowProbesStartedH3:   em.ShadowProbesStartedH3,
+		ShadowProbesStartedH2:   em.ShadowProbesStartedH2,
+		ShadowProbesSucceeded:   em.ShadowProbesSucceeded,
+		ShadowProbesTimedOut:    em.ShadowProbesTimedOut,
+		ShadowProbesUnsupported: em.ShadowProbesUnsupported,
+		ShadowProbeBytesRx:      em.ShadowProbeBytesRx,
 	}
 }
 
 func (s *ClientSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.cancelShadowProbe()
 		s.cancel()
 		s.ctrlMu.Lock()
 		cp := s.ctrl

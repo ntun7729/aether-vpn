@@ -151,8 +151,14 @@ func (m *ClientManager) quantaStatsSnapshot(qs *quanta.ClientSession) Stats {
 		H3FallbackReason:       es.H3FallbackReason,
 		ResolvedOuterPolicy:    es.ResolvedOuterPolicy,
 		NetworkGeneration:      es.NetworkGeneration,
-		SplitUploadTransport:   es.SplitUploadTransport,
-		SplitDownloadTransport: es.SplitDownloadTransport,
+		SplitUploadTransport:    es.SplitUploadTransport,
+		SplitDownloadTransport:  es.SplitDownloadTransport,
+		ShadowProbesStartedH3:   es.ShadowProbesStartedH3,
+		ShadowProbesStartedH2:   es.ShadowProbesStartedH2,
+		ShadowProbesSucceeded:   es.ShadowProbesSucceeded,
+		ShadowProbesTimedOut:    es.ShadowProbesTimedOut,
+		ShadowProbesUnsupported: es.ShadowProbesUnsupported,
+		ShadowProbeBytesRx:      es.ShadowProbeBytesRx,
 		Carriers: []CarrierStat{
 			{
 				ID:        1,

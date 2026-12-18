@@ -32,3 +32,172 @@ func TestHybridTransportBrainPreferH3(t *testing.T) {
 		t.Fatalf("prefer_h3 after ResetForGeneration(1): got useH3=%v, want true", got)
 	}
 }
+
+func TestHybridTransportBrainShadowProbePolicyAndSingleFlight(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := NewHybridTransportBrain()
+	b.nowFn = func() time.Time { return now }
+
+	// Strict policies and prefer_h3 must NEVER emit a shadow probe or change selection.
+	for _, tc := range []struct {
+		policy string
+		wantH3 bool
+	}{
+		{"require_h2", false},
+		{"require_h3", true},
+		{"prefer_h3", true},
+	} {
+		dec := b.PickTransportWithProbe(tc.policy, true, true, 0, 0, 0, true)
+		if dec.UseH3 != tc.wantH3 || dec.ShadowProbe {
+			t.Fatalf("policy=%s: got %+v, want UseH3=%v ShadowProbe=false", tc.policy, dec, tc.wantH3)
+		}
+	}
+
+	// Default-off (shadowProbeEnabled=false) must match PickTransport and never emit ShadowProbe.
+	bOff := NewHybridTransportBrain()
+	bOff.nowFn = func() time.Time { return now }
+	bOff.RecordThroughput(false, 8*1024*1024, 734*time.Millisecond)
+	decOff := bOff.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, false)
+	if !decOff.UseH3 || decOff.ShadowProbe {
+		t.Fatalf("default-off adaptive with unmeasured H3: got %+v, want UseH3=true ShadowProbe=false", decOff)
+	}
+
+	// Cold start on clean low-jitter link (ctrlJitMs < 6): keep File 1 on H3 and shadow-probe H2.
+	decClean := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !decClean.UseH3 || !decClean.ShadowProbe || decClean.ShadowProbeH3 {
+		t.Fatalf("clean cold start shadow probe: got %+v, want UseH3=true ShadowProbe=true ShadowProbeH3=false", decClean)
+	}
+	b.FinishShadowProbeForGen(0)
+
+	// Cold start on jittery/lossy mobile link (ctrlJitMs >= 6): keep File 1 on warm H2 and schedule single-flight H3 shadow probe.
+	b.ResetForGeneration(1)
+	b.UpdateControlHealthForGen(1, 60, 12)
+	dec1 := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if dec1.UseH3 || !dec1.ShadowProbe || !dec1.ShadowProbeH3 {
+		t.Fatalf("jittery cold start shadow probe: got %+v, want UseH3=false ShadowProbe=true ShadowProbeH3=true", dec1)
+	}
+
+	// Concurrent second stream while shadow probe is in-flight: stays on H2, NO duplicate probe.
+	dec2 := b.PickTransportWithProbe("adaptive", true, true, 1, 0, 1, true)
+	if dec2.UseH3 || dec2.ShadowProbe {
+		t.Fatalf("in-flight concurrent stream: got %+v, want UseH3=false ShadowProbe=false", dec2)
+	}
+
+	// H2 records 90 Mbps; H3 shadow probe times out / degrades at 3 Mbps.
+	b.RecordThroughputForGen(1, false, 8*1024*1024, 734*time.Millisecond)
+	b.RecordProbeTimeoutForGen(1, true, 384*1024, 1000*time.Millisecond)
+	b.FinishShadowProbeForGen(1)
+
+	// Next stream must stay on H2 and NOT re-probe before 25s cooldown.
+	now = now.Add(5 * time.Second)
+	dec3 := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if dec3.UseH3 || dec3.ShadowProbe {
+		t.Fatalf("post-slow-probe within 25s: got %+v, want UseH3=false ShadowProbe=false", dec3)
+	}
+}
+
+func TestHybridTransportBrainShadowProbeCleanH3WinsAnd25sRecovery(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := NewHybridTransportBrain()
+	b.nowFn = func() time.Time { return now }
+
+	// H2 is throttled to 10 Mbps; unmeasured H3 triggers background shadow probe while keeping stream on H2.
+	b.RecordThroughput(false, 10*1024*1024/8, time.Second)
+	dec := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if dec.UseH3 || !dec.ShadowProbe || !dec.ShadowProbeH3 {
+		t.Fatalf("unmeasured H3 vs slow H2: got %+v, want UseH3=false ShadowProbe=true ShadowProbeH3=true", dec)
+	}
+	// Clean H3 shadow probe measures 32 Mbps -> H3 must immediately win next stream!
+	b.RecordProbeThroughputForGen(0, true, 256*1024, 65*time.Millisecond)
+	b.FinishShadowProbeForGen(0)
+	decWin := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !decWin.UseH3 || decWin.ShadowProbe {
+		t.Fatalf("clean H3 wins: got %+v, want UseH3=true ShadowProbe=false", decWin)
+	}
+
+	// Now simulate H3 degraded at t=0 (3 Mbps) vs H2 (20 Mbps), then UDP recovers after 26s.
+	b2 := NewHybridTransportBrain()
+	b2.nowFn = func() time.Time { return now }
+	b2.RecordThroughput(false, 20*1024*1024/8, time.Second)
+	b2.RecordProbeThroughputForGen(0, true, 384*1024, time.Second) // ~3.1 Mbps
+
+	now = now.Add(26 * time.Second)
+	// Refresh H2 so only H3 is stale (>=25s).
+	b2.RecordThroughput(false, 20*1024*1024/8, time.Second)
+	decReprobe := b2.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if decReprobe.UseH3 || !decReprobe.ShadowProbe || !decReprobe.ShadowProbeH3 {
+		t.Fatalf("25s stale H3 re-probe: got %+v, want UseH3=false ShadowProbe=true ShadowProbeH3=true", decReprobe)
+	}
+	// H3 recovers to ~40 Mbps; stale 3 Mbps estimate must be replaced so H3 wins cleanly.
+	b2.RecordProbeThroughputForGen(0, true, 256*1024, 52*time.Millisecond)
+	b2.FinishShadowProbeForGen(0)
+	decAfter := b2.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !decAfter.UseH3 || decAfter.ShadowProbe {
+		t.Fatalf("post-25s H3 recovery: got %+v, want UseH3=true ShadowProbe=false", decAfter)
+	}
+
+	// Roaming must clear in-flight guard and drop stale generation probe results.
+	b2.mu.Lock()
+	b2.shadowProbeInFlight = true
+	b2.mu.Unlock()
+	b2.ResetForGeneration(1)
+	b2.RecordProbeThroughputForGen(0, true, 256*1024, 10*time.Millisecond)
+	decRoam := b2.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !decRoam.UseH3 || !decRoam.ShadowProbe || decRoam.ShadowProbeH3 {
+		t.Fatalf("post-roam clean fresh gen: got %+v, want UseH3=true ShadowProbe=true ShadowProbeH3=false", decRoam)
+	}
+}
+
+func TestHybridTransportBrainShadowProbeBackoffAndWinnerDropWake(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := NewHybridTransportBrain()
+	b.nowFn = func() time.Time { return now }
+
+	// H2 wins at 80 Mbps; first H3 shadow probe loses at 3 Mbps (streak=1 -> next wait 25s).
+	b.RecordThroughput(false, 80*1024*1024/8, time.Second)
+	dec := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !dec.ShadowProbe || !dec.ShadowProbeH3 {
+		t.Fatalf("initial H3 probe: got %+v", dec)
+	}
+	b.RecordProbeMbpsForGen(0, true, 3.0, true)
+	b.FinishShadowProbeForGen(0)
+
+	// At +24s: must NOT re-probe yet.
+	now = now.Add(24 * time.Second)
+	b.RecordThroughput(false, 80*1024*1024/8, time.Second)
+	if d := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true); d.ShadowProbe {
+		t.Fatalf("unexpected early re-probe at +24s: %+v", d)
+	}
+
+	// At +25s: 1st re-probe fires; H3 loses again -> streak=2 -> next wait 60s.
+	now = now.Add(1 * time.Second)
+	if d := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true); !d.ShadowProbe || !d.ShadowProbeH3 {
+		t.Fatalf("expected 1st re-probe at +25s, got %+v", d)
+	}
+	b.RecordProbeMbpsForGen(0, true, 3.0, true)
+	b.FinishShadowProbeForGen(0)
+
+	// At +50s after 1st re-probe: backoff is 60s, so must NOT re-probe yet.
+	now = now.Add(50 * time.Second)
+	b.RecordThroughput(false, 80*1024*1024/8, time.Second)
+	if d := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true); d.ShadowProbe {
+		t.Fatalf("unexpected re-probe during 60s backoff: %+v", d)
+	}
+
+	// At +60s: 2nd re-probe fires; H3 loses again -> streak=3 -> next wait 180s.
+	now = now.Add(10 * time.Second)
+	if d := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true); !d.ShadowProbe || !d.ShadowProbeH3 {
+		t.Fatalf("expected 2nd re-probe at +60s, got %+v", d)
+	}
+	b.RecordProbeMbpsForGen(0, true, 3.0, true)
+	b.FinishShadowProbeForGen(0)
+
+	// Sudden >40% winner drop on H2 (80 -> 10 Mbps) after 10s must immediately reset 180s backoff and wake H3 probe!
+	now = now.Add(10 * time.Second)
+	b.RecordThroughput(false, 10*1024*1024/8, time.Second)
+	b.RecordThroughput(false, 10*1024*1024/8, time.Second) // EWMA drops well below 0.60*80=48 Mbps
+	if d := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true); !d.ShadowProbe || !d.ShadowProbeH3 {
+		t.Fatalf("expected immediate H3 re-probe after >40%% H2 winner collapse, got %+v", d)
+	}
+	b.FinishShadowProbeForGen(0)
+}

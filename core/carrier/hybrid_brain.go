@@ -28,10 +28,32 @@ type HybridTransportBrain struct {
 	h2LastAt   time.Time
 	h3LastErr  time.Time
 	h2LastErr  time.Time
-	ctrlRTTMs  int64
-	ctrlJitMs  int64
-	lastProbe  time.Time
-	probeCount uint64
+	ctrlRTTMs           int64
+	ctrlJitMs           int64
+	lastProbe           time.Time
+	probeCount          uint64
+	shadowProbeInFlight bool
+	h3LossStreak        int
+	h2LossStreak        int
+	h3PeakMbps          float64
+	h2PeakMbps          float64
+	nowFn               func() time.Time
+}
+
+// TransportDecision describes which outer transport a live data stream should use and
+// whether the caller should launch a single bounded internal background probe on the
+// alternate transport (only when the opt-in shadow-probe experiment is enabled).
+type TransportDecision struct {
+	UseH3         bool
+	ShadowProbe   bool
+	ShadowProbeH3 bool
+}
+
+func (b *HybridTransportBrain) now() time.Time {
+	if b != nil && b.nowFn != nil {
+		return b.nowFn()
+	}
+	return time.Now()
 }
 
 func NewHybridTransportBrain() *HybridTransportBrain {
@@ -74,6 +96,11 @@ func (b *HybridTransportBrain) ResetForGeneration(gen uint64) {
 		b.ctrlJitMs = 0
 		b.lastProbe = time.Time{}
 		b.probeCount = 0
+		b.shadowProbeInFlight = false
+		b.h3LossStreak = 0
+		b.h2LossStreak = 0
+		b.h3PeakMbps = 0
+		b.h2PeakMbps = 0
 	}
 	b.mu.Unlock()
 }
@@ -106,7 +133,7 @@ func (b *HybridTransportBrain) RecordTTFBForGen(gen uint64, isH3 bool, ttfb time
 	if ms < 1 {
 		ms = 1
 	}
-	now := time.Now()
+	now := b.now()
 	b.mu.Lock()
 	if gen != b.gen {
 		b.mu.Unlock()
@@ -134,6 +161,38 @@ func (b *HybridTransportBrain) RecordThroughput(isH3 bool, bytes int64, elapsed 
 	b.RecordThroughputForGen(b.Generation(), isH3, bytes, elapsed)
 }
 
+func reprobeBackoff(streak int) time.Duration {
+	switch {
+	case streak <= 1:
+		return 25 * time.Second
+	case streak == 2:
+		return 60 * time.Second
+	case streak == 3:
+		return 180 * time.Second
+	default:
+		return 300 * time.Second
+	}
+}
+
+func (b *HybridTransportBrain) maybeWakeAlternateLocked(now time.Time, degradedIsH3 bool) {
+	if degradedIsH3 {
+		b.h2LossStreak = 0
+		if !b.h2LastAt.IsZero() && now.Sub(b.h2LastAt) >= 5*time.Second && now.Sub(b.h2LastAt) < 25*time.Second {
+			b.h2LastAt = now.Add(-25 * time.Second)
+		}
+	} else {
+		b.h3LossStreak = 0
+		if !b.h3LastAt.IsZero() && now.Sub(b.h3LastAt) >= 5*time.Second && now.Sub(b.h3LastAt) < 25*time.Second {
+			b.h3LastAt = now.Add(-25 * time.Second)
+		}
+	}
+	// Allow re-probing the alternate transport soon (respecting a 5s minimum spacing)
+	// when the current winner suffers a sharp throughput drop or transport error.
+	if now.Sub(b.lastProbe) >= 5*time.Second && now.Sub(b.lastProbe) < 25*time.Second {
+		b.lastProbe = now.Add(-25 * time.Second)
+	}
+}
+
 func (b *HybridTransportBrain) RecordThroughputForGen(gen uint64, isH3 bool, bytes int64, elapsed time.Duration) {
 	if b == nil || bytes < 64*1024 || elapsed < 5*time.Millisecond {
 		return
@@ -142,7 +201,7 @@ func (b *HybridTransportBrain) RecordThroughputForGen(gen uint64, isH3 bool, byt
 	if mbps <= 0 || mbps > 10000 {
 		return
 	}
-	now := time.Now()
+	now := b.now()
 	b.mu.Lock()
 	if gen != b.gen {
 		b.mu.Unlock()
@@ -154,10 +213,17 @@ func (b *HybridTransportBrain) RecordThroughputForGen(gen uint64, isH3 bool, byt
 		} else {
 			b.h3Mbps = b.h3Mbps*0.55 + mbps*0.45
 		}
+		if b.h3Mbps > b.h3PeakMbps {
+			b.h3PeakMbps = b.h3Mbps
+		}
 		b.h3Samples++
 		b.h3LastAt = now
 		if b.h3Errors > 0 {
 			b.h3Errors--
+		}
+		// Winner throughput dropped >40% from peak -> reset alternate backoff so we re-test promptly.
+		if b.h2Samples > 0 && b.h3PeakMbps > 0 && b.h3Mbps < b.h3PeakMbps*0.60 && b.h3Mbps >= b.h2Mbps {
+			b.maybeWakeAlternateLocked(now, true)
 		}
 	} else {
 		if b.h2Mbps <= 0 {
@@ -165,11 +231,147 @@ func (b *HybridTransportBrain) RecordThroughputForGen(gen uint64, isH3 bool, byt
 		} else {
 			b.h2Mbps = b.h2Mbps*0.55 + mbps*0.45
 		}
+		if b.h2Mbps > b.h2PeakMbps {
+			b.h2PeakMbps = b.h2Mbps
+		}
 		b.h2Samples++
 		b.h2LastAt = now
 		if b.h2Errors > 0 {
 			b.h2Errors--
 		}
+		if b.h3Samples > 0 && b.h2PeakMbps > 0 && b.h2Mbps < b.h2PeakMbps*0.60 && b.h2Mbps >= b.h3Mbps {
+			b.maybeWakeAlternateLocked(now, false)
+		}
+	}
+	b.mu.Unlock()
+}
+
+// RecordProbeThroughputForGen records a bounded internal shadow-probe throughput sample for gen.
+// When the prior sample is absent or stale (>=25s old), the fresh probe replaces the stale estimate
+// directly so recovery after a transient outage is not dragged down by an old collapse.
+func (b *HybridTransportBrain) RecordProbeThroughputForGen(gen uint64, isH3 bool, bytes int64, elapsed time.Duration) {
+	if b == nil || bytes < 64*1024 || elapsed < 5*time.Millisecond {
+		return
+	}
+	mbps := float64(bytes*8) / elapsed.Seconds() / 1e6
+	b.RecordProbeMbpsForGen(gen, isH3, mbps, false)
+}
+
+// RecordProbeMbpsForGen records a measured shadow-probe throughput (Mbps) along with whether
+// chunk-pacing observed a stall/loss signature. Updates consecutive loser backoff cleanly.
+func (b *HybridTransportBrain) RecordProbeMbpsForGen(gen uint64, isH3 bool, mbps float64, stalled bool) {
+	if b == nil || mbps <= 0 || mbps > 10000 {
+		return
+	}
+	now := b.now()
+	b.mu.Lock()
+	if gen != b.gen {
+		b.mu.Unlock()
+		return
+	}
+	if isH3 {
+		if b.h3Samples == 0 || b.h3Mbps <= 0 || b.h3LastAt.IsZero() || now.Sub(b.h3LastAt) >= 25*time.Second || stalled {
+			b.h3Mbps = mbps
+		} else {
+			b.h3Mbps = b.h3Mbps*0.55 + mbps*0.45
+		}
+		if b.h3Mbps > b.h3PeakMbps && !stalled {
+			b.h3PeakMbps = b.h3Mbps
+		}
+		b.h3Samples++
+		b.h3LastAt = now
+		if b.h3Errors > 0 && !stalled {
+			b.h3Errors--
+		}
+		if b.h2Samples > 0 && b.h2Mbps > b.h3Mbps*1.15 {
+			if b.h3LossStreak < 4 {
+				b.h3LossStreak++
+			}
+		} else {
+			b.h3LossStreak = 0
+		}
+	} else {
+		if b.h2Samples == 0 || b.h2Mbps <= 0 || b.h2LastAt.IsZero() || now.Sub(b.h2LastAt) >= 25*time.Second || stalled {
+			b.h2Mbps = mbps
+		} else {
+			b.h2Mbps = b.h2Mbps*0.55 + mbps*0.45
+		}
+		if b.h2Mbps > b.h2PeakMbps && !stalled {
+			b.h2PeakMbps = b.h2Mbps
+		}
+		b.h2Samples++
+		b.h2LastAt = now
+		if b.h2Errors > 0 && !stalled {
+			b.h2Errors--
+		}
+		if b.h3Samples > 0 && b.h3Mbps > b.h2Mbps*1.15 {
+			if b.h2LossStreak < 4 {
+				b.h2LossStreak++
+			}
+		} else {
+			b.h2LossStreak = 0
+		}
+	}
+	b.mu.Unlock()
+}
+
+// RecordProbeTimeoutForGen records a bounded internal shadow probe that stalled or failed before
+// completing. It marks the probed transport as measured with its degraded effective rate and
+// advances its re-probe backoff streak so adaptive selection does not waste battery/data re-probing.
+func (b *HybridTransportBrain) RecordProbeTimeoutForGen(gen uint64, isH3 bool, bytesRead int64, elapsed time.Duration) {
+	if b == nil {
+		return
+	}
+	mbps := 0.1
+	if bytesRead > 0 && elapsed > 0 {
+		if est := float64(bytesRead*8) / elapsed.Seconds() / 1e6; est > 0.1 && est < 10000 {
+			mbps = est
+		}
+	}
+	now := b.now()
+	b.mu.Lock()
+	if gen != b.gen {
+		b.mu.Unlock()
+		return
+	}
+	if isH3 {
+		b.h3Errors++
+		b.h3LastErr = now
+		if b.h3Samples == 0 || mbps < b.h3Mbps {
+			b.h3Mbps = mbps
+		} else {
+			b.h3Mbps *= 0.6
+		}
+		b.h3Samples++
+		b.h3LastAt = now
+		if b.h3LossStreak < 4 {
+			b.h3LossStreak++
+		}
+	} else {
+		b.h2Errors++
+		b.h2LastErr = now
+		if b.h2Samples == 0 || mbps < b.h2Mbps {
+			b.h2Mbps = mbps
+		} else {
+			b.h2Mbps *= 0.6
+		}
+		b.h2Samples++
+		b.h2LastAt = now
+		if b.h2LossStreak < 4 {
+			b.h2LossStreak++
+		}
+	}
+	b.mu.Unlock()
+}
+
+// FinishShadowProbeForGen clears the single-flight shadow-probe guard for gen.
+func (b *HybridTransportBrain) FinishShadowProbeForGen(gen uint64) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if gen == b.gen {
+		b.shadowProbeInFlight = false
 	}
 	b.mu.Unlock()
 }
@@ -182,7 +384,7 @@ func (b *HybridTransportBrain) RecordErrorForGen(gen uint64, isH3 bool) {
 	if b == nil {
 		return
 	}
-	now := time.Now()
+	now := b.now()
 	b.mu.Lock()
 	if gen != b.gen {
 		b.mu.Unlock()
@@ -192,10 +394,16 @@ func (b *HybridTransportBrain) RecordErrorForGen(gen uint64, isH3 bool) {
 		b.h3Errors++
 		b.h3LastErr = now
 		b.h3Mbps *= 0.6
+		if b.h2Samples > 0 {
+			b.maybeWakeAlternateLocked(now, true)
+		}
 	} else {
 		b.h2Errors++
 		b.h2LastErr = now
 		b.h2Mbps *= 0.6
+		if b.h3Samples > 0 {
+			b.maybeWakeAlternateLocked(now, false)
+		}
 	}
 	b.mu.Unlock()
 }
@@ -219,7 +427,7 @@ func (b *HybridTransportBrain) PickTransport(alpnMode string, h3Available, h2War
 		return true
 	}
 
-	now := time.Now()
+	now := b.now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -303,4 +511,126 @@ func (b *HybridTransportBrain) PickTransport(alpnMode string, h3Available, h2War
 	}
 	b.probeCount++
 	return (b.probeCount & 1) == 1
+}
+
+// PickTransportWithProbe decides the outer transport for a live stream and, when shadowProbeEnabled
+// is true under adaptive policy, keeps user traffic on a known-good path while scheduling a single
+// bounded internal background probe on the unmeasured or stale alternate transport.
+// When shadowProbeEnabled is false, behavior is identical to PickTransport.
+func (b *HybridTransportBrain) PickTransportWithProbe(alpnMode string, h3Available, h2Warm bool, activeStreams, h3Bulk, h2Bulk int32, shadowProbeEnabled bool) TransportDecision {
+	if !shadowProbeEnabled {
+		return TransportDecision{UseH3: b.PickTransport(alpnMode, h3Available, h2Warm, activeStreams, h3Bulk, h2Bulk)}
+	}
+
+	alpn := strings.ToLower(strings.TrimSpace(alpnMode))
+	preferH3 := false
+	switch alpn {
+	case "require_h2", "require-h2", "strict_h2", "h2_only", "h2", "http/1.1", "http1", "h1":
+		return TransportDecision{UseH3: false}
+	case "require_h3", "require-h3", "strict_h3", "h3_only", "h3", "http/3", "http3", "quic":
+		return TransportDecision{UseH3: h3Available}
+	case "prefer_h3", "prefer-h3":
+		preferH3 = true
+	}
+	if !h3Available {
+		return TransportDecision{UseH3: false}
+	}
+	if b == nil || !h2Warm {
+		return TransportDecision{UseH3: true}
+	}
+
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	h3Sick := b.h3Errors >= 2 && now.Sub(b.h3LastErr) < 15*time.Second
+	h2Sick := b.h2Errors >= 2 && now.Sub(b.h2LastErr) < 15*time.Second
+	if h3Sick && !h2Sick {
+		return TransportDecision{UseH3: false}
+	}
+	if preferH3 {
+		return TransportDecision{UseH3: true}
+	}
+	if h2Sick && !h3Sick {
+		return TransportDecision{UseH3: true}
+	}
+
+	// Unmeasured H2 while H3 already has samples: keep live user stream on H3 (unless high jitter)
+	// and schedule one bounded internal shadow probe on H2.
+	if b.h2Samples == 0 && (b.h3Samples >= 1 || activeStreams >= 2) {
+		if b.ctrlJitMs >= 6 {
+			return TransportDecision{UseH3: false}
+		}
+		if !b.shadowProbeInFlight && now.Sub(b.lastProbe) >= 2*time.Second {
+			b.lastProbe = now
+			b.shadowProbeInFlight = true
+			return TransportDecision{UseH3: true, ShadowProbe: true, ShadowProbeH3: false}
+		}
+		return TransportDecision{UseH3: true}
+	}
+
+	// Unmeasured H3 while H2 already has samples: keep live user stream on H2 and schedule
+	// one bounded internal shadow probe on H3 instead of risking a real user download.
+	if b.h3Samples == 0 && b.h2Samples >= 1 {
+		if !b.shadowProbeInFlight && now.Sub(b.lastProbe) >= 3*time.Second {
+			b.lastProbe = now
+			b.shadowProbeInFlight = true
+			return TransportDecision{UseH3: false, ShadowProbe: true, ShadowProbeH3: true}
+		}
+		return TransportDecision{UseH3: false}
+	}
+
+	// Cold start with both H3 available and H2 warm:
+	// - On jittery/lossy mobile links (ctrlJitMs >= 6ms), serve initial user traffic on warm
+	//   kernel-TCP H2 and shadow-probe H3 in the background.
+	// - On clean low-jitter links (ctrlJitMs < 6ms), preserve native H3 cold-start advantage
+	//   and shadow-probe H2 in the background so File 2 is never sacrificed to a slower path.
+	if b.h3Samples == 0 && b.h2Samples == 0 {
+		useH3 := true
+		if b.ctrlJitMs >= 6 || (h3Bulk > 0 && h2Bulk == 0) {
+			useH3 = false
+		}
+		if !b.shadowProbeInFlight && now.Sub(b.lastProbe) >= 3*time.Second {
+			b.lastProbe = now
+			b.shadowProbeInFlight = true
+			return TransportDecision{UseH3: useH3, ShadowProbe: true, ShadowProbeH3: !useH3}
+		}
+		return TransportDecision{UseH3: useH3}
+	}
+
+	// Periodic re-exploration with exponential backoff on consecutive losing probes
+	// (25s -> 60s -> 180s -> 300s cap), immediately reset on roam or >40% winner drop.
+	if !b.shadowProbeInFlight {
+		if b.h2Mbps > b.h3Mbps*1.15 {
+			wait := reprobeBackoff(b.h3LossStreak)
+			if now.Sub(b.lastProbe) >= wait && now.Sub(b.h3LastAt) >= wait {
+				b.lastProbe = now
+				b.shadowProbeInFlight = true
+				return TransportDecision{UseH3: false, ShadowProbe: true, ShadowProbeH3: true}
+			}
+		}
+		if b.h3Mbps > b.h2Mbps*1.15 {
+			wait := reprobeBackoff(b.h2LossStreak)
+			if now.Sub(b.lastProbe) >= wait && now.Sub(b.h2LastAt) >= wait {
+				b.lastProbe = now
+				b.shadowProbeInFlight = true
+				return TransportDecision{UseH3: true, ShadowProbe: true, ShadowProbeH3: false}
+			}
+		}
+	}
+
+	if b.h2Mbps > b.h3Mbps*1.15 {
+		return TransportDecision{UseH3: false}
+	}
+	if b.h3Mbps > b.h2Mbps*1.15 {
+		return TransportDecision{UseH3: true}
+	}
+	if h3Bulk != h2Bulk {
+		return TransportDecision{UseH3: h3Bulk < h2Bulk}
+	}
+	if b.ctrlJitMs >= 6 {
+		return TransportDecision{UseH3: false}
+	}
+	b.probeCount++
+	return TransportDecision{UseH3: (b.probeCount & 1) == 1}
 }

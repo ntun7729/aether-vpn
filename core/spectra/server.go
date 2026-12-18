@@ -84,6 +84,11 @@ type ServerSession struct {
 
 	recMu   sync.Mutex
 	records []*connRecEntry
+
+	// Per-session rate limiter for bounded internal transport probes (EnvKindProbe)
+	probeMu     sync.Mutex
+	probeTokens float64
+	probeLastAt time.Time
 }
 
 func (ss *ServerSession) ID() [16]byte             { return ss.sid }
@@ -447,6 +452,8 @@ func (sv *Server) serveHTTPWithMode(w http.ResponseWriter, r *http.Request, isRe
 		sv.handleHTTPSplitDL(w, r, flusher, plain)
 	case EnvKindUDPLane:
 		sv.handleHTTPUDPLane(w, r, flusher, plain)
+	case EnvKindProbe:
+		sv.handleHTTPProbe(w, r, flusher, plain)
 	default:
 		sv.decoy(w, r)
 	}
@@ -1347,6 +1354,132 @@ func (sv *Server) authorizeUDPLane(openReq *DecodedStreamOpen) (*ServerSession, 
 	}
 	sess.touch()
 	return sess, sc, true
+}
+
+func (sv *Server) authorizeProbe(openReq *DecodedStreamOpen) (*ServerSession, *StreamCipher, bool) {
+	sv.mu.RLock()
+	sess := sv.sessions[openReq.SessionID]
+	sv.mu.RUnlock()
+	if sess == nil || sess.closed.Load() {
+		return nil, nil, false
+	}
+	var saltKey [24]byte
+	copy(saltKey[:12], openReq.StreamSalt[:])
+	binary.BigEndian.PutUint32(saltKey[12:16], openReq.Epoch)
+	saltKey[16] = EnvKindProbe
+	if !sess.saltReplay.CheckAndAdd(saltKey) {
+		return nil, nil, false
+	}
+	sess.epochMu.RLock()
+	epKey, ok := sess.epochs[openReq.Epoch]
+	sess.epochMu.RUnlock()
+	if !ok {
+		return nil, nil, false
+	}
+	sc, err := NewStreamCipher(epKey, openReq.StreamSalt[:], sess.cipherID, true, "probe")
+	if err != nil {
+		return nil, nil, false
+	}
+	sess.touch()
+	return sess, sc, true
+}
+
+var probeZeroChunk [MaxChunkPayload]byte
+
+func (ss *ServerSession) allowProbeToken(now time.Time) bool {
+	ss.probeMu.Lock()
+	defer ss.probeMu.Unlock()
+	if ss.probeLastAt.IsZero() {
+		ss.probeTokens = 2.0
+		ss.probeLastAt = now
+	} else {
+		elapsed := now.Sub(ss.probeLastAt).Seconds()
+		if elapsed > 0 {
+			ss.probeTokens += elapsed / 4.0
+			if ss.probeTokens > 2.0 {
+				ss.probeTokens = 2.0
+			}
+			ss.probeLastAt = now
+		}
+	}
+	if ss.probeTokens < 1.0 {
+		return false
+	}
+	ss.probeTokens -= 1.0
+	return true
+}
+
+func (sv *Server) handleHTTPProbe(w http.ResponseWriter, r *http.Request, flusher http.Flusher, plain []byte) {
+	openReq, err := ParseStreamOpenEnvelope(plain)
+	if err != nil {
+		sv.decoy(w, r)
+		return
+	}
+	sess, sc, ok := sv.authorizeProbe(openReq)
+	if !ok {
+		sv.decoy(w, r)
+		return
+	}
+
+	reqBytes := DefaultShadowProbeBytes
+	if len(openReq.InitialData) >= 4 {
+		n := int(binary.BigEndian.Uint32(openReq.InitialData[:4]))
+		if n < MinShadowProbeBytes {
+			n = MinShadowProbeBytes
+		} else if n > MaxShadowProbeBytes {
+			n = MaxShadowProbeBytes
+		}
+		reqBytes = n
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	if !sess.allowProbeToken(time.Now()) {
+		if finWire, cerr := sc.EncodeChunk(nil, nil, FlagFIN, 0); cerr == nil {
+			_, _ = w.Write(finWire)
+			flusher.Flush()
+		}
+		return
+	}
+
+	// Flush 0-byte encrypted ready chunk immediately for Cloudflare Tunnel full-duplex compatibility.
+	if readyWire, cerr := sc.EncodeChunk(nil, nil, 0, 0); cerr == nil {
+		if _, werr := w.Write(readyWire); werr != nil {
+			return
+		}
+	}
+	flusher.Flush()
+
+	ctx := r.Context()
+	wireBuf := make([]byte, 0, MaxChunkPayload+64)
+	remaining := reqBytes
+	for remaining > 0 {
+		if ctx.Err() != nil || sess.ctx.Err() != nil || sess.closed.Load() {
+			return
+		}
+		n := MaxChunkPayload
+		if remaining < n {
+			n = remaining
+		}
+		var flags byte
+		if remaining == n {
+			flags = FlagFIN
+		}
+		wire, cerr := sc.EncodeChunk(wireBuf[:0], probeZeroChunk[:n], flags, 0)
+		if cerr != nil {
+			return
+		}
+		if _, werr := w.Write(wire); werr != nil {
+			return
+		}
+		flusher.Flush()
+		sess.txBytes.Add(uint64(n))
+		sess.touch()
+		remaining -= n
+	}
 }
 
 func (sv *Server) runControlSessionLoop(parentCtx context.Context, sess *ServerSession, sc *StreamCipher, r io.Reader, writeWire func([]byte) error) {

@@ -58,8 +58,14 @@ type EngineStats struct {
 	H3FallbackReason       string `json:"h3_fallback_reason,omitempty"`
 	ResolvedOuterPolicy    string `json:"resolved_outer_policy,omitempty"`
 	NetworkGeneration      uint64 `json:"network_generation,omitempty"`
-	SplitUploadTransport   string `json:"split_upload_transport,omitempty"`
-	SplitDownloadTransport string `json:"split_download_transport,omitempty"`
+	SplitUploadTransport    string `json:"split_upload_transport,omitempty"`
+	SplitDownloadTransport  string `json:"split_download_transport,omitempty"`
+	ShadowProbesStartedH3   uint64 `json:"shadow_probes_started_h3,omitempty"`
+	ShadowProbesStartedH2   uint64 `json:"shadow_probes_started_h2,omitempty"`
+	ShadowProbesSucceeded   uint64 `json:"shadow_probes_succeeded,omitempty"`
+	ShadowProbesTimedOut    uint64 `json:"shadow_probes_timed_out,omitempty"`
+	ShadowProbesUnsupported uint64 `json:"shadow_probes_unsupported,omitempty"`
+	ShadowProbeBytesRx      uint64 `json:"shadow_probe_bytes_rx,omitempty"`
 }
 
 type ctrlPipe struct {
@@ -176,6 +182,22 @@ type ClientSession struct {
 	h2Warming       atomic.Bool
 	lastH2WarmNs    atomic.Int64
 	hybridBrain     *carrier.HybridTransportBrain
+
+	// Opt-in bounded internal shadow probe state (zero activity when disabled)
+	probeUnsupported        atomic.Bool
+	probeMu                 sync.Mutex
+	probeID                 uint64
+	probeCancel             context.CancelFunc
+	probePending            bool
+	probePendingGen         uint64
+	probePendingH3          bool
+	probePendingTimer       *time.Timer
+	shadowProbesStartedH3   atomic.Uint64
+	shadowProbesStartedH2   atomic.Uint64
+	shadowProbesSucceeded   atomic.Uint64
+	shadowProbesTimedOut    atomic.Uint64
+	shadowProbesUnsupported atomic.Uint64
+	shadowProbeBytesRx      atomic.Uint64
 
 	// Optional unit-test dialer hooks (nil in production -> calls core/carrier directly).
 	acquireH3LaneFn  func(context.Context, carrier.Endpoint, string, string, time.Duration, int, int) (*carrier.SharedH3Lease, error)
@@ -609,6 +631,15 @@ func (s *ClientSession) dataURL() string {
 	return u + "?m=s"
 }
 
+func (s *ClientSession) probeURL() string {
+	ep := s.currentEndpoint()
+	u := s.baseURL
+	if ep.TOTPEnabled {
+		u = carrier.RefreshTOTPURL(u, ep, "/q")
+	}
+	return u + "?m=p"
+}
+
 func (s *ClientSession) dialControl(
 	ctx context.Context,
 	useH3 bool,
@@ -968,7 +999,13 @@ func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.E
 	case plan.RequireH2 || !plan.AllowH3:
 		wantH3 = false
 	default:
-		wantH3 = s.hybridBrain.PickTransport(plan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk)
+		dialGen := s.netGen.Load()
+		useShadow := shadowProbeEnabled.Load() && !s.probeUnsupported.Load()
+		dec := s.hybridBrain.PickTransportWithProbe(plan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
+		wantH3 = dec.UseH3
+		if dec.ShadowProbe {
+			s.startShadowProbe(dialGen, dec.ShadowProbeH3)
+		}
 	}
 	if wantH3 {
 		lane := s.pickAdaptiveH3Lane()
@@ -1112,11 +1149,13 @@ func (s *ClientSession) OpenStream(ctx context.Context, host string, port uint16
 		func() {
 			rec.status.Store(1)
 			s.activeStreams.Add(-1)
+			s.maybeFlushPendingShadowProbe()
 		},
 	)
 	if err != nil {
 		rec.status.Store(1)
 		s.activeStreams.Add(-1)
+		s.maybeFlushPendingShadowProbe()
 		return nil, err
 	}
 	return st, nil
@@ -1598,6 +1637,7 @@ func (s *ClientSession) TriggerRoamingSync(ctx context.Context) error {
 		return ErrSessionClosed
 	}
 	newGen := s.netGen.Add(1)
+	s.cancelShadowProbe()
 	s.splitUploadConfirmed.Store(false)
 	s.splitDownloadConfirmed.Store(false)
 	s.splitUploadTransport.Store("")
@@ -1823,8 +1863,14 @@ func (s *ClientSession) Stats(failovers uint64) EngineStats {
 		H3FallbackReason:       fbReason,
 		ResolvedOuterPolicy:    plan.OuterPolicy,
 		NetworkGeneration:      s.netGen.Load(),
-		SplitUploadTransport:   splitULTr,
-		SplitDownloadTransport: splitDLTr,
+		SplitUploadTransport:    splitULTr,
+		SplitDownloadTransport:  splitDLTr,
+		ShadowProbesStartedH3:   s.shadowProbesStartedH3.Load(),
+		ShadowProbesStartedH2:   s.shadowProbesStartedH2.Load(),
+		ShadowProbesSucceeded:   s.shadowProbesSucceeded.Load(),
+		ShadowProbesTimedOut:    s.shadowProbesTimedOut.Load(),
+		ShadowProbesUnsupported: s.shadowProbesUnsupported.Load(),
+		ShadowProbeBytesRx:      s.shadowProbeBytesRx.Load(),
 	}
 }
 
@@ -1869,6 +1915,7 @@ func (s *ClientSession) IsAlive() bool {
 func (s *ClientSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.cancelShadowProbe()
 		if s.cancel != nil {
 			s.cancel()
 		}

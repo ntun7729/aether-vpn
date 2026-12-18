@@ -326,6 +326,7 @@ func (s *Stream) detachLane() {
 	if finalBytes > 0 {
 		s.clientSess.hybridBrain.RecordThroughput(finalH3, finalBytes, finalElapsed)
 	}
+	s.clientSess.maybeFlushPendingShadowProbe()
 }
 
 func (s *Stream) setResp(resp *http.Response, err error) {

@@ -38,6 +38,12 @@ const (
 	EnvKindUDPLane byte = 0x03
 	EnvKindSplitUL byte = 0x04 // Split 2-Domain upload leg (client -> server on UploadURL)
 	EnvKindSplitDL byte = 0x05 // Split 2-Domain download leg (server -> client on DownloadURL)
+	EnvKindProbe   byte = 0x06 // Bounded internal transport shadow probe (opt-in experiment)
+
+	// Bounded internal shadow probe byte limits (hard-capped server-side).
+	MinShadowProbeBytes     = 64 * 1024
+	DefaultShadowProbeBytes = 384 * 1024
+	MaxShadowProbeBytes     = 512 * 1024
 
 	// Control handshake modes.
 	ModeNewSession byte = 0x00
@@ -799,7 +805,7 @@ func ParseStreamOpenEnvelope(plain []byte) (*DecodedStreamOpen, error) {
 		return nil, ErrAuthFailed
 	}
 	kind := plain[0]
-	if kind != EnvKindStream && kind != EnvKindUDPLane && kind != EnvKindSplitUL && kind != EnvKindSplitDL {
+	if kind != EnvKindStream && kind != EnvKindUDPLane && kind != EnvKindSplitUL && kind != EnvKindSplitDL && kind != EnvKindProbe {
 		return nil, ErrAuthFailed
 	}
 	flags := plain[2]

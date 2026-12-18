@@ -65,6 +65,11 @@ type ServerSession struct {
 
 	recMu   sync.Mutex
 	records []*connRecEntry
+
+	// Per-session rate limiter for bounded internal transport probes (m=p)
+	probeMu     sync.Mutex
+	probeTokens float64
+	probeLastAt time.Time
 }
 
 func (ss *ServerSession) ID() [16]byte             { return ss.sid }
@@ -321,6 +326,8 @@ func (sv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sv.handleSplitDataUL(w, r, flusher)
 	case "sd":
 		sv.handleSplitDataDL(w, r, flusher)
+	case "p":
+		sv.handleProbeStream(w, r, flusher)
 	default:
 		sv.decoy(w, r)
 	}
@@ -715,6 +722,130 @@ func (sv *Server) handleDataStream(w http.ResponseWriter, r *http.Request, flush
 
 	if sv.onStream != nil {
 		sv.onStream(r.Context(), matchedSess, st, addr)
+	}
+}
+
+var quantaProbeZeroChunk [MaxChunkPayload]byte
+
+func (ss *ServerSession) allowProbeToken(now time.Time) bool {
+	ss.probeMu.Lock()
+	defer ss.probeMu.Unlock()
+	if ss.probeLastAt.IsZero() {
+		ss.probeTokens = 2.0
+		ss.probeLastAt = now
+	} else {
+		elapsed := now.Sub(ss.probeLastAt).Seconds()
+		if elapsed > 0 {
+			ss.probeTokens += elapsed / 4.0
+			if ss.probeTokens > 2.0 {
+				ss.probeTokens = 2.0
+			}
+			ss.probeLastAt = now
+		}
+	}
+	if ss.probeTokens < 1.0 {
+		return false
+	}
+	ss.probeTokens -= 1.0
+	return true
+}
+
+func (sv *Server) handleProbeStream(w http.ResponseWriter, r *http.Request, flusher http.Flusher) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	var matchedSess *ServerSession
+	_, _, salt, epochKey, addr, err := ReadStreamOpen(r.Body, sv.psk, func(sid [16]byte, epoch uint32, salt [12]byte) ([32]byte, bool) {
+		sv.mu.RLock()
+		sess := sv.sessions[sid]
+		sv.mu.RUnlock()
+		if sess == nil || sess.closed.Load() {
+			return [32]byte{}, false
+		}
+		var rk [24]byte
+		copy(rk[:12], salt[:])
+		binary.BigEndian.PutUint32(rk[12:16], epoch)
+		rk[16] = 'p'
+		if !sess.saltReplay.CheckAndAdd(rk) {
+			return [32]byte{}, false
+		}
+		sess.epochMu.RLock()
+		ek, ok := sess.epochs[epoch]
+		sess.epochMu.RUnlock()
+		if !ok {
+			return [32]byte{}, false
+		}
+		matchedSess = sess
+		return ek, true
+	})
+	_ = rc.SetReadDeadline(time.Time{})
+
+	if err != nil || matchedSess == nil {
+		sv.decoy(w, r)
+		return
+	}
+	matchedSess.touch()
+
+	sc, serr := NewStreamCipher(epochKey, salt[:], matchedSess.cipherID, true, "probe")
+	if serr != nil {
+		sv.decoy(w, r)
+		return
+	}
+
+	reqBytes := DefaultShadowProbeBytes
+	if addr.Port > 0 {
+		n := int(addr.Port) * 1024
+		if n < MinShadowProbeBytes {
+			n = MinShadowProbeBytes
+		} else if n > MaxShadowProbeBytes {
+			n = MaxShadowProbeBytes
+		}
+		reqBytes = n
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, werr := w.Write([]byte(StreamPreamble)); werr != nil {
+		return
+	}
+	flusher.Flush()
+
+	if !matchedSess.allowProbeToken(time.Now()) {
+		if finWire, cerr := sc.EncodeChunk(nil, nil, FlagFIN, 0); cerr == nil {
+			_, _ = w.Write(finWire)
+			flusher.Flush()
+		}
+		return
+	}
+
+	ctx := r.Context()
+	wireBuf := make([]byte, 0, MaxChunkPayload+64)
+	remaining := reqBytes
+	for remaining > 0 {
+		if ctx.Err() != nil || matchedSess.ctx.Err() != nil || matchedSess.closed.Load() {
+			return
+		}
+		n := MaxChunkPayload
+		if remaining < n {
+			n = remaining
+		}
+		var flags byte
+		if remaining == n {
+			flags = FlagFIN
+		}
+		wire, cerr := sc.EncodeChunk(wireBuf[:0], quantaProbeZeroChunk[:n], flags, 0)
+		if cerr != nil {
+			return
+		}
+		if _, werr := w.Write(wire); werr != nil {
+			return
+		}
+		flusher.Flush()
+		matchedSess.txBytes.Add(uint64(n))
+		matchedSess.touch()
+		remaining -= n
 	}
 }
 

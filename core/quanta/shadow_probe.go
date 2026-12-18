@@ -1,0 +1,425 @@
+package quanta
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/aether-vpn/aether/core/carrier"
+)
+
+const (
+	MinShadowProbeBytes      = 64 * 1024
+	DefaultShadowProbeBytes  = 384 * 1024
+	MaxShadowProbeBytes      = 512 * 1024
+	shadowProbeTimeout       = 2500 * time.Millisecond
+	shadowProbeDeferFallback = 2500 * time.Millisecond
+	shadowProbeWarmupBytes   = 128 * 1024
+	shadowProbeMidBytes      = 256 * 1024
+)
+
+var (
+	shadowProbeEnabled atomic.Bool
+	shadowProbeBytes   atomic.Int32
+)
+
+func parseEnvBool(raw string) bool {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+func init() {
+	shadowProbeBytes.Store(DefaultShadowProbeBytes)
+	if parseEnvBool(os.Getenv("AETHER_QUANTA_SHADOW_PROBE")) || parseEnvBool(os.Getenv("AETHER_SHADOW_PROBE")) {
+		shadowProbeEnabled.Store(true)
+	}
+}
+
+// SetShadowProbeEnabled toggles the opt-in bounded internal shadow-probe experiment for Quanta (disabled by default).
+func SetShadowProbeEnabled(enabled bool) {
+	shadowProbeEnabled.Store(enabled)
+}
+
+// ShadowProbeEnabled reports whether the opt-in bounded internal shadow-probe experiment is enabled for Quanta.
+func ShadowProbeEnabled() bool {
+	return shadowProbeEnabled.Load()
+}
+
+func (s *ClientSession) activeBulkCount() int32 {
+	return s.laneBulk[0].Load() + s.laneBulk[1].Load() + s.laneBulk[2].Load() +
+		s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
+}
+
+func (s *ClientSession) cancelShadowProbe() {
+	s.probeMu.Lock()
+	cancel := s.probeCancel
+	s.probeCancel = nil
+	pending := s.probePending
+	pendingGen := s.probePendingGen
+	s.probePending = false
+	tmr := s.probePendingTimer
+	s.probePendingTimer = nil
+	s.probeMu.Unlock()
+	if tmr != nil {
+		tmr.Stop()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if pending {
+		s.hybridBrain.FinishShadowProbeForGen(pendingGen)
+	}
+}
+
+func (s *ClientSession) startShadowProbe(gen uint64, probeH3 bool) {
+	if s.closed.Load() || s.splitDomain || s.probeUnsupported.Load() || s.netGen.Load() != gen {
+		s.hybridBrain.FinishShadowProbeForGen(gen)
+		return
+	}
+	plan := s.effectivePolicy()
+	if (probeH3 && (!plan.AllowsH3Probe() || !s.useH3.Load())) || (!probeH3 && !plan.AllowH2) {
+		s.hybridBrain.FinishShadowProbeForGen(gen)
+		return
+	}
+
+	if s.activeStreams.Load() > 0 || s.activeBulkCount() > 0 {
+		s.probeMu.Lock()
+		if s.closed.Load() || s.netGen.Load() != gen {
+			s.probeMu.Unlock()
+			s.hybridBrain.FinishShadowProbeForGen(gen)
+			return
+		}
+		if s.probePendingTimer != nil {
+			s.probePendingTimer.Stop()
+		}
+		s.probePending = true
+		s.probePendingGen = gen
+		s.probePendingH3 = probeH3
+		s.probePendingTimer = time.AfterFunc(shadowProbeDeferFallback, func() {
+			s.flushPendingShadowProbe(true)
+		})
+		s.probeMu.Unlock()
+		return
+	}
+
+	s.launchShadowProbeGoroutine(gen, probeH3)
+}
+
+func (s *ClientSession) maybeFlushPendingShadowProbe() {
+	s.flushPendingShadowProbe(false)
+}
+
+func (s *ClientSession) flushPendingShadowProbe(force bool) {
+	if s == nil || s.closed.Load() {
+		return
+	}
+	if !force && (s.activeStreams.Load() > 0 || s.activeBulkCount() > 0) {
+		return
+	}
+	s.probeMu.Lock()
+	if !s.probePending {
+		s.probeMu.Unlock()
+		return
+	}
+	gen := s.probePendingGen
+	probeH3 := s.probePendingH3
+	s.probePending = false
+	tmr := s.probePendingTimer
+	s.probePendingTimer = nil
+	s.probeMu.Unlock()
+	if tmr != nil {
+		tmr.Stop()
+	}
+	if s.closed.Load() || s.netGen.Load() != gen || s.probeUnsupported.Load() {
+		s.hybridBrain.FinishShadowProbeForGen(gen)
+		return
+	}
+	s.launchShadowProbeGoroutine(gen, probeH3)
+}
+
+func (s *ClientSession) launchShadowProbeGoroutine(gen uint64, probeH3 bool) {
+	pctx, pcancel := context.WithTimeout(s.ctx, shadowProbeTimeout)
+	s.probeMu.Lock()
+	if s.closed.Load() || s.netGen.Load() != gen {
+		s.probeMu.Unlock()
+		pcancel()
+		s.hybridBrain.FinishShadowProbeForGen(gen)
+		return
+	}
+	prevCancel := s.probeCancel
+	s.probeID++
+	myID := s.probeID
+	s.probeCancel = pcancel
+	s.probeMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	go func() {
+		defer func() {
+			pcancel()
+			s.probeMu.Lock()
+			if s.probeID == myID {
+				s.probeCancel = nil
+			}
+			s.probeMu.Unlock()
+			s.hybridBrain.FinishShadowProbeForGen(gen)
+		}()
+
+		s.runShadowProbe(pctx, gen, probeH3)
+	}()
+}
+
+func (s *ClientSession) runShadowProbe(ctx context.Context, gen uint64, probeH3 bool) {
+	if s.closed.Load() || s.netGen.Load() != gen || ctx.Err() != nil {
+		return
+	}
+	reqBytes := int(shadowProbeBytes.Load())
+	if reqBytes < MinShadowProbeBytes {
+		reqBytes = DefaultShadowProbeBytes
+	} else if reqBytes > MaxShadowProbeBytes {
+		reqBytes = MaxShadowProbeBytes
+	}
+
+	s.epochMu.RLock()
+	epNum := s.curEpoch
+	epKey := s.epochs[epNum]
+	s.epochMu.RUnlock()
+
+	var salt [12]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return
+	}
+	reqKiB := uint16(reqBytes / 1024)
+	openWire, err := SealStreamOpen(s.psk, epKey, epNum, s.sid, salt, Address{Host: "probe.internal", Port: reqKiB}, 16)
+	if err != nil {
+		return
+	}
+	sc, err := NewStreamCipher(epKey, salt[:], s.cipherID, false, "probe")
+	if err != nil {
+		return
+	}
+
+	ep := s.currentEndpoint()
+	var rt http.RoundTripper
+	var h3Lease *carrier.SharedH3Lease
+	var h2Lease *carrier.SharedH2Lease
+	if probeH3 {
+		lane := 0
+		if carrier.IsSharedH3LaneWarm(ep, s.host, s.port, MaxStreamsPerSharedConn, 1) {
+			lane = 1
+		}
+		var l *carrier.SharedH3Lease
+		var lerr error
+		if s.acquireH3LaneFn != nil {
+			l, lerr = s.acquireH3LaneFn(ctx, ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
+		} else {
+			l, lerr = carrier.AcquireSharedH3Lane(ctx, ep, s.host, s.port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
+		}
+		if lerr != nil {
+			if s.netGen.Load() == gen && !s.closed.Load() {
+				s.shadowProbesStartedH3.Add(1)
+				s.shadowProbesTimedOut.Add(1)
+				s.hybridBrain.RecordProbeTimeoutForGen(gen, true, 0, 0)
+			}
+			return
+		}
+		h3Lease = l
+		rt = l
+	} else {
+		h2Lane := s.pickAdaptiveH2Lane()
+		var l *carrier.SharedH2Lease
+		if s.acquireH2LaneFn != nil {
+			l = s.acquireH2LaneFn(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
+		} else {
+			l = carrier.AcquireSharedH2Lane(ep, s.host, s.port, s.isCleartext, s.dialTimeout, MaxStreamsPerSharedConn, h2Lane)
+		}
+		h2Lease = l
+		rt = l
+	}
+	defer func() {
+		if h3Lease != nil {
+			h3Lease.Release()
+		}
+		if h2Lease != nil {
+			h2Lease.Release()
+		}
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.probeURL(), bytes.NewReader(openWire))
+	if err != nil {
+		return
+	}
+	carrier.ApplyHostHeader(req, ep)
+	carrier.ApplyStealthHeaders(req.Header, ep)
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Cache-Control", "no-store, no-transform")
+	req.ContentLength = int64(len(openWire))
+
+	if probeH3 {
+		s.shadowProbesStartedH3.Add(1)
+	} else {
+		s.shadowProbesStartedH2.Add(1)
+	}
+	tStart := time.Now()
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		if s.netGen.Load() != gen || s.closed.Load() {
+			return
+		}
+		if h3Lease != nil {
+			h3Lease.MarkBroken()
+		}
+		if h2Lease != nil {
+			h2Lease.MarkBroken()
+		}
+		s.shadowProbesTimedOut.Add(1)
+		s.hybridBrain.RecordProbeTimeoutForGen(gen, probeH3, 0, time.Since(tStart))
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(resp) {
+		if carrier.IsHTMLDecoyResponse(resp) {
+			s.probeUnsupported.Store(true)
+			s.shadowProbesUnsupported.Add(1)
+		}
+		return
+	}
+
+	var pre [4]byte
+	if _, perr := io.ReadFull(resp.Body, pre[:]); perr != nil || string(pre[:]) != StreamPreamble {
+		if s.netGen.Load() == gen && !s.closed.Load() {
+			s.shadowProbesTimedOut.Add(1)
+			s.hybridBrain.RecordProbeTimeoutForGen(gen, probeH3, 0, time.Since(tStart))
+		}
+		return
+	}
+
+	ttfb := time.Since(tStart)
+	if s.netGen.Load() != gen || s.closed.Load() {
+		return
+	}
+	s.hybridBrain.RecordTTFBForGen(gen, probeH3, ttfb)
+
+	scratch := make([]byte, MaxChunkPayload+MaxChunkPad+64)
+	maxAllowed := int64(reqBytes) + 64*1024
+	var totalPayload int64
+	var firstPayloadAt time.Time
+	var prevChunkAt time.Time
+	var maxChunkGap time.Duration
+	var tailStartAt time.Time
+	var tailStartBytes int64
+	var midAt time.Time
+	var midBytes int64
+	var readErr error
+
+	for totalPayload < maxAllowed {
+		payload, flags, nextScratch, rerr := sc.ReadChunk(resp.Body, scratch)
+		scratch = nextScratch
+		if rerr != nil {
+			if rerr != io.EOF {
+				readErr = rerr
+			}
+			break
+		}
+		if len(payload) > 0 {
+			now := time.Now()
+			if firstPayloadAt.IsZero() {
+				firstPayloadAt = now
+			} else if !prevChunkAt.IsZero() {
+				if gap := now.Sub(prevChunkAt); gap > maxChunkGap {
+					maxChunkGap = gap
+				}
+			}
+			prevChunkAt = now
+			totalPayload += int64(len(payload))
+			s.rxBytes.Add(uint64(len(payload)))
+			if tailStartAt.IsZero() && totalPayload >= shadowProbeWarmupBytes {
+				tailStartAt = now
+				tailStartBytes = totalPayload
+			}
+			if midAt.IsZero() && totalPayload >= shadowProbeMidBytes {
+				midAt = now
+				midBytes = totalPayload
+			}
+		}
+		if flags&FlagFIN != 0 {
+			break
+		}
+	}
+
+	if s.netGen.Load() != gen || s.closed.Load() {
+		return
+	}
+	if readErr != nil {
+		s.shadowProbesTimedOut.Add(1)
+		s.shadowProbeBytesRx.Add(uint64(totalPayload))
+		s.hybridBrain.RecordProbeTimeoutForGen(gen, probeH3, totalPayload, time.Since(tStart))
+		return
+	}
+	if totalPayload == 0 {
+		return
+	}
+
+	doneAt := time.Now()
+	s.shadowProbesSucceeded.Add(1)
+	s.shadowProbeBytesRx.Add(uint64(totalPayload))
+
+	rttMs := s.rttMs.Load()
+	if rttMs < 20 {
+		rttMs = 20
+	}
+	stallThresh := 3 * time.Duration(rttMs) * time.Millisecond
+	if stallThresh < 150*time.Millisecond {
+		stallThresh = 150 * time.Millisecond
+	}
+	stalled := maxChunkGap > stallThresh
+
+	if !tailStartAt.IsZero() {
+		tailBytes := totalPayload - tailStartBytes
+		tailElapsed := doneAt.Sub(tailStartAt)
+		if tailBytes >= 128*1024 {
+			if tailElapsed < 5*time.Millisecond {
+				tailElapsed = 5 * time.Millisecond
+			}
+			tailMbps := float64(tailBytes*8) / tailElapsed.Seconds() / 1e6
+			effectiveMbps := tailMbps
+			if !stalled && !midAt.IsZero() {
+				firstHalfBytes := midBytes - tailStartBytes
+				firstHalfElapsed := midAt.Sub(tailStartAt)
+				secondHalfBytes := totalPayload - midBytes
+				secondHalfElapsed := doneAt.Sub(midAt)
+				if firstHalfBytes >= 64*1024 && secondHalfBytes >= 64*1024 && firstHalfElapsed >= 2*time.Millisecond && secondHalfElapsed >= 2*time.Millisecond {
+					firstHalfMbps := float64(firstHalfBytes*8) / firstHalfElapsed.Seconds() / 1e6
+					secondHalfMbps := float64(secondHalfBytes*8) / secondHalfElapsed.Seconds() / 1e6
+					if secondHalfMbps > firstHalfMbps*1.10 && secondHalfMbps > tailMbps {
+						capped := secondHalfMbps
+						if maxBoost := tailMbps * 2.2; capped > maxBoost {
+							capped = maxBoost
+						}
+						effectiveMbps = capped
+					}
+				}
+			}
+			s.hybridBrain.RecordProbeMbpsForGen(gen, probeH3, effectiveMbps, stalled)
+			return
+		}
+	}
+	if !firstPayloadAt.IsZero() && totalPayload >= 64*1024 {
+		elapsed := doneAt.Sub(firstPayloadAt)
+		if elapsed < 5*time.Millisecond {
+			elapsed = 5 * time.Millisecond
+		}
+		mbps := float64(totalPayload*8) / elapsed.Seconds() / 1e6
+		s.hybridBrain.RecordProbeMbpsForGen(gen, probeH3, mbps, stalled)
+	}
+}

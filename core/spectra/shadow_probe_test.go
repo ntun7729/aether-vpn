@@ -1,0 +1,410 @@
+package spectra
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/aether-vpn/aether/core/carrier"
+	acrypto "github.com/aether-vpn/aether/core/crypto"
+)
+
+func TestShadowProbeDefaultOff(t *testing.T) {
+	if ShadowProbeEnabled() {
+		t.Fatal("expected ShadowProbeEnabled() to be false by default")
+	}
+}
+
+func TestEnvKindProbeServerAuthBoundsAndRateLimit(t *testing.T) {
+	psk := []byte("spectra-shadow-probe-server-test-psk-012345")
+	srv := NewServer(psk, nil, nil, nil, nil, nil)
+	defer srv.Close()
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetHTTP1(true)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	ts := httptest.NewUnstartedServer(srv)
+	ts.Config.Protocols = h2cProtocols
+	ts.Start()
+	defer ts.Close()
+
+	ep := carrier.Endpoint{
+		Name:        "probe-test",
+		URL:         ts.URL + "/ws/sync",
+		Transport:   "spectra",
+		SpectraMode: "edge",
+		OuterPolicy: "require_h2",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cs, err := DialSession(ctx, ep, HandshakeConfig{
+		PSK:      psk,
+		CipherID: acrypto.CipherXChaCha20,
+		PQLevel:  "768",
+	}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer cs.Close()
+
+	// 1. Unauthenticated POST must return HTML decoy.
+	resp, err := http.Post(ts.URL+RotatingEdgePaths[0], "application/grpc", bytes.NewReader([]byte("not-an-envelope")))
+	if err != nil {
+		t.Fatalf("unauth POST: %v", err)
+	}
+	if !carrier.IsHTMLDecoyResponse(resp) {
+		t.Fatalf("expected HTML decoy for unauthenticated POST, got content-type=%q status=%d", resp.Header.Get("Content-Type"), resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	// 2. Authenticated probe requesting 10 MiB must be server-clamped to MaxShadowProbeBytes (512 KiB).
+	cs.epochMu.RLock()
+	epNum := cs.curEpoch
+	epKey := cs.epochs[epNum]
+	cs.epochMu.RUnlock()
+
+	sendProbe := func(reqBytes uint32, salt [12]byte) (*http.Response, *StreamCipher, error) {
+		var sz [4]byte
+		binary.BigEndian.PutUint32(sz[:], reqBytes)
+		wire, err := BuildStreamOpenEnvelope(psk, EnvKindProbe, cs.sid, epNum, salt, false, Address{}, sz[:])
+		if err != nil {
+			return nil, nil, err
+		}
+		sc, err := NewStreamCipher(epKey, salt[:], cs.cipherID, false, "probe")
+		if err != nil {
+			return nil, nil, err
+		}
+		r, err := http.Post(ts.URL+RotatingEdgePaths[0], "application/grpc", bytes.NewReader(wire))
+		return r, sc, err
+	}
+
+	var salt1 [12]byte
+	_, _ = rand.Read(salt1[:])
+	r1, sc1, err := sendProbe(10*1024*1024, salt1)
+	if err != nil {
+		t.Fatalf("sendProbe #1: %v", err)
+	}
+	if r1.StatusCode != http.StatusOK || carrier.IsHTMLDecoyResponse(r1) {
+		t.Fatalf("probe #1 unexpected response: status=%d ct=%q", r1.StatusCode, r1.Header.Get("Content-Type"))
+	}
+	scratch := make([]byte, MaxChunkPayload+MaxChunkPad+64)
+	var got1 int
+	for {
+		flags, pl, rerr := sc1.ReadChunk(r1.Body, scratch)
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			t.Fatalf("probe #1 ReadChunk: %v", rerr)
+		}
+		got1 += len(pl)
+		if flags&FlagFIN != 0 {
+			break
+		}
+	}
+	_ = r1.Body.Close()
+	if got1 != MaxShadowProbeBytes {
+		t.Fatalf("probe #1 clamped payload=%d, want MaxShadowProbeBytes=%d", got1, MaxShadowProbeBytes)
+	}
+
+	// 3. Replaying the exact same salt must be rejected with HTML decoy.
+	rReplay, _, err := sendProbe(MinShadowProbeBytes, salt1)
+	if err != nil {
+		t.Fatalf("replay POST: %v", err)
+	}
+	if !carrier.IsHTMLDecoyResponse(rReplay) {
+		t.Fatalf("expected HTML decoy for replayed probe salt, got ct=%q", rReplay.Header.Get("Content-Type"))
+	}
+	_ = rReplay.Body.Close()
+
+	// 4. Token bucket (burst=2): second probe succeeds, immediate third probe returns clean 0-byte FIN.
+	var salt2, salt3 [12]byte
+	_, _ = rand.Read(salt2[:])
+	_, _ = rand.Read(salt3[:])
+
+	r2, sc2, err := sendProbe(MinShadowProbeBytes, salt2)
+	if err != nil {
+		t.Fatalf("sendProbe #2: %v", err)
+	}
+	var got2 int
+	for {
+		flags, pl, rerr := sc2.ReadChunk(r2.Body, scratch)
+		if rerr != nil {
+			break
+		}
+		got2 += len(pl)
+		if flags&FlagFIN != 0 {
+			break
+		}
+	}
+	_ = r2.Body.Close()
+	if got2 != MinShadowProbeBytes {
+		t.Fatalf("probe #2 payload=%d, want %d", got2, MinShadowProbeBytes)
+	}
+
+	r3, sc3, err := sendProbe(MinShadowProbeBytes, salt3)
+	if err != nil {
+		t.Fatalf("sendProbe #3: %v", err)
+	}
+	var got3 int
+	for {
+		flags, pl, rerr := sc3.ReadChunk(r3.Body, scratch)
+		if rerr != nil {
+			break
+		}
+		got3 += len(pl)
+		if flags&FlagFIN != 0 {
+			break
+		}
+	}
+	_ = r3.Body.Close()
+	if got3 != 0 {
+		t.Fatalf("rate-limited probe #3 payload=%d, want 0", got3)
+	}
+}
+
+func TestShadowProbeBackwardCompatOldServerDecoy(t *testing.T) {
+	prev := ShadowProbeEnabled()
+	SetShadowProbeEnabled(true)
+	t.Cleanup(func() { SetShadowProbeEnabled(prev) })
+
+	psk := []byte("spectra-shadow-probe-compat-test-psk-01234")
+	srv := NewServer(psk, nil, nil, nil, nil, nil)
+	defer srv.Close()
+
+	// Simulate an older server that treats EnvKindProbe as unknown and returns HTML decoy.
+	// EnvKindProbe uses a bounded single-shot POST (ContentLength > 0); control/data streams are full-duplex (ContentLength == -1).
+	oldServerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > 0 && r.ContentLength <= maxEnvelopeWire {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				srv.decoy(w, r)
+				return
+			}
+			plain, _, perr := ReadEnvelope(bytes.NewReader(body), psk, "spectra-v1-open-c2s", nil)
+			if perr == nil && len(plain) > 0 && plain[0] == EnvKindProbe {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<!doctype html><html><body>Old Server Decoy</body></html>"))
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		srv.ServeHTTP(w, r)
+	})
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetHTTP1(true)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	ts := httptest.NewUnstartedServer(oldServerHandler)
+	ts.Config.Protocols = h2cProtocols
+	ts.Start()
+	defer ts.Close()
+
+	ep := carrier.Endpoint{
+		Name:        "compat-test",
+		URL:         ts.URL + "/ws/sync",
+		Transport:   "spectra",
+		SpectraMode: "edge",
+		OuterPolicy: "adaptive",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cs, err := DialSession(ctx, ep, HandshakeConfig{
+		PSK:      psk,
+		CipherID: acrypto.CipherXChaCha20,
+		PQLevel:  "768",
+	}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer cs.Close()
+
+	// Directly invoke runShadowProbe against H2 on the simulated old server.
+	cs.runShadowProbe(ctx, cs.netGen.Load(), false)
+
+	if !cs.probeUnsupported.Load() {
+		t.Fatal("expected probeUnsupported=true after old-server HTML decoy response")
+	}
+	em := cs.EdgeMetrics()
+	if em.ShadowProbesUnsupported != 1 {
+		t.Fatalf("ShadowProbesUnsupported=%d, want 1", em.ShadowProbesUnsupported)
+	}
+	if em.ShadowProbesTimedOut != 0 || em.DataErrorsH2 != 0 {
+		t.Fatalf("old-server fallback must not record errors/timeouts: %+v", em)
+	}
+}
+
+func TestShadowProbeRoamCancelsInFlightAndDropsStaleGen(t *testing.T) {
+	prev := ShadowProbeEnabled()
+	SetShadowProbeEnabled(true)
+	t.Cleanup(func() { SetShadowProbeEnabled(prev) })
+
+	psk := []byte("spectra-shadow-probe-roam-test-psk-0123456")
+	srv := NewServer(psk, nil, nil, nil, nil, nil)
+	defer srv.Close()
+
+	probeStarted := make(chan struct{})
+	probeCanceled := make(chan struct{})
+	blockingHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > 0 && r.ContentLength <= maxEnvelopeWire {
+			body, err := io.ReadAll(r.Body)
+			if err == nil {
+				plain, _, perr := ReadEnvelope(bytes.NewReader(body), psk, "spectra-v1-open-c2s", nil)
+				if perr == nil && len(plain) > 0 && plain[0] == EnvKindProbe {
+					close(probeStarted)
+					<-r.Context().Done()
+					close(probeCanceled)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
+		}
+		srv.ServeHTTP(w, r)
+	})
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetHTTP1(true)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	ts := httptest.NewUnstartedServer(blockingHandler)
+	ts.Config.Protocols = h2cProtocols
+	ts.Start()
+	defer ts.Close()
+
+	ep := carrier.Endpoint{
+		Name:        "roam-probe-test",
+		URL:         ts.URL + "/ws/sync",
+		Transport:   "spectra",
+		SpectraMode: "edge",
+		OuterPolicy: "adaptive",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cs, err := DialSession(ctx, ep, HandshakeConfig{
+		PSK:      psk,
+		CipherID: acrypto.CipherXChaCha20,
+		PQLevel:  "768",
+	}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer cs.Close()
+
+	gen0 := cs.netGen.Load()
+	cs.startShadowProbe(gen0, false)
+
+	select {
+	case <-probeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shadow probe to reach server")
+	}
+
+	// Simulate roaming: must cancel the blocked probe immediately and drop its result as stale-gen.
+	cs.resetRoamGeneration()
+
+	select {
+	case <-probeCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected roaming resetRoamGeneration to cancel in-flight shadow probe")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		em := cs.EdgeMetrics()
+		if em.StaleGenDrops >= 1 && em.ShadowProbesTimedOut == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected stale-gen drop without timeout penalty, got %+v", cs.EdgeMetrics())
+}
+
+func TestShadowProbeDeferredDuringActiveBulkFlushesOnIdle(t *testing.T) {
+	prev := ShadowProbeEnabled()
+	SetShadowProbeEnabled(true)
+	t.Cleanup(func() { SetShadowProbeEnabled(prev) })
+
+	psk := []byte("spectra-shadow-probe-defer-test-psk-012345")
+	srv := NewServer(psk, nil, nil, nil, nil, nil)
+	defer srv.Close()
+
+	probeHit := make(chan struct{}, 2)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > 0 && r.ContentLength <= maxEnvelopeWire {
+			body, err := io.ReadAll(r.Body)
+			if err == nil {
+				plain, _, perr := ReadEnvelope(bytes.NewReader(body), psk, "spectra-v1-open-c2s", nil)
+				if perr == nil && len(plain) > 0 && plain[0] == EnvKindProbe {
+					select {
+					case probeHit <- struct{}{}:
+					default:
+					}
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
+		}
+		srv.ServeHTTP(w, r)
+	})
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetHTTP1(true)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	ts := httptest.NewUnstartedServer(h)
+	ts.Config.Protocols = h2cProtocols
+	ts.Start()
+	defer ts.Close()
+
+	ep := carrier.Endpoint{
+		Name:        "defer-test",
+		URL:         ts.URL + "/ws/sync",
+		Transport:   "spectra",
+		SpectraMode: "edge",
+		OuterPolicy: "adaptive",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cs, err := DialSession(ctx, ep, HandshakeConfig{
+		PSK:      psk,
+		CipherID: acrypto.CipherXChaCha20,
+		PQLevel:  "768",
+	}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer cs.Close()
+
+	// Simulate an active bulk H2 transfer: shadow probe must defer instead of contending immediately.
+	cs.h2LaneBulk[0].Store(1)
+	cs.startShadowProbe(cs.netGen.Load(), false)
+
+	select {
+	case <-probeHit:
+		t.Fatal("shadow probe fired immediately while bulk transfer was active; expected idle-gap deferral")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Bulk finishes -> idle gap flushes the deferred probe immediately.
+	cs.h2LaneBulk[0].Store(0)
+	cs.maybeFlushPendingShadowProbe()
+
+	select {
+	case <-probeHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected deferred shadow probe to fire immediately once bulk cleared")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if em := cs.EdgeMetrics(); em.ShadowProbesSucceeded == 1 && em.ShadowProbeBytesRx == DefaultShadowProbeBytes {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected completed deferred probe metrics, got %+v", cs.EdgeMetrics())
+}

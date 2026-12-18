@@ -137,9 +137,15 @@ type Stats struct {
 	ResolvedOuterPolicy    string `json:"resolved_outer_policy,omitempty"`
 	SessionGeneration      uint64 `json:"session_generation,omitempty"`
 	NetworkGeneration      uint64 `json:"network_generation,omitempty"`
-	SplitUploadTransport   string `json:"split_upload_transport,omitempty"`
-	SplitDownloadTransport string `json:"split_download_transport,omitempty"`
-	StatsAtMs              int64  `json:"stats_at_ms,omitempty"`
+	SplitUploadTransport    string `json:"split_upload_transport,omitempty"`
+	SplitDownloadTransport  string `json:"split_download_transport,omitempty"`
+	StatsAtMs               int64  `json:"stats_at_ms,omitempty"`
+	ShadowProbesStartedH3   uint64 `json:"shadow_probes_started_h3,omitempty"`
+	ShadowProbesStartedH2   uint64 `json:"shadow_probes_started_h2,omitempty"`
+	ShadowProbesSucceeded   uint64 `json:"shadow_probes_succeeded,omitempty"`
+	ShadowProbesTimedOut    uint64 `json:"shadow_probes_timed_out,omitempty"`
+	ShadowProbesUnsupported uint64 `json:"shadow_probes_unsupported,omitempty"`
+	ShadowProbeBytesRx      uint64 `json:"shadow_probe_bytes_rx,omitempty"`
 }
 
 // ConfigSyncHandler is invoked when a peer pushes a live encrypted JSON config update.
