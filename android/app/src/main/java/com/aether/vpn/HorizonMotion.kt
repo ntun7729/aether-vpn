@@ -20,22 +20,24 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 
 /**
- * Shared HorizonMotion timing tokens matching the Aether Horizon Neon motion system.
- * Always honor system ANIMATOR_DURATION_SCALE == 0 and the user's Reduced Motion toggle.
+ * Shared HorizonMotion timing tokens matching the Aether Horizon quiet-lake motion system.
+ * Always honors both system ANIMATOR_DURATION_SCALE == 0 and the user's Reduce motion toggle.
+ * Never runs endless decorative loops or dispatches service commands.
  */
 object HorizonMotion {
     const val PRESS_DOWN_MS = 80
     const val PRESS_SETTLE_MS = 130
     const val TAB_SWITCH_MS = 150
-    const val NAV_INDICATOR_MS = 180
     const val DETAIL_OPEN_MS = 220
-    const val SUNRISE_CONFIRM_MS = 320
+    const val DETAIL_CLOSE_MS = 180
+    const val SUNRISE_CONFIRM_MS = 420
+    const val SKY_TRANSITION_MS = 220
     const val EXPAND_MS = 180
     val StandardEasing = FastOutSlowInEasing
 }
 
 /**
- * Returns true when either the user enabled Reduced Motion in Aether Appearance
+ * Returns true when either the user enabled Reduce motion in Aether Appearance
  * OR Android's global animator duration scale is set to 0.
  */
 @Composable
@@ -56,8 +58,8 @@ fun rememberEffectiveReducedMotion(userReducedMotion: Boolean): Boolean {
 }
 
 /**
- * Subtle tactile press scale (80 ms to 0.98f, 130 ms settle) that skips animation
- * when reduced motion is active.
+ * Tactile press scale (80 ms to 0.98f, 130 ms settle) preserving fixed hit bounds.
+ * Skips motion immediately when reduced motion is active.
  */
 fun Modifier.horizonPressScale(
     reducedMotion: Boolean,
@@ -91,7 +93,7 @@ fun Modifier.horizonPressScale(
 }
 
 /**
- * Performs one subtle haptic confirmation ONLY for deliberate user actions
+ * Performs one restrained haptic confirmation ONLY for deliberate user actions
  * (never for background retries or telemetry), honoring system haptic preferences.
  */
 fun performSubtleConfirmHaptic(view: View) {
