@@ -1,8 +1,8 @@
 package com.aether.vpn
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -17,16 +17,16 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -39,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -53,17 +54,35 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
+private fun formatSheetBytes(bytes: Long): String = when {
+    bytes >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", bytes / 1e9)
+    bytes >= 1_000_000L -> String.format(Locale.US, "%.1f MB", bytes / 1e6)
+    bytes >= 1_000L -> String.format(Locale.US, "%.0f KB", bytes / 1e3)
+    else -> "$bytes B"
+}
+
+private fun formatClockTime(timestampMs: Long): String {
+    if (timestampMs <= 0L) return ""
+    return try {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+    } catch (_: Throwable) {
+        ""
+    }
+}
+
 /**
- * Native draggable bottom sheet titled "Connection details" showing preference, live transport,
- * route, independent split legs, session duration, last change, and link to edit protocol.
- * Keeps all network secrets (PSK, credentials, URLs) strictly out of its content.
+ * The single unified Connection details sheet opened from Home's info button or Activity.
+ * Leads with route and status, then Using now, Preference, Traffic scope, Last route test,
+ * Connected for, and an inline expandable "Why this path?" evidence breakdown.
+ * Keeps all network secrets (PSK, credentials, raw URLs) strictly out of its content.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,324 +91,455 @@ fun HorizonConnectionDetailsSheet(
     display: AetherDisplayState,
     telemetry: HorizonTelemetrySample,
     lastTimelineEvent: SessionTimelineEvent?,
+    activeRouteProbe: RouteProbeEntry? = null,
+    reducedMotion: Boolean = false,
     onDismiss: () -> Unit,
-    onEditProtocol: () -> Unit
+    onEditProtocol: () -> Unit,
+    onOpenRoutes: () -> Unit = {},
+    onOpenAppsRouting: () -> Unit = {},
+    onOpenActivity: () -> Unit = {}
 ) {
     val hc = LocalHorizonColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val live = display.liveTransport
     val isConnected = display.phase == ConnectionPhase.CONNECTED
     val nowMs = System.currentTimeMillis()
+    var expandWhyPath by remember { mutableStateOf(live.hasConfirmedH3FailureFallback) }
+
+    val lastRouteTestText = when {
+        activeRouteProbe == null -> "Not tested"
+        activeRouteProbe.failed -> "Timed out · ${formatRelativeTimeAgo(activeRouteProbe.sampledAtMs, nowMs)}"
+        activeRouteProbe.rttMs != null -> "${activeRouteProbe.rttMs} ms · ${formatRelativeTimeAgo(activeRouteProbe.sampledAtMs, nowMs)}"
+        else -> "Not tested"
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = hc.surface,
+        shape = RoundedCornerShape(topStart = HorizonSpacing.SheetRadius, topEnd = HorizonSpacing.SheetRadius),
+        containerColor = hc.background,
         contentColor = hc.textPrimary,
-        scrimColor = Color.Black.copy(alpha = 0.50f)
+        scrimColor = Color(0x94030716)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = HorizonSpacing.OuterMargin)
-                .padding(bottom = 24.dp)
+                .padding(bottom = 28.dp)
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            HorizonSheetHeader(title = "Connection details", onClose = onDismiss)
+
             Text(
-                text = "Connection details",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = hc.textPrimary
-            )
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(HorizonSpacing.CardRadius))
-                    .background(hc.surfaceRecessed)
-                    .border(1.dp, hc.border.copy(alpha = 0.7f), RoundedCornerShape(HorizonSpacing.CardRadius))
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                SheetDetailRow("Preference", "${humanTransportName(cfg.transport)} · ${display.policyCapability.policyShortLabel}")
-                SheetDetailRow("Policy behavior", live.policySecondaryLine)
-                HorizontalDivider(color = hc.border.copy(alpha = 0.65f))
-                SheetDetailRow("Current transport", live.primaryWording)
-                if (isConnected && live.controlTransportLabel.isNotBlank()) {
-                    SheetDetailRow("Control channel", live.controlTransportLabel)
-                }
-                if (isConnected && (live.activeH3Streams > 0 || live.activeH2Streams > 0)) {
-                    val streamSummary = buildString {
-                        if (live.activeH3Streams > 0) append("${live.activeH3Streams} HTTP/3")
-                        if (live.activeH3Streams > 0 && live.activeH2Streams > 0) append(" · ")
-                        if (live.activeH2Streams > 0) append("${live.activeH2Streams} HTTP/2")
-                    }
-                    SheetDetailRow("Active data streams", streamSummary)
-                }
-                if (isConnected && telemetry.realityActive) {
-                    SheetDetailRow("Outer framing", "REALITY TLS 1.3")
-                }
-                HorizontalDivider(color = hc.border.copy(alpha = 0.65f))
-                SheetDetailRow(
-                    "Route",
-                    if (isConnected && display.routeRttText.isNotBlank()) {
-                        "${display.routeAlias} · Live RTT ${display.routeRttText}"
-                    } else {
-                        display.routeAlias
-                    }
-                )
-                if (live.splitUploadStatus != null || live.splitDownloadStatus != null) {
-                    SheetDetailRow("Split upload leg", live.splitUploadStatus ?: "Waiting")
-                    SheetDetailRow("Split download leg", live.splitDownloadStatus ?: "Waiting")
-                }
-                SheetDetailRow(
-                    "Session duration",
-                    display.elapsedSec?.let { formatHorizonDuration(it) } ?: "Not connected"
-                )
-                if (lastTimelineEvent != null) {
-                    val age = formatRelativeTimeAgo(lastTimelineEvent.timestampMs, nowMs)
-                    val changeText = if (age.isNotEmpty()) "${lastTimelineEvent.title} · $age" else lastTimelineEvent.title
-                    SheetDetailRow("Last change", changeText)
-                }
-            }
-
-            if (isConnected && !live.fallbackExplanation.isNullOrBlank()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(
-                            if (live.hasConfirmedH3FailureFallback) hc.workingAccent.copy(alpha = 0.12f)
-                            else hc.surfaceElevated
-                        )
-                        .border(
-                            1.dp,
-                            if (live.hasConfirmedH3FailureFallback) hc.workingAccent.copy(alpha = 0.45f) else hc.border,
-                            RoundedCornerShape(14.dp)
-                        )
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = if (live.hasConfirmedH3FailureFallback) "Fallback note" else "Transport note",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (live.hasConfirmedH3FailureFallback) hc.workingAccent else hc.connectedAccent
-                    )
-                    Text(
-                        text = live.fallbackExplanation,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                        color = hc.textPrimary
-                    )
-                }
-            }
-
-            if (display.hasPendingConfigChanges) {
-                Text(
-                    text = "Saved · reconnect to apply pending configuration changes.",
-                    fontSize = 13.sp,
-                    color = hc.workingAccent
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = HorizonSpacing.MinTouchTarget),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Text("Close", color = hc.textPrimary)
-                }
-                Button(
-                    onClick = {
-                        onDismiss()
-                        onEditProtocol()
-                    },
-                    modifier = Modifier
-                        .weight(1.35f)
-                        .heightIn(min = HorizonSpacing.MinTouchTarget),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = hc.connectedAccent,
-                        contentColor = hc.connectedOnAccent
-                    )
-                ) {
-                    Text("Edit protocol", fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
-    }
-}
-
-/**
- * Native draggable bottom sheet previewing a route switch before disconnecting the current session.
- * Shows proposed route, current route, and active traffic scope. Preserves rollback until verified.
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun HorizonRouteSwitchPreviewSheet(
-    targetNode: ServerNode,
-    currentRouteAlias: String,
-    trafficScopeSummary: String,
-    probeSummary: String?,
-    onConfirmSwitch: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val hc = LocalHorizonColors.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = hc.surface,
-        contentColor = hc.textPrimary,
-        scrimColor = Color.Black.copy(alpha = 0.50f)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = HorizonSpacing.OuterMargin)
-                .padding(bottom = 24.dp)
-                .navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "Switch to ${targetNode.name}?",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = hc.textPrimary
-            )
-            Text(
-                text = "The tunnel will reconnect. Calls and downloads may pause. Your current route stays saved for rollback until the new route verifies.",
+                text = "${display.routeAlias} · ${display.headline}",
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
                 color = hc.textSecondary
             )
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(HorizonSpacing.CardRadius))
-                    .background(hc.surfaceRecessed)
-                    .border(1.dp, hc.border.copy(alpha = 0.7f), RoundedCornerShape(HorizonSpacing.CardRadius))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                SheetDetailRow("Proposed route", targetNode.name)
-                if (!probeSummary.isNullOrBlank()) {
-                    SheetDetailRow("Last probe", probeSummary)
-                }
-                SheetDetailRow("Current route", currentRouteAlias)
-                SheetDetailRow("Traffic scope", trafficScopeSummary)
+            HorizonGroupedSurface {
+                HorizonListRow(
+                    title = "Using now",
+                    subtitle = if (isConnected && live.controlTransportLabel.isNotBlank()) {
+                        "Control channel: ${live.controlTransportLabel}"
+                    } else null,
+                    value = if (isConnected) live.primaryWording else "—",
+                    leading = { HorizonIconActivity(hc.textSecondary, modifier = Modifier.size(20.dp)) },
+                    onClick = {
+                        onDismiss()
+                        onOpenActivity()
+                    }
+                )
+                HorizonInsetDivider()
+                HorizonListRow(
+                    title = "Preference",
+                    subtitle = live.policySecondaryLine,
+                    value = "${humanTransportName(cfg.transport)} · ${display.policyCapability.policyShortLabel}",
+                    leading = { HorizonIconTune(hc.textSecondary, modifier = Modifier.size(20.dp)) },
+                    onClick = {
+                        onDismiss()
+                        onEditProtocol()
+                    }
+                )
+                HorizonInsetDivider()
+                HorizonListRow(
+                    title = "Traffic scope",
+                    value = display.trafficScopeSummary,
+                    leading = { HorizonIconApps(hc.textSecondary, modifier = Modifier.size(20.dp)) },
+                    onClick = {
+                        onDismiss()
+                        onOpenAppsRouting()
+                    }
+                )
+                HorizonInsetDivider()
+                HorizonListRow(
+                    title = "Last route test",
+                    value = lastRouteTestText,
+                    leading = { HorizonIconSignal(hc.textSecondary, modifier = Modifier.size(20.dp)) },
+                    onClick = {
+                        onDismiss()
+                        onOpenRoutes()
+                    }
+                )
+                HorizonInsetDivider()
+                HorizonListRow(
+                    title = "Connected for",
+                    subtitle = if (isConnected && (telemetry.rxBytes > 0L || telemetry.txBytes > 0L)) {
+                        "${formatSheetBytes(telemetry.rxBytes)} received · ${formatSheetBytes(telemetry.txBytes)} sent"
+                    } else null,
+                    value = display.elapsedSec?.let { formatHorizonDuration(it) } ?: "Not connected",
+                    showChevron = false,
+                    onClick = null
+                )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = HorizonSpacing.MinTouchTarget),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Text("Keep current", color = hc.textPrimary)
-                }
-                Button(
-                    onClick = onConfirmSwitch,
-                    modifier = Modifier
-                        .weight(1.3f)
-                        .heightIn(min = HorizonSpacing.MinTouchTarget),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = hc.connectedAccent,
-                        contentColor = hc.connectedOnAccent
+            // Expandable "Why this path?" inline disclosure
+            HorizonGroupedSurface {
+                HorizonExpandableContainer(reducedMotion = reducedMotion) {
+                    HorizonListRow(
+                        title = "Why this path?",
+                        subtitle = if (!expandWhyPath) {
+                            live.fallbackExplanation ?: "Fallback evidence, active data streams, and split legs"
+                        } else null,
+                        value = if (expandWhyPath) "Hide" else "Show",
+                        valueColor = hc.navAccent,
+                        showChevron = false,
+                        onClick = { expandWhyPath = !expandWhyPath }
                     )
-                ) {
-                    Text("Switch and reconnect", fontWeight = FontWeight.SemiBold)
+                    if (expandWhyPath) {
+                        HorizonInsetDivider()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val explanation = live.fallbackExplanation
+                                ?: display.compatibility.whyThisConnectionSummary
+                            Text(
+                                text = explanation,
+                                fontSize = 13.5.sp,
+                                lineHeight = 20.sp,
+                                color = if (live.hasConfirmedH3FailureFallback) hc.workingAccent else hc.textSecondary
+                            )
+                            if (isConnected && live.controlTransportLabel.isNotBlank()) {
+                                HorizonDetailKeyValue("Control channel", live.controlTransportLabel)
+                            }
+                            if (isConnected && (live.activeH3Streams > 0 || live.activeH2Streams > 0)) {
+                                val streamSummary = buildString {
+                                    if (live.activeH3Streams > 0) append("${live.activeH3Streams} HTTP/3")
+                                    if (live.activeH3Streams > 0 && live.activeH2Streams > 0) append(" · ")
+                                    if (live.activeH2Streams > 0) append("${live.activeH2Streams} HTTP/2")
+                                }
+                                HorizonDetailKeyValue("Active data streams", streamSummary)
+                            }
+                            if (isConnected && telemetry.realityActive) {
+                                HorizonDetailKeyValue("Outer framing", "REALITY TLS 1.3")
+                            }
+                            if (isConnected && telemetry.rttMs > 0L) {
+                                val rttStr = if (telemetry.jitterMs > 0L) {
+                                    "${telemetry.rttMs} ms (${telemetry.jitterMs} ms jitter)"
+                                } else {
+                                    "${telemetry.rttMs} ms"
+                                }
+                                HorizonDetailKeyValue("Live tunnel RTT", rttStr)
+                            }
+                            if (isConnected) {
+                                HorizonDetailKeyValue(
+                                    "App QUIC",
+                                    if (telemetry.effectiveAppQuicMode.isNotBlank()) {
+                                        humanAppQuicMode(telemetry.effectiveAppQuicMode)
+                                    } else {
+                                        if (telemetry.nativeDatagramsActive) "Native QUIC datagrams" else "Unavailable"
+                                    }
+                                )
+                            }
+                            if (isConnected && telemetry.udpSendErrors.isNotEmpty()) {
+                                val summary = telemetry.udpSendErrors.entries.joinToString(", ") { "${it.key}: ${it.value}" }
+                                HorizonDetailKeyValue("UDP send status", summary)
+                            }
+                            if (live.splitUploadStatus != null || live.splitDownloadStatus != null) {
+                                HorizonDetailKeyValue("Split upload leg", live.splitUploadStatus ?: "Waiting")
+                                HorizonDetailKeyValue("Split download leg", live.splitDownloadStatus ?: "Waiting")
+                            }
+                            if (lastTimelineEvent != null) {
+                                val age = formatRelativeTimeAgo(lastTimelineEvent.timestampMs, nowMs)
+                                val changeText = if (age.isNotEmpty()) "${lastTimelineEvent.title} · $age" else lastTimelineEvent.title
+                                HorizonDetailKeyValue("Last change", changeText)
+                            }
+                        }
+                    }
                 }
             }
+
+            if (display.hasPendingConfigChanges) {
+                Text(
+                    text = "Saved · reconnect to apply pending changes.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = hc.workingAccent
+                )
+            }
+
+            HorizonPrimaryButton(
+                label = "Edit protocol & transport",
+                onClick = {
+                    onDismiss()
+                    onEditProtocol()
+                },
+                reducedMotion = reducedMotion
+            )
         }
     }
 }
 
 /**
- * Native draggable bottom sheet for Activity -> "Why this connection?".
+ * Native draggable bottom sheet for inspecting, switching, pinning, editing, or deleting a route.
+ * Keeps active, selected, and pending states distinct and protects the last usable profile.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HorizonWhyConnectionSheet(
-    display: AetherDisplayState,
-    telemetry: HorizonTelemetrySample,
+fun HorizonRouteDetailSheet(
+    targetNode: ServerNode,
+    allNodes: List<ServerNode>,
+    isActiveRoute: Boolean,
+    isSessionActive: Boolean,
+    isPinned: Boolean,
+    currentRouteAlias: String,
+    trafficScopeSummary: String,
+    probeEntry: RouteProbeEntry?,
+    canDelete: Boolean,
+    reducedMotion: Boolean,
+    onConfirmSwitchOrSelect: () -> Unit,
+    onTogglePin: () -> Unit,
+    onEditRoute: () -> Unit,
+    onDeleteRoute: () -> Unit,
+    onOpenConnectionDetails: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val hc = LocalHorizonColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    val nowMs = System.currentTimeMillis()
+    val safeHost = remember(targetNode.url) { resolveSafeRouteHostSummary(targetNode.url) }
+    val stableThumbKey = targetNode.id.ifBlank { canonicalRouteUrl(targetNode.url) }
+    val testSummary = when {
+        probeEntry == null -> "Not tested"
+        probeEntry.failed -> "Timed out · ${formatRelativeTimeAgo(probeEntry.sampledAtMs, nowMs)}"
+        probeEntry.rttMs != null -> "${probeEntry.rttMs} ms · ${formatRelativeTimeAgo(probeEntry.sampledAtMs, nowMs)}"
+        else -> "Not tested"
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = hc.surface,
+        shape = RoundedCornerShape(topStart = HorizonSpacing.SheetRadius, topEnd = HorizonSpacing.SheetRadius),
+        containerColor = hc.background,
         contentColor = hc.textPrimary,
-        scrimColor = Color.Black.copy(alpha = 0.50f)
+        scrimColor = Color(0x94030716)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = HorizonSpacing.OuterMargin)
-                .padding(bottom = 24.dp)
+                .padding(bottom = 28.dp)
                 .navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text(
-                text = "Why this connection?",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = hc.textPrimary
-            )
-            Text(
-                text = display.liveTransport.fallbackExplanation
-                    ?: display.compatibility.whyThisConnectionSummary,
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-                color = hc.textPrimary
-            )
-            HorizontalDivider(color = hc.border.copy(alpha = 0.7f))
-            SheetDetailRow("Selected", display.compatibility.selectedRow)
-            SheetDetailRow("Preference", display.liveTransport.policySecondaryLine)
-            SheetDetailRow("Live transport", display.liveTransport.primaryWording)
-            SheetDetailRow(
-                "Native app datagrams",
-                if (telemetry.nativeDatagramsActive) "Active" else "Unavailable"
-            )
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier
-                    .align(Alignment.End)
-                    .heightIn(min = HorizonSpacing.MinTouchTarget)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Close", color = hc.navAccent, fontWeight = FontWeight.SemiBold)
+                HorizonRouteThumbnail(stableKey = stableThumbKey, size = 46.dp)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = targetNode.name,
+                        fontSize = 22.sp,
+                        lineHeight = 28.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.5).sp,
+                        color = hc.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = when {
+                            isActiveRoute && isSessionActive -> "Connected route"
+                            isActiveRoute -> "Selected for next connection"
+                            else -> "Last test · $testSummary"
+                        },
+                        fontSize = 13.5.sp,
+                        color = if (isActiveRoute && isSessionActive) hc.connectedAccent else hc.textSecondary
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = "Close" }
+                        .clickable(role = Role.Button, onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    HorizonIconClose(color = hc.textSecondary, modifier = Modifier.size(20.dp))
+                }
+            }
+
+            if (!isActiveRoute) {
+                Text(
+                    text = if (isSessionActive) {
+                        "If ${targetNode.name} doesn't respond, Aether will keep $currentRouteAlias available for recovery."
+                    } else {
+                        "Use this route the next time you connect."
+                    },
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    color = hc.textSecondary
+                )
+            }
+
+            HorizonPaddedSurface {
+                HorizonDetailKeyValue("Last route test", testSummary)
+                if (safeHost.isNotBlank()) {
+                    HorizonDetailKeyValue("Host", safeHost)
+                }
+                HorizonDetailKeyValue(
+                    "Route protocol",
+                    if (targetNode.transport.isNotBlank()) humanTransportName(targetNode.transport) else "Use app default"
+                )
+                if (targetNode.cfCleanIp.isNotBlank()) {
+                    HorizonDetailKeyValue("Clean edge IP", "Configured")
+                }
+                HorizonDetailKeyValue("Traffic scope", trafficScopeSummary)
+            }
+
+            if (!isActiveRoute) {
+                HorizonPrimaryButton(
+                    label = if (isSessionActive) "Switch route" else "Select for next connection",
+                    onClick = onConfirmSwitchOrSelect,
+                    reducedMotion = reducedMotion
+                )
+            } else {
+                HorizonPrimaryButton(
+                    label = "Connection details",
+                    onClick = {
+                        onDismiss()
+                        onOpenConnectionDetails()
+                    },
+                    reducedMotion = reducedMotion
+                )
+            }
+
+            HorizonGroupedSurface {
+                HorizonListRow(
+                    title = if (isPinned) "Unpin route" else "Pin route",
+                    subtitle = if (isPinned) "Remove from pinned routes" else "Keep near the top of Routes",
+                    leading = {
+                        HorizonIconPin(
+                            color = if (isPinned) hc.navAccent else hc.textSecondary,
+                            filled = isPinned,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
+                    showChevron = false,
+                    onClick = {
+                        onTogglePin()
+                        onDismiss()
+                    }
+                )
+                HorizonInsetDivider()
+                HorizonListRow(
+                    title = "Manage route settings",
+                    subtitle = "Edit server URL, split domains, or clean IP",
+                    leading = { HorizonIconTune(hc.textSecondary, modifier = Modifier.size(20.dp)) },
+                    onClick = {
+                        onDismiss()
+                        onEditRoute()
+                    }
+                )
+                HorizonInsetDivider()
+                HorizonListRow(
+                    title = "Delete route",
+                    subtitle = if (!canDelete) {
+                        "At least one usable route is required"
+                    } else if (isActiveRoute && isSessionActive) {
+                        "Replaces the active route using your remaining saved routes"
+                    } else {
+                        "Remove from saved routes"
+                    },
+                    leading = {
+                        HorizonIconTrash(
+                            color = if (canDelete) hc.errorAccent else hc.textMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
+                    enabled = canDelete,
+                    showChevron = false,
+                    onClick = if (canDelete) {
+                        { showDeleteConfirm = true }
+                    } else null
+                )
             }
         }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            containerColor = hc.surface,
+            titleContentColor = hc.textPrimary,
+            textContentColor = hc.textSecondary,
+            title = {
+                Text(
+                    text = if (isActiveRoute) "Delete active route?" else "Delete ${targetNode.name}?",
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = if (isActiveRoute && isSessionActive) {
+                        "${targetNode.name} is carrying your active connection. Deleting it will switch to another saved route and reconnect."
+                    } else if (isActiveRoute) {
+                        "${targetNode.name} is selected for your next connection. Deleting it will select another saved route instead."
+                    } else {
+                        "Remove ${targetNode.name} from your saved routes? You can re-add or import it anytime."
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirm = false
+                        onDeleteRoute()
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = hc.errorAccent,
+                        contentColor = hc.errorOnAccent
+                    )
+                ) {
+                    Text("Delete", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text("Cancel", color = hc.textPrimary)
+                }
+            }
+        )
     }
 }
 
 /**
- * Interactive transfer graph for Activity with:
- * - 1m / 5m range toggle shown ONLY when real samples exist
- * - Explicit gap rendering for missing/reconnecting data (never invents flat lines)
- * - Scrub-to-inspect touch cursor with exact time offset and ↓/↑ Mbps readout
- * - Accessible summary label (never announces every rate tick)
+ * Interactive Activity transfer graph:
+ * - Paired Download (mint, solid + subtle area tint) and Upload (periwinkle, dashed)
+ * - Shared labeled Y scale and readable time endpoints (60s ago / 5m ago -> Now)
+ * - Breaks line through missing-data gaps; never invents points
+ * - Tap or drag to inspect nearest real timestamp; Back clears inspection first
+ * - Accessible text alternative (never announces every rate tick)
  */
 @Composable
 fun HorizonScrubbableTransferCard(
@@ -399,13 +549,14 @@ fun HorizonScrubbableTransferCard(
 ) {
     val hc = LocalHorizonColors.current
     val fontScale = LocalDensity.current.fontScale
-    val stackMetrics = fontScale >= 1.45f
+    val stackMetrics = fontScale >= 1.50f
     val connected = display.phase == ConnectionPhase.CONNECTED
     val dlColor = hc.connectedAccent
     val ulColor = hc.uploadSeries
 
-    // Build real series: prefer buffered sessionHistory (up to 300s) with explicit gaps; fallback to 60s core history
-    val fullSeries: List<ThroughputHistoryPoint> = remember(sessionHistory, display.downHistory60, display.upHistory60, display.historySamples, connected) {
+    val fullSeries: List<ThroughputHistoryPoint> = remember(
+        sessionHistory, display.downHistory60, display.upHistory60, display.historySamples, connected
+    ) {
         if (sessionHistory.size >= 2) {
             sessionHistory
         } else if (connected && display.historySamples >= 2) {
@@ -428,8 +579,14 @@ fun HorizonScrubbableTransferCard(
     val activeWindow = remember(fullSeries, useLongRange, hasLongRange) {
         if (useLongRange && hasLongRange) fullSeries.takeLast(300) else fullSeries.takeLast(60)
     }
-    var scrubIndex by remember(activeWindow.size, useLongRange) { mutableStateOf<Int?>(null) }
-    val inspectedPoint = scrubIndex?.let { idx -> activeWindow.getOrNull(idx) }
+    var scrubIndex by remember(useLongRange) { mutableStateOf<Int?>(null) }
+    val safeScrubIdx = scrubIndex?.takeIf { it in activeWindow.indices }
+    val inspectedPoint = safeScrubIdx?.let { activeWindow[it] }
+
+    // Pressing Back clears inspection first before leaving Activity!
+    BackHandler(enabled = safeScrubIdx != null) {
+        scrubIndex = null
+    }
 
     val shownDown = if (inspectedPoint != null) {
         formatHorizonRateMbps(inspectedPoint.downMbps?.toDouble())
@@ -446,208 +603,266 @@ fun HorizonScrubbableTransferCard(
         val pt = inspectedPoint ?: return@remember null
         val lastTs = activeWindow.lastOrNull()?.timestampMs ?: pt.timestampMs
         val deltaSec = ((lastTs - pt.timestampMs) / 1000L).coerceAtLeast(0L)
-        if (deltaSec == 0L) "Now" else "-${deltaSec}s"
+        val clock = formatClockTime(pt.timestampMs)
+        when {
+            deltaSec == 0L -> if (clock.isNotEmpty()) "Now · $clock" else "Now"
+            clock.isNotEmpty() -> "-${deltaSec}s · $clock"
+            else -> "-${deltaSec}s"
+        }
     }
 
-    val chartAccessibilityDesc = if (connected && activeWindow.size >= 2) {
-        "Live transfer graph. Download ${display.downRateText} megabits per second, upload ${display.upRateText} megabits per second. Drag across chart to inspect earlier samples."
+    val maxScaleMbps = remember(activeWindow) {
+        val maxD = activeWindow.mapNotNull { it.downMbps }.maxOrNull() ?: 0f
+        val maxU = activeWindow.mapNotNull { it.upMbps }.maxOrNull() ?: 0f
+        maxOf(maxD, maxU, 1f) * 1.15f
+    }
+
+    val windowStartLabel = remember(activeWindow, useLongRange, hasLongRange) {
+        if (activeWindow.size < 2) {
+            if (useLongRange && hasLongRange) "5m ago" else "60s ago"
+        } else {
+            val spanSec = ((activeWindow.last().timestampMs - activeWindow.first().timestampMs) / 1000L).coerceAtLeast(1L)
+            if (spanSec >= 90L) "${spanSec / 60}m ago" else "${spanSec}s ago"
+        }
+    }
+
+    val chartAccessibilityDesc = if (inspectedPoint != null && inspectedAgeText != null) {
+        "Inspected sample $inspectedAgeText. Download $shownDown Mbps, upload $shownUp Mbps. Press Back or tap again to return to live view."
+    } else if (connected && activeWindow.size >= 2) {
+        "Traffic chart over $windowStartLabel to now. Download ${display.downRateText} Mbps, upload ${display.upRateText} Mbps. Tap or drag to inspect samples."
     } else {
-        "Transfer graph unavailable while disconnected."
+        "Traffic chart unavailable while disconnected."
     }
 
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(HorizonSpacing.CardRadius))
-            .background(hc.surface)
-            .border(1.dp, hc.border.copy(alpha = 0.65f), RoundedCornerShape(HorizonSpacing.CardRadius))
-            .padding(horizontal = 18.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = if (inspectedAgeText != null) "Sample $inspectedAgeText" else "Live transfer",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (inspectedAgeText != null) hc.navAccent else hc.textSecondary
-            )
-            if (activeWindow.size >= 2) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RangeChip(
-                        label = "1m",
-                        selected = !useLongRange || !hasLongRange,
-                        enabled = true,
-                        onClick = {
-                            useLongRange = false
-                            scrubIndex = null
-                        }
-                    )
-                    if (hasLongRange) {
-                        RangeChip(
-                            label = "5m",
-                            selected = useLongRange,
-                            enabled = true,
-                            onClick = {
-                                useLongRange = true
-                                scrubIndex = null
-                            }
-                        )
-                    }
-                }
-            }
-        }
-
-        if (stackMetrics) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                CompactRateDisplay("↓ Download", shownDown, dlColor)
-                CompactRateDisplay("↑ Upload", shownUp, ulColor)
-            }
-        } else {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    CompactRateDisplay("↓ Download", shownDown, dlColor)
-                }
-                Box(modifier = Modifier.weight(1f)) {
-                    CompactRateDisplay("↑ Upload", shownUp, ulColor)
-                }
-            }
-        }
+        // Paired Download / Upload columns matching Home typography & vertical divider
+        HorizonRatePairBlock(
+            downText = shownDown,
+            upText = shownUp,
+            connected = connected || inspectedPoint != null,
+            stackMetrics = stackMetrics
+        )
 
         if (activeWindow.size >= 2) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(92.dp)
-                    .semantics { contentDescription = chartAccessibilityDesc }
-                    .pointerInput(activeWindow.size) {
-                        detectTapGestures(
-                            onTap = { offset ->
-                                val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                val idx = (frac * (activeWindow.size - 1)).roundToInt().coerceIn(0, activeWindow.lastIndex)
-                                scrubIndex = if (scrubIndex == idx) null else idx
-                            }
-                        )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = inspectedAgeText ?: "Peak ${formatHorizonRateMbps(maxScaleMbps.toDouble())} Mbps",
+                        fontSize = 12.sp,
+                        color = if (inspectedAgeText != null) hc.navAccent else hc.textSecondary,
+                        style = TextStyle(fontFeatureSettings = "tnum")
+                    )
+                    if (hasLongRange) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            RangeTextToggle(
+                                label = "1m",
+                                selected = !useLongRange,
+                                onClick = {
+                                    useLongRange = false
+                                    scrubIndex = null
+                                }
+                            )
+                            RangeTextToggle(
+                                label = "5m",
+                                selected = useLongRange,
+                                onClick = {
+                                    useLongRange = true
+                                    scrubIndex = null
+                                }
+                            )
+                        }
                     }
-                    .pointerInput(activeWindow.size) {
-                        detectHorizontalDragGestures(
-                            onDragEnd = { scrubIndex = null },
-                            onDragCancel = { scrubIndex = null },
-                            onHorizontalDrag = { change, _ ->
-                                val frac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                scrubIndex = (frac * (activeWindow.size - 1)).roundToInt().coerceIn(0, activeWindow.lastIndex)
-                            }
-                        )
-                    }
-            ) {
-                Canvas(
+                }
+
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(92.dp)
-                        .clearAndSetSemantics {}
+                        .height(126.dp)
+                        .semantics { contentDescription = chartAccessibilityDesc }
+                        .pointerInput(activeWindow.size) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    val idx = (frac * (activeWindow.size - 1)).roundToInt().coerceIn(0, activeWindow.lastIndex)
+                                    scrubIndex = if (scrubIndex == idx) null else idx
+                                }
+                            )
+                        }
+                        .pointerInput(activeWindow.size) {
+                            detectHorizontalDragGestures(
+                                onDragEnd = { scrubIndex = null },
+                                onDragCancel = { scrubIndex = null },
+                                onHorizontalDrag = { change, _ ->
+                                    val frac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    scrubIndex = (frac * (activeWindow.size - 1)).roundToInt().coerceIn(0, activeWindow.lastIndex)
+                                }
+                            )
+                        }
                 ) {
-                    val w = size.width
-                    val h = size.height
-                    if (w <= 1f || h <= 1f) return@Canvas
-
-                    val guideStroke = 1.dp.toPx()
-                    for (frac in listOf(0.18f, 0.52f, 0.86f)) {
-                        val y = h * frac
-                        drawLine(hc.border.copy(alpha = 0.65f), Offset(0f, y), Offset(w, y), strokeWidth = guideStroke)
-                    }
-
-                    val count = activeWindow.size
-                    val maxDown = activeWindow.mapNotNull { it.downMbps }.maxOrNull() ?: 0f
-                    val maxUp = activeWindow.mapNotNull { it.upMbps }.maxOrNull() ?: 0f
-                    val maxVal = maxOf(maxDown, maxUp, 1f) * 1.15f
-                    val stepX = w / (count - 1).coerceAtLeast(1)
-                    val topPad = h * 0.12f
-                    val usableH = h * 0.74f
-
-                    fun drawSeriesWithGaps(
-                        selector: (ThroughputHistoryPoint) -> Float?,
-                        color: Color,
-                        stroke: Stroke
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(126.dp)
+                            .clearAndSetSemantics {}
                     ) {
-                        var segment = Path()
-                        var inSegment = false
-                        activeWindow.forEachIndexed { idx, pt ->
-                            val v = selector(pt)
+                        val w = size.width
+                        val h = size.height
+                        if (w <= 1f || h <= 1f) return@Canvas
+
+                        // Dashed horizontal guides (exact preview feel)
+                        val dashGuide = PathEffect.dashPathEffect(floatArrayOf(8f, 10f))
+                        val guideStroke = 1.dp.toPx()
+                        for (frac in listOf(0.20f, 0.52f, 0.84f)) {
+                            val y = h * frac
+                            drawLine(
+                                color = hc.divider,
+                                start = Offset(0f, y),
+                                end = Offset(w, y),
+                                strokeWidth = guideStroke,
+                                pathEffect = dashGuide
+                            )
+                        }
+
+                        // Downsample gently for rendering without inventing points
+                        val stride = if (activeWindow.size > 120) 2 else 1
+                        val count = activeWindow.size
+                        val stepX = w / (count - 1).coerceAtLeast(1)
+                        val topPad = h * 0.12f
+                        val bottomY = h * 0.94f
+                        val usableH = bottomY - topPad
+
+                        // Restrained vertical area tint on Download ONLY, respecting gaps
+                        val areaBrush = Brush.verticalGradient(
+                            colors = listOf(dlColor.copy(alpha = 0.28f), dlColor.copy(alpha = 0f)),
+                            startY = topPad,
+                            endY = bottomY
+                        )
+                        var dlLine = Path()
+                        var dlFill = Path()
+                        var segStartX = 0f
+                        var prevX = 0f
+                        var inDl = false
+
+                        fun flushDl() {
+                            if (inDl) {
+                                dlFill.lineTo(prevX, bottomY)
+                                dlFill.lineTo(segStartX, bottomY)
+                                dlFill.close()
+                                drawPath(path = dlFill, brush = areaBrush)
+                                drawPath(
+                                    path = dlLine,
+                                    color = dlColor,
+                                    style = Stroke(width = 2.1.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                )
+                                dlLine = Path()
+                                dlFill = Path()
+                                inDl = false
+                            }
+                        }
+
+                        var idx = 0
+                        while (idx < count) {
+                            val v = activeWindow[idx].downMbps
                             if (v == null || !v.isFinite() || v < 0f) {
-                                if (inSegment) {
-                                    drawPath(path = segment, color = color, style = stroke)
-                                    segment = Path()
-                                    inSegment = false
+                                flushDl()
+                            } else {
+                                val x = idx * stepX
+                                val y = topPad + usableH * (1f - (v / maxScaleMbps).coerceIn(0f, 1f))
+                                if (!inDl) {
+                                    dlLine.moveTo(x, y)
+                                    dlFill.moveTo(x, y)
+                                    segStartX = x
+                                    inDl = true
+                                } else {
+                                    dlLine.lineTo(x, y)
+                                    dlFill.lineTo(x, y)
+                                }
+                                prevX = x
+                            }
+                            idx = if (idx < count - 1 && idx + stride >= count) count - 1 else idx + stride
+                        }
+                        flushDl()
+
+                        // Upload line (periwinkle, dashed stroke pattern to differentiate without relying on color alone)
+                        var ulLine = Path()
+                        var inUl = false
+                        val ulStroke = Stroke(
+                            width = 1.9.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 7f))
+                        )
+                        idx = 0
+                        while (idx < count) {
+                            val v = activeWindow[idx].upMbps
+                            if (v == null || !v.isFinite() || v < 0f) {
+                                if (inUl) {
+                                    drawPath(path = ulLine, color = ulColor, style = ulStroke)
+                                    ulLine = Path()
+                                    inUl = false
                                 }
                             } else {
                                 val x = idx * stepX
-                                val y = topPad + usableH * (1f - (v / maxVal).coerceIn(0f, 1f))
-                                if (!inSegment) {
-                                    segment.moveTo(x, y)
-                                    inSegment = true
+                                val y = topPad + usableH * (1f - (v / maxScaleMbps).coerceIn(0f, 1f))
+                                if (!inUl) {
+                                    ulLine.moveTo(x, y)
+                                    inUl = true
                                 } else {
-                                    segment.lineTo(x, y)
+                                    ulLine.lineTo(x, y)
                                 }
                             }
+                            idx = if (idx < count - 1 && idx + stride >= count) count - 1 else idx + stride
                         }
-                        if (inSegment) {
-                            drawPath(path = segment, color = color, style = stroke)
+                        if (inUl) {
+                            drawPath(path = ulLine, color = ulColor, style = ulStroke)
                         }
-                    }
 
-                    drawSeriesWithGaps(
-                        selector = { it.downMbps },
-                        color = dlColor,
-                        stroke = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-                    )
-                    drawSeriesWithGaps(
-                        selector = { it.upMbps },
-                        color = ulColor,
-                        stroke = Stroke(
-                            width = 1.8.dp.toPx(),
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round,
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f))
-                        )
-                    )
-
-                    val sIdx = scrubIndex
-                    if (sIdx != null && sIdx in activeWindow.indices) {
-                        val cx = sIdx * stepX
-                        drawLine(
-                            color = hc.textSecondary.copy(alpha = 0.75f),
-                            start = Offset(cx, 0f),
-                            end = Offset(cx, h),
-                            strokeWidth = 1.2.dp.toPx()
-                        )
-                        val pt = activeWindow[sIdx]
-                        pt.downMbps?.let { dv ->
-                            val cy = topPad + usableH * (1f - (dv / maxVal).coerceIn(0f, 1f))
-                            drawCircle(color = dlColor, radius = 4.2.dp.toPx(), center = Offset(cx, cy))
-                        }
-                        pt.upMbps?.let { uv ->
-                            val cy = topPad + usableH * (1f - (uv / maxVal).coerceIn(0f, 1f))
-                            drawCircle(color = ulColor, radius = 3.8.dp.toPx(), center = Offset(cx, cy))
+                        // Inspection crosshair
+                        if (safeScrubIdx != null) {
+                            val cx = safeScrubIdx * stepX
+                            drawLine(
+                                color = hc.textSecondary.copy(alpha = 0.7f),
+                                start = Offset(cx, 0f),
+                                end = Offset(cx, bottomY),
+                                strokeWidth = 1.2.dp.toPx()
+                            )
+                            val pt = activeWindow[safeScrubIdx]
+                            pt.downMbps?.let { dv ->
+                                val cy = topPad + usableH * (1f - (dv / maxScaleMbps).coerceIn(0f, 1f))
+                                drawCircle(color = dlColor, radius = 4.5.dp.toPx(), center = Offset(cx, cy))
+                            }
+                            pt.upMbps?.let { uv ->
+                                val cy = topPad + usableH * (1f - (uv / maxScaleMbps).coerceIn(0f, 1f))
+                                drawCircle(color = ulColor, radius = 4.0.dp.toPx(), center = Offset(cx, cy))
+                            }
                         }
                     }
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(text = windowStartLabel, fontSize = 12.sp, color = hc.textSecondary)
+                    Text(
+                        text = if (inspectedAgeText != null) "Tap again to resume live" else "Now",
+                        fontSize = 12.sp,
+                        color = hc.textSecondary
+                    )
+                }
             }
-            Text(
-                text = if (inspectedAgeText != null) "Tap or release to return to live view." else "Touch and drag the graph to inspect samples.",
-                fontSize = 12.sp,
-                color = hc.textMuted
-            )
         } else {
             Text(
-                text = if (connected) "Collecting live transfer samples…" else "Rates appear after connection.",
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
+                text = if (connected) "Collecting samples…" else "Connect to see live traffic.",
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
                 color = hc.textSecondary
             )
         }
@@ -655,86 +870,200 @@ fun HorizonScrubbableTransferCard(
 }
 
 /**
- * Short, privacy-preserving session timeline of confirmed events (Connected, Network changed,
- * Fallback, Restored, Disconnected). Zero domains, addresses, access keys, or payloads.
+ * Shared two-column Download / Upload display used identically on Home and Activity.
+ * Differentiates direction with arrow icons, labels, and tabular numeric widths.
+ */
+@Composable
+fun HorizonRatePairBlock(
+    downText: String,
+    upText: String,
+    connected: Boolean,
+    stackMetrics: Boolean,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val hc = LocalHorizonColors.current
+    val desc = "Download $downText megabits per second, Upload $upText megabits per second"
+    val baseMod = modifier
+        .fillMaxWidth()
+        .semantics(mergeDescendants = true) { contentDescription = desc }
+        .let { m ->
+            if (onClick != null) m.clip(RoundedCornerShape(14.dp)).clickable(role = Role.Button, onClick = onClick) else m
+        }
+
+    if (stackMetrics) {
+        Column(
+            modifier = baseMod.padding(vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            HorizonSingleRateColumn(
+                label = "Download",
+                valueText = downText,
+                isDownload = true,
+                connected = connected,
+                centered = false
+            )
+            HorizonSingleRateColumn(
+                label = "Upload",
+                valueText = upText,
+                isDownload = false,
+                connected = connected,
+                centered = false
+            )
+        }
+    } else {
+        Row(
+            modifier = baseMod.padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                HorizonSingleRateColumn(
+                    label = "Download",
+                    valueText = downText,
+                    isDownload = true,
+                    connected = connected,
+                    centered = true
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(44.dp)
+                    .background(hc.divider)
+            )
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                HorizonSingleRateColumn(
+                    label = "Upload",
+                    valueText = upText,
+                    isDownload = false,
+                    connected = connected,
+                    centered = true
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HorizonSingleRateColumn(
+    label: String,
+    valueText: String,
+    isDownload: Boolean,
+    connected: Boolean,
+    centered: Boolean
+) {
+    val hc = LocalHorizonColors.current
+    val arrowColor = if (isDownload) hc.connectedAccent else hc.uploadSeries
+    Column(
+        horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (isDownload) {
+                HorizonIconArrowDown(color = arrowColor, modifier = Modifier.size(15.dp))
+            } else {
+                HorizonIconArrowUp(color = arrowColor, modifier = Modifier.size(15.dp))
+            }
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = hc.textSecondary
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = valueText,
+                fontSize = 26.sp,
+                lineHeight = 32.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = (-0.7).sp,
+                color = if (connected) hc.textPrimary else hc.textSecondary,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1
+            )
+            Text(
+                text = "Mbps",
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = hc.textSecondary,
+                modifier = Modifier.padding(bottom = 4.dp),
+                maxLines = 1
+            )
+        }
+    }
+}
+
+/**
+ * Short, privacy-preserving session events list (newest first, deduplicated).
+ * Never shows visited domains, raw IP logs, or credentials.
  */
 @Composable
 fun HorizonSessionTimelinePanel(
     events: List<SessionTimelineEvent>
 ) {
     val hc = LocalHorizonColors.current
-    val nowMs = System.currentTimeMillis()
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(HorizonSpacing.CardRadius))
-            .background(hc.surface)
-            .border(1.dp, hc.border.copy(alpha = 0.65f), RoundedCornerShape(HorizonSpacing.CardRadius))
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
+    if (events.isEmpty()) {
         Text(
-            text = "Session timeline",
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = hc.textPrimary
+            text = "No active session events yet.",
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            color = hc.textSecondary,
+            modifier = Modifier.padding(vertical = 4.dp)
         )
-        if (events.isEmpty()) {
-            Text(
-                text = "Confirmed session events will appear here after you connect.",
-                fontSize = 13.sp,
-                color = hc.textSecondary
-            )
-        } else {
-            events.take(8).forEachIndexed { idx, ev ->
-                val dotColor = when (ev.kind) {
-                    TimelineEventKind.CONNECTED, TimelineEventKind.RESTORED -> hc.connectedAccent
-                    TimelineEventKind.NETWORK_CHANGED, TimelineEventKind.FALLBACK -> hc.workingAccent
-                    TimelineEventKind.DISCONNECTED -> hc.textMuted
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 6.dp)
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(dotColor)
+        return
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        events.take(8).forEach { ev ->
+            val dotColor = when (ev.kind) {
+                TimelineEventKind.CONNECTED, TimelineEventKind.RESTORED -> hc.connectedAccent
+                TimelineEventKind.NETWORK_CHANGED, TimelineEventKind.FALLBACK -> hc.workingAccent
+                TimelineEventKind.DISCONNECTED -> hc.textMuted
+            }
+            val timeStr = formatClockTime(ev.timestampMs)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = ev.title,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = hc.textPrimary
                     )
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = ev.title,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = hc.textPrimary
-                            )
-                            Text(
-                                text = formatRelativeTimeAgo(ev.timestampMs, nowMs),
-                                fontSize = 12.sp,
-                                color = hc.textMuted,
-                                style = TextStyle(fontFeatureSettings = "tnum")
-                            )
-                        }
-                        if (ev.detail.isNotBlank()) {
-                            Text(
-                                text = ev.detail,
-                                fontSize = 12.5.sp,
-                                lineHeight = 17.sp,
-                                color = hc.textSecondary
-                            )
-                        }
+                    if (ev.detail.isNotBlank()) {
+                        Text(
+                            text = ev.detail,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            color = hc.textSecondary
+                        )
                     }
                 }
-                if (idx < minOf(events.size, 8) - 1) {
-                    HorizontalDivider(color = hc.border.copy(alpha = 0.5f))
+                if (timeStr.isNotEmpty()) {
+                    Text(
+                        text = timeStr,
+                        fontSize = 12.sp,
+                        color = hc.textSecondary,
+                        style = TextStyle(fontFeatureSettings = "tnum")
+                    )
                 }
             }
         }
@@ -742,8 +1071,7 @@ fun HorizonSessionTimelinePanel(
 }
 
 /**
- * Small live preview inside Settings -> Appearance reflecting theme, accent, AMOLED black,
- * and reduced motion without touching persistence.
+ * Cropped live lake landscape preview inside Settings -> Appearance matching preview line 78.
  */
 @Composable
 fun HorizonAppearanceLivePreview(
@@ -763,133 +1091,38 @@ fun HorizonAppearanceLivePreview(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(132.dp)
+            .height(172.dp)
             .clip(RoundedCornerShape(HorizonSpacing.CardRadius))
             .background(previewColors.background)
-            .border(1.dp, previewColors.border, RoundedCornerShape(HorizonSpacing.CardRadius))
     ) {
-        HorizonLandscapeCanvas(
-            tintColor = previewColors.connectedAccent,
-            isDark = previewColors.isDark,
-            reducedMotion = reducedMotion,
+        HorizonLakeScene(
             phase = ConnectionPhase.CONNECTED,
-            modifier = Modifier.matchParentSize()
-        )
-        Column(
+            isDark = previewColors.isDark,
+            pageBackground = previewColors.background,
+            reducedMotion = reducedMotion,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(
-                text = "Connected · 12 min",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = previewColors.textPrimary
-            )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(previewColors.connectedAccent)
-                    .padding(horizontal = 20.dp, vertical = 7.dp)
-            ) {
-                Text(
-                    text = "Disconnect",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = previewColors.connectedOnAccent
-                )
-            }
-            Text(
-                text = if (reducedMotion) "Reduced motion active" else "Smooth horizon transitions",
-                fontSize = 11.5.sp,
-                color = previewColors.textSecondary
-            )
-        }
+                .height(260.dp)
+                .align(Alignment.BottomCenter)
+        )
     }
 }
 
 @Composable
-private fun RangeChip(
+private fun RangeTextToggle(
     label: String,
     selected: Boolean,
-    enabled: Boolean,
     onClick: () -> Unit
 ) {
     val hc = LocalHorizonColors.current
-    Box(
+    Text(
+        text = label,
+        fontSize = 13.sp,
+        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+        color = if (selected) hc.navAccent else hc.textSecondary,
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) hc.navPill else hc.surfaceRecessed)
-            .border(1.dp, if (selected) hc.navAccent else hc.border, RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) hc.navAccent else hc.textSecondary
-        )
-    }
-}
-
-@Composable
-private fun CompactRateDisplay(label: String, rateText: String, valueColor: Color) {
-    val hc = LocalHorizonColors.current
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = label,
-            fontSize = 12.5.sp,
-            color = hc.textSecondary
-        )
-        Row(
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Text(
-                text = rateText,
-                fontSize = 22.sp,
-                lineHeight = 28.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = valueColor,
-                style = TextStyle(fontFeatureSettings = "tnum")
-            )
-            Text(
-                text = "Mbps",
-                fontSize = 13.sp,
-                color = hc.textSecondary,
-                modifier = Modifier.padding(bottom = 2.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun SheetDetailRow(label: String, value: String) {
-    val hc = LocalHorizonColors.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Top
-    ) {
-        Text(
-            text = label,
-            fontSize = 13.sp,
-            color = hc.textSecondary,
-            modifier = Modifier.padding(end = 12.dp)
-        )
-        Text(
-            text = value,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            color = hc.textPrimary,
-            textAlign = TextAlign.End,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false)
-        )
-    }
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+    )
 }

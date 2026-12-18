@@ -797,11 +797,11 @@ private fun syncCandidateUrls(cfg: AetherConfig): List<String> {
 
 private fun appVersionInfo(context: android.content.Context): Pair<String, Long> = try {
     val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-    val name = pi.versionName ?: "18.4.0"
+    val name = pi.versionName ?: "18.5.0"
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     name to code
 } catch (_: Throwable) {
-    "18.4.0" to 70L
+    "18.5.0" to 71L
 }
 
 private fun postConfigOverHttps(cfg: AetherConfig, includeFallback: Boolean = true): Long? {
@@ -1813,6 +1813,51 @@ private fun AetherApp(
                             cfg = updated
                             onSave(updated)
                         },
+                        onDeleteRoute = { node ->
+                            val cur = latestCfg
+                            val remaining = cur.savedNodes.filterNot {
+                                (node.id.isNotBlank() && it.id == node.id) || routeUrlsEqual(it.url, node.url)
+                            }
+                            val fallbackCandidate = cur.fallbackUrl.trim().takeIf {
+                                it.isNotBlank() && !routeUrlsEqual(it, node.url)
+                            }
+                            if (remaining.isEmpty() && fallbackCandidate.isNullOrBlank()) {
+                                showBanner("At least one usable route is required", BannerTone.WARNING)
+                            } else {
+                                val deletingPrimary = routeUrlsEqual(cur.primaryUrl, node.url)
+                                val deletingFallback = routeUrlsEqual(cur.fallbackUrl, node.url)
+                                val nextPrimaryNode = if (deletingPrimary) remaining.firstOrNull() else null
+                                val nextPrimaryUrl = when {
+                                    deletingPrimary -> nextPrimaryNode?.url ?: fallbackCandidate.orEmpty()
+                                    else -> cur.primaryUrl
+                                }
+                                val nextPrimaryId = when {
+                                    deletingPrimary -> nextPrimaryNode?.id.orEmpty()
+                                    else -> cur.primaryNodeId
+                                }
+                                val nextFallbackNode = remaining.firstOrNull { !routeUrlsEqual(it.url, nextPrimaryUrl) }
+                                val nextFallbackUrl = when {
+                                    deletingFallback || routeUrlsEqual(cur.fallbackUrl, nextPrimaryUrl) -> nextFallbackNode?.url.orEmpty()
+                                    else -> cur.fallbackUrl
+                                }
+                                val nextFallbackId = when {
+                                    nextFallbackUrl.isBlank() -> ""
+                                    deletingFallback || routeUrlsEqual(cur.fallbackUrl, nextPrimaryUrl) -> nextFallbackNode?.id.orEmpty()
+                                    else -> cur.fallbackNodeId
+                                }
+                                val nextPins = cur.pinnedRouteSet().filterNot { it == node.id }.joinToString(",")
+                                val updated = cur.copy(
+                                    savedNodes = remaining,
+                                    primaryUrl = nextPrimaryUrl,
+                                    primaryNodeId = nextPrimaryId,
+                                    fallbackUrl = nextFallbackUrl,
+                                    fallbackNodeId = nextFallbackId,
+                                    pinnedRouteIds = nextPins
+                                )
+                                syncToRailway(updated, reconnectIfNeeded = deletingPrimary)
+                                showBanner("Removed ${node.name}", BannerTone.INFO)
+                            }
+                        },
                         hasDirtySettingsDraft = floatingSave != null,
                         floatingSaveLabel = floatingSave?.label,
                         onApplyFloatingSave = floatingSave?.onApply,
@@ -1902,6 +1947,11 @@ private fun AetherApp(
                             }
                         },
                         previousServerNode = resolvePreviousConfirmedNode(cfg, pendingRouteSwitch),
+                        pendingSwitchTargetAlias = pendingRouteSwitch?.let { pend ->
+                            cfg.savedNodes.firstOrNull {
+                                (pend.targetId.isNotBlank() && it.id == pend.targetId) || routeUrlsEqual(it.url, pend.targetUrl)
+                            }?.name
+                        },
                         onToggleGamingMode = toggleGamingHorizon,
                         onImportUriConfirmed = { rawUri ->
                             val imported = AetherConfig.fromShareUri(rawUri, latestCfg)
@@ -1977,10 +2027,12 @@ private fun AetherApp(
                                 )
                             }
                         },
-                        protocolSettingsContent = {
-                            ProtocolSubScreen(
+                        protocolSettingsContent = { onOpenAppQuic ->
+                            HorizonProtocolEditor(
                                 cfg = cfg,
+                                display = displayState,
                                 pullGen = dnsPullGen,
+                                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
                                 onApplyAndSync = { updatedRaw ->
                                     val cur = latestCfg
                                     val updated = if (updatedRaw.transport != cur.transport || updatedRaw.protocolProfile != cur.protocolProfile) {
@@ -2004,13 +2056,19 @@ private fun AetherApp(
                                         updated.customPath != cur.customPath
                                     syncToRailway(updated, reconnectIfNeeded = reconnect)
                                 },
-                                onFloatingSave = { floatingSave = it }
+                                onToggleGamingMode = toggleGamingHorizon,
+                                onOpenAppQuic = onOpenAppQuic,
+                                onDirtySaveChange = { lbl, act ->
+                                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
+                                }
                             )
                         },
                         appsRoutingSettingsContent = {
-                            BypassAppsSubScreen(
+                            HorizonAppsRoutingEditor(
                                 cfg = cfg,
+                                display = displayState,
                                 running = telemetry.running,
+                                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
                                 onUpdateBypass = { updated ->
                                     pendingConfigBannerDismissed = false
                                     cfg = updated
@@ -2024,9 +2082,11 @@ private fun AetherApp(
                             )
                         },
                         dnsSettingsContent = {
-                            DnsShieldSubScreen(
+                            HorizonDnsAdblockEditor(
                                 cfg = cfg,
+                                display = displayState,
                                 pullGen = dnsPullGen,
+                                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
                                 onSyncToRailway = { updated ->
                                     val cur = latestCfg
                                     val autoSyncChanged = updated.autoSync != cur.autoSync
@@ -2050,13 +2110,17 @@ private fun AetherApp(
                                     }
                                 },
                                 onPullFromRailway = { onDone -> pullFromServer(onDone) },
-                                onFloatingSave = { floatingSave = it }
+                                onDirtySaveChange = { lbl, act ->
+                                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
+                                }
                             )
                         },
                         encryptionSettingsContent = {
-                            EncryptionSubScreen(
+                            HorizonEncryptionEditor(
                                 cfg = cfg,
+                                display = displayState,
                                 pullGen = dnsPullGen,
+                                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
                                 onApplyAndSync = { updated ->
                                     val reconnect = updated.cipher != cfg.cipher ||
                                         updated.pqEnabled != cfg.pqEnabled ||
@@ -2077,18 +2141,21 @@ private fun AetherApp(
                                         updated.totpPaths != cfg.totpPaths
                                     syncToRailway(updated, reconnectIfNeeded = reconnect)
                                 },
-                                onFloatingSave = { floatingSave = it }
+                                onDirtySaveChange = { lbl, act ->
+                                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
+                                }
                             )
                         }
                     )
 
                     AetherFloatingBannerHost(
                         message = bannerMessage,
-                        cardColor = horizonCompatPalette.elevated,
-                        borderColor = horizonCompatPalette.border,
-                        accent = horizonCompatPalette.accent,
-                        accentBright = horizonCompatPalette.accentBright,
+                        cardColor = horizonColors.surfaceElevated,
+                        borderColor = horizonColors.border,
+                        accent = horizonColors.connectedAccent,
+                        accentBright = horizonColors.navAccent,
                         onDismiss = { bannerMessage = null },
+                        textColor = horizonColors.textPrimary,
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .statusBarsPadding()
@@ -2099,12 +2166,12 @@ private fun AetherApp(
                         AetherUpdateDialog(
                             state = updateState,
                             currentVersion = curAppVersion,
-                            accent = horizonCompatPalette.accent,
-                            accentBright = horizonCompatPalette.accentBright,
-                            onAccent = horizonCompatPalette.onAccent,
-                            cardBg = horizonCompatPalette.card,
-                            recessedBg = horizonCompatPalette.recessed,
-                            borderColor = horizonCompatPalette.border,
+                            accent = horizonColors.primaryButtonBg,
+                            accentBright = horizonColors.navAccent,
+                            onAccent = horizonColors.primaryButtonText,
+                            cardBg = horizonColors.surface,
+                            recessedBg = horizonColors.surfaceRecessed,
+                            borderColor = horizonColors.border,
                             onDismiss = { showUpdateDialog = false },
                             onStartDownload = { rel -> startUpdateDownload(rel) },
                             onInstallNow = { apkFile ->
@@ -2113,7 +2180,9 @@ private fun AetherApp(
                                     Toast.makeText(context, "Allow 'Install unknown apps' for AetherVPN, then tap Install again", Toast.LENGTH_LONG).show()
                                 }
                             },
-                            onRetryCheck = { triggerManualUpdateCheck(openDialogOnResult = true) }
+                            onRetryCheck = { triggerManualUpdateCheck(openDialogOnResult = true) },
+                            textPrimary = horizonColors.textPrimary,
+                            textSecondary = horizonColors.textSecondary
                         )
                     }
                 }

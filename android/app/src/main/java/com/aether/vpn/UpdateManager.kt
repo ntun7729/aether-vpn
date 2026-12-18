@@ -462,7 +462,9 @@ fun AetherUpdateDialog(
     onDismiss: () -> Unit,
     onStartDownload: (AetherReleaseInfo) -> Unit,
     onInstallNow: (File) -> Unit,
-    onRetryCheck: () -> Unit
+    onRetryCheck: () -> Unit,
+    textPrimary: Color = Color(0xFFF4F4F5),
+    textSecondary: Color = Color(0xFFA1A1AA)
 ) {
     Dialog(
         onDismissRequest = {
@@ -532,7 +534,7 @@ fun AetherUpdateDialog(
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
-                        color = Color(0xFFF4F4F5)
+                        color = textPrimary
                     )
                 }
 
@@ -541,7 +543,7 @@ fun AetherUpdateDialog(
                         text = String.format(Locale.US, "%.1f MB", release.apkSizeBytes / 1_048_576.0),
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = Color(0xFFA1A1AA),
+                        color = textSecondary,
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(recessedBg)
@@ -567,7 +569,7 @@ fun AetherUpdateDialog(
                         text = release.changelog.replace("###", "").replace("##", "").replace("**", ""),
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
-                        color = Color(0xFFD4D4D8)
+                        color = textPrimary
                     )
                 }
             }
@@ -586,7 +588,7 @@ fun AetherUpdateDialog(
                             Text(
                                 text = "Downloading signed ARM64 APK…",
                                 fontSize = 11.sp,
-                                color = Color(0xFFE4E4E7)
+                                color = textPrimary
                             )
                             Text(
                                 text = "${(frac * 100).toInt()}%",
@@ -636,7 +638,7 @@ fun AetherUpdateDialog(
                             text = state.verifiedSha256,
                             fontSize = 9.sp,
                             fontFamily = FontFamily.Monospace,
-                            color = Color(0xFFA1A1AA),
+                            color = textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -661,7 +663,7 @@ fun AetherUpdateDialog(
                         text = "Verified against release SHA256SUMS.txt & signed with AetherVPN persistent key for seamless in-place upgrade.",
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
-                        color = Color(0xFFA1A1AA)
+                        color = textSecondary
                     )
                 }
             }
@@ -686,7 +688,7 @@ fun AetherUpdateDialog(
                             text = "Later",
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFA1A1AA)
+                            color = textSecondary
                         )
                     }
                 }

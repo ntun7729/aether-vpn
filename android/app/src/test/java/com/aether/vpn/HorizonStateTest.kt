@@ -1128,5 +1128,50 @@ class HorizonStateTest {
         assertTrue(HorizonSettingsDestination.ENCRYPTION in filterSettingsDestinations("SNI"))
         assertTrue(HorizonSettingsDestination.ACCESS_KEYS in filterSettingsDestinations("PSK"))
         assertTrue(HorizonSettingsDestination.APPEARANCE in filterSettingsDestinations("motion"))
+        // Distinguish Tunnel HTTP/3 from App QUIC & verify auto-connect search
+        assertEquals(listOf(HorizonSettingsDestination.PROTOCOL), filterSettingsDestinations("tunnel http/3"))
+        assertEquals(listOf(HorizonSettingsDestination.DNS_ADBLOCK), filterSettingsDestinations("app quic"))
+        assertTrue(HorizonSettingsDestination.DNS_ADBLOCK in filterSettingsDestinations("auto-connect"))
+    }
+
+    @Test
+    fun quietLakePresentationHelpersPreserveIdentityScopeAndSaveVerbs() {
+        // Scope exception banner appears only when routing is restricted
+        assertNull(resolveScopeExceptionNotice("exclude", ""))
+        assertEquals("1 app bypasses Aether", resolveScopeExceptionNotice("exclude", "com.bank.app"))
+        assertEquals("3 apps bypass Aether", resolveScopeExceptionNotice("exclude", "a,b,c"))
+        assertEquals("Only 4 apps use Aether", resolveScopeExceptionNotice("include", "a,b,c,d"))
+        assertEquals("No apps selected to use Aether", resolveScopeExceptionNotice("include", ""))
+
+        // Duplicate route aliases get safe disambiguator without leaking secrets
+        val dupA = ServerNode(id = "sg_1", name = "Singapore", url = "https://sg1.example.com/ws/sync")
+        val dupB = ServerNode(id = "sg_2", name = "Singapore", url = "https://sg2.example.com:8443/ws/sync")
+        val unique = ServerNode(id = "tyo_1", name = "Tokyo", url = "https://tyo.example.com/ws/sync")
+        val nodes = listOf(dupA, dupB, unique)
+        assertEquals("sg1.example.com", resolveRouteDisambiguator(dupA, nodes))
+        assertEquals("sg2.example.com:8443", resolveRouteDisambiguator(dupB, nodes))
+        assertNull(resolveRouteDisambiguator(unique, nodes))
+
+        // Deterministic thumbnail palette derived from stable identity
+        val pal1 = resolveRouteThumbnailPalette("sg_1")
+        val pal2 = resolveRouteThumbnailPalette("sg_1")
+        assertEquals(pal1, pal2)
+
+        // Complete engine catalog includes every supported engine
+        val engineKeys = resolveProtocolEngineCatalog().map { it.key }.toSet()
+        assertTrue(setOf("spectra", "quanta", "strata", "auto", "phantom", "vortex", "helix", "ws", "h3").all { it in engineKeys })
+
+        // Dynamic save bar verbs
+        assertEquals("Save", resolveSaveBarActionLabel(isConnected = false, requiresReconnect = true))
+        assertEquals("Apply now", resolveSaveBarActionLabel(isConnected = true, requiresReconnect = false))
+        assertEquals("Save and reconnect", resolveSaveBarActionLabel(isConnected = true, requiresReconnect = true))
+
+        // Dusk / Daylight / AMOLED tokens
+        val dusk = buildHorizonColors(isDark = true, amoledBlack = false)
+        assertEquals(androidx.compose.ui.graphics.Color(0xFF10131E), dusk.background)
+        val amoled = buildHorizonColors(isDark = true, amoledBlack = true)
+        assertEquals(androidx.compose.ui.graphics.Color(0xFF000000), amoled.background)
+        val day = buildHorizonColors(isDark = false)
+        assertEquals(androidx.compose.ui.graphics.Color(0xFFFAF8F4), day.background)
     }
 }

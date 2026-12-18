@@ -710,10 +710,10 @@ val HORIZON_SETTINGS_SEARCH_INDEX: List<SettingsSearchEntry> = listOf(
         title = "Protocol & transport",
         group = "Connection",
         aliases = listOf(
-            "protocol", "transport", "connection preference", "alpn", "quic", "http/3", "http3",
-            "http/2", "http2", "http/1.1", "h3", "h2", "spectra", "quanta", "vortex", "strata",
-            "phantom", "helix", "ws", "websocket", "carriers", "split", "domain", "direct", "edge",
-            "strict", "fallback", "app quic", "udp", "datagram", "window", "gaming", "keepalive"
+            "protocol", "transport", "connection preference", "alpn", "quic", "tunnel http/3",
+            "tunnel h3", "http/3", "http3", "http/2", "http2", "http/1.1", "h3", "h2", "spectra",
+            "quanta", "vortex", "strata", "phantom", "helix", "ws", "websocket", "carriers",
+            "split", "domain", "direct", "edge", "strict", "fallback", "window", "gaming", "keepalive", "fec"
         )
     ),
     SettingsSearchEntry(
@@ -731,7 +731,8 @@ val HORIZON_SETTINGS_SEARCH_INDEX: List<SettingsSearchEntry> = listOf(
         group = "Privacy",
         aliases = listOf(
             "dns", "adblock", "ad blocking", "doh", "doq", "dot", "adguard", "cloudflare",
-            "quad9", "fakeip", "aaaa", "ipv6", "hagezi", "oisd", "filter", "allowlist", "blocklist", "sni"
+            "quad9", "fakeip", "aaaa", "ipv6", "hagezi", "oisd", "filter", "allowlist", "blocklist",
+            "sni", "app quic", "udp", "datagram", "auto-connect", "auto connect", "boot", "battery", "kill switch", "sync"
         )
     ),
     SettingsSearchEntry(

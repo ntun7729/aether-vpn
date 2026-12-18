@@ -58,7 +58,8 @@ fun AetherFloatingBannerHost(
     accent: Color,
     accentBright: Color,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    textColor: Color = Color(0xFFF1F5F9)
 ) {
     LaunchedEffect(message?.id) {
         if (message != null) {
@@ -114,7 +115,7 @@ fun AetherFloatingBannerHost(
                 text = cur.text,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
-                color = Color(0xFFF1F5F9),
+                color = textColor,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
