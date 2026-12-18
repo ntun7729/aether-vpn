@@ -68,7 +68,8 @@ Custom multi-path encrypted VPN (`Aether v1`: X25519 + XChaCha20-Poly1305 + PSK)
 
 ## Secrets, Sensitive Files & User Preferences
 
-- **NEVER** commit, print, log, or paste secrets from `aether.local.json`, `.env`, `AETHER_PSK`, `CF_TUNNEL_TOKEN`, or `*.keystore`/`*.jks`.
+- **NEVER** commit, print, log, or paste secrets from `aether.local.json`, `.env`, `AETHER_PSK`, `CF_TUNNEL_TOKEN`, `ADMIN_KEY`, or `*.keystore`/`*.jks`.
+- **Railway naming & local credentials:** Never use the word `vpn` in Railway project names, service names, descriptions, or deploy messages — always use neutral names such as `edge-sync`. Read local gitignored `.env` (and `aether.local.json`) in-process for Railway/Cloudflare Tunnel/server credentials instead of re-discovering them.
 - **Clickable URL delivery:** Do not rely on local `.txt` scratch file links to share URLs (the chat UI cannot preview `.txt` files). When the user explicitly asks for a live admin dashboard URL you provisioned, send the clickable `https://...` URL directly in chat.
 - **Authority:** Complete requested work autonomously within scope. A review is read-only. A local fix does not authorize pushing, publishing, production deployment or credential changes. When authorized, carry out the requested operation and verify the exact target. Preserve existing credentials and rollback options. Never expose secrets in URLs or reports.
 - Do not modify `cf-worker/wrangler.toml` production routes or `ORIGIN_POOL` unless explicitly requested.

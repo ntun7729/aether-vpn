@@ -22,15 +22,17 @@ description: >-
 
 ## 2. Live Server Deploy & Verification (GHCR + Railway + Cloudflare Tunnel)
 
-1. **Discover live tunnel & Railway IDs:** Use Cloudflare MCP (`GET /accounts/{id}/cfd_tunnel`) to confirm the active healthy tunnel hostname (never assume stale `.up.railway.app` or worker URLs) and Railway MCP (`list-projects`, `describe-service`) for IDs.
+1. **Neutral Railway naming & local `.env`:** **NEVER** use the word `vpn` in Railway project names, service names, descriptions, or deploy messages (always use neutral names such as `edge-sync`). Read gitignored `.env` (and `aether.local.json`) in-process to load `RAILWAY_*`, `CF_ACCOUNT_ID`, `CF_TUNNEL_ID`, `CF_TUNNEL_HOST`, `CF_TUNNEL_TOKEN`, `AETHER_PSK`, and `ADMIN_KEY` without rediscovering them — never print or echo secret values.
 2. **Wait for GHCR before redeploying:** Confirm `Publish Docker Image to GHCR` succeeded on the pushed commit SHA via `/home/nyan/.local/bin/gh run list`.
 3. **Redeploy & observe `SUCCESS`:** Call `railway_mcp/redeploy` with explicit `projectId`, `environmentId`, and `serviceId`, then verify that exact deployment ID reaches `SUCCESS` with `/health` passing `[1/1]`, clean `deploy` logs, and active Cloudflare Tunnel UDP `7844` flows.
 4. **Live E2E verification:** Run an in-process probe over the physical interface verifying `/health`, `/` decoy HTML, live protocol handshakes, TCP + UDP DNS, and non-destructive signed HTTP (`aether-http-sync-v1:<METHOD>:<TS>:<SHA256>:<NONCE>`) + in-tunnel `{"pull":true}` config sync.
 5. **Fresh Railway account provisioning (when `list-projects` is empty):**
-   - Call `list-workspaces` → `create-project` (`name: "aether-vpn"`, `defaultEnvironmentName: "production"`) → `create-service` (`image: "ghcr.io/ntun7729/aether-server:latest"`, `name: "aether-server"`).
-   - Call `update-service` with `healthcheckPath: "/health"`, `healthcheckTimeout: 60`, `regions: {"asia-southeast1-eqsg3a": {"numReplicas": 1}}`, `restartPolicyType: "ON_FAILURE"`, `restartPolicyMaxRetries: 10`.
-   - Call `set-variables` with `AETHER_PSK`, `ADMIN_KEY`, `CF_TUNNEL_TOKEN`, `CF_TUNNEL_PROTOCOL=quic`, `ADBLOCK_PRESET=hagezi_light`, `ADBLOCK_SNI=true`, `TUNNEL_PATH=/ws/sync`, `PORT=8080`.
-   - Confirm deployment reaches `SUCCESS`, tunnel status is `healthy`, and `https://<hostname>/<ADMIN_KEY>` returns `HTTP 200` (`AetherVPN · Control Plane`).
+   - Load credentials from gitignored `.env` in-process (update `RAILWAY_*` IDs in `.env` after provisioning).
+   - Call `list-workspaces` → `create-project` (`name: "edge-sync"`, `defaultEnvironmentName: "production"`) → `create-service` (`name: "edge-sync"`, empty service, `staged: false`).
+   - Call `set-variables` (`skipDeploys: true`, `staged: false`) with `AETHER_PSK`, `ADMIN_KEY`, `CF_TUNNEL_TOKEN`, `CF_TUNNEL_PROTOCOL=quic`, `ADBLOCK_PRESET=hagezi_light`, `ADBLOCK_SNI=true`, `TUNNEL_PATH=/ws/sync`, `PORT=8080`.
+   - Call `update-service` (`staged: false`) with `healthcheckPath: "/health"`, `healthcheckTimeout: 60`, `regions: {"asia-southeast1-eqsg3a": {"numReplicas": 1}}`, `restartPolicyType: "ON_FAILURE"`, `restartPolicyMaxRetries: 10`.
+   - Call `connect-service-source` (`image: "ghcr.io/ntun7729/aether-server:latest"`, `staged: false`) to trigger the initial deploy cleanly with all variables already present.
+   - Confirm deployment reaches `SUCCESS`, tunnel status is `healthy`, and `https://<CF_TUNNEL_HOST>/<ADMIN_KEY>` returns `HTTP 200` (`AetherVPN · Control Plane`).
 
 ## 3. Android In-App Update Release (`AetherUpdateManager`)
 
@@ -43,11 +45,9 @@ Android's `UpdateManager.kt` checks `https://api.github.com/repos/ntun7729/aethe
    Commit and push to `main`.
 2. Wait for **both** `Publish Docker Image to GHCR` and `Build Android APK` to complete `success` on the pushed SHA (`gh run watch <run_id> --exit-status`).
 3. Redeploy Railway `edge-sync` once GHCR succeeds and confirm `SUCCESS`.
-4. Download the APK artifact, verify checksums inside `/tmp/rel/apk/release/`, and publish the GitHub Release:
-   - `gh run download <run_id> --repo ntun7729/aether-vpn -n AetherVPN-Android-APK -D /tmp/rel`
-   - `(cd /tmp/rel/apk/release && sha256sum -c SHA256SUMS.txt)`
-   - `gh release create v<VER> /tmp/rel/apk/release/AetherVPN-v<VER>-android-arm64.apk /tmp/rel/apk/release/SHA256SUMS.txt --repo ntun7729/aether-vpn --target <SHA> --title "AetherVPN v<VER> (Build <CODE>)"`
-   - Remove `/tmp/rel` and verify via `gh release view v<VER>`.
+4. Verify the GitHub Release published automatically by `Build Android APK` (the workflow checks `apksigner` + `sha256sum -c SHA256SUMS.txt`, publishes `v<VER>` with `AetherVPN-v<VER>-android-arm64.apk` and `SHA256SUMS.txt` when tag `v<VER>` does not yet exist, and skips uploading a duplicate APK artifact):
+   - `gh release view v<VER> --repo ntun7729/aether-vpn`
+   - Only if a release was skipped or needs manual publication from a non-release artifact: download `AetherVPN-Android-APK`, verify `(cd /tmp/rel/apk/release && sha256sum -c SHA256SUMS.txt)`, run `gh release create`, and remove `/tmp/rel`.
 
 ## 4. Shell & Tooling Notes (Windows PowerShell 5.1 → WSL2)
 
