@@ -1158,7 +1158,7 @@ func (s *ClientSession) acquireDataLease(ctx context.Context) (string, carrier.E
 		dec := s.hybridBrain.PickTransportWithProbe(plan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
 		wantH3 = dec.UseH3
 		if dec.ShadowProbe {
-			s.startShadowProbe(dialGen, dec.ShadowProbeH3)
+			s.startShadowProbeWithMode(dialGen, dec.ShadowProbeH3, dec.ShadowProbeConcurrent)
 		}
 	}
 	if wantH3 {
@@ -1245,7 +1245,7 @@ func (s *ClientSession) acquireSplitLease(ctx context.Context, isUL bool) (strin
 		dec := s.hybridBrain.PickTransportWithProbe(legPlan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
 		wantH3 = dec.UseH3
 		if dec.ShadowProbe {
-			s.startShadowProbe(dialGen, dec.ShadowProbeH3)
+			s.startShadowProbeWithMode(dialGen, dec.ShadowProbeH3, dec.ShadowProbeConcurrent)
 		}
 	}
 	if wantH3 {

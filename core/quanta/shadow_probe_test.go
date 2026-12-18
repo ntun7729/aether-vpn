@@ -344,3 +344,55 @@ func TestQuantaShadowProbeDisableCancelsPendingTimerReservationAndInFlight(t *te
 		t.Fatal("disable did not cancel in-flight probe outside probeMu")
 	}
 }
+
+func TestQuantaShadowProbeConcurrentModeLaunchesDuringActiveBulk(t *testing.T) {
+	prev := ShadowProbeEnabled()
+	SetShadowProbeEnabled(true)
+	t.Cleanup(func() { SetShadowProbeEnabled(prev) })
+
+	psk := []byte("quanta-shadow-probe-concurrent-psk-012345")
+	srv := NewServer(psk, nil, nil, nil, nil, nil)
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetHTTP1(true)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	ts := httptest.NewUnstartedServer(srv)
+	ts.Config.Protocols = h2cProtocols
+	ts.Start()
+	defer ts.Close()
+
+	ep := carrier.Endpoint{
+		Name:        "quanta-concurrent-probe",
+		URL:         ts.URL + "/ws/sync",
+		Transport:   "quanta",
+		OuterPolicy: "adaptive",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cs, err := DialSession(ctx, ep, HandshakeConfig{
+		PSK:      psk,
+		CipherID: acrypto.CipherXChaCha20,
+		PQLevel:  "768",
+	}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer cs.Close()
+
+	// Active bulk transfer must not defer a bounded concurrent probe.
+	cs.activeStreams.Store(1)
+	cs.h2LaneBulk[0].Store(1)
+	cs.startShadowProbeWithMode(cs.netGen.Load(), false, true)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := cs.Stats(0)
+		c := srv.RequestCounters()
+		if st.ShadowProbesSucceeded == 1 && st.ShadowProbeBytesRx == DefaultShadowProbeBytes && c.ProbeH2 == 1 && c.DataH2 == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected completed concurrent Quanta probe with ProbeH2=1 DataH2=0, got stats=%+v counters=%+v",
+		cs.Stats(0), srv.RequestCounters())
+}

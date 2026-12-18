@@ -1,8 +1,10 @@
 package carrier
 
 import (
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -39,7 +41,57 @@ type HybridTransportBrain struct {
 	h2PeakMbps          float64
 	routeKey            string
 	h3EarlyLoss         bool
+	warmH2UnknownMode   int32 // 0=inherit package flag, 1=force off, 2=force on
 	nowFn               func() time.Time
+}
+
+var warmH2UnknownPathEnabled atomic.Bool
+
+func init() {
+	warmH2UnknownPathEnabled.Store(true)
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("AETHER_WARM_H2_UNKNOWN_FIRST")))
+	if v == "0" || v == "false" || v == "no" || v == "off" {
+		warmH2UnknownPathEnabled.Store(false)
+	}
+}
+
+// SetWarmH2UnknownPathEnabled toggles warm-H2-first adaptive unknown-path selection
+// (with bounded concurrent H3 shadow sampling). Enabled by default; set
+// AETHER_WARM_H2_UNKNOWN_FIRST=0 to revert to legacy H3-first unknown-path selection.
+func SetWarmH2UnknownPathEnabled(enabled bool) {
+	warmH2UnknownPathEnabled.Store(enabled)
+}
+
+// WarmH2UnknownPathEnabled reports whether warm-H2-first unknown-path selection is enabled.
+func WarmH2UnknownPathEnabled() bool {
+	return warmH2UnknownPathEnabled.Load()
+}
+
+// SetWarmH2UnknownFirst sets a per-brain override (nil inherits package/env setting).
+func (b *HybridTransportBrain) SetWarmH2UnknownFirst(enabled *bool) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if enabled == nil {
+		b.warmH2UnknownMode = 0
+	} else if *enabled {
+		b.warmH2UnknownMode = 2
+	} else {
+		b.warmH2UnknownMode = 1
+	}
+	b.mu.Unlock()
+}
+
+func (b *HybridTransportBrain) warmH2UnknownFirstLocked() bool {
+	switch b.warmH2UnknownMode {
+	case 1:
+		return false
+	case 2:
+		return true
+	default:
+		return warmH2UnknownPathEnabled.Load()
+	}
 }
 
 const (
@@ -74,9 +126,10 @@ func InvalidateRecentTransportWinners() {
 // whether the caller should launch a single bounded internal background probe on the
 // alternate transport (only when the opt-in shadow-probe experiment is enabled).
 type TransportDecision struct {
-	UseH3         bool
-	ShadowProbe   bool
-	ShadowProbeH3 bool
+	UseH3                 bool
+	ShadowProbe           bool
+	ShadowProbeH3         bool
+	ShadowProbeConcurrent bool
 }
 
 func (b *HybridTransportBrain) now() time.Time {
@@ -738,10 +791,10 @@ func (b *HybridTransportBrain) PickTransportWithProbe(alpnMode string, h3Availab
 		return TransportDecision{UseH3: useH3}
 	}
 
-	// Unmeasured H2 while H3 already has samples: keep live user stream on H3 (unless high jitter)
-	// and schedule one bounded internal shadow probe on H2.
+	// Unmeasured H2 while H3 already has samples: keep live user stream on H3 only when H3
+	// has not already proven degraded/slow (or high jitter); otherwise serve on H2.
 	if b.h2Samples == 0 && (b.h3Samples >= 1 || activeStreams >= 2) {
-		if b.ctrlJitMs >= 6 {
+		if b.ctrlJitMs >= 6 || b.h3EarlyLoss || (b.h3Samples >= 1 && b.h3Mbps < 8.0) {
 			return TransportDecision{UseH3: false}
 		}
 		if !b.shadowProbeInFlight && now.Sub(b.lastProbe) >= 2*time.Second {
@@ -764,21 +817,31 @@ func (b *HybridTransportBrain) PickTransportWithProbe(alpnMode string, h3Availab
 	}
 
 	// Cold start with both H3 available and H2 warm:
-	// - On jittery/lossy mobile links (ctrlJitMs >= 6ms), serve initial user traffic on warm
-	//   kernel-TCP H2 and shadow-probe H3 in the background.
-	// - On clean low-jitter links (ctrlJitMs < 6ms), preserve native H3 cold-start advantage
-	//   and shadow-probe H2 in the background so File 2 is never sacrificed to a slower path.
+	// - Honor known-good recent winner history on this route first.
+	// - On jittery/lossy mobile links (ctrlJitMs >= 6ms or early QUIC loss), serve on warm H2.
+	// - When warm-H2-first unknown-path selection is enabled (default), serve unknown
+	//   paths on warm kernel-TCP H2 with bounded concurrent H3 sampling so a lossy UDP first
+	//   download never stalls while fast H3 links are still discovered immediately for subsequent streams.
 	if b.h3Samples == 0 && b.h2Samples == 0 {
 		useH3 := true
+		concurrentProbe := false
 		if b.ctrlJitMs >= 6 || b.h3EarlyLoss || (h3Bulk > 0 && h2Bulk == 0) {
 			useH3 = false
-		} else if winH3, ok := b.lookupRecentWinnerLocked(now); ok && !winH3 {
+		} else if winH3, ok := b.lookupRecentWinnerLocked(now); ok {
+			useH3 = winH3
+		} else if b.warmH2UnknownFirstLocked() {
 			useH3 = false
+			concurrentProbe = true
 		}
 		if !b.shadowProbeInFlight && now.Sub(b.lastProbe) >= 3*time.Second {
 			b.lastProbe = now
 			b.shadowProbeInFlight = true
-			return TransportDecision{UseH3: useH3, ShadowProbe: true, ShadowProbeH3: !useH3}
+			return TransportDecision{
+				UseH3:                 useH3,
+				ShadowProbe:           true,
+				ShadowProbeH3:         !useH3,
+				ShadowProbeConcurrent: concurrentProbe,
+			}
 		}
 		return TransportDecision{UseH3: useH3}
 	}

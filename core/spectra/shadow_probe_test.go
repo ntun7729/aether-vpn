@@ -448,13 +448,21 @@ func TestH2CWNDReuseDefaultOffAndCleanEOFOnly(t *testing.T) {
 	}
 	defer cs.Close()
 
-	// Ensure lanes 0 and 1 are warm.
-	w0 := make(chan struct{})
-	w1 := make(chan struct{})
-	carrier.PrewarmSharedH2Lane(ep, cs.host, cs.port, cs.isCleartext, 2*time.Second, MaxStreamsPerSharedConn, 0, func() { close(w0) })
-	carrier.PrewarmSharedH2Lane(ep, cs.host, cs.port, cs.isCleartext, 2*time.Second, MaxStreamsPerSharedConn, 1, func() { close(w1) })
-	<-w0
-	<-w1
+	// Ensure lanes 0 and 1 are warm (DialSession may already have an in-flight pre-dial on lane 0/1,
+	// so wait until IsSharedH2LaneWarm reports both lanes ready rather than returning early on c.preDialing).
+	carrier.PrewarmSharedH2Lane(ep, cs.host, cs.port, cs.isCleartext, 2*time.Second, MaxStreamsPerSharedConn, 0)
+	carrier.PrewarmSharedH2Lane(ep, cs.host, cs.port, cs.isCleartext, 2*time.Second, MaxStreamsPerSharedConn, 1)
+	warmDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(warmDeadline) {
+		if carrier.IsSharedH2LaneWarm(ep, cs.host, cs.port, cs.isCleartext, MaxStreamsPerSharedConn, 0) &&
+			carrier.IsSharedH2LaneWarm(ep, cs.host, cs.port, cs.isCleartext, MaxStreamsPerSharedConn, 1) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !carrier.IsSharedH2LaneWarm(ep, cs.host, cs.port, cs.isCleartext, MaxStreamsPerSharedConn, 1) {
+		t.Fatal("timed out waiting for H2 lane 1 to become warm")
+	}
 
 	// Clean-EOF bulk stream on lane 1 -> subsequent idle picks must reuse lane 1.
 	stClean := &Stream{clientSess: cs, laneIdx: -1}
@@ -747,4 +755,80 @@ func TestShadowProbeDisableCancelsPendingTimerReservationAndInFlight(t *testing.
 	case <-time.After(time.Second):
 		t.Fatal("disable did not cancel in-flight probe outside probeMu")
 	}
+}
+
+func TestShadowProbeConcurrentModeLaunchesDuringActiveBulk(t *testing.T) {
+	prev := ShadowProbeEnabled()
+	SetShadowProbeEnabled(true)
+	t.Cleanup(func() { SetShadowProbeEnabled(prev) })
+
+	psk := []byte("spectra-shadow-probe-concurrent-psk-01234")
+	srv := NewServer(psk, nil, nil, nil, nil, nil)
+	defer srv.Close()
+
+	probeHit := make(chan struct{}, 2)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > 0 && r.ContentLength <= maxEnvelopeWire {
+			body, err := io.ReadAll(r.Body)
+			if err == nil {
+				plain, _, perr := ReadEnvelope(bytes.NewReader(body), psk, "spectra-v1-open-c2s", nil)
+				if perr == nil && len(plain) > 0 && plain[0] == EnvKindProbe {
+					select {
+					case probeHit <- struct{}{}:
+					default:
+					}
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
+		}
+		srv.ServeHTTP(w, r)
+	})
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetHTTP1(true)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	ts := httptest.NewUnstartedServer(h)
+	ts.Config.Protocols = h2cProtocols
+	ts.Start()
+	defer ts.Close()
+
+	ep := carrier.Endpoint{
+		Name:        "concurrent-probe-test",
+		URL:         ts.URL + "/ws/sync",
+		Transport:   "spectra",
+		SpectraMode: "edge",
+		OuterPolicy: "adaptive",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cs, err := DialSession(ctx, ep, HandshakeConfig{
+		PSK:      psk,
+		CipherID: acrypto.CipherXChaCha20,
+		PQLevel:  "768",
+	}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer cs.Close()
+
+	// Even while a live bulk stream is active on H2, allowConcurrent=true must launch the bounded
+	// probe immediately instead of deferring it until the stream finishes.
+	cs.activeStreams.Store(1)
+	cs.h2LaneBulk[0].Store(1)
+	cs.startShadowProbeWithMode(cs.netGen.Load(), false, true)
+
+	select {
+	case <-probeHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected concurrent shadow probe to launch immediately during active bulk transfer")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if em := cs.EdgeMetrics(); em.ShadowProbesSucceeded == 1 && em.ShadowProbeBytesRx == DefaultShadowProbeBytes {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected completed concurrent probe metrics, got %+v", cs.EdgeMetrics())
 }

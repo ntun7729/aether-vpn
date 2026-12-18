@@ -62,12 +62,24 @@ func TestHybridTransportBrainShadowProbePolicyAndSingleFlight(t *testing.T) {
 		t.Fatalf("default-off adaptive with unmeasured H3: got %+v, want UseH3=true ShadowProbe=false", decOff)
 	}
 
-	// Cold start on clean low-jitter link (ctrlJitMs < 6): keep File 1 on H3 and shadow-probe H2.
+	// Unknown path with warm H2: default adaptive policy serves File 1 on warm H2 with bounded
+	// concurrent H3 sampling so lossy UDP paths never stall File 1 while fast H3 is discovered.
 	decClean := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
-	if !decClean.UseH3 || !decClean.ShadowProbe || decClean.ShadowProbeH3 {
-		t.Fatalf("clean cold start shadow probe: got %+v, want UseH3=true ShadowProbe=true ShadowProbeH3=false", decClean)
+	if decClean.UseH3 || !decClean.ShadowProbe || !decClean.ShadowProbeH3 || !decClean.ShadowProbeConcurrent {
+		t.Fatalf("unknown warm-H2 cold start shadow probe: got %+v, want UseH3=false ShadowProbe=true ShadowProbeH3=true ShadowProbeConcurrent=true", decClean)
 	}
 	b.FinishShadowProbeForGen(0)
+
+	// Opt-out (warmH2UnknownFirst=false): keeps legacy H3-first unknown-path selection with H2 shadow probe.
+	bLegacy := NewHybridTransportBrain()
+	bLegacy.nowFn = func() time.Time { return now }
+	off := false
+	bLegacy.SetWarmH2UnknownFirst(&off)
+	decLegacy := bLegacy.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !decLegacy.UseH3 || !decLegacy.ShadowProbe || decLegacy.ShadowProbeH3 || decLegacy.ShadowProbeConcurrent {
+		t.Fatalf("legacy opt-out cold start shadow probe: got %+v, want UseH3=true ShadowProbe=true ShadowProbeH3=false ShadowProbeConcurrent=false", decLegacy)
+	}
+	bLegacy.FinishShadowProbeForGen(0)
 
 	// Cold start on jittery/lossy mobile link (ctrlJitMs >= 6): keep File 1 on warm H2 and schedule single-flight H3 shadow probe.
 	b.ResetForGeneration(1)
@@ -136,15 +148,19 @@ func TestHybridTransportBrainShadowProbeCleanH3WinsAnd25sRecovery(t *testing.T) 
 		t.Fatalf("post-25s H3 recovery: got %+v, want UseH3=true ShadowProbe=false", decAfter)
 	}
 
-	// Roaming must clear in-flight guard and drop stale generation probe results.
+	// Roaming must clear in-flight guard and drop stale generation probe results so gen 1
+	// starts cleanly as an unknown path (not biased by the stale gen-0 H3 probe sample).
 	b2.mu.Lock()
 	b2.shadowProbeInFlight = true
 	b2.mu.Unlock()
 	b2.ResetForGeneration(1)
 	b2.RecordProbeThroughputForGen(0, true, 256*1024, 10*time.Millisecond)
+	if _, ok := b2.LastMbpsForGen(1, true); ok {
+		t.Fatal("stale gen-0 H3 probe result leaked into gen 1")
+	}
 	decRoam := b2.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
-	if !decRoam.UseH3 || !decRoam.ShadowProbe || decRoam.ShadowProbeH3 {
-		t.Fatalf("post-roam clean fresh gen: got %+v, want UseH3=true ShadowProbe=true ShadowProbeH3=false", decRoam)
+	if decRoam.UseH3 || !decRoam.ShadowProbe || !decRoam.ShadowProbeH3 || !decRoam.ShadowProbeConcurrent {
+		t.Fatalf("post-roam fresh unknown gen: got %+v, want UseH3=false ShadowProbe=true ShadowProbeH3=true ShadowProbeConcurrent=true", decRoam)
 	}
 }
 
@@ -248,8 +264,8 @@ func TestHybridBrainRecentWinnerHintTTLAndRoamInvalidation(t *testing.T) {
 	b1.nowFn = func() time.Time { return now }
 	b1.SetRouteKey(key)
 	// Narrow win (<1.35x) must NOT write a recent-winner hint.
-	b1.RecordThroughput(true, 10*1024*1024, time.Second)          // ~83.9 Mbps
-	b1.RecordThroughput(false, 12*1024*1024, time.Second)         // ~100.7 Mbps (1.20x)
+	b1.RecordThroughput(true, 10*1024*1024, time.Second)  // ~83.9 Mbps
+	b1.RecordThroughput(false, 12*1024*1024, time.Second) // ~100.7 Mbps (1.20x)
 
 	b2 := NewHybridTransportBrain()
 	b2.nowFn = func() time.Time { return now }
@@ -319,5 +335,78 @@ func TestHybridBrainEarlyQUICLossSignal(t *testing.T) {
 	b.UpdateQUICLossForGen(0, 500, 1) // 0.2%
 	if !b.PickTransport("adaptive", true, true, 0, 0, 0) {
 		t.Fatal("expected recovered QUIC loss ratio (<0.3% over >=200 pkts) to clear early-loss flag")
+	}
+}
+
+func TestHybridBrainWarmH2UnknownFirstWithConcurrentH3Sampling(t *testing.T) {
+	InvalidateRecentTransportWinners()
+	t.Cleanup(InvalidateRecentTransportWinners)
+
+	now := time.Unix(1_700_000_000, 0)
+	on := true
+
+	// 1. Unknown path + warm H2 + shadow probe ON: pick warm H2 with bounded concurrent H3 sampling.
+	b := NewHybridTransportBrain()
+	b.nowFn = func() time.Time { return now }
+	b.SetWarmH2UnknownFirst(&on)
+	b.SetRouteKey("spectra|unknown.test:443|unknown.test||eth0")
+
+	dec := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if dec.UseH3 || !dec.ShadowProbe || !dec.ShadowProbeH3 || !dec.ShadowProbeConcurrent {
+		t.Fatalf("unknown path + warm H2: got %+v, want UseH3=false ShadowProbe=true ShadowProbeH3=true ShadowProbeConcurrent=true", dec)
+	}
+	b.FinishShadowProbeForGen(0)
+
+	// 2. Explicit policies MUST remain preserved even with warmH2UnknownFirst enabled.
+	for _, tc := range []struct {
+		policy string
+		wantH3 bool
+	}{
+		{"require_h3", true},
+		{"prefer_h3", true},
+		{"require_h2", false},
+	} {
+		d := b.PickTransportWithProbe(tc.policy, true, true, 0, 0, 0, true)
+		if d.UseH3 != tc.wantH3 || d.ShadowProbe {
+			t.Fatalf("policy=%s: got %+v, want UseH3=%v ShadowProbe=false", tc.policy, d, tc.wantH3)
+		}
+	}
+
+	// 3. Cold H2 control (!h2Warm): keep first pick on H3 so no cold TCP dial stalls File 1.
+	bCold := NewHybridTransportBrain()
+	bCold.nowFn = func() time.Time { return now }
+	bCold.SetWarmH2UnknownFirst(&on)
+	dCold := bCold.PickTransportWithProbe("adaptive", true, false, 0, 0, 0, true)
+	if !dCold.UseH3 {
+		t.Fatalf("cold H2 unknown path: got %+v, want UseH3=true", dCold)
+	}
+	bCold.FinishShadowProbeForGen(0)
+
+	// 4. Known-good H3 history must keep starting on H3!
+	const h3Key = "spectra|h3-winner.test:443|h3-winner.test||eth0"
+	bHist := NewHybridTransportBrain()
+	bHist.nowFn = func() time.Time { return now }
+	bHist.SetRouteKey(h3Key)
+	bHist.RecordThroughput(true, 90*1024*1024/8, time.Second)
+	bHist.RecordThroughput(false, 10*1024*1024/8, time.Second)
+
+	bReconn := NewHybridTransportBrain()
+	bReconn.nowFn = func() time.Time { return now.Add(5 * time.Second) }
+	bReconn.SetRouteKey(h3Key)
+	bReconn.SetWarmH2UnknownFirst(&on)
+	dHist := bReconn.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !dHist.UseH3 || !dHist.ShadowProbe || dHist.ShadowProbeH3 {
+		t.Fatalf("known-good H3 history: got %+v, want UseH3=true ShadowProbe=true ShadowProbeH3=false", dHist)
+	}
+	bReconn.FinishShadowProbeForGen(0)
+
+	// 5. Slow H3 probe sample (<8 Mbps) while H2 is still unmeasured must NOT route Stream 2 to slow H3.
+	bSlow := NewHybridTransportBrain()
+	bSlow.nowFn = func() time.Time { return now }
+	bSlow.SetWarmH2UnknownFirst(&on)
+	bSlow.RecordProbeMbpsForGen(0, true, 2.8, true)
+	dSlow := bSlow.PickTransportWithProbe("adaptive", true, true, 1, 0, 1, true)
+	if dSlow.UseH3 {
+		t.Fatalf("slow H3 probe (<8 Mbps) with unmeasured H2: got %+v, want UseH3=false", dSlow)
 	}
 }

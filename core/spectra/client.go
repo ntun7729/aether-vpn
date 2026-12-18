@@ -1841,7 +1841,7 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 			dec := s.hybridBrain.PickTransportWithProbe(plan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
 			wantH3 = dec.UseH3
 			if dec.ShadowProbe {
-				s.startShadowProbe(dialGen, dec.ShadowProbeH3)
+				s.startShadowProbeWithMode(dialGen, dec.ShadowProbeH3, dec.ShadowProbeConcurrent)
 			}
 		}
 		if wantH3 {
@@ -2053,7 +2053,7 @@ func (s *ClientSession) acquireSplitTransport(st *Stream, ep carrier.Endpoint, h
 		dec := s.hybridBrain.PickTransportWithProbe(legPlan.OuterPolicy, s.useH3.Load(), h2Warm, s.activeStreams.Load(), h3Bulk, h2Bulk, useShadow)
 		wantH3 = dec.UseH3
 		if dec.ShadowProbe {
-			s.startShadowProbe(dialGen, dec.ShadowProbeH3)
+			s.startShadowProbeWithMode(dialGen, dec.ShadowProbeH3, dec.ShadowProbeConcurrent)
 		}
 	}
 	if wantH3 {

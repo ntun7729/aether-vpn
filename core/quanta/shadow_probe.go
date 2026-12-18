@@ -203,6 +203,10 @@ func (s *ClientSession) shadowProbeTarget() (carrier.Endpoint, string, string, b
 }
 
 func (s *ClientSession) startShadowProbe(gen uint64, probeH3 bool) {
+	s.startShadowProbeWithMode(gen, probeH3, false)
+}
+
+func (s *ClientSession) startShadowProbeWithMode(gen uint64, probeH3 bool, allowConcurrent bool) {
 	if s.closed.Load() || !s.shadowProbeActive() || s.probeUnsupported.Load() || s.netGen.Load() != gen {
 		if s.hybridBrain != nil {
 			s.hybridBrain.FinishShadowProbeForGen(gen)
@@ -229,7 +233,7 @@ func (s *ClientSession) startShadowProbe(gen uint64, probeH3 bool) {
 		}
 		return
 	}
-	if s.activeStreams.Load() > 0 || s.activeBulkCount() > 0 {
+	if !allowConcurrent && (s.activeStreams.Load() > 0 || s.activeBulkCount() > 0) {
 		oldTmr := s.probePendingTimer
 		s.probeEpoch++
 		reqEpoch := s.probeEpoch
@@ -247,9 +251,16 @@ func (s *ClientSession) startShadowProbe(gen uint64, probeH3 bool) {
 		}
 		return
 	}
+	oldTmr := s.probePendingTimer
+	s.probePending = false
+	s.probePendingEpoch = 0
+	s.probePendingTimer = nil
 	reqEpoch := s.probeEpoch
 	pctx, pcancel, prevCancel, myID, ok := s.armShadowProbeLaunchLocked(gen, reqEpoch)
 	s.probeMu.Unlock()
+	if oldTmr != nil {
+		oldTmr.Stop()
+	}
 	if !ok {
 		if s.hybridBrain != nil {
 			s.hybridBrain.FinishShadowProbeForGen(gen)

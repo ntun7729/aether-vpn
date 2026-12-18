@@ -84,19 +84,29 @@ func startDualH3H2QuantaServer(t *testing.T, psk []byte) (addr string, srv *Serv
 	tlsCert, rootPool, _ := genQuantaInspectorTestTLS(t)
 	carrier.SetExtraRootCAsForTesting(rootPool)
 
-	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	if err != nil {
-		srv.CloseAll()
-		carrier.SetExtraRootCAsForTesting(nil)
-		t.Fatalf("ListenUDP: %v", err)
+	var (
+		tcpLn   net.Listener
+		udpConn *net.UDPConn
+		err     error
+	)
+	for attempt := 0; attempt < 32; attempt++ {
+		tcpLn, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		tcpAddr := tcpLn.Addr().(*net.TCPAddr)
+		udpConn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: tcpAddr.Port})
+		if err == nil {
+			addr = tcpAddr.String()
+			break
+		}
+		_ = tcpLn.Close()
+		tcpLn = nil
 	}
-	addr = udpConn.LocalAddr().String()
-	tcpLn, err := net.Listen("tcp4", addr)
-	if err != nil {
-		_ = udpConn.Close()
+	if tcpLn == nil || udpConn == nil {
 		srv.CloseAll()
 		carrier.SetExtraRootCAsForTesting(nil)
-		t.Fatalf("Listen TCP: %v", err)
+		t.Fatalf("failed to bind matched TCP+UDP loopback port: %v", err)
 	}
 
 	qtr := &quic.Transport{Conn: udpConn}
