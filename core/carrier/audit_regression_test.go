@@ -117,6 +117,27 @@ func TestAuditF08ExpiredPreDialedH2SocketReplaced(t *testing.T) {
 	}
 }
 
+// Pre-dial TTL must stay strictly below golang.org/x/net/http2's hardcoded prefaceTimeout (10s)
+// so idle pre-dialed sockets (before PRI * HTTP/2.0 is sent) are never popped after server close.
+func TestSharedH2PreDialTTLBelowHTTP2PrefaceTimeout(t *testing.T) {
+	const http2ServerPrefaceTimeout = 10 * time.Second
+	if sharedH2PreDialTTL >= http2ServerPrefaceTimeout {
+		t.Fatalf("sharedH2PreDialTTL=%v must be strictly less than http2 prefaceTimeout=%v", sharedH2PreDialTTL, http2ServerPrefaceTimeout)
+	}
+	c := &sharedH2Conn{}
+	staleClient, stalePeer := net.Pipe()
+	defer stalePeer.Close()
+	c.preDialed = staleClient
+	c.preDialedAt = time.Now().Add(-sharedH2PreDialTTL - time.Millisecond)
+	if got := c.popPreDialed(); got != nil {
+		_ = got.Close()
+		t.Fatal("expected expired preDialed socket to be discarded by popPreDialed")
+	}
+	if _, err := stalePeer.Write([]byte("x")); err == nil {
+		t.Fatal("expected discarded expired preDialed socket to be closed")
+	}
+}
+
 // F12: Linux UDP socket setup reads back effective kernel SO_RCVBUF / SO_SNDBUF sizes.
 func TestAuditF12UDPSocketBufferReadback(t *testing.T) {
 	if runtime.GOOS != "linux" {

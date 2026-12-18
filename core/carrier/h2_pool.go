@@ -23,21 +23,25 @@ import (
 const (
 	maxStreamsPerSharedH2 = 6
 	sharedH2IdleGrace     = 30 * time.Second
-	sharedH2PreDialTTL    = 20 * time.Second
+	// Must remain strictly below golang.org/x/net/http2's hardcoded prefaceTimeout (10s)
+	// so idle pre-dialed TLS sockets (which have not sent PRI * HTTP/2.0 yet) are never
+	// popped after the server closes them with unexpected EOF.
+	sharedH2PreDialTTL    = 7 * time.Second
 )
 
 type sharedH2Conn struct {
-	key         string
-	tr          *http2.Transport
-	mu          sync.Mutex
-	activeConns map[net.Conn]struct{}
-	preDialed   net.Conn
-	preDialedAt time.Time
-	preDialing  bool
-	refs        int
-	broken      bool
-	closed      atomic.Bool
-	idleTimer   *time.Timer
+	key          string
+	tr           *http2.Transport
+	mu           sync.Mutex
+	activeConns  map[net.Conn]struct{}
+	preDialed    net.Conn
+	preDialedAt  time.Time
+	preDialTimer *time.Timer
+	preDialing   bool
+	refs         int
+	broken       bool
+	closed       atomic.Bool
+	idleTimer    *time.Timer
 }
 
 // isPreDialedFreshLocked reports whether s.preDialed is present and within sharedH2PreDialTTL.
@@ -53,6 +57,10 @@ func (s *sharedH2Conn) popPreDialed() net.Conn {
 	fresh := s.isPreDialedFreshLocked(now)
 	s.preDialed = nil
 	s.preDialedAt = time.Time{}
+	if s.preDialTimer != nil {
+		s.preDialTimer.Stop()
+		s.preDialTimer = nil
+	}
 	s.mu.Unlock()
 	if nc == nil {
 		return nil
@@ -112,9 +120,14 @@ func (s *sharedH2Conn) closeNow() {
 	for c := range s.activeConns {
 		conns = append(conns, c)
 	}
+	if s.preDialTimer != nil {
+		s.preDialTimer.Stop()
+		s.preDialTimer = nil
+	}
 	if s.preDialed != nil {
 		conns = append(conns, s.preDialed)
 		s.preDialed = nil
+		s.preDialedAt = time.Time{}
 	}
 	s.activeConns = nil
 	s.mu.Unlock()
@@ -135,9 +148,14 @@ func (s *sharedH2Conn) closeIfIdle() {
 	for c := range s.activeConns {
 		conns = append(conns, c)
 	}
+	if s.preDialTimer != nil {
+		s.preDialTimer.Stop()
+		s.preDialTimer = nil
+	}
 	if s.preDialed != nil {
 		conns = append(conns, s.preDialed)
 		s.preDialed = nil
+		s.preDialedAt = time.Time{}
 	}
 	s.activeConns = nil
 	s.mu.Unlock()
@@ -336,6 +354,10 @@ func PrewarmSharedH2Lane(ep Endpoint, host, port string, isCleartext bool, timeo
 			return
 		}
 		// Detach expired pre-dialed socket under lock and close outside lock before replacement!
+		if c.preDialTimer != nil {
+			c.preDialTimer.Stop()
+			c.preDialTimer = nil
+		}
 		if c.preDialed != nil {
 			stalePre = c.preDialed
 			c.preDialed = nil
@@ -371,11 +393,30 @@ func PrewarmSharedH2Lane(ep Endpoint, host, port string, isCleartext bool, timeo
 			if c.closed.Load() || c.broken || len(c.activeConns) > 0 || c.isPreDialedFreshLocked(time.Now()) {
 				discard = nc
 			} else {
+				if c.preDialTimer != nil {
+					c.preDialTimer.Stop()
+					c.preDialTimer = nil
+				}
 				if c.preDialed != nil {
 					discard = c.preDialed
 				}
 				c.preDialed = nc
 				c.preDialedAt = time.Now()
+				stored := nc
+				c.preDialTimer = time.AfterFunc(sharedH2PreDialTTL, func() {
+					var expired net.Conn
+					c.mu.Lock()
+					if c.preDialed == stored {
+						expired = c.preDialed
+						c.preDialed = nil
+						c.preDialedAt = time.Time{}
+						c.preDialTimer = nil
+					}
+					c.mu.Unlock()
+					if expired != nil {
+						_ = expired.Close()
+					}
+				})
 			}
 		}
 		c.mu.Unlock()
