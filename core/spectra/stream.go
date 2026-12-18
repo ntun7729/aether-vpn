@@ -46,6 +46,7 @@ func (a dummyAddr) String() string  { return string(a) }
 //   - Direct VPS Raw QUIC (*quic.Stream) with optional Direct Zero-Copy ("Vision") transition
 //   - Direct VPS REALITY H2 (full-duplex HTTP/2 over borrowed TLS 1.3) with optional Direct Zero-Copy
 //   - Edge Mode H3 / H2 (full-duplex streaming POST with mandatory inner AEAD)
+//
 // Implements net.Conn and CloseWrite() error with true 0-RTT opening and Vision opening de-fingerprinting.
 type Stream struct {
 	isServer       bool
@@ -57,6 +58,7 @@ type Stream struct {
 	onTx           func(int64)
 	onRx           func(int64)
 	onClose        func()
+	connRec        *connRecEntry
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -136,6 +138,24 @@ type Stream struct {
 	respErr   error
 }
 
+func (st *Stream) setRecordTransport(tr string) {
+	if st != nil && st.connRec != nil {
+		st.connRec.setDataTransport(tr)
+	}
+}
+
+func (st *Stream) setRecordSplitUpload(tr string) {
+	if st != nil && st.connRec != nil {
+		st.connRec.setSplitUploadTransport(tr)
+	}
+}
+
+func (st *Stream) setRecordSplitDownload(tr string) {
+	if st != nil && st.connRec != nil {
+		st.connRec.setSplitDownloadTransport(tr)
+	}
+}
+
 func newClientStream(
 	parentCtx context.Context,
 	sess *ClientSession,
@@ -146,6 +166,23 @@ func newClientStream(
 	directMode bool,
 	directZeroCopy bool,
 	shaperFn func() PaddingShaper,
+	onTx, onRx func(int64),
+	onClose func(),
+) (*Stream, error) {
+	return newClientStreamWithRecord(parentCtx, sess, addr, epoch, epochKey, cipherID, directMode, directZeroCopy, shaperFn, nil, onTx, onRx, onClose)
+}
+
+func newClientStreamWithRecord(
+	parentCtx context.Context,
+	sess *ClientSession,
+	addr Address,
+	epoch uint32,
+	epochKey [32]byte,
+	cipherID byte,
+	directMode bool,
+	directZeroCopy bool,
+	shaperFn func() PaddingShaper,
+	connRec *connRecEntry,
 	onTx, onRx func(int64),
 	onClose func(),
 ) (*Stream, error) {
@@ -172,6 +209,7 @@ func newClientStream(
 		onTx:           onTx,
 		onRx:           onRx,
 		onClose:        onClose,
+		connRec:        connRec,
 		ctx:            sctx,
 		cancel:         scancel,
 		clientSess:     sess,
@@ -355,6 +393,7 @@ func (st *Stream) ensureOpened(initialPayload []byte) (bool, error) {
 			return false, werr
 		}
 		st.qStream.Store(qs)
+		st.setRecordTransport("spectra-quic")
 		if st.onTx != nil {
 			st.onTx(int64(len(envWire)))
 		}

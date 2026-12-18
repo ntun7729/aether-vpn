@@ -64,14 +64,17 @@ var (
 
 // ConnRecord captures a live or recently closed tunneled connection for the Connection Inspector.
 type ConnRecord struct {
-	ID        uint32 `json:"id"`
-	Host      string `json:"host"`
-	Port      uint16 `json:"port"`
-	Transport string `json:"transport"`
-	Status    string `json:"status"` // "OPEN" | "CLOSED" | "BLOCKED"
-	TxBytes   uint64 `json:"tx_bytes"`
-	RxBytes   uint64 `json:"rx_bytes"`
-	StartedAt int64  `json:"started_at"`
+	ID                uint32 `json:"id"`
+	Host              string `json:"host"`
+	Port              uint16 `json:"port"`
+	Transport         string `json:"transport"`
+	ControlTransport  string `json:"control_transport,omitempty"`
+	UploadTransport   string `json:"upload_transport,omitempty"`
+	DownloadTransport string `json:"download_transport,omitempty"`
+	Status            string `json:"status"` // "OPEN" | "CLOSED" | "BLOCKED"
+	TxBytes           uint64 `json:"tx_bytes"`
+	RxBytes           uint64 `json:"rx_bytes"`
+	StartedAt         int64  `json:"started_at"`
 }
 
 // CarrierStat captures live per-carrier RTT, jitter, congestion, role, bandit score, and byte telemetry.
@@ -124,19 +127,19 @@ type Stats struct {
 	WFQActive       bool          `json:"wfq_active"`
 	Carriers        []CarrierStat `json:"carriers,omitempty"`
 	// Additive truthful live transport telemetry fields (all omitempty, 100% backwards-compatible).
-	ControlTransport       string `json:"control_transport,omitempty"`
-	DataTransport          string `json:"data_transport,omitempty"`
-	LastDataTransport      string `json:"last_data_transport,omitempty"`
-	LastDataAtMs           int64  `json:"last_data_at_ms,omitempty"`
-	ActiveH3Streams        int    `json:"active_h3_streams,omitempty"`
-	ActiveH2Streams        int    `json:"active_h2_streams,omitempty"`
-	DataOpensH3            uint64 `json:"data_opens_h3,omitempty"`
-	DataOpensH2            uint64 `json:"data_opens_h2,omitempty"`
-	DataFallbacksToH2      uint64 `json:"data_fallbacks_to_h2,omitempty"`
-	H3FallbackReason       string `json:"h3_fallback_reason,omitempty"`
-	ResolvedOuterPolicy    string `json:"resolved_outer_policy,omitempty"`
-	SessionGeneration      uint64 `json:"session_generation,omitempty"`
-	NetworkGeneration      uint64 `json:"network_generation,omitempty"`
+	ControlTransport        string `json:"control_transport,omitempty"`
+	DataTransport           string `json:"data_transport,omitempty"`
+	LastDataTransport       string `json:"last_data_transport,omitempty"`
+	LastDataAtMs            int64  `json:"last_data_at_ms,omitempty"`
+	ActiveH3Streams         int    `json:"active_h3_streams,omitempty"`
+	ActiveH2Streams         int    `json:"active_h2_streams,omitempty"`
+	DataOpensH3             uint64 `json:"data_opens_h3,omitempty"`
+	DataOpensH2             uint64 `json:"data_opens_h2,omitempty"`
+	DataFallbacksToH2       uint64 `json:"data_fallbacks_to_h2,omitempty"`
+	H3FallbackReason        string `json:"h3_fallback_reason,omitempty"`
+	ResolvedOuterPolicy     string `json:"resolved_outer_policy,omitempty"`
+	SessionGeneration       uint64 `json:"session_generation,omitempty"`
+	NetworkGeneration       uint64 `json:"network_generation,omitempty"`
 	SplitUploadTransport    string `json:"split_upload_transport,omitempty"`
 	SplitDownloadTransport  string `json:"split_download_transport,omitempty"`
 	StatsAtMs               int64  `json:"stats_at_ms,omitempty"`
@@ -277,35 +280,35 @@ type Session struct {
 	strataMode    atomic.Bool  // True when operating as Aether-Strata session-level Multi-ALPN Swarm
 
 	// Carrier pool
-	carrierMu        sync.RWMutex
-	carriers         []carrier.Conn
-	drainingCount    int
-	openingCount     atomic.Int32
-	drainDoneCh      chan struct{}
-	nextAttachToken  uint64
-	carrierByConn    map[carrier.Conn]*carrierAttachment // Active, draining, or detaching attachments keyed by Conn identity
-	carrierOwner     map[uint64]uint64                   // cid -> token of the active/latest attachment owning per-ID maps
-	retiredCarriers  map[uint64]int                      // Refcount of intentionally retired attachments not yet detached
-	rotatingCarriers map[uint64]time.Time // 15s dedup window for CarriersNeedingRotation
-	carrierPlane     map[uint64]string    // Strata plane tag: "express" | "media" | "bulk"
-	carrierLastRx    map[uint64]int64         // UnixNano of last received packet per carrier (throttled)
-	carrierLastRxAt  map[uint64]*atomic.Int64 // Unthrottled lock-free UnixNano of last received packet per carrier
-	carrierPingSent  map[uint64]int64     // UnixNano of unacknowledged Ping per carrier
-	carrierRTTNs     map[uint64]int64     // Per-carrier EWMA RTT in nanoseconds
-	carrierBaseRTTNs map[uint64]int64     // Per-carrier windowed-min propagation RTT (immune to self-induced queue bloat)
-	carrierBaseRTTAt map[uint64]int64     // UnixNano when baseRTT min window was last refreshed
-	carrierJitterNs  map[uint64]int64     // Per-carrier EWMA jitter in nanoseconds
-	carrierTxBytes   map[uint64]*atomic.Uint64
-	carrierRxBytes   map[uint64]*atomic.Uint64
-	carrierRateBps   map[uint64]*atomic.Int64      // Per-carrier live EWMA write-drain throughput (bytes/sec)
-	carrierRateAt    map[uint64]*atomic.Int64      // UnixNano of last carrierRateBps sample
-	carrierRxRateBps map[uint64]*atomic.Int64      // Per-carrier live EWMA RX throughput (bytes/sec)
+	carrierMu            sync.RWMutex
+	carriers             []carrier.Conn
+	drainingCount        int
+	openingCount         atomic.Int32
+	drainDoneCh          chan struct{}
+	nextAttachToken      uint64
+	carrierByConn        map[carrier.Conn]*carrierAttachment // Active, draining, or detaching attachments keyed by Conn identity
+	carrierOwner         map[uint64]uint64                   // cid -> token of the active/latest attachment owning per-ID maps
+	retiredCarriers      map[uint64]int                      // Refcount of intentionally retired attachments not yet detached
+	rotatingCarriers     map[uint64]time.Time                // 15s dedup window for CarriersNeedingRotation
+	carrierPlane         map[uint64]string                   // Strata plane tag: "express" | "media" | "bulk"
+	carrierLastRx        map[uint64]int64                    // UnixNano of last received packet per carrier (throttled)
+	carrierLastRxAt      map[uint64]*atomic.Int64            // Unthrottled lock-free UnixNano of last received packet per carrier
+	carrierPingSent      map[uint64]int64                    // UnixNano of unacknowledged Ping per carrier
+	carrierRTTNs         map[uint64]int64                    // Per-carrier EWMA RTT in nanoseconds
+	carrierBaseRTTNs     map[uint64]int64                    // Per-carrier windowed-min propagation RTT (immune to self-induced queue bloat)
+	carrierBaseRTTAt     map[uint64]int64                    // UnixNano when baseRTT min window was last refreshed
+	carrierJitterNs      map[uint64]int64                    // Per-carrier EWMA jitter in nanoseconds
+	carrierTxBytes       map[uint64]*atomic.Uint64
+	carrierRxBytes       map[uint64]*atomic.Uint64
+	carrierRateBps       map[uint64]*atomic.Int64      // Per-carrier live EWMA write-drain throughput (bytes/sec)
+	carrierRateAt        map[uint64]*atomic.Int64      // UnixNano of last carrierRateBps sample
+	carrierRxRateBps     map[uint64]*atomic.Int64      // Per-carrier live EWMA RX throughput (bytes/sec)
 	carrierPacer         map[uint64]*carrierPacer      // Per-carrier BBR-inspired delivery-rate pacer (Pillar 4B)
 	carrierPongWait      map[uint64]chan time.Duration // Make-Before-Break PingCarrier probe waiters
 	carrierOutlierStreak map[uint64]int                // Consecutive outlier detections before Shadow-Heal retires socket
-	serverProbeOnce  sync.Once
-	pickIdx          atomic.Uint64
-	carrierWait      chan struct{} // closed & replaced on attach to broadcast to all waiters
+	serverProbeOnce      sync.Once
+	pickIdx              atomic.Uint64
+	carrierWait          chan struct{} // closed & replaced on attach to broadcast to all waiters
 
 	// PHANTOM v5 engines (SACK retransmit, adaptive XOR-FEC, Markov shaper, coalescer, PathBrain, PQ Double-Ratchet)
 	retransRing          *retransmitRing
@@ -342,26 +345,26 @@ type Session struct {
 	rekeyIntervalMin atomic.Int64 // 0=default 10m, -1=off, >0=minutes
 
 	// Streams
-	streamMu            sync.RWMutex
-	streams             map[uint32]*Stream
-	streamsIdleCh       chan struct{} // Signaled (non-blocking) when activeStreams drops to 0
-	activeStreams       atomic.Int32
+	streamMu             sync.RWMutex
+	streams              map[uint32]*Stream
+	streamsIdleCh        chan struct{} // Signaled (non-blocking) when activeStreams drops to 0
+	activeStreams        atomic.Int32
 	closedStreamSet      map[uint32]struct{}
 	expiredEarlyStreams  map[uint32]struct{}
 	earlyTombstoneClosed bool
 	pendingEarlyStreams  map[uint32]*pendingEarlyStream
-	pendingEarlyTTL     time.Duration // 0 => default 5s
-	closedStreamRing    [256]uint32
-	closedStreamPos     int
-	nextStreamID        atomic.Uint32
-	lastUnknownRstMu    sync.Mutex
-	lastUnknownRst      map[uint32]int64
+	pendingEarlyTTL      time.Duration // 0 => default 5s
+	closedStreamRing     [256]uint32
+	closedStreamPos      int
+	nextStreamID         atomic.Uint32
+	lastUnknownRstMu     sync.Mutex
+	lastUnknownRst       map[uint32]int64
 
 	// Telemetry
-	txBytes      atomic.Uint64
-	rxBytes      atomic.Uint64
-	queueMetrics *carrier.QueueTelemetry
-	rttMs        atomic.Int64
+	txBytes         atomic.Uint64
+	rxBytes         atomic.Uint64
+	queueMetrics    *carrier.QueueTelemetry
+	rttMs           atomic.Int64
 	jitterMs        atomic.Int64
 	replays         atomic.Uint64
 	failovers       atomic.Uint64
@@ -2105,6 +2108,7 @@ func (s *Session) RetireCarrier(cid uint64) {
 //     genuine sustained per-flow saturation, and instantly migrating off cur if cur degrades/spikes.
 //   - Striped mode: routes across strictly eligible RTT/jitter/goodput-matched carriers by minimum estimated
 //     delivery time (ETA = RTT + 2*jitter + (QueueLen+1)*frameServiceMs), keeping warm bursts on low-queue carriers.
+//
 // carrierTransportFamily classifies a carrier as "quic" or "tcp" so single-flow striping
 // (e.g. Strata's mixed H3 + Vortex + WS pool) never splits one TCP stream across mismatched
 // QUIC/TCP congestion & loss-recovery domains (eliminating cross-transport reordering stalls).
@@ -3745,9 +3749,9 @@ type Stream struct {
 	rxRateWinStartNs int64
 	rxRateWinBytes   int64
 	readEOF          bool
-	readReset      atomic.Bool
-	readDeadline   time.Time
-	readTimer      *time.Timer
+	readReset        atomic.Bool
+	readDeadline     time.Time
+	readTimer        *time.Timer
 
 	winMu         sync.Mutex
 	winCond       *sync.Cond

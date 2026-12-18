@@ -31,15 +31,10 @@ func (m *ClientManager) quantaEndpoint(ep carrier.Endpoint) carrier.Endpoint {
 	return ep
 }
 
-func (m *ClientManager) applyQuantaRuntimeKnobs(qs *quanta.ClientSession) {
+func applyQuantaRuntimeKnobsValues(qs *quanta.ClientSession, pm, mm, wp string, gm bool, rekeyMin int, spMode, cwndMode int32) {
 	if qs == nil {
 		return
 	}
-	m.mu.RLock()
-	pm := strings.TrimSpace(m.cfg.PaddingMode)
-	mm := strings.TrimSpace(m.cfg.MorphMode)
-	wp := strings.TrimSpace(m.cfg.WindowProfile)
-	m.mu.RUnlock()
 	if pm == "" {
 		pm = "balanced"
 	}
@@ -48,17 +43,52 @@ func (m *ClientManager) applyQuantaRuntimeKnobs(qs *quanta.ClientSession) {
 		mm = "off"
 	}
 	qs.SetMorphMode(mm)
-	if wp == "" {
+	if gm {
+		wp = "gaming"
+	} else if wp == "" {
 		wp = "auto"
 	}
 	qs.SetWindowProfile(wp)
-	rekeyMin := int(m.rekeyIntervalMin.Load())
 	if rekeyMin < 0 {
 		rekeyMin = 0
 	}
 	qs.SetRekeyIntervalMin(rekeyMin)
-	qs.SetShadowProbeOverride(decodeFlagMode(m.shadowProbeMode.Load()))
-	qs.SetH2CWNDReuseOverride(decodeFlagMode(m.h2CWNDReuseMode.Load()))
+	qs.SetShadowProbeOverride(decodeFlagMode(spMode))
+	qs.SetH2CWNDReuseOverride(decodeFlagMode(cwndMode))
+}
+
+func (m *ClientManager) applyQuantaRuntimeKnobs(qs *quanta.ClientSession) {
+	if qs == nil {
+		return
+	}
+	m.mu.RLock()
+	pm := strings.TrimSpace(m.cfg.PaddingMode)
+	mm := strings.TrimSpace(m.cfg.MorphMode)
+	wp := strings.TrimSpace(m.cfg.WindowProfile)
+	gm := m.cfg.GamingMode
+	rekeyMin := int(m.rekeyIntervalMin.Load())
+	spMode := m.shadowProbeMode.Load()
+	cwndMode := m.h2CWNDReuseMode.Load()
+	m.mu.RUnlock()
+	applyQuantaRuntimeKnobsValues(qs, pm, mm, wp, gm, rekeyMin, spMode, cwndMode)
+}
+
+// applyQuantaRuntimeKnobsLocked applies the latest manager overrides to qs while m.mu is held.
+// Caller MUST hold m.mu (write lock); this helper never reacquires m.mu.
+func (m *ClientManager) applyQuantaRuntimeKnobsLocked(qs *quanta.ClientSession) {
+	if qs == nil {
+		return
+	}
+	applyQuantaRuntimeKnobsValues(
+		qs,
+		strings.TrimSpace(m.cfg.PaddingMode),
+		strings.TrimSpace(m.cfg.MorphMode),
+		strings.TrimSpace(m.cfg.WindowProfile),
+		m.cfg.GamingMode,
+		int(m.rekeyIntervalMin.Load()),
+		m.shadowProbeMode.Load(),
+		m.h2CWNDReuseMode.Load(),
+	)
 }
 
 func (m *ClientManager) dialNewQuantaSession(ctx context.Context, ep carrier.Endpoint) (*quanta.ClientSession, error) {
@@ -119,40 +149,40 @@ func (m *ClientManager) quantaStatsSnapshot(qs *quanta.ClientSession) Stats {
 		}
 	}
 	return Stats{
-		SessionID:       fmt.Sprintf("%x", sid[:6]),
-		ActiveCarriers:  1, // 1 shared QUIC/H2 connection hosting up to 64 independent 1:1 native streams
-		ActiveStreams:   es.ActiveStreams,
-		TxBytes:         es.TxBytes,
-		RxBytes:         es.RxBytes,
-		RTTMs:           es.RTTMs,
-		JitterMs:        es.JitterMs,
-		Failovers:       es.Failovers,
-		Endpoint:        es.Endpoint,
-		Cipher:          es.Cipher,
-		ActiveTransport: es.Transport,
-		PQActive:        es.PQActive,
-		PQLevel:         pqLvl,
-		TranscriptBound: true,
-		ECHAccepted:     echAcc,
-		ECHOuterSNI:     echOuter,
-		HandshakeMs:     es.HandshakeMs,
-		ProtocolVersion: quanta.ProtocolVersion,
-		RatchetEpoch:    uint64(es.RatchetEpoch),
-		ZeroRTTUsed:     true, // Every 1:1 data stream opens in 0-RTT!
-		WindowProfile:          es.WindowProfile,
-		WFQActive:              false, // Native QUIC/H2 per-stream flow control (zero inner mux!)
-		ControlTransport:       es.Transport,
-		DataTransport:          es.DataTransport,
-		LastDataTransport:      es.LastDataTransport,
-		LastDataAtMs:           es.LastDataAtMs,
-		ActiveH3Streams:        es.ActiveH3Streams,
-		ActiveH2Streams:        es.ActiveH2Streams,
-		DataOpensH3:            es.DataOpensH3,
-		DataOpensH2:            es.DataOpensH2,
-		DataFallbacksToH2:      es.DataFallbacksToH2,
-		H3FallbackReason:       es.H3FallbackReason,
-		ResolvedOuterPolicy:    es.ResolvedOuterPolicy,
-		NetworkGeneration:      es.NetworkGeneration,
+		SessionID:               fmt.Sprintf("%x", sid[:6]),
+		ActiveCarriers:          1, // 1 shared QUIC/H2 connection hosting up to 64 independent 1:1 native streams
+		ActiveStreams:           es.ActiveStreams,
+		TxBytes:                 es.TxBytes,
+		RxBytes:                 es.RxBytes,
+		RTTMs:                   es.RTTMs,
+		JitterMs:                es.JitterMs,
+		Failovers:               es.Failovers,
+		Endpoint:                es.Endpoint,
+		Cipher:                  es.Cipher,
+		ActiveTransport:         es.Transport,
+		PQActive:                es.PQActive,
+		PQLevel:                 pqLvl,
+		TranscriptBound:         true,
+		ECHAccepted:             echAcc,
+		ECHOuterSNI:             echOuter,
+		HandshakeMs:             es.HandshakeMs,
+		ProtocolVersion:         quanta.ProtocolVersion,
+		RatchetEpoch:            uint64(es.RatchetEpoch),
+		ZeroRTTUsed:             true, // Every 1:1 data stream opens in 0-RTT!
+		WindowProfile:           es.WindowProfile,
+		WFQActive:               false, // Native QUIC/H2 per-stream flow control (zero inner mux!)
+		ControlTransport:        es.Transport,
+		DataTransport:           es.DataTransport,
+		LastDataTransport:       es.LastDataTransport,
+		LastDataAtMs:            es.LastDataAtMs,
+		ActiveH3Streams:         es.ActiveH3Streams,
+		ActiveH2Streams:         es.ActiveH2Streams,
+		DataOpensH3:             es.DataOpensH3,
+		DataOpensH2:             es.DataOpensH2,
+		DataFallbacksToH2:       es.DataFallbacksToH2,
+		H3FallbackReason:        es.H3FallbackReason,
+		ResolvedOuterPolicy:     es.ResolvedOuterPolicy,
+		NetworkGeneration:       es.NetworkGeneration,
 		SplitUploadTransport:    es.SplitUploadTransport,
 		SplitDownloadTransport:  es.SplitDownloadTransport,
 		ShadowProbesStartedH3:   es.ShadowProbesStartedH3,
@@ -184,14 +214,17 @@ func (m *ClientManager) quantaRecentConnsSnapshot(qs *quanta.ClientSession) []Co
 			st = "CLOSED"
 		}
 		out = append(out, ConnRecord{
-			ID:        r.ID,
-			Host:      r.Host,
-			Port:      r.Port,
-			Transport: r.Transport,
-			Status:    st,
-			TxBytes:   r.TxBytes,
-			RxBytes:   r.RxBytes,
-			StartedAt: r.StartedAt,
+			ID:                r.ID,
+			Host:              r.Host,
+			Port:              r.Port,
+			Transport:         r.Transport,
+			ControlTransport:  r.ControlTransport,
+			UploadTransport:   r.UploadTransport,
+			DownloadTransport: r.DownloadTransport,
+			Status:            st,
+			TxBytes:           r.TxBytes,
+			RxBytes:           r.RxBytes,
+			StartedAt:         r.StartedAt,
 		})
 	}
 	return out

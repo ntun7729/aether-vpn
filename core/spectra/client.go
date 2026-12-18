@@ -36,48 +36,51 @@ var RotatingEdgePaths = []string{
 
 // ConnRecord records an active or recently closed 1:1 Spectra stream for Diagnostics Inspector.
 type ConnRecord struct {
-	ID        uint32 `json:"id"`
-	Host      string `json:"host"`
-	Port      uint16 `json:"port"`
-	Transport string `json:"transport"`
-	Status    string `json:"status"`
-	StartedAt int64  `json:"started_at"`
-	TxBytes   uint64 `json:"tx_bytes"`
-	RxBytes   uint64 `json:"rx_bytes"`
+	ID                uint32 `json:"id"`
+	Host              string `json:"host"`
+	Port              uint16 `json:"port"`
+	Transport         string `json:"transport"`
+	ControlTransport  string `json:"control_transport,omitempty"`
+	UploadTransport   string `json:"upload_transport,omitempty"`
+	DownloadTransport string `json:"download_transport,omitempty"`
+	Status            string `json:"status"`
+	StartedAt         int64  `json:"started_at"`
+	TxBytes           uint64 `json:"tx_bytes"`
+	RxBytes           uint64 `json:"rx_bytes"`
 }
 
 // EngineStats is the live telemetry snapshot for a Spectra client or server session.
 type EngineStats struct {
-	Endpoint       string `json:"endpoint"`
-	Transport      string `json:"active_transport"` // spectra-quic | spectra-reality | spectra-h3-dgram | spectra-h3 | spectra-h2
-	UDPMode        string `json:"udp_mode"`         // datagram | priority-lane | control
-	ZeroCopyActive bool   `json:"zero_copy_active"`
-	RealityActive  bool   `json:"reality_active"`
-	Cipher         string `json:"cipher"`
-	PQActive       bool   `json:"pq_active"`
-	PQLevel        string `json:"pq_level"`
-	RatchetEpoch   uint32 `json:"ratchet_epoch"`
-	HandshakeMs    int64  `json:"handshake_ms"`
-	ActiveStreams  int    `json:"streams"`
-	RTTMs          int64  `json:"rtt_ms"`
-	JitterMs       int64  `json:"jitter_ms"`
-	TxBytes        uint64 `json:"tx_bytes"`
-	RxBytes        uint64 `json:"rx_bytes"`
-	Failovers      uint64 `json:"failovers"`
-	WindowProfile          string `json:"window_profile,omitempty"`
-	ActiveH3Streams        int    `json:"active_h3_streams,omitempty"`
-	ActiveH2Streams        int    `json:"active_h2_streams,omitempty"`
-	DataTransport          string `json:"data_transport,omitempty"`
-	LastDataTransport      string `json:"last_data_transport,omitempty"`
-	LastDataAtMs           int64  `json:"last_data_at_ms,omitempty"`
-	DataOpensH3            uint64 `json:"data_opens_h3,omitempty"`
-	DataOpensH2            uint64 `json:"data_opens_h2,omitempty"`
-	DataFallbacksToH2      uint64 `json:"data_fallbacks_to_h2,omitempty"`
-	H3FallbackReason       string `json:"h3_fallback_reason,omitempty"`
-	ResolvedOuterPolicy    string `json:"resolved_outer_policy,omitempty"`
-	NetworkGeneration      uint64 `json:"network_generation,omitempty"`
-	SplitUploadTransport   string `json:"split_upload_transport,omitempty"`
-	SplitDownloadTransport string `json:"split_download_transport,omitempty"`
+	Endpoint                string `json:"endpoint"`
+	Transport               string `json:"active_transport"` // spectra-quic | spectra-reality | spectra-h3-dgram | spectra-h3 | spectra-h2
+	UDPMode                 string `json:"udp_mode"`         // datagram | priority-lane | control
+	ZeroCopyActive          bool   `json:"zero_copy_active"`
+	RealityActive           bool   `json:"reality_active"`
+	Cipher                  string `json:"cipher"`
+	PQActive                bool   `json:"pq_active"`
+	PQLevel                 string `json:"pq_level"`
+	RatchetEpoch            uint32 `json:"ratchet_epoch"`
+	HandshakeMs             int64  `json:"handshake_ms"`
+	ActiveStreams           int    `json:"streams"`
+	RTTMs                   int64  `json:"rtt_ms"`
+	JitterMs                int64  `json:"jitter_ms"`
+	TxBytes                 uint64 `json:"tx_bytes"`
+	RxBytes                 uint64 `json:"rx_bytes"`
+	Failovers               uint64 `json:"failovers"`
+	WindowProfile           string `json:"window_profile,omitempty"`
+	ActiveH3Streams         int    `json:"active_h3_streams,omitempty"`
+	ActiveH2Streams         int    `json:"active_h2_streams,omitempty"`
+	DataTransport           string `json:"data_transport,omitempty"`
+	LastDataTransport       string `json:"last_data_transport,omitempty"`
+	LastDataAtMs            int64  `json:"last_data_at_ms,omitempty"`
+	DataOpensH3             uint64 `json:"data_opens_h3,omitempty"`
+	DataOpensH2             uint64 `json:"data_opens_h2,omitempty"`
+	DataFallbacksToH2       uint64 `json:"data_fallbacks_to_h2,omitempty"`
+	H3FallbackReason        string `json:"h3_fallback_reason,omitempty"`
+	ResolvedOuterPolicy     string `json:"resolved_outer_policy,omitempty"`
+	NetworkGeneration       uint64 `json:"network_generation,omitempty"`
+	SplitUploadTransport    string `json:"split_upload_transport,omitempty"`
+	SplitDownloadTransport  string `json:"split_download_transport,omitempty"`
 	ShadowProbesStartedH3   uint64 `json:"shadow_probes_started_h3,omitempty"`
 	ShadowProbesStartedH2   uint64 `json:"shadow_probes_started_h2,omitempty"`
 	ShadowProbesSucceeded   uint64 `json:"shadow_probes_succeeded,omitempty"`
@@ -92,31 +95,94 @@ type ctrlMsg struct {
 }
 
 type connRecEntry struct {
-	id        uint32
-	host      string
-	port      uint16
-	transport string
-	startedAt int64
-	status    atomic.Int32 // 0=open, 1=closed, 2=blocked
-	txBytes   atomic.Uint64
-	rxBytes   atomic.Uint64
+	id                uint32
+	host              string
+	port              uint16
+	mu                sync.RWMutex
+	transport         string
+	controlTransport  string
+	uploadTransport   string
+	downloadTransport string
+	startedAt         int64
+	status            atomic.Int32 // 0=open, 1=closed, 2=blocked
+	txBytes           atomic.Uint64
+	rxBytes           atomic.Uint64
+}
+
+func shortSpectraLegLabel(tr string) string {
+	return strings.TrimPrefix(tr, "spectra-")
+}
+
+func formatSpectraSplitTransport(ul, dl string) string {
+	if ul != "" && dl != "" {
+		if ul == dl {
+			return dl
+		}
+		return "spectra-ul:" + shortSpectraLegLabel(ul) + "/dl:" + shortSpectraLegLabel(dl)
+	}
+	if dl != "" {
+		return "spectra-dl:" + shortSpectraLegLabel(dl)
+	}
+	if ul != "" {
+		return "spectra-ul:" + shortSpectraLegLabel(ul)
+	}
+	return "pending"
+}
+
+func (r *connRecEntry) setDataTransport(tr string) {
+	if r == nil || tr == "" {
+		return
+	}
+	r.mu.Lock()
+	r.transport = tr
+	r.mu.Unlock()
+}
+
+func (r *connRecEntry) setSplitUploadTransport(tr string) {
+	if r == nil || tr == "" {
+		return
+	}
+	r.mu.Lock()
+	r.uploadTransport = tr
+	r.transport = formatSpectraSplitTransport(r.uploadTransport, r.downloadTransport)
+	r.mu.Unlock()
+}
+
+func (r *connRecEntry) setSplitDownloadTransport(tr string) {
+	if r == nil || tr == "" {
+		return
+	}
+	r.mu.Lock()
+	r.downloadTransport = tr
+	r.transport = formatSpectraSplitTransport(r.uploadTransport, r.downloadTransport)
+	r.mu.Unlock()
+}
+
+func (r *connRecEntry) snapshotTransports() (transport, ctrl, ul, dl string) {
+	r.mu.RLock()
+	transport = r.transport
+	ctrl = r.controlTransport
+	ul = r.uploadTransport
+	dl = r.downloadTransport
+	r.mu.RUnlock()
+	return transport, ctrl, ul, dl
 }
 
 type ctrlPipe struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	qStream   *quic.Stream
-	pr        *io.PipeReader
-	pw        *io.PipeWriter
-	dlBody    io.ReadCloser
-	sc        *StreamCipher
-	h3Lease   *carrier.SharedH3Lease
-	h2Lease   *carrier.SharedH2Lease
-	netGen    uint64
-	openedAt  time.Time
-	txBytes   atomic.Int64
-	writeMu   sync.Mutex
-	closed    atomic.Bool
+	ctx      context.Context
+	cancel   context.CancelFunc
+	qStream  *quic.Stream
+	pr       *io.PipeReader
+	pw       *io.PipeWriter
+	dlBody   io.ReadCloser
+	sc       *StreamCipher
+	h3Lease  *carrier.SharedH3Lease
+	h2Lease  *carrier.SharedH2Lease
+	netGen   uint64
+	openedAt time.Time
+	txBytes  atomic.Int64
+	writeMu  sync.Mutex
+	closed   atomic.Bool
 }
 
 func (c *ctrlPipe) close() {
@@ -202,29 +268,29 @@ type ClientSession struct {
 	hsCfg       HandshakeConfig
 	dialTimeout time.Duration
 
-	sid             [16]byte
-	cipherID        byte
-	pqActive        bool
-	pqLevel         string
-	zeroCopyActive  bool
-	realityActive   bool
-	datagramActive  atomic.Bool
-	handshakeMs     int64
-	useH3           atomic.Bool
-	activeTransport atomic.Value // spectra-quic | spectra-reality | spectra-h3-dgram | spectra-h3 | spectra-h2
-	udpMode         atomic.Value // datagram | priority-lane | control
-	pathSeq         atomic.Uint64
-	h3LaneRR        atomic.Uint64
-	h2LaneRR        atomic.Uint64
-	ulLaneRR        atomic.Uint64
-	laneStreams     [3]atomic.Int32
-	laneBulk        [3]atomic.Int32
-	lane2Warming    atomic.Bool
-	lastH3WarmNs    atomic.Int64
-	h2LaneStreams   [4]atomic.Int32
-	h2LaneBulk      [4]atomic.Int32
-	h2Warming       atomic.Bool
-	lastH2WarmNs    atomic.Int64
+	sid                    [16]byte
+	cipherID               byte
+	pqActive               bool
+	pqLevel                string
+	zeroCopyActive         bool
+	realityActive          bool
+	datagramActive         atomic.Bool
+	handshakeMs            int64
+	useH3                  atomic.Bool
+	activeTransport        atomic.Value // spectra-quic | spectra-reality | spectra-h3-dgram | spectra-h3 | spectra-h2
+	udpMode                atomic.Value // datagram | priority-lane | control
+	pathSeq                atomic.Uint64
+	h3LaneRR               atomic.Uint64
+	h2LaneRR               atomic.Uint64
+	ulLaneRR               atomic.Uint64
+	laneStreams            [3]atomic.Int32
+	laneBulk               [3]atomic.Int32
+	lane2Warming           atomic.Bool
+	lastH3WarmNs           atomic.Int64
+	h2LaneStreams          [4]atomic.Int32
+	h2LaneBulk             [4]atomic.Int32
+	h2Warming              atomic.Bool
+	lastH2WarmNs           atomic.Int64
 	netGen                 atomic.Uint64
 	splitUploadConfirmed   atomic.Bool
 	splitDownloadConfirmed atomic.Bool
@@ -234,18 +300,20 @@ type ClientSession struct {
 	splitUploadTransport   atomic.Value // "" | "h3" | "h2"
 	splitDownloadTransport atomic.Value // "" | "h3" | "h2"
 	edgeMetrics            EdgeMetrics
-	hybridBrain     *carrier.HybridTransportBrain
+	hybridBrain            *carrier.HybridTransportBrain
 
 	// Opt-in bounded internal shadow probe state (zero activity when disabled)
-	probeUnsupported  atomic.Bool
-	probeMu           sync.Mutex
-	probeID           uint64
-	probeCancel       context.CancelFunc
-	probePending      bool
-	probePendingGen   uint64
-	probePendingH3    bool
-	probePendingSince time.Time
-	probePendingTimer *time.Timer
+	probeUnsupported     atomic.Bool
+	probeMu              sync.Mutex
+	probeEpoch           uint64
+	probeID              uint64
+	probeCancel          context.CancelFunc
+	probePending         bool
+	probePendingEpoch    uint64
+	probePendingGen      uint64
+	probePendingH3       bool
+	probePendingSince    time.Time
+	probePendingTimer    *time.Timer
 	h2WarmCWNDLane       atomic.Int32
 	h2WarmCWNDAtNs       atomic.Int64
 	h3PreferLane1UntilNs atomic.Int64
@@ -1898,6 +1966,13 @@ func (s *ClientSession) launchHTTPDataStream(st *Stream, body *asyncPipe) {
 		st.setHTTPResponse(nil, ErrAuthFailed)
 		return
 	}
+	if s.directMode && s.realityActive {
+		st.setRecordTransport("spectra-reality")
+	} else if usedH3 {
+		st.setRecordTransport("spectra-h3")
+	} else {
+		st.setRecordTransport("spectra-h2")
+	}
 	if s.netGen.Load() == dialGen {
 		s.hybridBrain.RecordTTFBForGen(dialGen, usedH3, rtDur)
 		s.edgeMetrics.recordDataRespHeaders(dialGen, rtDur)
@@ -2105,6 +2180,11 @@ func (s *ClientSession) launchSplitDownloadStream(st *Stream, dlEnvWire []byte) 
 	if startNs := st.openStartNs.Load(); startNs > 0 {
 		hdrDur = time.Since(time.Unix(0, startNs))
 	}
+	if usedH3 {
+		st.setRecordSplitDownload("spectra-h3")
+	} else {
+		st.setRecordSplitDownload("spectra-h2")
+	}
 	if s.netGen.Load() == dialGen {
 		s.splitDownloadConfirmed.Store(true)
 		if usedH3 {
@@ -2184,6 +2264,11 @@ func (s *ClientSession) launchSplitUploadStream(st *Stream, body *asyncPipe) {
 		body.CloseBoth()
 		st.abortSplitPair(ErrAuthFailed)
 		return
+	}
+	if usedH3 {
+		st.setRecordSplitUpload("spectra-h3")
+	} else {
+		st.setRecordSplitUpload("spectra-h2")
 	}
 	if s.netGen.Load() == dialGen {
 		s.splitUploadConfirmed.Store(true)
@@ -2587,18 +2672,19 @@ func (s *ClientSession) OpenStream(ctx context.Context, host string, port uint16
 	s.epochMu.RUnlock()
 
 	addr := Address{Host: host, Port: port}
-	trName, _ := s.activeTransport.Load().(string)
+	ctrlTr, _ := s.activeTransport.Load().(string)
 	rec := &connRecEntry{
-		id:        s.streamSeq.Add(1),
-		host:      host,
-		port:      port,
-		transport: trName,
-		startedAt: time.Now().Unix(),
+		id:               s.streamSeq.Add(1),
+		host:             host,
+		port:             port,
+		transport:        "pending",
+		controlTransport: ctrlTr,
+		startedAt:        time.Now().Unix(),
 	}
 	s.recordConn(rec)
 	s.activeStreams.Add(1)
 
-	st, err := newClientStream(
+	st, err := newClientStreamWithRecord(
 		s.ctx,
 		s,
 		addr,
@@ -2608,6 +2694,7 @@ func (s *ClientSession) OpenStream(ctx context.Context, host string, port uint16
 		s.directMode,
 		s.zeroCopyActive,
 		s.currentShaper,
+		rec,
 		func(n int64) {
 			s.txBytes.Add(uint64(n))
 			rec.txBytes.Add(uint64(n))
@@ -3032,15 +3119,19 @@ func (s *ClientSession) RecentConns() []ConnRecord {
 		if r.status.Load() == 1 {
 			st = "closed"
 		}
+		tr, ctrlTr, ulTr, dlTr := r.snapshotTransports()
 		out = append(out, ConnRecord{
-			ID:        r.id,
-			Host:      r.host,
-			Port:      r.port,
-			Transport: r.transport,
-			Status:    st,
-			StartedAt: r.startedAt,
-			TxBytes:   r.txBytes.Load(),
-			RxBytes:   r.rxBytes.Load(),
+			ID:                r.id,
+			Host:              r.host,
+			Port:              r.port,
+			Transport:         tr,
+			ControlTransport:  ctrlTr,
+			UploadTransport:   ulTr,
+			DownloadTransport: dlTr,
+			Status:            st,
+			StartedAt:         r.startedAt,
+			TxBytes:           r.txBytes.Load(),
+			RxBytes:           r.rxBytes.Load(),
 		})
 	}
 	s.recMu.Unlock()
@@ -3124,36 +3215,36 @@ func (s *ClientSession) Stats(failovers uint64) EngineStats {
 	}
 	plan := s.effectivePolicy()
 	return EngineStats{
-		Endpoint:               epName,
-		Transport:              tr,
-		UDPMode:                um,
-		ZeroCopyActive:         s.zeroCopyActive,
-		RealityActive:          s.realityActive,
-		Cipher:                 CipherName(s.cipherID),
-		PQActive:               s.pqActive,
-		PQLevel:                s.pqLevel,
-		RatchetEpoch:           epNum,
-		HandshakeMs:            s.handshakeMs,
-		ActiveStreams:          activeStreams,
-		RTTMs:                  rttMs,
-		JitterMs:               s.jitterMs.Load(),
-		TxBytes:                s.txBytes.Load(),
-		RxBytes:                s.rxBytes.Load(),
-		Failovers:              failovers,
-		WindowProfile:          wp,
-		ActiveH3Streams:        activeH3,
-		ActiveH2Streams:        activeH2,
-		DataTransport:          dataTr,
-		LastDataTransport:      lastDataTr,
-		LastDataAtMs:           s.lastDataAtUnixMs.Load(),
-		DataOpensH3:            em.DataOpensH3,
-		DataOpensH2:            em.DataOpensH2,
-		DataFallbacksToH2:      em.DataFallbacksToH2,
-		H3FallbackReason:       fbReason,
-		ResolvedOuterPolicy:    plan.OuterPolicy,
-		NetworkGeneration:      s.netGen.Load(),
-		SplitUploadTransport:   splitULTr,
-		SplitDownloadTransport: splitDLTr,
+		Endpoint:                epName,
+		Transport:               tr,
+		UDPMode:                 um,
+		ZeroCopyActive:          s.zeroCopyActive,
+		RealityActive:           s.realityActive,
+		Cipher:                  CipherName(s.cipherID),
+		PQActive:                s.pqActive,
+		PQLevel:                 s.pqLevel,
+		RatchetEpoch:            epNum,
+		HandshakeMs:             s.handshakeMs,
+		ActiveStreams:           activeStreams,
+		RTTMs:                   rttMs,
+		JitterMs:                s.jitterMs.Load(),
+		TxBytes:                 s.txBytes.Load(),
+		RxBytes:                 s.rxBytes.Load(),
+		Failovers:               failovers,
+		WindowProfile:           wp,
+		ActiveH3Streams:         activeH3,
+		ActiveH2Streams:         activeH2,
+		DataTransport:           dataTr,
+		LastDataTransport:       lastDataTr,
+		LastDataAtMs:            s.lastDataAtUnixMs.Load(),
+		DataOpensH3:             em.DataOpensH3,
+		DataOpensH2:             em.DataOpensH2,
+		DataFallbacksToH2:       em.DataFallbacksToH2,
+		H3FallbackReason:        fbReason,
+		ResolvedOuterPolicy:     plan.OuterPolicy,
+		NetworkGeneration:       s.netGen.Load(),
+		SplitUploadTransport:    splitULTr,
+		SplitDownloadTransport:  splitDLTr,
 		ShadowProbesStartedH3:   em.ShadowProbesStartedH3,
 		ShadowProbesStartedH2:   em.ShadowProbesStartedH2,
 		ShadowProbesSucceeded:   em.ShadowProbesSucceeded,

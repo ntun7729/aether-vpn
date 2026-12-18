@@ -213,3 +213,134 @@ func TestQuantaH2CWNDReuseSetProbeBytesAndGenGuard(t *testing.T) {
 		t.Fatal("expected !cleanEOF bulk stream to clear h2WarmCWNDAtNs")
 	}
 }
+
+func TestQuantaShadowProbeDisableCancelsPendingTimerReservationAndInFlight(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b := carrier.NewHybridTransportBrain()
+	cs := &ClientSession{
+		ctx:         ctx,
+		ep:          carrier.Endpoint{URL: "https://edge.example.com/ws/sync", OuterPolicy: "adaptive"},
+		host:        "edge.example.com",
+		hybridBrain: b,
+	}
+	cs.useH3.Store(true)
+
+	on := true
+	cs.SetShadowProbeOverride(&on)
+	dec := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !dec.ShadowProbe {
+		t.Fatalf("expected initial ShadowProbe reservation, got %+v", dec)
+	}
+	cs.activeStreams.Store(1)
+	cs.startShadowProbe(0, dec.ShadowProbeH3)
+
+	cs.probeMu.Lock()
+	if !cs.probePending || cs.probePendingTimer == nil {
+		cs.probeMu.Unlock()
+		t.Fatalf("expected deferred pending probe + timer, got pending=%v timer=%v", cs.probePending, cs.probePendingTimer)
+	}
+	cs.probeMu.Unlock()
+
+	off := false
+	cs.SetShadowProbeOverride(&off)
+
+	cs.probeMu.Lock()
+	stillPending := cs.probePending
+	stillTimer := cs.probePendingTimer
+	cs.probeMu.Unlock()
+	if stillPending || stillTimer != nil {
+		t.Fatalf("disable left pending=%v timer=%v", stillPending, stillTimer)
+	}
+
+	cs.flushPendingShadowProbe(true)
+	cs.probeMu.Lock()
+	gotID := cs.probeID
+	cs.probeMu.Unlock()
+	if gotID != 0 {
+		t.Fatalf("launcher advanced probeID to %d after disable", gotID)
+	}
+	if b.ShadowProbeInFlight() {
+		t.Fatal("disable leaked HybridTransportBrain single-flight reservation")
+	}
+
+	// Disable -> Enable and Roam with a blocked stale-epoch callback.
+	cs.SetShadowProbeOverride(&on)
+	b.ResetForGeneration(1)
+	cs.netGen.Store(1)
+	d1 := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !d1.ShadowProbe {
+		t.Fatalf("expected reservation on gen 1, got %+v", d1)
+	}
+	cs.startShadowProbe(1, d1.ShadowProbeH3)
+	cs.probeMu.Lock()
+	staleEpoch := cs.probePendingEpoch
+	cs.probeMu.Unlock()
+
+	cs.SetShadowProbeOverride(&off)
+	if b.ShadowProbeInFlight() {
+		t.Fatal("second disable leaked single-flight reservation")
+	}
+	cs.SetShadowProbeOverride(&on)
+	b.ResetForGeneration(2)
+	cs.netGen.Store(2)
+	d2 := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !d2.ShadowProbe {
+		t.Fatalf("expected reservation after re-enable, got %+v", d2)
+	}
+	cs.startShadowProbe(2, d2.ShadowProbeH3)
+	cs.probeMu.Lock()
+	freshEpoch := cs.probePendingEpoch
+	cs.probeMu.Unlock()
+
+	cs.flushPendingShadowProbeForEpoch(true, staleEpoch)
+	cs.probeMu.Lock()
+	if cs.probeID != 0 || !cs.probePending || cs.probePendingEpoch != freshEpoch {
+		cs.probeMu.Unlock()
+		t.Fatalf("stale pre-disable callback corrupted new pending probe: id=%d pending=%v epoch=%d want=%d",
+			cs.probeID, cs.probePending, cs.probePendingEpoch, freshEpoch)
+	}
+	cs.probeMu.Unlock()
+	if !b.ShadowProbeInFlight() {
+		t.Fatal("stale pre-disable callback cleared new single-flight reservation")
+	}
+
+	// Roam with blocked callback from freshEpoch must not corrupt gen 3 pending probe.
+	cs.netGen.Store(3)
+	b.ResetForGeneration(3)
+	cs.cancelShadowProbe()
+	d3 := b.PickTransportWithProbe("adaptive", true, true, 0, 0, 0, true)
+	if !d3.ShadowProbe {
+		t.Fatalf("expected post-roam reservation, got %+v", d3)
+	}
+	cs.startShadowProbe(3, d3.ShadowProbeH3)
+	cs.probeMu.Lock()
+	postRoamEpoch := cs.probePendingEpoch
+	cs.probeMu.Unlock()
+	cs.flushPendingShadowProbeForEpoch(true, freshEpoch)
+	cs.probeMu.Lock()
+	if cs.probeID != 0 || !cs.probePending || cs.probePendingEpoch != postRoamEpoch {
+		cs.probeMu.Unlock()
+		t.Fatalf("pre-roam callback corrupted post-roam pending probe: id=%d pending=%v epoch=%d want=%d",
+			cs.probeID, cs.probePending, cs.probePendingEpoch, postRoamEpoch)
+	}
+	cs.probeMu.Unlock()
+	cs.cancelShadowProbe()
+
+	// Verify disable cancels running probe OUTSIDE probeMu (no deadlock when cancel touches probeMu).
+	canceledOutsideLock := make(chan bool, 1)
+	cs.SetShadowProbeOverride(&on)
+	cs.probeMu.Lock()
+	cs.probeCancel = func() {
+		cs.probeMu.Lock()
+		cs.probeMu.Unlock()
+		canceledOutsideLock <- true
+	}
+	cs.probeMu.Unlock()
+	cs.SetShadowProbeOverride(&off)
+	select {
+	case <-canceledOutsideLock:
+	case <-time.After(time.Second):
+		t.Fatal("disable did not cancel in-flight probe outside probeMu")
+	}
+}

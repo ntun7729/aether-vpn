@@ -52,6 +52,7 @@ type Stream struct {
 	onTx     func(int64)
 	onRx     func(int64)
 	onClose  func()
+	connRec  *connRecEntry
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -122,6 +123,24 @@ type Stream struct {
 	preambleRead bool
 }
 
+func (s *Stream) setRecordTransport(tr string) {
+	if s != nil && s.connRec != nil {
+		s.connRec.setDataTransport(tr)
+	}
+}
+
+func (s *Stream) setRecordSplitUpload(tr string) {
+	if s != nil && s.connRec != nil {
+		s.connRec.setSplitUploadTransport(tr)
+	}
+}
+
+func (s *Stream) setRecordSplitDownload(tr string) {
+	if s != nil && s.connRec != nil {
+		s.connRec.setSplitDownloadTransport(tr)
+	}
+}
+
 func newClientStream(
 	parentCtx context.Context,
 	sess *ClientSession,
@@ -130,6 +149,21 @@ func newClientStream(
 	epochKey [32]byte,
 	cipherID byte,
 	shaperFn func() PaddingShaper,
+	onTx, onRx func(int64),
+	onClose func(),
+) (*Stream, error) {
+	return newClientStreamWithRecord(parentCtx, sess, addr, epoch, epochKey, cipherID, shaperFn, nil, onTx, onRx, onClose)
+}
+
+func newClientStreamWithRecord(
+	parentCtx context.Context,
+	sess *ClientSession,
+	addr Address,
+	epoch uint32,
+	epochKey [32]byte,
+	cipherID byte,
+	shaperFn func() PaddingShaper,
+	connRec *connRecEntry,
 	onTx, onRx func(int64),
 	onClose func(),
 ) (*Stream, error) {
@@ -150,6 +184,7 @@ func newClientStream(
 		onTx:       onTx,
 		onRx:       onRx,
 		onClose:    onClose,
+		connRec:    connRec,
 		ctx:        sctx,
 		cancel:     scancel,
 		clientSess: sess,
@@ -590,18 +625,25 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 				s.setResp(nil, rtErr)
 				return
 			}
-			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) && s.clientSess.netGen.Load() == dialGen {
-				s.clientSess.splitDownloadConfirmed.Store(true)
+			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) {
 				if dlH3 != nil {
-					s.clientSess.splitDownloadTransport.Store("h3")
-					s.clientSess.lastDataTransport.Store("h3")
-					s.clientSess.dataOpensH3.Add(1)
+					s.setRecordSplitDownload("quanta-h3")
 				} else {
-					s.clientSess.splitDownloadTransport.Store("h2")
-					s.clientSess.lastDataTransport.Store("h2")
-					s.clientSess.dataOpensH2.Add(1)
+					s.setRecordSplitDownload("quanta-h2")
 				}
-				s.clientSess.lastDataAtUnixMs.Store(time.Now().UnixMilli())
+				if s.clientSess.netGen.Load() == dialGen {
+					s.clientSess.splitDownloadConfirmed.Store(true)
+					if dlH3 != nil {
+						s.clientSess.splitDownloadTransport.Store("h3")
+						s.clientSess.lastDataTransport.Store("h3")
+						s.clientSess.dataOpensH3.Add(1)
+					} else {
+						s.clientSess.splitDownloadTransport.Store("h2")
+						s.clientSess.lastDataTransport.Store("h2")
+						s.clientSess.dataOpensH2.Add(1)
+					}
+					s.clientSess.lastDataAtUnixMs.Store(time.Now().UnixMilli())
+				}
 			}
 			s.setResp(resp, nil)
 		}()
@@ -626,12 +668,19 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 				_ = ap.CloseWithError(rtErr)
 				return
 			}
-			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) && s.clientSess.netGen.Load() == dialGen {
-				s.clientSess.splitUploadConfirmed.Store(true)
+			if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) {
 				if ulH3 != nil {
-					s.clientSess.splitUploadTransport.Store("h3")
+					s.setRecordSplitUpload("quanta-h3")
 				} else {
-					s.clientSess.splitUploadTransport.Store("h2")
+					s.setRecordSplitUpload("quanta-h2")
+				}
+				if s.clientSess.netGen.Load() == dialGen {
+					s.clientSess.splitUploadConfirmed.Store(true)
+					if ulH3 != nil {
+						s.clientSess.splitUploadTransport.Store("h3")
+					} else {
+						s.clientSess.splitUploadTransport.Store("h2")
+					}
 				}
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -729,13 +778,20 @@ func (s *Stream) ensureOpenedWithFirst(firstChunk []byte, firstPad int) (bool, e
 			return
 		}
 		s.clientSess.hybridBrain.RecordTTFB(isH3, time.Since(tRT))
-		if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) && s.clientSess.netGen.Load() == dialGen {
+		if resp != nil && resp.StatusCode == http.StatusOK && !carrier.IsHTMLDecoyResponse(resp) {
 			if isH3 {
-				s.clientSess.lastDataTransport.Store("h3")
+				s.setRecordTransport("quanta-h3")
 			} else {
-				s.clientSess.lastDataTransport.Store("h2")
+				s.setRecordTransport("quanta-h2")
 			}
-			s.clientSess.lastDataAtUnixMs.Store(time.Now().UnixMilli())
+			if s.clientSess.netGen.Load() == dialGen {
+				if isH3 {
+					s.clientSess.lastDataTransport.Store("h3")
+				} else {
+					s.clientSess.lastDataTransport.Store("h2")
+				}
+				s.clientSess.lastDataAtUnixMs.Store(time.Now().UnixMilli())
+			}
 		}
 		s.setResp(resp, nil)
 	}()

@@ -15,19 +15,19 @@ import (
 type HybridTransportBrain struct {
 	mu sync.Mutex
 
-	gen        uint64
-	h3Mbps     float64
-	h2Mbps     float64
-	h3TTFBMs   float64
-	h2TTFBMs   float64
-	h3Samples  int
-	h2Samples  int
-	h3Errors   int
-	h2Errors   int
-	h3LastAt   time.Time
-	h2LastAt   time.Time
-	h3LastErr  time.Time
-	h2LastErr  time.Time
+	gen                 uint64
+	h3Mbps              float64
+	h2Mbps              float64
+	h3TTFBMs            float64
+	h2TTFBMs            float64
+	h3Samples           int
+	h2Samples           int
+	h3Errors            int
+	h2Errors            int
+	h3LastAt            time.Time
+	h2LastAt            time.Time
+	h3LastErr           time.Time
+	h2LastErr           time.Time
 	ctrlRTTMs           int64
 	ctrlJitMs           int64
 	lastProbe           time.Time
@@ -167,6 +167,17 @@ func (b *HybridTransportBrain) Generation() uint64 {
 	g := b.gen
 	b.mu.Unlock()
 	return g
+}
+
+// ShadowProbeInFlight reports whether a single-flight shadow probe reservation is currently active.
+func (b *HybridTransportBrain) ShadowProbeInFlight() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	v := b.shadowProbeInFlight
+	b.mu.Unlock()
+	return v
 }
 
 // ResetForGeneration advances the brain to a newer network generation and clears prior-network

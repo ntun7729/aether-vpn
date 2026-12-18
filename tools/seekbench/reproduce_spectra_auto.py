@@ -227,6 +227,7 @@ func TestAutoBenchFast(t *testing.T) {
 	for i := 0; i < files; i++ {
 		obs.Reset()
 		old := cs.EdgeMetrics()
+		oldSrv := srv.RequestCounters()
 		t0 := time.Now()
 		st, err := cs.OpenStream(ctx, "sink.local", 443)
 		if err != nil {
@@ -247,11 +248,14 @@ func TestAutoBenchFast(t *testing.T) {
 		_, _ = st.Read(eofBuf[:])
 		_ = st.Close()
 		cur := cs.EdgeMetrics()
+		curSrv := srv.RequestCounters()
 		dH2 := cur.DataOpensH2 - old.DataOpensH2
 		dH3 := cur.DataOpensH3 - old.DataOpensH3
-		srvMaj, _ := obs.Snapshot()
-		if !((dH2 == 1 && srvMaj == 2) || (dH3 == 1 && srvMaj == 3)) {
-			t.Fatalf("transport mismatch i=%d dH2=%d dH3=%d srvDataMaj=%d", i, dH2, dH3, srvMaj)
+		dSrvH2 := curSrv.DataH2 - oldSrv.DataH2
+		dSrvH3 := curSrv.DataH3 - oldSrv.DataH3
+		if !((dH2 == 1 && dH3 == 0 && dSrvH2 == 1 && dSrvH3 == 0) || (dH3 == 1 && dH2 == 0 && dSrvH3 == 1 && dSrvH2 == 0)) {
+			t.Fatalf("transport mismatch i=%d client(dH2=%d,dH3=%d) serverData(dH2=%d,dH3=%d) serverProbe(dH2=%d,dH3=%d)",
+				i, dH2, dH3, dSrvH2, dSrvH3, curSrv.ProbeH2-oldSrv.ProbeH2, curSrv.ProbeH3-oldSrv.ProbeH3)
 		}
 		tr := "H2"
 		if dH3 == 1 {

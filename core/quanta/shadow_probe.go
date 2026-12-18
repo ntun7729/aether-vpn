@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -96,11 +97,21 @@ func encodeFlagOverride(v *bool) int32 {
 }
 
 // SetShadowProbeOverride sets a per-session override (nil inherits package/env default).
+// Disabling invalidates the probe epoch, stops/detaches any pending timer, releases the
+// single-flight reservation, and cancels any running probe outside probeMu.
 func (s *ClientSession) SetShadowProbeOverride(enabled *bool) {
 	if s == nil {
 		return
 	}
+	s.probeMu.Lock()
 	s.shadowProbeMode.Store(encodeFlagOverride(enabled))
+	if s.shadowProbeActive() {
+		s.probeMu.Unlock()
+		return
+	}
+	cancel, tmr, pending, pendingGen := s.invalidateShadowProbeLocked()
+	s.probeMu.Unlock()
+	s.finishInvalidatedShadowProbe(cancel, tmr, pending, pendingGen)
 }
 
 // SetH2CWNDReuseOverride sets a per-session override (nil inherits package/env default).
@@ -109,6 +120,16 @@ func (s *ClientSession) SetH2CWNDReuseOverride(enabled *bool) {
 		return
 	}
 	s.h2CWNDReuseMode.Store(encodeFlagOverride(enabled))
+}
+
+// ShadowProbeActive reports whether shadow probing is currently active on this session.
+func (s *ClientSession) ShadowProbeActive() bool {
+	return s.shadowProbeActive()
+}
+
+// H2CWNDReuseActive reports whether H2 CWND reuse is currently active on this session.
+func (s *ClientSession) H2CWNDReuseActive() bool {
+	return s.h2CWNDReuseActive()
 }
 
 func (s *ClientSession) shadowProbeActive() bool {
@@ -140,25 +161,36 @@ func (s *ClientSession) activeBulkCount() int32 {
 		s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
 }
 
-func (s *ClientSession) cancelShadowProbe() {
-	s.probeMu.Lock()
+func (s *ClientSession) invalidateShadowProbeLocked() (context.CancelFunc, *time.Timer, bool, uint64) {
+	s.probeEpoch++
 	cancel := s.probeCancel
 	s.probeCancel = nil
 	pending := s.probePending
 	pendingGen := s.probePendingGen
 	s.probePending = false
+	s.probePendingEpoch = 0
 	tmr := s.probePendingTimer
 	s.probePendingTimer = nil
-	s.probeMu.Unlock()
+	return cancel, tmr, pending, pendingGen
+}
+
+func (s *ClientSession) finishInvalidatedShadowProbe(cancel context.CancelFunc, tmr *time.Timer, pending bool, pendingGen uint64) {
 	if tmr != nil {
 		tmr.Stop()
 	}
 	if cancel != nil {
 		cancel()
 	}
-	if pending {
+	if pending && s.hybridBrain != nil {
 		s.hybridBrain.FinishShadowProbeForGen(pendingGen)
 	}
+}
+
+func (s *ClientSession) cancelShadowProbe() {
+	s.probeMu.Lock()
+	cancel, tmr, pending, pendingGen := s.invalidateShadowProbeLocked()
+	s.probeMu.Unlock()
+	s.finishInvalidatedShadowProbe(cancel, tmr, pending, pendingGen)
 }
 
 func (s *ClientSession) shadowProbeTarget() (carrier.Endpoint, string, string, bool, string) {
@@ -171,8 +203,10 @@ func (s *ClientSession) shadowProbeTarget() (carrier.Endpoint, string, string, b
 }
 
 func (s *ClientSession) startShadowProbe(gen uint64, probeH3 bool) {
-	if s.closed.Load() || s.probeUnsupported.Load() || s.netGen.Load() != gen {
-		s.hybridBrain.FinishShadowProbeForGen(gen)
+	if s.closed.Load() || !s.shadowProbeActive() || s.probeUnsupported.Load() || s.netGen.Load() != gen {
+		if s.hybridBrain != nil {
+			s.hybridBrain.FinishShadowProbeForGen(gen)
+		}
 		return
 	}
 	ep, host, _, isClear, _ := s.shadowProbeTarget()
@@ -181,32 +215,48 @@ func (s *ClientSession) startShadowProbe(gen uint64, probeH3 bool) {
 		plan = resolveQuantaLegPlan(plan, ep, host, isClear)
 	}
 	if (probeH3 && (!plan.AllowsH3Probe() || !s.useH3.Load() || isClear)) || (!probeH3 && !plan.AllowH2) {
-		s.hybridBrain.FinishShadowProbeForGen(gen)
+		if s.hybridBrain != nil {
+			s.hybridBrain.FinishShadowProbeForGen(gen)
+		}
 		return
 	}
 
-	if s.activeStreams.Load() > 0 || s.activeBulkCount() > 0 {
-		s.probeMu.Lock()
-		if s.closed.Load() || s.netGen.Load() != gen {
-			s.probeMu.Unlock()
+	s.probeMu.Lock()
+	if s.closed.Load() || !s.shadowProbeActive() || s.probeUnsupported.Load() || s.netGen.Load() != gen {
+		s.probeMu.Unlock()
+		if s.hybridBrain != nil {
 			s.hybridBrain.FinishShadowProbeForGen(gen)
-			return
 		}
-		if s.probePendingTimer != nil {
-			s.probePendingTimer.Stop()
-		}
+		return
+	}
+	if s.activeStreams.Load() > 0 || s.activeBulkCount() > 0 {
+		oldTmr := s.probePendingTimer
+		s.probeEpoch++
+		reqEpoch := s.probeEpoch
 		s.probePending = true
+		s.probePendingEpoch = reqEpoch
 		s.probePendingGen = gen
 		s.probePendingH3 = probeH3
 		s.probePendingSince = time.Now()
 		s.probePendingTimer = time.AfterFunc(shadowProbeDeferFallback, func() {
-			s.flushPendingShadowProbe(true)
+			s.flushPendingShadowProbeForEpoch(true, reqEpoch)
 		})
 		s.probeMu.Unlock()
+		if oldTmr != nil {
+			oldTmr.Stop()
+		}
 		return
 	}
-
-	s.launchShadowProbeGoroutine(gen, probeH3)
+	reqEpoch := s.probeEpoch
+	pctx, pcancel, prevCancel, myID, ok := s.armShadowProbeLaunchLocked(gen, reqEpoch)
+	s.probeMu.Unlock()
+	if !ok {
+		if s.hybridBrain != nil {
+			s.hybridBrain.FinishShadowProbeForGen(gen)
+		}
+		return
+	}
+	s.spawnShadowProbeGoroutine(pctx, pcancel, prevCancel, myID, gen, probeH3)
 }
 
 func (s *ClientSession) maybeFlushPendingShadowProbe() {
@@ -214,7 +264,15 @@ func (s *ClientSession) maybeFlushPendingShadowProbe() {
 }
 
 func (s *ClientSession) flushPendingShadowProbe(force bool) {
-	if s == nil || s.closed.Load() {
+	s.flushPendingShadowProbeInternal(force, false, 0)
+}
+
+func (s *ClientSession) flushPendingShadowProbeForEpoch(force bool, reqEpoch uint64) {
+	s.flushPendingShadowProbeInternal(force, true, reqEpoch)
+}
+
+func (s *ClientSession) flushPendingShadowProbeInternal(force bool, checkEpoch bool, reqEpoch uint64) {
+	if s == nil {
 		return
 	}
 	if !force && (s.activeStreams.Load() > 0 || s.activeBulkCount() > 0) {
@@ -225,45 +283,71 @@ func (s *ClientSession) flushPendingShadowProbe(force bool) {
 		s.probeMu.Unlock()
 		return
 	}
+	if checkEpoch && (s.probeEpoch != reqEpoch || s.probePendingEpoch != reqEpoch) {
+		s.probeMu.Unlock()
+		return
+	}
 	gen := s.probePendingGen
 	probeH3 := s.probePendingH3
+	if s.closed.Load() || !s.shadowProbeActive() || s.netGen.Load() != gen || s.probeUnsupported.Load() {
+		s.probePending = false
+		s.probePendingEpoch = 0
+		tmr := s.probePendingTimer
+		s.probePendingTimer = nil
+		s.probeMu.Unlock()
+		if tmr != nil {
+			tmr.Stop()
+		}
+		if s.hybridBrain != nil {
+			s.hybridBrain.FinishShadowProbeForGen(gen)
+		}
+		return
+	}
 	if force && (s.activeStreams.Load() > 0 || s.activeBulkCount() > 0) && time.Since(s.probePendingSince) < shadowProbeDeferMax {
-		if mbps, ok := s.hybridBrain.LastMbpsForGen(gen, !probeH3); ok && mbps >= shadowProbeFastMbps {
-			s.probePendingTimer = time.AfterFunc(shadowProbeDeferFallback, func() {
-				s.flushPendingShadowProbe(true)
-			})
-			s.probeMu.Unlock()
-			return
+		if s.hybridBrain != nil {
+			if mbps, ok := s.hybridBrain.LastMbpsForGen(gen, !probeH3); ok && mbps >= shadowProbeFastMbps {
+				nextEpoch := s.probeEpoch
+				s.probePendingEpoch = nextEpoch
+				s.probePendingTimer = time.AfterFunc(shadowProbeDeferFallback, func() {
+					s.flushPendingShadowProbeForEpoch(true, nextEpoch)
+				})
+				s.probeMu.Unlock()
+				return
+			}
 		}
 	}
 	s.probePending = false
+	s.probePendingEpoch = 0
 	tmr := s.probePendingTimer
 	s.probePendingTimer = nil
+	launchEpoch := s.probeEpoch
+	pctx, pcancel, prevCancel, myID, ok := s.armShadowProbeLaunchLocked(gen, launchEpoch)
 	s.probeMu.Unlock()
 	if tmr != nil {
 		tmr.Stop()
 	}
-	if s.closed.Load() || s.netGen.Load() != gen || s.probeUnsupported.Load() {
-		s.hybridBrain.FinishShadowProbeForGen(gen)
+	if !ok {
+		if s.hybridBrain != nil {
+			s.hybridBrain.FinishShadowProbeForGen(gen)
+		}
 		return
 	}
-	s.launchShadowProbeGoroutine(gen, probeH3)
+	s.spawnShadowProbeGoroutine(pctx, pcancel, prevCancel, myID, gen, probeH3)
 }
 
-func (s *ClientSession) launchShadowProbeGoroutine(gen uint64, probeH3 bool) {
-	pctx, pcancel := context.WithTimeout(s.ctx, shadowProbeTimeout)
-	s.probeMu.Lock()
-	if s.closed.Load() || s.netGen.Load() != gen {
-		s.probeMu.Unlock()
-		pcancel()
-		s.hybridBrain.FinishShadowProbeForGen(gen)
-		return
+func (s *ClientSession) armShadowProbeLaunchLocked(gen, reqEpoch uint64) (context.Context, context.CancelFunc, context.CancelFunc, uint64, bool) {
+	if s.closed.Load() || !s.shadowProbeActive() || s.probeUnsupported.Load() || s.netGen.Load() != gen || s.probeEpoch != reqEpoch {
+		return nil, nil, nil, 0, false
 	}
+	pctx, pcancel := context.WithTimeout(s.ctx, shadowProbeTimeout)
 	prevCancel := s.probeCancel
 	s.probeID++
 	myID := s.probeID
 	s.probeCancel = pcancel
-	s.probeMu.Unlock()
+	return pctx, pcancel, prevCancel, myID, true
+}
+
+func (s *ClientSession) spawnShadowProbeGoroutine(pctx context.Context, pcancel, prevCancel context.CancelFunc, myID, gen uint64, probeH3 bool) {
 	if prevCancel != nil {
 		prevCancel()
 	}
@@ -276,7 +360,9 @@ func (s *ClientSession) launchShadowProbeGoroutine(gen uint64, probeH3 bool) {
 				s.probeCancel = nil
 			}
 			s.probeMu.Unlock()
-			s.hybridBrain.FinishShadowProbeForGen(gen)
+			if s.hybridBrain != nil {
+				s.hybridBrain.FinishShadowProbeForGen(gen)
+			}
 		}()
 
 		s.runShadowProbe(pctx, gen, probeH3)
@@ -348,6 +434,9 @@ func (s *ClientSession) runShadowProbe(ctx context.Context, gen uint64, probeH3 
 			l, lerr = carrier.AcquireSharedH3Lane(ctx, ep, host, port, s.dialTimeout, MaxStreamsPerSharedConn, lane)
 		}
 		if lerr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
 			if s.netGen.Load() == gen && !s.closed.Load() {
 				s.shadowProbesStartedH3.Add(1)
 				s.shadowProbesTimedOut.Add(1)
@@ -397,6 +486,9 @@ func (s *ClientSession) runShadowProbe(ctx context.Context, gen uint64, probeH3 
 	tStart := time.Now()
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
 		if s.netGen.Load() != gen || s.closed.Load() {
 			return
 		}
@@ -486,6 +578,9 @@ func (s *ClientSession) runShadowProbe(ctx context.Context, gen uint64, probeH3 
 		return
 	}
 	if readErr != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
 		s.shadowProbesTimedOut.Add(1)
 		s.shadowProbeBytesRx.Add(uint64(totalPayload))
 		s.hybridBrain.RecordProbeTimeoutForGen(gen, probeH3, totalPayload, time.Since(tStart))

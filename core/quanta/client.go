@@ -15,49 +15,52 @@ import (
 	"time"
 
 	"github.com/aether-vpn/aether/core/carrier"
-	"github.com/aether-vpn/aether/core/transportpolicy"
 	acrypto "github.com/aether-vpn/aether/core/crypto"
+	"github.com/aether-vpn/aether/core/transportpolicy"
 )
 
 // ConnRecord records an active or recently closed 1:1 Quanta stream for Connection Inspector telemetry.
 type ConnRecord struct {
-	ID        uint32 `json:"id"`
-	Host      string `json:"host"`
-	Port      uint16 `json:"port"`
-	Transport string `json:"transport"`
-	Status    string `json:"status"`
-	StartedAt int64  `json:"started_at"`
-	TxBytes   uint64 `json:"tx_bytes"`
-	RxBytes   uint64 `json:"rx_bytes"`
+	ID                uint32 `json:"id"`
+	Host              string `json:"host"`
+	Port              uint16 `json:"port"`
+	Transport         string `json:"transport"`
+	ControlTransport  string `json:"control_transport,omitempty"`
+	UploadTransport   string `json:"upload_transport,omitempty"`
+	DownloadTransport string `json:"download_transport,omitempty"`
+	Status            string `json:"status"`
+	StartedAt         int64  `json:"started_at"`
+	TxBytes           uint64 `json:"tx_bytes"`
+	RxBytes           uint64 `json:"rx_bytes"`
 }
 
 // EngineStats is the live telemetry snapshot for a Quanta client or server session.
 type EngineStats struct {
-	Endpoint      string `json:"endpoint"`
-	Transport     string `json:"active_transport"` // "quanta-h3" or "quanta-h2"
-	Cipher        string `json:"cipher"`
-	PQActive      bool   `json:"pq_active"`
-	PQLevel       string `json:"pq_level"`
-	RatchetEpoch  uint32 `json:"ratchet_epoch"`
-	HandshakeMs   int64  `json:"handshake_ms"`
-	ActiveStreams int    `json:"streams"`
-	RTTMs         int64  `json:"rtt_ms"`
-	JitterMs      int64  `json:"jitter_ms"`
-	TxBytes       uint64 `json:"tx_bytes"`
-	RxBytes       uint64 `json:"rx_bytes"`
-	Failovers     uint64 `json:"failovers"`
-	WindowProfile          string `json:"window_profile,omitempty"`
-	ActiveH3Streams        int    `json:"active_h3_streams,omitempty"`
-	ActiveH2Streams        int    `json:"active_h2_streams,omitempty"`
-	DataTransport          string `json:"data_transport,omitempty"`
-	LastDataTransport      string `json:"last_data_transport,omitempty"`
-	LastDataAtMs           int64  `json:"last_data_at_ms,omitempty"`
-	DataOpensH3            uint64 `json:"data_opens_h3,omitempty"`
-	DataOpensH2            uint64 `json:"data_opens_h2,omitempty"`
-	DataFallbacksToH2      uint64 `json:"data_fallbacks_to_h2,omitempty"`
-	H3FallbackReason       string `json:"h3_fallback_reason,omitempty"`
-	ResolvedOuterPolicy    string `json:"resolved_outer_policy,omitempty"`
-	NetworkGeneration      uint64 `json:"network_generation,omitempty"`
+	Endpoint                string `json:"endpoint"`
+	Transport               string `json:"active_transport"` // "quanta-h3" or "quanta-h2"
+	Cipher                  string `json:"cipher"`
+	PQActive                bool   `json:"pq_active"`
+	PQLevel                 string `json:"pq_level"`
+	RatchetEpoch            uint32 `json:"ratchet_epoch"`
+	HandshakeMs             int64  `json:"handshake_ms"`
+	ActiveStreams           int    `json:"streams"`
+	RTTMs                   int64  `json:"rtt_ms"`
+	JitterMs                int64  `json:"jitter_ms"`
+	TxBytes                 uint64 `json:"tx_bytes"`
+	RxBytes                 uint64 `json:"rx_bytes"`
+	Failovers               uint64 `json:"failovers"`
+	WindowProfile           string `json:"window_profile,omitempty"`
+	ActiveH3Streams         int    `json:"active_h3_streams,omitempty"`
+	ActiveH2Streams         int    `json:"active_h2_streams,omitempty"`
+	DataTransport           string `json:"data_transport,omitempty"`
+	LastDataTransport       string `json:"last_data_transport,omitempty"`
+	LastDataAtMs            int64  `json:"last_data_at_ms,omitempty"`
+	DataOpensH3             uint64 `json:"data_opens_h3,omitempty"`
+	DataOpensH2             uint64 `json:"data_opens_h2,omitempty"`
+	DataFallbacksToH2       uint64 `json:"data_fallbacks_to_h2,omitempty"`
+	H3FallbackReason        string `json:"h3_fallback_reason,omitempty"`
+	ResolvedOuterPolicy     string `json:"resolved_outer_policy,omitempty"`
+	NetworkGeneration       uint64 `json:"network_generation,omitempty"`
 	SplitUploadTransport    string `json:"split_upload_transport,omitempty"`
 	SplitDownloadTransport  string `json:"split_download_transport,omitempty"`
 	ShadowProbesStartedH3   uint64 `json:"shadow_probes_started_h3,omitempty"`
@@ -132,12 +135,12 @@ func (c *ctrlPipe) writeFrame(msgType byte, payload []byte) error {
 
 // ClientSession manages one Aether-Quanta 1:1 Zero-Mux session over a single shared QUIC/H3 (or H2) connection.
 type ClientSession struct {
-	ep          carrier.Endpoint
-	baseURL     string
-	host        string
-	port        string
-	isCleartext bool
-	isDirect    bool
+	ep                     carrier.Endpoint
+	baseURL                string
+	host                   string
+	port                   string
+	isCleartext            bool
+	isDirect               bool
 	splitDomain            bool
 	netGen                 atomic.Uint64
 	splitUploadConfirmed   atomic.Bool
@@ -150,19 +153,19 @@ type ClientSession struct {
 	dataOpensH3            atomic.Uint64
 	dataOpensH2            atomic.Uint64
 	dataFallbacksToH2      atomic.Uint64
-	ulEp        carrier.Endpoint
-	ulBaseURL   string
-	ulHost      string
-	ulPort      string
-	ulCleartext bool
-	dlEp        carrier.Endpoint
-	dlBaseURL   string
-	dlHost      string
-	dlPort      string
-	dlCleartext bool
-	psk         []byte
-	hsCfg       HandshakeConfig
-	dialTimeout time.Duration
+	ulEp                   carrier.Endpoint
+	ulBaseURL              string
+	ulHost                 string
+	ulPort                 string
+	ulCleartext            bool
+	dlEp                   carrier.Endpoint
+	dlBaseURL              string
+	dlHost                 string
+	dlPort                 string
+	dlCleartext            bool
+	psk                    []byte
+	hsCfg                  HandshakeConfig
+	dialTimeout            time.Duration
 
 	sid             [16]byte
 	cipherID        byte
@@ -186,9 +189,11 @@ type ClientSession struct {
 	// Opt-in bounded internal shadow probe state (zero activity when disabled)
 	probeUnsupported        atomic.Bool
 	probeMu                 sync.Mutex
+	probeEpoch              uint64
 	probeID                 uint64
 	probeCancel             context.CancelFunc
 	probePending            bool
+	probePendingEpoch       uint64
 	probePendingGen         uint64
 	probePendingH3          bool
 	probePendingSince       time.Time
@@ -265,14 +270,77 @@ type ctrlMsg struct {
 }
 
 type connRecEntry struct {
-	id        uint32
-	host      string
-	port      uint16
-	transport string
-	startedAt int64
-	status    atomic.Int32 // 0 = open, 1 = closed
-	txBytes   atomic.Uint64
-	rxBytes   atomic.Uint64
+	id                uint32
+	host              string
+	port              uint16
+	mu                sync.RWMutex
+	transport         string
+	controlTransport  string
+	uploadTransport   string
+	downloadTransport string
+	startedAt         int64
+	status            atomic.Int32 // 0 = open, 1 = closed
+	txBytes           atomic.Uint64
+	rxBytes           atomic.Uint64
+}
+
+func shortQuantaLegLabel(tr string) string {
+	return strings.TrimPrefix(tr, "quanta-")
+}
+
+func formatQuantaSplitTransport(ul, dl string) string {
+	if ul != "" && dl != "" {
+		if ul == dl {
+			return dl
+		}
+		return "quanta-ul:" + shortQuantaLegLabel(ul) + "/dl:" + shortQuantaLegLabel(dl)
+	}
+	if dl != "" {
+		return "quanta-dl:" + shortQuantaLegLabel(dl)
+	}
+	if ul != "" {
+		return "quanta-ul:" + shortQuantaLegLabel(ul)
+	}
+	return "pending"
+}
+
+func (r *connRecEntry) setDataTransport(tr string) {
+	if r == nil || tr == "" {
+		return
+	}
+	r.mu.Lock()
+	r.transport = tr
+	r.mu.Unlock()
+}
+
+func (r *connRecEntry) setSplitUploadTransport(tr string) {
+	if r == nil || tr == "" {
+		return
+	}
+	r.mu.Lock()
+	r.uploadTransport = tr
+	r.transport = formatQuantaSplitTransport(r.uploadTransport, r.downloadTransport)
+	r.mu.Unlock()
+}
+
+func (r *connRecEntry) setSplitDownloadTransport(tr string) {
+	if r == nil || tr == "" {
+		return
+	}
+	r.mu.Lock()
+	r.downloadTransport = tr
+	r.transport = formatQuantaSplitTransport(r.uploadTransport, r.downloadTransport)
+	r.mu.Unlock()
+}
+
+func (r *connRecEntry) snapshotTransports() (transport, ctrl, ul, dl string) {
+	r.mu.RLock()
+	transport = r.transport
+	ctrl = r.controlTransport
+	ul = r.uploadTransport
+	dl = r.downloadTransport
+	r.mu.RUnlock()
+	return transport, ctrl, ul, dl
 }
 
 func buildQuantaBaseURL(ep carrier.Endpoint) (string, *url.URL, string, string, bool, error) {
@@ -1236,16 +1304,17 @@ func (s *ClientSession) OpenStream(ctx context.Context, host string, port uint16
 	s.epochMu.RUnlock()
 
 	rec := &connRecEntry{
-		id:        s.streamSeq.Add(1),
-		host:      host,
-		port:      port,
-		transport: s.ActiveTransport(),
-		startedAt: time.Now().Unix(),
+		id:               s.streamSeq.Add(1),
+		host:             host,
+		port:             port,
+		transport:        "pending",
+		controlTransport: s.ActiveTransport(),
+		startedAt:        time.Now().Unix(),
 	}
 	s.recordConn(rec)
 	s.activeStreams.Add(1)
 
-	st, err := newClientStream(
+	st, err := newClientStreamWithRecord(
 		s.ctx,
 		s,
 		Address{Host: host, Port: port},
@@ -1253,6 +1322,7 @@ func (s *ClientSession) OpenStream(ctx context.Context, host string, port uint16
 		epKey,
 		s.cipherID,
 		s.currentShaper,
+		rec,
 		func(n int64) {
 			s.txBytes.Add(uint64(n))
 			rec.txBytes.Add(uint64(n))
@@ -1976,31 +2046,31 @@ func (s *ClientSession) Stats(failovers uint64) EngineStats {
 	splitDLTr, _ := s.splitDownloadTransport.Load().(string)
 	plan := s.effectivePolicy()
 	return EngineStats{
-		Endpoint:               s.currentEndpoint().Name,
-		Transport:              s.ActiveTransport(),
-		Cipher:                 CipherName(s.cipherID),
-		PQActive:               s.pqActive,
-		PQLevel:                s.pqLevel,
-		RatchetEpoch:           s.CurrentEpoch(),
-		HandshakeMs:            s.handshakeMs,
-		ActiveStreams:          int(s.activeStreams.Load()),
-		RTTMs:                  s.rttMs.Load(),
-		JitterMs:               s.jitterMs.Load(),
-		TxBytes:                s.txBytes.Load(),
-		RxBytes:                s.rxBytes.Load(),
-		Failovers:              failovers,
-		WindowProfile:          wp,
-		ActiveH3Streams:        activeH3,
-		ActiveH2Streams:        activeH2,
-		DataTransport:          dataTr,
-		LastDataTransport:      lastDataTr,
-		LastDataAtMs:           s.lastDataAtUnixMs.Load(),
-		DataOpensH3:            s.dataOpensH3.Load(),
-		DataOpensH2:            s.dataOpensH2.Load(),
-		DataFallbacksToH2:      s.dataFallbacksToH2.Load(),
-		H3FallbackReason:       fbReason,
-		ResolvedOuterPolicy:    plan.OuterPolicy,
-		NetworkGeneration:      s.netGen.Load(),
+		Endpoint:                s.currentEndpoint().Name,
+		Transport:               s.ActiveTransport(),
+		Cipher:                  CipherName(s.cipherID),
+		PQActive:                s.pqActive,
+		PQLevel:                 s.pqLevel,
+		RatchetEpoch:            s.CurrentEpoch(),
+		HandshakeMs:             s.handshakeMs,
+		ActiveStreams:           int(s.activeStreams.Load()),
+		RTTMs:                   s.rttMs.Load(),
+		JitterMs:                s.jitterMs.Load(),
+		TxBytes:                 s.txBytes.Load(),
+		RxBytes:                 s.rxBytes.Load(),
+		Failovers:               failovers,
+		WindowProfile:           wp,
+		ActiveH3Streams:         activeH3,
+		ActiveH2Streams:         activeH2,
+		DataTransport:           dataTr,
+		LastDataTransport:       lastDataTr,
+		LastDataAtMs:            s.lastDataAtUnixMs.Load(),
+		DataOpensH3:             s.dataOpensH3.Load(),
+		DataOpensH2:             s.dataOpensH2.Load(),
+		DataFallbacksToH2:       s.dataFallbacksToH2.Load(),
+		H3FallbackReason:        fbReason,
+		ResolvedOuterPolicy:     plan.OuterPolicy,
+		NetworkGeneration:       s.netGen.Load(),
 		SplitUploadTransport:    splitULTr,
 		SplitDownloadTransport:  splitDLTr,
 		ShadowProbesStartedH3:   s.shadowProbesStartedH3.Load(),
@@ -2021,15 +2091,19 @@ func (s *ClientSession) RecentConns() []ConnRecord {
 		if r.status.Load() != 0 {
 			st = "closed"
 		}
+		tr, ctrlTr, ulTr, dlTr := r.snapshotTransports()
 		out = append(out, ConnRecord{
-			ID:        r.id,
-			Host:      r.host,
-			Port:      r.port,
-			Transport: r.transport,
-			Status:    st,
-			StartedAt: r.startedAt,
-			TxBytes:   r.txBytes.Load(),
-			RxBytes:   r.rxBytes.Load(),
+			ID:                r.id,
+			Host:              r.host,
+			Port:              r.port,
+			Transport:         tr,
+			ControlTransport:  ctrlTr,
+			UploadTransport:   ulTr,
+			DownloadTransport: dlTr,
+			Status:            st,
+			StartedAt:         r.startedAt,
+			TxBytes:           r.txBytes.Load(),
+			RxBytes:           r.rxBytes.Load(),
 		})
 	}
 	s.recMu.Unlock()

@@ -990,11 +990,14 @@ func TestLoadedProbeGateFailsOnInjectedClosedEcho(t *testing.T) {
 }
 
 type observedHTTPReq struct {
-	Host      string
-	Proto     string
-	ProtoMaj  int
-	Path      string
-	IsUpgrade bool
+	Host          string
+	Proto         string
+	ProtoMaj      int
+	Path          string
+	RawQuery      string
+	ContentLength int64
+	IsUpgrade     bool
+	IsProbe       bool
 }
 
 type pathObserverHandler struct {
@@ -1005,13 +1008,17 @@ type pathObserverHandler struct {
 
 func (h *pathObserverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isUp := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	isProbe := r.URL.Query().Get("m") == "p"
 	h.mu.Lock()
 	h.reqs = append(h.reqs, observedHTTPReq{
-		Host:      strings.ToLower(strings.TrimSpace(r.Host)),
-		Proto:     r.Proto,
-		ProtoMaj:  r.ProtoMajor,
-		Path:      r.URL.Path,
-		IsUpgrade: isUp,
+		Host:          strings.ToLower(strings.TrimSpace(r.Host)),
+		Proto:         r.Proto,
+		ProtoMaj:      r.ProtoMajor,
+		Path:          r.URL.Path,
+		RawQuery:      r.URL.RawQuery,
+		ContentLength: r.ContentLength,
+		IsUpgrade:     isUp,
+		IsProbe:       isProbe,
 	})
 	h.mu.Unlock()
 	h.next.ServeHTTP(w, r)
@@ -1417,15 +1424,15 @@ func generateLoopbackTestTLS(t *testing.T) (tls.Certificate, *x509.CertPool) {
 		t.Fatalf("GenerateKey: %v", err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "localhost"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		DNSNames:     []string{"localhost"},
-		IsCA:         true,
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:              []string{"localhost"},
+		IsCA:                  true,
 		BasicConstraintsValid: true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)

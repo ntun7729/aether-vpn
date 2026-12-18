@@ -273,15 +273,19 @@ func (ss *ServerSession) RecentConns() []ConnRecord {
 		case 2:
 			st = "BLOCKED"
 		}
+		tr, ctrlTr, ulTr, dlTr := r.snapshotTransports()
 		out = append(out, ConnRecord{
-			ID:        r.id,
-			Host:      r.host,
-			Port:      r.port,
-			Transport: r.transport,
-			Status:    st,
-			StartedAt: r.startedAt,
-			TxBytes:   r.txBytes.Load(),
-			RxBytes:   r.rxBytes.Load(),
+			ID:                r.id,
+			Host:              r.host,
+			Port:              r.port,
+			Transport:         tr,
+			ControlTransport:  ctrlTr,
+			UploadTransport:   ulTr,
+			DownloadTransport: dlTr,
+			Status:            st,
+			StartedAt:         r.startedAt,
+			TxBytes:           r.txBytes.Load(),
+			RxBytes:           r.rxBytes.Load(),
 		})
 	}
 	ss.recMu.Unlock()
@@ -345,6 +349,20 @@ func (ss *ServerSession) Close() error {
 	return nil
 }
 
+// ServerRequestCounters tracks authenticated HTTP/2 vs HTTP/3 data, split, and shadow-probe
+// requests observed by the server, allowing benchmarks to attribute data transfers without
+// interference from concurrent background probes.
+type ServerRequestCounters struct {
+	DataH2    uint64
+	DataH3    uint64
+	SplitULH2 uint64
+	SplitULH3 uint64
+	SplitDLH2 uint64
+	SplitDLH3 uint64
+	ProbeH2   uint64
+	ProbeH3   uint64
+}
+
 // Server terminates Aether-Spectra across BOTH Edge Mode (HTTP/3 & HTTP/2 rotating camouflage paths)
 // and Direct VPS Mode (Obfuscated Raw QUIC + REALITY Borrowed TLS 1.3 splice).
 type Server struct {
@@ -365,6 +383,15 @@ type Server struct {
 	archivedTx    atomic.Uint64
 	archivedRx    atomic.Uint64
 
+	reqDataH2    atomic.Uint64
+	reqDataH3    atomic.Uint64
+	reqSplitULH2 atomic.Uint64
+	reqSplitULH3 atomic.Uint64
+	reqSplitDLH2 atomic.Uint64
+	reqSplitDLH3 atomic.Uint64
+	reqProbeH2   atomic.Uint64
+	reqProbeH3   atomic.Uint64
+
 	directMu      sync.Mutex
 	directQTr     *quic.Transport
 	directQList   *quic.Listener
@@ -373,6 +400,23 @@ type Server struct {
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
+}
+
+// RequestCounters returns a consistent snapshot of authenticated data, split, and probe counts.
+func (sv *Server) RequestCounters() ServerRequestCounters {
+	if sv == nil {
+		return ServerRequestCounters{}
+	}
+	return ServerRequestCounters{
+		DataH2:    sv.reqDataH2.Load(),
+		DataH3:    sv.reqDataH3.Load(),
+		SplitULH2: sv.reqSplitULH2.Load(),
+		SplitULH3: sv.reqSplitULH3.Load(),
+		SplitDLH2: sv.reqSplitDLH2.Load(),
+		SplitDLH3: sv.reqSplitDLH3.Load(),
+		ProbeH2:   sv.reqProbeH2.Load(),
+		ProbeH3:   sv.reqProbeH3.Load(),
+	}
 }
 
 func NewServer(
@@ -584,13 +628,19 @@ func (sv *Server) handleHTTPStream(w http.ResponseWriter, r *http.Request, flush
 	}
 	flusher.Flush()
 
-	tr, _ := sess.activeProto.Load().(string)
+	if r.ProtoMajor >= 3 {
+		sv.reqDataH3.Add(1)
+	} else {
+		sv.reqDataH2.Add(1)
+	}
+	ctrlTr, _ := sess.activeProto.Load().(string)
 	rec := &connRecEntry{
-		id:        sess.streamSeq.Add(1),
-		host:      openReq.Addr.Host,
-		port:      openReq.Addr.Port,
-		transport: tr,
-		startedAt: time.Now().Unix(),
+		id:               sess.streamSeq.Add(1),
+		host:             openReq.Addr.Host,
+		port:             openReq.Addr.Port,
+		transport:        detectEdgeProto(r, isRealityDirect),
+		controlTransport: ctrlTr,
+		startedAt:        time.Now().Unix(),
 	}
 	sess.recordConn(rec)
 	sess.activeStreams.Add(1)
@@ -734,6 +784,11 @@ func (sv *Server) handleHTTPSplitUL(w http.ResponseWriter, r *http.Request, flus
 		sv.decoy(w, r)
 		return
 	}
+	if r.ProtoMajor >= 3 {
+		sv.reqSplitULH3.Add(1)
+	} else {
+		sv.reqSplitULH2.Add(1)
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -784,6 +839,11 @@ func (sv *Server) handleHTTPSplitDL(w http.ResponseWriter, r *http.Request, flus
 		sv.decoy(w, r)
 		return
 	}
+	if r.ProtoMajor >= 3 {
+		sv.reqSplitDLH3.Add(1)
+	} else {
+		sv.reqSplitDLH2.Add(1)
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -798,13 +858,16 @@ func (sv *Server) handleHTTPSplitDL(w http.ResponseWriter, r *http.Request, flus
 	pair := sv.getOrCreateSplitPair(openReq.SessionID, openReq.StreamSalt)
 	defer pair.teardown()
 
-	tr, _ := sess.activeProto.Load().(string)
+	ctrlTr, _ := sess.activeProto.Load().(string)
+	dlTr := detectEdgeProto(r, false)
 	rec := &connRecEntry{
-		id:        sess.streamSeq.Add(1),
-		host:      openReq.Addr.Host,
-		port:      openReq.Addr.Port,
-		transport: tr + "-split",
-		startedAt: time.Now().Unix(),
+		id:                sess.streamSeq.Add(1),
+		host:              openReq.Addr.Host,
+		port:              openReq.Addr.Port,
+		transport:         dlTr + "-split",
+		controlTransport:  ctrlTr,
+		downloadTransport: dlTr,
+		startedAt:         time.Now().Unix(),
 	}
 	sess.recordConn(rec)
 	sess.activeStreams.Add(1)
@@ -1419,6 +1482,11 @@ func (sv *Server) handleHTTPProbe(w http.ResponseWriter, r *http.Request, flushe
 	if !ok {
 		sv.decoy(w, r)
 		return
+	}
+	if r.ProtoMajor >= 3 {
+		sv.reqProbeH3.Add(1)
+	} else {
+		sv.reqProbeH2.Add(1)
 	}
 
 	reqBytes := DefaultShadowProbeBytes

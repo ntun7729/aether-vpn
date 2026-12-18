@@ -27,16 +27,10 @@ func (m *ClientManager) spectraEndpoint(ep carrier.Endpoint) carrier.Endpoint {
 	return ep
 }
 
-func (m *ClientManager) applySpectraRuntimeKnobs(ss *spectra.ClientSession) {
+func applySpectraRuntimeKnobsValues(ss *spectra.ClientSession, pm, mm, wp string, gm bool, rekeyMin int, spMode, cwndMode int32) {
 	if ss == nil {
 		return
 	}
-	m.mu.RLock()
-	pm := strings.TrimSpace(m.cfg.PaddingMode)
-	mm := strings.TrimSpace(m.cfg.MorphMode)
-	wp := strings.TrimSpace(m.cfg.WindowProfile)
-	gm := m.cfg.GamingMode
-	m.mu.RUnlock()
 	if pm == "" {
 		pm = "balanced"
 	}
@@ -52,13 +46,46 @@ func (m *ClientManager) applySpectraRuntimeKnobs(ss *spectra.ClientSession) {
 	}
 	ss.SetWindowProfile(wp)
 	ss.SetGamingMode(gm)
-	rekeyMin := int(m.rekeyIntervalMin.Load())
 	if rekeyMin < 0 {
 		rekeyMin = 0
 	}
 	ss.SetRekeyIntervalMin(rekeyMin)
-	ss.SetShadowProbeOverride(decodeFlagMode(m.shadowProbeMode.Load()))
-	ss.SetH2CWNDReuseOverride(decodeFlagMode(m.h2CWNDReuseMode.Load()))
+	ss.SetShadowProbeOverride(decodeFlagMode(spMode))
+	ss.SetH2CWNDReuseOverride(decodeFlagMode(cwndMode))
+}
+
+func (m *ClientManager) applySpectraRuntimeKnobs(ss *spectra.ClientSession) {
+	if ss == nil {
+		return
+	}
+	m.mu.RLock()
+	pm := strings.TrimSpace(m.cfg.PaddingMode)
+	mm := strings.TrimSpace(m.cfg.MorphMode)
+	wp := strings.TrimSpace(m.cfg.WindowProfile)
+	gm := m.cfg.GamingMode
+	rekeyMin := int(m.rekeyIntervalMin.Load())
+	spMode := m.shadowProbeMode.Load()
+	cwndMode := m.h2CWNDReuseMode.Load()
+	m.mu.RUnlock()
+	applySpectraRuntimeKnobsValues(ss, pm, mm, wp, gm, rekeyMin, spMode, cwndMode)
+}
+
+// applySpectraRuntimeKnobsLocked applies the latest manager overrides to ss while m.mu is held.
+// Caller MUST hold m.mu (write lock); this helper never reacquires m.mu.
+func (m *ClientManager) applySpectraRuntimeKnobsLocked(ss *spectra.ClientSession) {
+	if ss == nil {
+		return
+	}
+	applySpectraRuntimeKnobsValues(
+		ss,
+		strings.TrimSpace(m.cfg.PaddingMode),
+		strings.TrimSpace(m.cfg.MorphMode),
+		strings.TrimSpace(m.cfg.WindowProfile),
+		m.cfg.GamingMode,
+		int(m.rekeyIntervalMin.Load()),
+		m.shadowProbeMode.Load(),
+		m.h2CWNDReuseMode.Load(),
+	)
 }
 
 func (m *ClientManager) dialNewSpectraSession(ctx context.Context, ep carrier.Endpoint) (*spectra.ClientSession, error) {
@@ -121,43 +148,43 @@ func (m *ClientManager) spectraStatsSnapshot(ss *spectra.ClientSession) Stats {
 		}
 	}
 	return Stats{
-		SessionID:       fmt.Sprintf("%x", sid[:6]),
-		ActiveCarriers:  1,
-		ActiveStreams:   es.ActiveStreams,
-		TxBytes:         es.TxBytes,
-		RxBytes:         es.RxBytes,
-		RTTMs:           es.RTTMs,
-		JitterMs:        es.JitterMs,
-		Failovers:       es.Failovers,
-		Endpoint:        es.Endpoint,
-		Cipher:          es.Cipher,
-		ActiveTransport: es.Transport,
-		UDPMode:         es.UDPMode,
-		ZeroCopyActive:  es.ZeroCopyActive,
-		RealityActive:   es.RealityActive,
-		PQActive:        es.PQActive,
-		PQLevel:         pqLvl,
-		TranscriptBound: true,
-		ECHAccepted:     echAcc,
-		ECHOuterSNI:     echOuter,
-		HandshakeMs:     es.HandshakeMs,
-		ProtocolVersion: spectra.ProtocolVersion,
-		RatchetEpoch:    uint64(es.RatchetEpoch),
-		ZeroRTTUsed:     true,
-		WindowProfile:          es.WindowProfile,
-		WFQActive:              false,
-		ControlTransport:       es.Transport,
-		DataTransport:          es.DataTransport,
-		LastDataTransport:      es.LastDataTransport,
-		LastDataAtMs:           es.LastDataAtMs,
-		ActiveH3Streams:        es.ActiveH3Streams,
-		ActiveH2Streams:        es.ActiveH2Streams,
-		DataOpensH3:            es.DataOpensH3,
-		DataOpensH2:            es.DataOpensH2,
-		DataFallbacksToH2:      es.DataFallbacksToH2,
-		H3FallbackReason:       es.H3FallbackReason,
-		ResolvedOuterPolicy:    es.ResolvedOuterPolicy,
-		NetworkGeneration:      es.NetworkGeneration,
+		SessionID:               fmt.Sprintf("%x", sid[:6]),
+		ActiveCarriers:          1,
+		ActiveStreams:           es.ActiveStreams,
+		TxBytes:                 es.TxBytes,
+		RxBytes:                 es.RxBytes,
+		RTTMs:                   es.RTTMs,
+		JitterMs:                es.JitterMs,
+		Failovers:               es.Failovers,
+		Endpoint:                es.Endpoint,
+		Cipher:                  es.Cipher,
+		ActiveTransport:         es.Transport,
+		UDPMode:                 es.UDPMode,
+		ZeroCopyActive:          es.ZeroCopyActive,
+		RealityActive:           es.RealityActive,
+		PQActive:                es.PQActive,
+		PQLevel:                 pqLvl,
+		TranscriptBound:         true,
+		ECHAccepted:             echAcc,
+		ECHOuterSNI:             echOuter,
+		HandshakeMs:             es.HandshakeMs,
+		ProtocolVersion:         spectra.ProtocolVersion,
+		RatchetEpoch:            uint64(es.RatchetEpoch),
+		ZeroRTTUsed:             true,
+		WindowProfile:           es.WindowProfile,
+		WFQActive:               false,
+		ControlTransport:        es.Transport,
+		DataTransport:           es.DataTransport,
+		LastDataTransport:       es.LastDataTransport,
+		LastDataAtMs:            es.LastDataAtMs,
+		ActiveH3Streams:         es.ActiveH3Streams,
+		ActiveH2Streams:         es.ActiveH2Streams,
+		DataOpensH3:             es.DataOpensH3,
+		DataOpensH2:             es.DataOpensH2,
+		DataFallbacksToH2:       es.DataFallbacksToH2,
+		H3FallbackReason:        es.H3FallbackReason,
+		ResolvedOuterPolicy:     es.ResolvedOuterPolicy,
+		NetworkGeneration:       es.NetworkGeneration,
 		SplitUploadTransport:    es.SplitUploadTransport,
 		SplitDownloadTransport:  es.SplitDownloadTransport,
 		ShadowProbesStartedH3:   es.ShadowProbesStartedH3,
@@ -189,14 +216,17 @@ func (m *ClientManager) spectraRecentConnsSnapshot(ss *spectra.ClientSession) []
 			st = "CLOSED"
 		}
 		out = append(out, ConnRecord{
-			ID:        r.ID,
-			Host:      r.Host,
-			Port:      r.Port,
-			Transport: r.Transport,
-			Status:    st,
-			TxBytes:   r.TxBytes,
-			RxBytes:   r.RxBytes,
-			StartedAt: r.StartedAt,
+			ID:                r.ID,
+			Host:              r.Host,
+			Port:              r.Port,
+			Transport:         r.Transport,
+			ControlTransport:  r.ControlTransport,
+			UploadTransport:   r.UploadTransport,
+			DownloadTransport: r.DownloadTransport,
+			Status:            st,
+			TxBytes:           r.TxBytes,
+			RxBytes:           r.RxBytes,
+			StartedAt:         r.StartedAt,
 		})
 	}
 	return out

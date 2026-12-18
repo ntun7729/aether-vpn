@@ -178,20 +178,23 @@ type ClientManager struct {
 	autoHealIP        atomic.Bool
 	shadowProbeMode   atomic.Int32 // 0=inherit, 1=off, 2=on
 	h2CWNDReuseMode   atomic.Int32 // 0=inherit, 1=off, 2=on
-	autoHealing       atomic.Bool
-	autoHeals         atomic.Uint64
-	healedIP          atomic.Value // string
-	connRotateSec     atomic.Int64
-	pingIntervalSec   atomic.Int64
-	rekeyIntervalMin  atomic.Int64
-	chaffMode         atomic.Value // string: off | light | heavy
-	chaffWakeCh       chan struct{}
-	pathSeq           atomic.Uint64
-	hybridSeq         atomic.Uint64
-	inFlightDials     atomic.Int32
-	lastRoamNs        atomic.Int64
-	roaming           atomic.Bool
-	recoveringPrimary atomic.Bool
+	// Test-only barrier hooks invoked between dial snapshot and m.mu publication.
+	beforeInstallSpectraHook func(*spectra.ClientSession)
+	beforeInstallQuantaHook  func(*quanta.ClientSession)
+	autoHealing              atomic.Bool
+	autoHeals                atomic.Uint64
+	healedIP                 atomic.Value // string
+	connRotateSec            atomic.Int64
+	pingIntervalSec          atomic.Int64
+	rekeyIntervalMin         atomic.Int64
+	chaffMode                atomic.Value // string: off | light | heavy
+	chaffWakeCh              chan struct{}
+	pathSeq                  atomic.Uint64
+	hybridSeq                atomic.Uint64
+	inFlightDials            atomic.Int32
+	lastRoamNs               atomic.Int64
+	roaming                  atomic.Bool
+	recoveringPrimary        atomic.Bool
 
 	// Structured roaming transition state & generation fencing so clients (Android/UI)
 	// only report Connected after a matching new-path handshake confirms.
@@ -385,15 +388,13 @@ func (m *ClientManager) SetMorphMode(mode string) {
 	m.cfg.MorphMode = mode
 	s := m.sess
 	ps := m.phantomSess
-	qs := m.quantaSess
-	ss := m.spectraSess
+	if m.spectraSess != nil {
+		m.spectraSess.SetMorphMode(mode)
+	}
+	if m.quantaSess != nil {
+		m.quantaSess.SetMorphMode(mode)
+	}
 	m.mu.Unlock()
-	if ss != nil {
-		ss.SetMorphMode(mode)
-	}
-	if qs != nil {
-		qs.SetMorphMode(mode)
-	}
 	if ps != nil {
 		ps.SetMorphMode(mode)
 	}
@@ -468,42 +469,38 @@ func decodeFlagMode(mode int32) *bool {
 
 // SetShadowProbe toggles bounded internal adaptive H3/H2 shadow probing live.
 func (m *ClientManager) SetShadowProbe(enabled bool) {
+	v := enabled
+	m.mu.Lock()
 	if enabled {
 		m.shadowProbeMode.Store(2)
 	} else {
 		m.shadowProbeMode.Store(1)
 	}
-	v := enabled
-	m.mu.RLock()
-	ss := m.spectraSess
-	qs := m.quantaSess
-	m.mu.RUnlock()
-	if ss != nil {
-		ss.SetShadowProbeOverride(&v)
+	if m.spectraSess != nil {
+		m.spectraSess.SetShadowProbeOverride(&v)
 	}
-	if qs != nil {
-		qs.SetShadowProbeOverride(&v)
+	if m.quantaSess != nil {
+		m.quantaSess.SetShadowProbeOverride(&v)
 	}
+	m.mu.Unlock()
 }
 
 // SetH2CWNDReuse toggles idle clean-EOF H2 lane CWND reuse live.
 func (m *ClientManager) SetH2CWNDReuse(enabled bool) {
+	v := enabled
+	m.mu.Lock()
 	if enabled {
 		m.h2CWNDReuseMode.Store(2)
 	} else {
 		m.h2CWNDReuseMode.Store(1)
 	}
-	v := enabled
-	m.mu.RLock()
-	ss := m.spectraSess
-	qs := m.quantaSess
-	m.mu.RUnlock()
-	if ss != nil {
-		ss.SetH2CWNDReuseOverride(&v)
+	if m.spectraSess != nil {
+		m.spectraSess.SetH2CWNDReuseOverride(&v)
 	}
-	if qs != nil {
-		qs.SetH2CWNDReuseOverride(&v)
+	if m.quantaSess != nil {
+		m.quantaSess.SetH2CWNDReuseOverride(&v)
 	}
+	m.mu.Unlock()
 }
 
 // AutoHealCount returns how many times Silent Clean-IP Auto-Heal rotated to a healthier edge IP.
@@ -539,26 +536,20 @@ func (m *ClientManager) SetRekeyIntervalMin(min int) {
 	if v <= 0 {
 		v = -1
 	}
+	sMin := v
+	if sMin < 0 {
+		sMin = 0
+	}
+	m.mu.Lock()
 	m.rekeyIntervalMin.Store(int64(v))
-	m.mu.RLock()
 	s := m.sess
-	qs := m.quantaSess
-	ss := m.spectraSess
-	m.mu.RUnlock()
-	if ss != nil {
-		sMin := v
-		if sMin < 0 {
-			sMin = 0
-		}
-		ss.SetRekeyIntervalMin(sMin)
+	if m.spectraSess != nil {
+		m.spectraSess.SetRekeyIntervalMin(sMin)
 	}
-	if qs != nil {
-		qMin := v
-		if qMin < 0 {
-			qMin = 0
-		}
-		qs.SetRekeyIntervalMin(qMin)
+	if m.quantaSess != nil {
+		m.quantaSess.SetRekeyIntervalMin(sMin)
 	}
+	m.mu.Unlock()
 	if s != nil {
 		s.SetRekeyIntervalMin(v)
 	}
@@ -1340,15 +1331,13 @@ func (m *ClientManager) SetWindowProfile(profile string) {
 	m.cfg.WindowProfile = profile
 	s := m.sess
 	ps := m.phantomSess
-	qs := m.quantaSess
-	ss := m.spectraSess
+	if m.spectraSess != nil {
+		m.spectraSess.SetWindowProfile(profile)
+	}
+	if m.quantaSess != nil {
+		m.quantaSess.SetWindowProfile(profile)
+	}
 	m.mu.Unlock()
-	if ss != nil {
-		ss.SetWindowProfile(profile)
-	}
-	if qs != nil {
-		qs.SetWindowProfile(profile)
-	}
 	if ps != nil {
 		ps.SetWindowProfile(profile)
 	}
@@ -1377,16 +1366,14 @@ func (m *ClientManager) SetGamingMode(enabled bool) {
 	}
 	s := m.sess
 	ps := m.phantomSess
-	qs := m.quantaSess
-	ss := m.spectraSess
+	if m.spectraSess != nil {
+		m.spectraSess.SetGamingMode(enabled)
+		m.spectraSess.SetWindowProfile(wp)
+	}
+	if m.quantaSess != nil {
+		m.quantaSess.SetWindowProfile(wp)
+	}
 	m.mu.Unlock()
-	if ss != nil {
-		ss.SetGamingMode(enabled)
-		ss.SetWindowProfile(wp)
-	}
-	if qs != nil {
-		qs.SetWindowProfile(wp)
-	}
 	if ps != nil {
 		ps.SetWindowProfile(wp)
 	}
@@ -1425,15 +1412,13 @@ func (m *ClientManager) SetPaddingMode(mode string) {
 	m.cfg.PaddingMode = mode
 	s := m.sess
 	ps := m.phantomSess
-	qs := m.quantaSess
-	ss := m.spectraSess
+	if m.spectraSess != nil {
+		m.spectraSess.SetPaddingMode(mode)
+	}
+	if m.quantaSess != nil {
+		m.quantaSess.SetPaddingMode(mode)
+	}
 	m.mu.Unlock()
-	if ss != nil {
-		ss.SetPaddingMode(mode)
-	}
-	if qs != nil {
-		qs.SetPaddingMode(mode)
-	}
 	if ps != nil {
 		ps.SetPaddingMode(mode)
 	}
@@ -1641,6 +1626,9 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 			}
 			if serr == nil {
 				carrier.RecordNetworkTransportOutcome(ep.URL, "spectra", time.Since(t0).Milliseconds(), true)
+				if hook := m.beforeInstallSpectraHook; hook != nil {
+					hook(ss)
+				}
 				m.mu.Lock()
 				if m.closed.Load() {
 					m.mu.Unlock()
@@ -1651,6 +1639,7 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 				oldPS := m.phantomSess
 				oldQS := m.quantaSess
 				oldSS := m.spectraSess
+				m.applySpectraRuntimeKnobsLocked(ss)
 				m.sess = nil
 				m.phantomSess = nil
 				m.quantaSess = nil
@@ -1699,6 +1688,9 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 		if normTr == "quanta" {
 			qs, qerr := m.dialNewQuantaSession(ctx, ep)
 			if qerr == nil {
+				if hook := m.beforeInstallQuantaHook; hook != nil {
+					hook(qs)
+				}
 				m.mu.Lock()
 				if m.closed.Load() {
 					m.mu.Unlock()
@@ -1709,6 +1701,7 @@ func (m *ClientManager) connectAnyEndpoint(ctx context.Context) error {
 				oldPS := m.phantomSess
 				oldQS := m.quantaSess
 				oldSS := m.spectraSess
+				m.applyQuantaRuntimeKnobsLocked(qs)
 				m.sess = nil
 				m.phantomSess = nil
 				m.quantaSess = qs
@@ -2278,6 +2271,9 @@ func (m *ClientManager) failoverForWithOutcome(ctx context.Context, force bool, 
 		if normTr == "spectra" {
 			ss, serr := m.dialNewSpectraSession(ctx, ep)
 			if serr == nil {
+				if hook := m.beforeInstallSpectraHook; hook != nil {
+					hook(ss)
+				}
 				m.mu.Lock()
 				if m.closed.Load() {
 					m.mu.Unlock()
@@ -2288,6 +2284,7 @@ func (m *ClientManager) failoverForWithOutcome(ctx context.Context, force bool, 
 				oldPS := m.phantomSess
 				oldQS := m.quantaSess
 				oldSS := m.spectraSess
+				m.applySpectraRuntimeKnobsLocked(ss)
 				m.sess = nil
 				m.phantomSess = nil
 				m.quantaSess = nil
@@ -2326,6 +2323,9 @@ func (m *ClientManager) failoverForWithOutcome(ctx context.Context, force bool, 
 		if normTr == "quanta" {
 			qs, qerr := m.dialNewQuantaSession(ctx, ep)
 			if qerr == nil {
+				if hook := m.beforeInstallQuantaHook; hook != nil {
+					hook(qs)
+				}
 				m.mu.Lock()
 				if m.closed.Load() {
 					m.mu.Unlock()
@@ -2336,6 +2336,7 @@ func (m *ClientManager) failoverForWithOutcome(ctx context.Context, force bool, 
 				oldPS := m.phantomSess
 				oldQS := m.quantaSess
 				oldSS := m.spectraSess
+				m.applyQuantaRuntimeKnobsLocked(qs)
 				m.sess = nil
 				m.phantomSess = nil
 				m.quantaSess = qs
@@ -2834,6 +2835,9 @@ func (m *ClientManager) watchdogLoop() {
 						if normTr == "spectra" {
 							newSS, serr := m.dialNewSpectraSession(ctx, prim)
 							if serr == nil {
+								if hook := m.beforeInstallSpectraHook; hook != nil {
+									hook(newSS)
+								}
 								m.mu.Lock()
 								if m.closed.Load() || m.epIndex == 0 {
 									m.mu.Unlock()
@@ -2844,6 +2848,7 @@ func (m *ClientManager) watchdogLoop() {
 								oldP := m.phantomSess
 								oldQ := m.quantaSess
 								oldSS := m.spectraSess
+								m.applySpectraRuntimeKnobsLocked(newSS)
 								m.sess = nil
 								m.phantomSess = nil
 								m.quantaSess = nil
@@ -2877,6 +2882,9 @@ func (m *ClientManager) watchdogLoop() {
 						if normTr == "quanta" {
 							newQ, qerr := m.dialNewQuantaSession(ctx, prim)
 							if qerr == nil {
+								if hook := m.beforeInstallQuantaHook; hook != nil {
+									hook(newQ)
+								}
 								m.mu.Lock()
 								if m.closed.Load() || m.epIndex == 0 {
 									m.mu.Unlock()
@@ -2887,6 +2895,7 @@ func (m *ClientManager) watchdogLoop() {
 								oldP := m.phantomSess
 								oldQ := m.quantaSess
 								oldSS := m.spectraSess
+								m.applyQuantaRuntimeKnobsLocked(newQ)
 								m.sess = nil
 								m.phantomSess = nil
 								m.quantaSess = newQ

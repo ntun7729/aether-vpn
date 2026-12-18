@@ -189,15 +189,19 @@ func (ss *ServerSession) RecentConns() []ConnRecord {
 		case 2:
 			st = "BLOCKED"
 		}
+		tr, ctrlTr, ulTr, dlTr := r.snapshotTransports()
 		out = append(out, ConnRecord{
-			ID:        r.id,
-			Host:      r.host,
-			Port:      r.port,
-			Transport: r.transport,
-			Status:    st,
-			StartedAt: r.startedAt,
-			TxBytes:   r.txBytes.Load(),
-			RxBytes:   r.rxBytes.Load(),
+			ID:                r.id,
+			Host:              r.host,
+			Port:              r.port,
+			Transport:         tr,
+			ControlTransport:  ctrlTr,
+			UploadTransport:   ulTr,
+			DownloadTransport: dlTr,
+			Status:            st,
+			StartedAt:         r.startedAt,
+			TxBytes:           r.txBytes.Load(),
+			RxBytes:           r.rxBytes.Load(),
 		})
 	}
 	ss.recMu.Unlock()
@@ -242,6 +246,19 @@ func (ss *ServerSession) Close() error {
 	return nil
 }
 
+// ServerRequestCounters tracks authenticated HTTP/2 vs HTTP/3 data, split, and shadow-probe
+// requests observed by the Quanta server.
+type ServerRequestCounters struct {
+	DataH2    uint64
+	DataH3    uint64
+	SplitULH2 uint64
+	SplitULH3 uint64
+	SplitDLH2 uint64
+	SplitDLH3 uint64
+	ProbeH2   uint64
+	ProbeH3   uint64
+}
+
 // Server terminates Aether-Quanta 1:1 Zero-Mux streams on /q (and TOTP /q) over HTTP/3 or HTTP/2.
 type Server struct {
 	psk         []byte
@@ -260,8 +277,34 @@ type Server struct {
 	archivedTx atomic.Uint64
 	archivedRx atomic.Uint64
 
+	reqDataH2    atomic.Uint64
+	reqDataH3    atomic.Uint64
+	reqSplitULH2 atomic.Uint64
+	reqSplitULH3 atomic.Uint64
+	reqSplitDLH2 atomic.Uint64
+	reqSplitDLH3 atomic.Uint64
+	reqProbeH2   atomic.Uint64
+	reqProbeH3   atomic.Uint64
+
 	stopCh   chan struct{}
 	stopOnce sync.Once
+}
+
+// RequestCounters returns a snapshot of authenticated Quanta data, split, and probe counts.
+func (sv *Server) RequestCounters() ServerRequestCounters {
+	if sv == nil {
+		return ServerRequestCounters{}
+	}
+	return ServerRequestCounters{
+		DataH2:    sv.reqDataH2.Load(),
+		DataH3:    sv.reqDataH3.Load(),
+		SplitULH2: sv.reqSplitULH2.Load(),
+		SplitULH3: sv.reqSplitULH3.Load(),
+		SplitDLH2: sv.reqSplitDLH2.Load(),
+		SplitDLH3: sv.reqSplitDLH3.Load(),
+		ProbeH2:   sv.reqProbeH2.Load(),
+		ProbeH3:   sv.reqProbeH3.Load(),
+	}
 }
 
 // NewServer constructs a Quanta exit server handler.
@@ -681,16 +724,19 @@ func (sv *Server) handleDataStream(w http.ResponseWriter, r *http.Request, flush
 	}
 	flusher.Flush()
 
-	tr := "quanta-h3"
-	if v, ok := matchedSess.activeProto.Load().(string); ok && v != "" {
-		tr = v
+	if r.ProtoMajor >= 3 {
+		sv.reqDataH3.Add(1)
+	} else {
+		sv.reqDataH2.Add(1)
 	}
+	ctrlTr, _ := matchedSess.activeProto.Load().(string)
 	rec := &connRecEntry{
-		id:        matchedSess.streamSeq.Add(1),
-		host:      addr.Host,
-		port:      addr.Port,
-		transport: tr,
-		startedAt: time.Now().Unix(),
+		id:               matchedSess.streamSeq.Add(1),
+		host:             addr.Host,
+		port:             addr.Port,
+		transport:        detectQuantaProto(r),
+		controlTransport: ctrlTr,
+		startedAt:        time.Now().Unix(),
 	}
 	matchedSess.recordConn(rec)
 	matchedSess.activeStreams.Add(1)
@@ -790,6 +836,11 @@ func (sv *Server) handleProbeStream(w http.ResponseWriter, r *http.Request, flus
 	if serr != nil {
 		sv.decoy(w, r)
 		return
+	}
+	if r.ProtoMajor >= 3 {
+		sv.reqProbeH3.Add(1)
+	} else {
+		sv.reqProbeH2.Add(1)
 	}
 
 	reqBytes := DefaultShadowProbeBytes
@@ -982,6 +1033,11 @@ func (sv *Server) handleSplitDataUL(w http.ResponseWriter, r *http.Request, flus
 		sv.decoy(w, r)
 		return
 	}
+	if r.ProtoMajor >= 3 {
+		sv.reqSplitULH3.Add(1)
+	} else {
+		sv.reqSplitULH2.Add(1)
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -1030,6 +1086,11 @@ func (sv *Server) handleSplitDataDL(w http.ResponseWriter, r *http.Request, flus
 		sv.decoy(w, r)
 		return
 	}
+	if r.ProtoMajor >= 3 {
+		sv.reqSplitDLH3.Add(1)
+	} else {
+		sv.reqSplitDLH2.Add(1)
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -1042,16 +1103,16 @@ func (sv *Server) handleSplitDataDL(w http.ResponseWriter, r *http.Request, flus
 	pair := sv.getOrCreateSplitPair(sid, salt)
 	defer pair.teardown()
 
-	tr := "quanta-h3"
-	if v, ok := matchedSess.activeProto.Load().(string); ok && v != "" {
-		tr = v
-	}
+	ctrlTr, _ := matchedSess.activeProto.Load().(string)
+	dlTr := detectQuantaProto(r)
 	rec := &connRecEntry{
-		id:        matchedSess.streamSeq.Add(1),
-		host:      addr.Host,
-		port:      addr.Port,
-		transport: tr + "-split",
-		startedAt: time.Now().Unix(),
+		id:                matchedSess.streamSeq.Add(1),
+		host:              addr.Host,
+		port:              addr.Port,
+		transport:         dlTr + "-split",
+		controlTransport:  ctrlTr,
+		downloadTransport: dlTr,
+		startedAt:         time.Now().Unix(),
 	}
 	matchedSess.recordConn(rec)
 	matchedSess.activeStreams.Add(1)
