@@ -408,3 +408,128 @@ func TestShadowProbeDeferredDuringActiveBulkFlushesOnIdle(t *testing.T) {
 	}
 	t.Fatalf("expected completed deferred probe metrics, got %+v", cs.EdgeMetrics())
 }
+
+func TestH2CWNDReuseDefaultOffAndCleanEOFOnly(t *testing.T) {
+	if H2CWNDReuseEnabled() {
+		t.Fatal("expected H2CWNDReuseEnabled() to be false by default")
+	}
+	prev := H2CWNDReuseEnabled()
+	SetH2CWNDReuseEnabled(true)
+	t.Cleanup(func() { SetH2CWNDReuseEnabled(prev) })
+
+	psk := []byte("spectra-h2-cwnd-reuse-test-psk-0123456789")
+	srv := NewServer(psk, nil, nil, nil, nil, nil)
+	defer srv.Close()
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetHTTP1(true)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	ts := httptest.NewUnstartedServer(srv)
+	ts.Config.Protocols = h2cProtocols
+	ts.Start()
+	defer ts.Close()
+
+	ep := carrier.Endpoint{
+		Name:        "cwnd-reuse",
+		URL:         ts.URL + "/ws/sync",
+		Transport:   "spectra",
+		SpectraMode: "edge",
+		OuterPolicy: "require_h2",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cs, err := DialSession(ctx, ep, HandshakeConfig{
+		PSK:      psk,
+		CipherID: acrypto.CipherXChaCha20,
+		PQLevel:  "768",
+	}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer cs.Close()
+
+	// Ensure lanes 0 and 1 are warm.
+	w0 := make(chan struct{})
+	w1 := make(chan struct{})
+	carrier.PrewarmSharedH2Lane(ep, cs.host, cs.port, cs.isCleartext, 2*time.Second, MaxStreamsPerSharedConn, 0, func() { close(w0) })
+	carrier.PrewarmSharedH2Lane(ep, cs.host, cs.port, cs.isCleartext, 2*time.Second, MaxStreamsPerSharedConn, 1, func() { close(w1) })
+	<-w0
+	<-w1
+
+	// Clean-EOF bulk stream on lane 1 -> subsequent idle picks must reuse lane 1.
+	stClean := &Stream{clientSess: cs, laneIdx: -1}
+	stClean.attachLane(false, 1)
+	stClean.trackStreamIO(300 * 1024)
+	stClean.cleanEOF.Store(true)
+	stClean.detachLane()
+
+	for i := 0; i < 4; i++ {
+		if got := cs.pickAdaptiveH2Lane(); got != 1 {
+			t.Fatalf("iter %d after clean-EOF bulk on lane 1: got lane %d, want 1", i, got)
+		}
+	}
+
+	// Aborted (!cleanEOF) bulk stream on lane 1 -> clears reuse preference (returns to round-robin rotation).
+	stAbort := &Stream{clientSess: cs, laneIdx: -1}
+	stAbort.attachLane(false, 1)
+	stAbort.trackStreamIO(300 * 1024)
+	stAbort.detachLane() // cleanEOF stays false
+
+	if cs.h2WarmCWNDAtNs.Load() != 0 {
+		t.Fatal("expected !cleanEOF bulk detach to clear h2WarmCWNDAtNs reuse preference")
+	}
+	seenOther := false
+	for i := 0; i < 4; i++ {
+		if cs.pickAdaptiveH2Lane() != 1 {
+			seenOther = true
+		}
+	}
+	if !seenOther {
+		t.Fatal("expected round-robin rotation away from lane 1 after !cleanEOF bulk abort")
+	}
+
+	// Roaming must also clear CWND reuse preference.
+	stClean2 := &Stream{clientSess: cs, laneIdx: -1}
+	stClean2.attachLane(false, 1)
+	stClean2.trackStreamIO(300 * 1024)
+	stClean2.cleanEOF.Store(true)
+	stClean2.detachLane()
+	cs.resetRoamGeneration()
+	if cs.h2WarmCWNDAtNs.Load() != 0 {
+		t.Fatal("expected resetRoamGeneration to clear h2WarmCWNDAtNs")
+	}
+}
+
+func TestShadowProbeFallbackDefersDuringFastTransfer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := carrier.NewHybridTransportBrain()
+	b.RecordThroughputForGen(0, true, 10*1024*1024, time.Second) // ~84 Mbps (fast!)
+
+	cs := &ClientSession{
+		ctx:         ctx,
+		cancel:      cancel,
+		hybridBrain: b,
+	}
+	cs.activeStreams.Store(1)
+	cs.probeMu.Lock()
+	cs.probePending = true
+	cs.probePendingGen = 0
+	cs.probePendingH3 = false
+	cs.probePendingSince = time.Now().Add(-3 * time.Second) // < shadowProbeDeferMax (10s)
+	cs.probeMu.Unlock()
+
+	// Forced fallback while H3 is cruising at ~84 Mbps must keep deferring.
+	cs.flushPendingShadowProbe(true)
+	cs.probeMu.Lock()
+	stillPending := cs.probePending
+	tmr := cs.probePendingTimer
+	cs.probePendingTimer = nil
+	cs.probeMu.Unlock()
+	if tmr != nil {
+		tmr.Stop()
+	}
+	if !stillPending {
+		t.Fatal("expected fallback timer to keep deferring while active transfer is cruising >=20 Mbps")
+	}
+}

@@ -18,13 +18,17 @@ import (
 const (
 	shadowProbeTimeout       = 2500 * time.Millisecond
 	shadowProbeDeferFallback = 2500 * time.Millisecond
+	shadowProbeDeferMax      = 10 * time.Second
+	shadowProbeFastMbps      = 20.0
 	shadowProbeWarmupBytes   = 128 * 1024
 	shadowProbeMidBytes      = 256 * 1024
+	h2CWNDReuseTTL           = 10 * time.Second
 )
 
 var (
 	shadowProbeEnabled atomic.Bool
 	shadowProbeBytes   atomic.Int32
+	h2CWNDReuseEnabled atomic.Bool
 )
 
 func parseEnvBool(raw string) bool {
@@ -37,6 +41,19 @@ func init() {
 	if parseEnvBool(os.Getenv("AETHER_SPECTRA_SHADOW_PROBE")) || parseEnvBool(os.Getenv("AETHER_SHADOW_PROBE")) {
 		shadowProbeEnabled.Store(true)
 	}
+	if parseEnvBool(os.Getenv("AETHER_H2_CWND_REUSE")) {
+		h2CWNDReuseEnabled.Store(true)
+	}
+}
+
+// SetH2CWNDReuseEnabled toggles the opt-in idle clean-EOF H2 CWND reuse experiment (disabled by default).
+func SetH2CWNDReuseEnabled(enabled bool) {
+	h2CWNDReuseEnabled.Store(enabled)
+}
+
+// H2CWNDReuseEnabled reports whether opt-in idle clean-EOF H2 CWND reuse is enabled.
+func H2CWNDReuseEnabled() bool {
+	return h2CWNDReuseEnabled.Load()
 }
 
 // SetShadowProbeEnabled toggles the opt-in bounded internal shadow-probe experiment (disabled by default).
@@ -113,6 +130,7 @@ func (s *ClientSession) startShadowProbe(gen uint64, probeH3 bool) {
 		s.probePending = true
 		s.probePendingGen = gen
 		s.probePendingH3 = probeH3
+		s.probePendingSince = time.Now()
 		s.probePendingTimer = time.AfterFunc(shadowProbeDeferFallback, func() {
 			s.flushPendingShadowProbe(true)
 		})
@@ -141,6 +159,18 @@ func (s *ClientSession) flushPendingShadowProbe(force bool) {
 	}
 	gen := s.probePendingGen
 	probeH3 := s.probePendingH3
+	// When the fallback timer fires while a stream is still actively cruising fast (>=20 Mbps),
+	// keep deferring up to shadowProbeDeferMax (10s) so healthy multi-second downloads finish
+	// without radio contention. Slow/stalled transfers (<20 Mbps) still trigger at 2.5s.
+	if force && (s.activeStreams.Load() > 0 || s.activeBulkCount() > 0) && time.Since(s.probePendingSince) < shadowProbeDeferMax {
+		if mbps, ok := s.hybridBrain.LastMbpsForGen(gen, !probeH3); ok && mbps >= shadowProbeFastMbps {
+			s.probePendingTimer = time.AfterFunc(shadowProbeDeferFallback, func() {
+				s.flushPendingShadowProbe(true)
+			})
+			s.probeMu.Unlock()
+			return
+		}
+	}
 	s.probePending = false
 	tmr := s.probePendingTimer
 	s.probePendingTimer = nil

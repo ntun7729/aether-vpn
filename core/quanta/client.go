@@ -191,6 +191,7 @@ type ClientSession struct {
 	probePending            bool
 	probePendingGen         uint64
 	probePendingH3          bool
+	probePendingSince       time.Time
 	probePendingTimer       *time.Timer
 	shadowProbesStartedH3   atomic.Uint64
 	shadowProbesStartedH2   atomic.Uint64
@@ -960,7 +961,7 @@ func (s *ClientSession) pickAdaptiveH2Lane() int {
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
 	active := s.activeStreams.Load()
 	nowNs := time.Now().UnixNano()
-	if (!warm2 || !warm3) && (active >= 1 || h2Bulk > 0) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
+	if (!warm2 || !warm3) && (h2Bulk > 0 || active >= 2) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
 		s.lastH2WarmNs.Store(nowNs)
 		var rem atomic.Int32
 		rem.Store(2)

@@ -244,7 +244,10 @@ type ClientSession struct {
 	probePending      bool
 	probePendingGen   uint64
 	probePendingH3    bool
+	probePendingSince time.Time
 	probePendingTimer *time.Timer
+	h2WarmCWNDLane    atomic.Int32
+	h2WarmCWNDAtNs    atomic.Int64
 
 	// Direct VPS QUIC state
 	directMu      sync.RWMutex
@@ -1638,7 +1641,7 @@ func (s *ClientSession) pickAdaptiveH2LaneFor(ep carrier.Endpoint, host, port st
 	h2Bulk := s.h2LaneBulk[0].Load() + s.h2LaneBulk[1].Load() + s.h2LaneBulk[2].Load() + s.h2LaneBulk[3].Load()
 	active := s.activeStreams.Load()
 	nowNs := time.Now().UnixNano()
-	if (!warm2 || !warm3) && (active >= 1 || h2Bulk > 0) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
+	if (!warm2 || !warm3) && (h2Bulk > 0 || active >= 2) && nowNs-s.lastH2WarmNs.Load() >= int64(5*time.Second) && s.h2Warming.CompareAndSwap(false, true) {
 		s.lastH2WarmNs.Store(nowNs)
 		var rem atomic.Int32
 		rem.Store(2)
@@ -1658,6 +1661,19 @@ func (s *ClientSession) pickAdaptiveH2LaneFor(ep carrier.Endpoint, host, port st
 		warm1 || !warm0 || s.h2LaneStreams[0].Load() > 0 || s.h2LaneBulk[0].Load() > 0,
 		warm2 || h2Bulk > 0 || active >= 2,
 		warm3 || h2Bulk > 0 || active >= 3,
+	}
+	// Opt-in clean-EOF CWND reuse (AETHER_H2_CWND_REUSE, default OFF): when all candidate lanes are
+	// idle, reuse the most recently warmed clean-EOF bulk H2 lane so sequential downloads skip
+	// cold IW10 slow-start. Aborted/!cleanEOF streams are NOT penalized; they simply keep the
+	// existing round-robin tie-breaker below to dodge draining SO_SNDBUF queues.
+	if h2CWNDReuseEnabled.Load() && h2Bulk == 0 {
+		if lastAt := s.h2WarmCWNDAtNs.Load(); lastAt > 0 && nowNs-lastAt <= int64(h2CWNDReuseTTL) {
+			wl := int(s.h2WarmCWNDLane.Load())
+			warms := [4]bool{warm0, warm1, warm2, warm3}
+			if wl >= 0 && wl < 4 && cands[wl] && warms[wl] && s.h2LaneStreams[wl].Load() == 0 && s.h2LaneBulk[wl].Load() == 0 {
+				return wl
+			}
+		}
 	}
 	// Rotate tie-breaking start index across lanes so sequential post-seek requests avoid just-aborted TCP queues.
 	start := int(s.h2LaneRR.Add(1) % 4)
@@ -2682,6 +2698,7 @@ var ErrDirectRedialRequired = errors.New("spectra: direct mode requires session 
 func (s *ClientSession) resetRoamGeneration() {
 	newGen := s.netGen.Add(1)
 	s.rttPingSeen.Store(false)
+	s.h2WarmCWNDAtNs.Store(0)
 	s.cancelShadowProbe()
 	s.splitUploadConfirmed.Store(false)
 	s.splitDownloadConfirmed.Store(false)

@@ -698,6 +698,14 @@ func (st *Stream) detachLane() {
 			st.clientSess.h2LaneStreams[st.laneIdx].Add(-1)
 			if st.laneBulk {
 				st.clientSess.h2LaneBulk[st.laneIdx].Add(-1)
+				if !st.clientSess.realityActive {
+					if st.cleanEOF.Load() {
+						st.clientSess.h2WarmCWNDLane.Store(int32(st.laneIdx))
+						st.clientSess.h2WarmCWNDAtNs.Store(time.Now().UnixNano())
+					} else if st.clientSess.h2WarmCWNDLane.Load() == int32(st.laneIdx) {
+						st.clientSess.h2WarmCWNDAtNs.Store(0)
+					}
+				}
 			}
 		}
 		st.laneIdx = -1

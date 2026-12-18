@@ -118,6 +118,7 @@ func TestAutoBenchFast(t *testing.T) {
 	profile := os.Getenv("BENCH_PROFILE")
 	shadowOn := os.Getenv("AETHER_SPECTRA_SHADOW_PROBE") == "1"
 	SetShadowProbeEnabled(shadowOn)
+	SetH2CWNDReuseEnabled(os.Getenv("AETHER_H2_CWND_REUSE") == "1")
 
 	psk := []byte("fast-auto-bench-psk-0123456789abcdef")
 	chunk := make([]byte, 32*1024)
@@ -240,6 +241,10 @@ func TestAutoBenchFast(t *testing.T) {
 				cur.DataOpensH2-old.DataOpensH2, cur.DataOpensH3-old.DataOpensH3)
 		}
 		el := time.Since(t0)
+		// Drain trailing EOF frame (matching io.Copy/io.ReadAll) so cleanEOF is accurately recorded.
+		var eofBuf [1]byte
+		_ = st.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		_, _ = st.Read(eofBuf[:])
 		_ = st.Close()
 		cur := cs.EdgeMetrics()
 		dH2 := cur.DataOpensH2 - old.DataOpensH2
@@ -368,6 +373,7 @@ tc filter add dev lo protocol ip parent 1:0 prio 4 u32 match ip protocol 17 0xff
         + tc_setup
         + f"BENCH_PORT=19443 BENCH_PROFILE={name} BENCH_BYTES={nbytes} BENCH_FILES={nfiles} "
         + f"BENCH_GAP_MS={gap_ms} BENCH_POLICY={policy} AETHER_SPECTRA_SHADOW_PROBE={flag} "
+        + f"AETHER_H2_CWND_REUSE={os.environ.get('AETHER_H2_CWND_REUSE', '0')} "
         + f"{testbin} -test.v -test.run '^TestAutoBenchFast$' -test.timeout 90s"
     )
     res = subprocess.run(["unshare", "-rn", "bash", "-c", cmd], capture_output=True, text=True)
@@ -398,7 +404,10 @@ def main():
     ap.add_argument("--jobs", type=int, default=4, help="Parallel isolated network namespaces (default 4)")
     ap.add_argument("--gap-ms", type=int, default=50, help="Pause between sequential downloads in ms")
     ap.add_argument("--only", default="", help="Comma-separated profile substring filter")
+    ap.add_argument("--cwnd-reuse", action="store_true", help="Enable opt-in AETHER_H2_CWND_REUSE=1")
     args = ap.parse_args()
+    if args.cwnd_reuse:
+        os.environ["AETHER_H2_CWND_REUSE"] = "1"
 
     seeds = [101] if args.preset == "quick" else [101, 202, 303]
     mb = 1024 * 1024

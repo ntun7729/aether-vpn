@@ -20,6 +20,8 @@ const (
 	MaxShadowProbeBytes      = 512 * 1024
 	shadowProbeTimeout       = 2500 * time.Millisecond
 	shadowProbeDeferFallback = 2500 * time.Millisecond
+	shadowProbeDeferMax      = 10 * time.Second
+	shadowProbeFastMbps      = 20.0
 	shadowProbeWarmupBytes   = 128 * 1024
 	shadowProbeMidBytes      = 256 * 1024
 )
@@ -101,6 +103,7 @@ func (s *ClientSession) startShadowProbe(gen uint64, probeH3 bool) {
 		s.probePending = true
 		s.probePendingGen = gen
 		s.probePendingH3 = probeH3
+		s.probePendingSince = time.Now()
 		s.probePendingTimer = time.AfterFunc(shadowProbeDeferFallback, func() {
 			s.flushPendingShadowProbe(true)
 		})
@@ -129,6 +132,15 @@ func (s *ClientSession) flushPendingShadowProbe(force bool) {
 	}
 	gen := s.probePendingGen
 	probeH3 := s.probePendingH3
+	if force && (s.activeStreams.Load() > 0 || s.activeBulkCount() > 0) && time.Since(s.probePendingSince) < shadowProbeDeferMax {
+		if mbps, ok := s.hybridBrain.LastMbpsForGen(gen, !probeH3); ok && mbps >= shadowProbeFastMbps {
+			s.probePendingTimer = time.AfterFunc(shadowProbeDeferFallback, func() {
+				s.flushPendingShadowProbe(true)
+			})
+			s.probeMu.Unlock()
+			return
+		}
+	}
 	s.probePending = false
 	tmr := s.probePendingTimer
 	s.probePendingTimer = nil

@@ -376,6 +376,22 @@ func (b *HybridTransportBrain) FinishShadowProbeForGen(gen uint64) {
 	b.mu.Unlock()
 }
 
+// LastMbpsForGen returns the most recent smoothed throughput (Mbps) recorded for isH3 in gen.
+func (b *HybridTransportBrain) LastMbpsForGen(gen uint64, isH3 bool) (float64, bool) {
+	if b == nil {
+		return 0, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if gen != b.gen {
+		return 0, false
+	}
+	if isH3 {
+		return b.h3Mbps, b.h3Samples > 0
+	}
+	return b.h2Mbps, b.h2Samples > 0
+}
+
 func (b *HybridTransportBrain) RecordError(isH3 bool) {
 	b.RecordErrorForGen(b.Generation(), isH3)
 }
