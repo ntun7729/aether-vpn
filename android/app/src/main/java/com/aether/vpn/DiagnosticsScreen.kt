@@ -106,15 +106,53 @@ data class ProtoRankItem(
     val error: String
 )
 
-private data class ConnInspectItem(
+data class ConnInspectItem(
     val id: Long,
     val host: String,
     val port: Int,
     val transport: String,
+    val controlTransport: String = "",
+    val uploadTransport: String = "",
+    val downloadTransport: String = "",
     val status: String,
     val txBytes: Long,
     val rxBytes: Long
 )
+
+fun parseConnectionsJson(raw: String): List<ConnInspectItem> {
+    if (raw.isBlank()) return emptyList()
+    return try {
+        val arr = JSONArray(raw)
+        List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            ConnInspectItem(
+                id = o.optLong("id"),
+                host = o.optNonNullString("host", ""),
+                port = o.optInt("port", 0),
+                transport = o.optNonNullString("transport", ""),
+                controlTransport = o.optNonNullString("control_transport", ""),
+                uploadTransport = o.optNonNullString("upload_transport", ""),
+                downloadTransport = o.optNonNullString("download_transport", ""),
+                status = o.optNonNullString("status", "OPEN"),
+                txBytes = o.optLong("tx_bytes", 0L),
+                rxBytes = o.optLong("rx_bytes", 0L)
+            )
+        }
+    } catch (_: Throwable) {
+        emptyList()
+    }
+}
+
+fun formatConnInspectTransport(conn: ConnInspectItem): String {
+    val base = conn.transport.trim().uppercase(Locale.US).ifBlank { "PENDING" }
+    val ul = conn.uploadTransport.trim().uppercase(Locale.US)
+    val dl = conn.downloadTransport.trim().uppercase(Locale.US)
+    return when {
+        ul.isNotEmpty() && dl.isNotEmpty() && ul != dl -> "↑$ul · ↓$dl"
+        ul.isNotEmpty() && dl.isNotEmpty() -> ul
+        else -> base
+    }
+}
 
 data class SecurityCheckState(
     val ok: Boolean = false,
@@ -262,20 +300,7 @@ fun DiagnosticsSubScreen(
             while (true) {
                 val parsedConns = withContext(Dispatchers.IO) {
                     try {
-                        val raw = Aethermobile.getConnectionsJSON()
-                        val arr = JSONArray(raw)
-                        List(arr.length()) { i ->
-                            val o = arr.getJSONObject(i)
-                            ConnInspectItem(
-                                id = o.optLong("id"),
-                                host = o.optNonNullString("host", ""),
-                                port = o.optInt("port", 0),
-                                transport = o.optNonNullString("transport", ""),
-                                status = o.optNonNullString("status", "OPEN"),
-                                txBytes = o.optLong("tx_bytes", 0L),
-                                rxBytes = o.optLong("rx_bytes", 0L)
-                            )
-                        }
+                        parseConnectionsJson(Aethermobile.getConnectionsJSON())
                     } catch (_: Throwable) {
                         emptyList()
                     }
@@ -916,7 +941,7 @@ fun DiagnosticsSubScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${conn.transport.uppercase(Locale.US).ifBlank { "MUX" }} · ↓${diagFmtBytes(conn.rxBytes)} ↑${diagFmtBytes(conn.txBytes)}",
+                                        text = "${formatConnInspectTransport(conn)} · ↓${diagFmtBytes(conn.rxBytes)} ↑${diagFmtBytes(conn.txBytes)}",
                                         fontSize = 9.5.sp,
                                         fontFamily = FontFamily.Monospace,
                                         color = palette.textDim,

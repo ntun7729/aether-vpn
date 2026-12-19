@@ -271,6 +271,69 @@ fun normalizeTransport(raw: String, allowBlank: Boolean = false): String {
     }
 }
 
+fun normalizeUiStyleKey(raw: String?): String = when (raw?.trim()?.lowercase(Locale.US)) {
+    "bloom" -> "bloom"
+    "horizon" -> "horizon"
+    "legacy" -> "legacy"
+    else -> "bloom"
+}
+
+/**
+ * Resolves the effective device-local UI style from stored preferences on load:
+ * - Preserves existing `use_legacy_ui == true` installations as `"legacy"` when `ui_style` is absent.
+ * - Defaults non-legacy installations to `"bloom"`.
+ * - Avoids contradictory flags when both keys exist.
+ */
+fun resolveLoadedUiStyle(storedUiStyle: String?, storedUseLegacyUi: Boolean): String {
+    val clean = storedUiStyle?.trim()?.lowercase(Locale.US).orEmpty()
+    return when (clean) {
+        "bloom", "horizon", "legacy" -> clean
+        else -> if (storedUseLegacyUi) "legacy" else "bloom"
+    }
+}
+
+fun resolveUiStylePreference(uiStyle: String?, useLegacyUi: Boolean): String {
+    val clean = uiStyle?.trim()?.lowercase(Locale.US).orEmpty()
+    if (useLegacyUi && clean != "bloom" && clean != "horizon") return "legacy"
+    if (useLegacyUi && clean == "legacy") return "legacy"
+    if (clean == "horizon" && !useLegacyUi) return "horizon"
+    if (clean == "bloom" && !useLegacyUi) return "bloom"
+    return if (useLegacyUi) "legacy" else "bloom"
+}
+
+fun decodeRouteArtOverrides(raw: String?): Map<String, String> {
+    val clean = raw?.trim().orEmpty()
+    if (clean.isEmpty()) return emptyMap()
+    return try {
+        val j = JSONObject(clean)
+        val out = linkedMapOf<String, String>()
+        val keys = j.keys()
+        while (keys.hasNext()) {
+            val k = keys.next().trim()
+            val v = j.optNonNullString(k, "").trim().lowercase(Locale.US)
+            if (k.isNotEmpty() && v.isNotEmpty()) {
+                out[k] = v
+            }
+        }
+        out
+    } catch (_: Throwable) {
+        emptyMap()
+    }
+}
+
+fun encodeRouteArtOverrides(overrides: Map<String, String>): String {
+    if (overrides.isEmpty()) return ""
+    val j = JSONObject()
+    overrides.forEach { (k, v) ->
+        val ck = k.trim()
+        val cv = v.trim().lowercase(Locale.US)
+        if (ck.isNotEmpty() && cv.isNotEmpty()) {
+            j.put(ck, cv)
+        }
+    }
+    return if (j.length() == 0) "" else j.toString()
+}
+
 data class AetherConfig(
     val psk: String = "",
     val primaryUrl: String = "",
@@ -358,9 +421,37 @@ data class AetherConfig(
     val accentTheme: String = "emerald", // emerald | cyan | amber | violet | crimson | titanium | dynamic | monochrome
     val amoledBlack: Boolean = false,
     val reducedMotion: Boolean = false,
-    val themeMode: String = "dark", // system | dark | light (Horizon appearance mode)
-    val useLegacyUi: Boolean = false // temporary rollback flag to Build 67 UI until parity verification completes
+    val themeMode: String = "dark", // system | dark | light
+    val uiStyle: String = "bloom", // bloom | horizon | legacy (device-local only, never synced/exported)
+    val bloomSceneryMotion: Boolean = true, // device-local Bloom clouds/birds/reflections toggle
+    val bloomScheduleTheme: Boolean = false, // device-local optional 6pm-6am day/night schedule (separate from system theme)
+    val routeArtOverrides: String = "", // device-local JSON map of routeKey -> cityKey
+    val useLegacyUi: Boolean = false // synchronized with uiStyle == "legacy"
 ) {
+    fun resolvedUiStyle(): String = resolveUiStylePreference(uiStyle, useLegacyUi)
+
+    fun withUiStyle(target: String): AetherConfig {
+        val norm = normalizeUiStyleKey(target)
+        return copy(
+            uiStyle = norm,
+            useLegacyUi = norm == "legacy"
+        )
+    }
+
+    fun routeArtOverrideMap(): Map<String, String> = decodeRouteArtOverrides(routeArtOverrides)
+
+    fun withRouteArtOverride(routeKey: String, cityKey: String?): AetherConfig {
+        val cleanKey = routeKey.trim()
+        if (cleanKey.isEmpty()) return this
+        val next = routeArtOverrideMap().toMutableMap()
+        val cleanCity = cityKey?.trim()?.lowercase(Locale.US).orEmpty()
+        if (cleanCity.isEmpty() || cleanCity == "auto") {
+            next.remove(cleanKey)
+        } else {
+            next[cleanKey] = cleanCity
+        }
+        return copy(routeArtOverrides = encodeRouteArtOverrides(next))
+    }
     fun withProtocolProfile(profile: String): AetherConfig = when (profile) {
         "spectra" -> copy(
             protocolProfile = "spectra",
@@ -985,7 +1076,7 @@ data class AetherConfig(
         }
     }
 
-    fun toShareUri(): String {
+    fun toSharePayloadJson(): String {
         val epsArr = JSONArray()
         val ordered = mutableListOf<ServerNode>()
         fun addUnique(u: String, fallbackName: String, preferredId: String = "") {
@@ -1092,6 +1183,11 @@ data class AetherConfig(
             if (proxyCidrs.isNotBlank()) put("proxy_cidrs", proxyCidrs.trim())
             if (blockCidrs.isNotBlank()) put("block_cidrs", blockCidrs.trim())
         }.toString()
+        return j
+    }
+
+    fun toShareUri(): String {
+        val j = toSharePayloadJson()
         val encoded = Base64.encodeToString(
             j.toByteArray(Charsets.UTF_8),
             Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
@@ -1434,7 +1530,19 @@ object ConfigStore {
             themeMode = (p.getString("theme_mode", "dark") ?: "dark").lowercase(Locale.US).let {
                 if (it in setOf("system", "dark", "light")) it else "dark"
             },
-            useLegacyUi = p.getBoolean("use_legacy_ui", false)
+            uiStyle = run {
+                val legacyFlag = p.getBoolean("use_legacy_ui", false)
+                val stored = if (p.contains("ui_style")) p.getString("ui_style", null) else null
+                resolveLoadedUiStyle(stored, legacyFlag)
+            },
+            bloomSceneryMotion = p.getBoolean("bloom_scenery_motion", true),
+            bloomScheduleTheme = p.getBoolean("bloom_schedule_theme", false),
+            routeArtOverrides = p.getString("route_art_overrides", "") ?: "",
+            useLegacyUi = run {
+                val legacyFlag = p.getBoolean("use_legacy_ui", false)
+                val stored = if (p.contains("ui_style")) p.getString("ui_style", null) else null
+                resolveLoadedUiStyle(stored, legacyFlag) == "legacy"
+            }
         )
     }
 
@@ -1616,7 +1724,11 @@ object ConfigStore {
             .putBoolean("amoled_black", cfg.amoledBlack)
             .putBoolean("reduced_motion", cfg.reducedMotion)
             .putString("theme_mode", cfg.themeMode)
-            .putBoolean("use_legacy_ui", cfg.useLegacyUi)
+            .putString("ui_style", cfg.resolvedUiStyle())
+            .putBoolean("bloom_scenery_motion", cfg.bloomSceneryMotion)
+            .putBoolean("bloom_schedule_theme", cfg.bloomScheduleTheme)
+            .putString("route_art_overrides", cfg.routeArtOverrides)
+            .putBoolean("use_legacy_ui", cfg.resolvedUiStyle() == "legacy")
             .apply()
     }
 }

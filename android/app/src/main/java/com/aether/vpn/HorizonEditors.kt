@@ -178,7 +178,8 @@ fun HorizonProtocolEditor(
     onApplyAndSync: (AetherConfig) -> Unit,
     onToggleGamingMode: () -> Unit,
     onOpenAppQuic: () -> Unit,
-    onDirtySaveChange: (label: String?, onApply: (() -> Unit)?) -> Unit
+    onDirtySaveChange: (label: String?, onApply: (() -> Unit)?) -> Unit,
+    initialExpandAdvanced: Boolean = false
 ) {
     val hc = LocalHorizonColors.current
     val isConnected = display.phase == ConnectionPhase.CONNECTED ||
@@ -204,7 +205,7 @@ fun HorizonProtocolEditor(
     var directZeroCopy by remember(cfg.directZeroCopy, pullGen) { mutableStateOf(cfg.directZeroCopy) }
 
     var showProtocolSheet by remember { mutableStateOf(false) }
-    var showAdvanced by remember { mutableStateOf(false) }
+    var showAdvanced by remember(initialExpandAdvanced) { mutableStateOf(initialExpandAdvanced) }
     var showPresets by remember { mutableStateOf(false) }
     var showCompatDetails by remember { mutableStateOf(display.compatibility.notices.isNotEmpty()) }
 
@@ -1253,7 +1254,8 @@ fun HorizonDnsAdblockEditor(
     reducedMotion: Boolean,
     onSyncToRailway: (AetherConfig) -> Unit,
     onPullFromRailway: (onDone: () -> Unit) -> Unit,
-    onDirtySaveChange: (label: String?, onApply: (() -> Unit)?) -> Unit
+    onDirtySaveChange: (label: String?, onApply: (() -> Unit)?) -> Unit,
+    initialExpandCustomLists: Boolean = false
 ) {
     val hc = LocalHorizonColors.current
     val context = LocalContext.current
@@ -1275,7 +1277,14 @@ fun HorizonDnsAdblockEditor(
 
     var showResolverSheet by remember { mutableStateOf(false) }
     var showAdblockSheet by remember { mutableStateOf(false) }
-    var showCustomLists by remember { mutableStateOf(cfg.adblockCustomUrls.isNotBlank() || cfg.adblockBlock.isNotBlank() || cfg.adblockAllow.isNotBlank()) }
+    var showCustomLists by remember(initialExpandCustomLists) {
+        mutableStateOf(
+            initialExpandCustomLists ||
+                cfg.adblockCustomUrls.isNotBlank() ||
+                cfg.adblockBlock.isNotBlank() ||
+                cfg.adblockAllow.isNotBlank()
+        )
+    }
     var pulling by remember { mutableStateOf(false) }
 
     fun buildConfig(): AetherConfig = cfg.copy(
@@ -1665,7 +1674,8 @@ fun HorizonEncryptionEditor(
     pullGen: Int,
     reducedMotion: Boolean,
     onApplyAndSync: (AetherConfig) -> Unit,
-    onDirtySaveChange: (label: String?, onApply: (() -> Unit)?) -> Unit
+    onDirtySaveChange: (label: String?, onApply: (() -> Unit)?) -> Unit,
+    initialExpandAdvancedHeaders: Boolean = false
 ) {
     val hc = LocalHorizonColors.current
     val scope = rememberCoroutineScope()
@@ -1738,7 +1748,9 @@ fun HorizonEncryptionEditor(
         customRefererDraft.isNotBlank() ||
         !selectedUa.equals("auto", ignoreCase = true)
 
-    var showAdvancedHeaders by remember(pullGen) { mutableStateOf(hasAdvancedHeaders) }
+    var showAdvancedHeaders by remember(pullGen, initialExpandAdvancedHeaders) {
+        mutableStateOf(initialExpandAdvancedHeaders || hasAdvancedHeaders)
+    }
     var showCipherSheet by remember { mutableStateOf(false) }
     var showPresetPreview by remember { mutableStateOf(false) }
 

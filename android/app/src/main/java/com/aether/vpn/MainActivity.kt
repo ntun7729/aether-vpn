@@ -169,7 +169,7 @@ import kotlin.math.max
 import kotlin.math.sin
 
 // Dynamic Obsidian / Pure AMOLED + Accent Theme System
-private data class AetherPalette(
+internal data class AetherPalette(
     val bg: Color,
     val card: Color,
     val elevated: Color,
@@ -282,7 +282,7 @@ private fun buildAetherPalette(
 }
 
 private val DefaultAetherPalette = buildAetherPalette("emerald", false)
-private val LocalAetherPalette = compositionLocalOf { DefaultAetherPalette }
+internal val LocalAetherPalette = compositionLocalOf { DefaultAetherPalette }
 
 private val BgCarbon: Color @Composable get() = LocalAetherPalette.current.bg
 private val SurfaceCard: Color @Composable get() = LocalAetherPalette.current.card
@@ -934,6 +934,7 @@ private fun AetherApp(
 
     var telemetry by remember { mutableStateOf(LiveTelemetry()) }
     var horizonTelemetry by remember { mutableStateOf(HorizonTelemetrySample()) }
+    var throughputTracker by remember { mutableStateOf(BloomThroughputTrackerState()) }
     var sessionHistory by remember { mutableStateOf<List<ThroughputHistoryPoint>>(emptyList()) }
     var timelineEvents by remember { mutableStateOf<List<SessionTimelineEvent>>(emptyList()) }
     var serviceSnapshot by remember { mutableStateOf(AetherServiceStateStore.snapshot) }
@@ -1199,7 +1200,6 @@ private fun AetherApp(
         var prevConnectedForTimeline = false
         var prevRoamGenForTimeline = 0L
         var prevFallbackReasonForTimeline = ""
-        var prevSessionGenForHistory = 0L
 
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
@@ -1232,28 +1232,14 @@ private fun AetherApp(
                     val parsedH = parseHorizonTelemetryJson(statsRaw, running = true)
                     horizonTelemetry = parsedH
                     val nowWallMs = System.currentTimeMillis()
-                    if (parsedH.sessionGeneration > 0L && prevSessionGenForHistory > 0L && parsedH.sessionGeneration != prevSessionGenForHistory) {
-                        sessionHistory = emptyList()
-                    }
-                    if (parsedH.sessionGeneration > 0L) {
-                        prevSessionGenForHistory = parsedH.sessionGeneration
-                    }
-                    if (parsedH.pathReady) {
-                        val dPt = parsedH.downMbps?.toFloat()
-                        val uPt = parsedH.upMbps?.toFloat()
-                        sessionHistory = appendBoundedThroughputHistory(
-                            sessionHistory,
-                            ThroughputHistoryPoint(timestampMs = nowWallMs, downMbps = dPt, upMbps = uPt),
-                            maxPoints = 300
-                        )
-                    } else if (sessionHistory.isNotEmpty()) {
-                        // Record explicit gap while reconnecting/path not ready so charts never bridge false data
-                        sessionHistory = appendBoundedThroughputHistory(
-                            sessionHistory,
-                            ThroughputHistoryPoint(timestampMs = nowWallMs, downMbps = null, upMbps = null),
-                            maxPoints = 300
-                        )
-                    }
+                    throughputTracker = updateBloomThroughputTracker(
+                        prev = throughputTracker,
+                        sample = parsedH,
+                        nowWallMs = nowWallMs,
+                        isConnecting = isConnectingNow,
+                        maxPoints = 900
+                    )
+                    sessionHistory = throughputTracker.history
 
                     // Confirmed, deduplicated session timeline events (zero domains, addresses, or keys)
                     val svcNowForEvents = AetherServiceStateStore.snapshot
@@ -1346,8 +1332,15 @@ private fun AetherApp(
                         prevConnectedForTimeline = false
                         prevFallbackReasonForTimeline = ""
                     }
-                    if (!AetherVpnService.isConnecting && sessionHistory.isNotEmpty()) {
-                        sessionHistory = emptyList()
+                    throughputTracker = updateBloomThroughputTracker(
+                        prev = throughputTracker,
+                        sample = HorizonTelemetrySample(running = false),
+                        nowWallMs = System.currentTimeMillis(),
+                        isConnecting = AetherVpnService.isConnecting,
+                        maxPoints = 900
+                    )
+                    if (sessionHistory != throughputTracker.history) {
+                        sessionHistory = throughputTracker.history
                     }
                 }
 
@@ -1526,7 +1519,7 @@ private fun AetherApp(
                 delay(
                     when {
                         isConnectingNow && !isRun -> 250L
-                        !latestCfg.useLegacyUi -> 1000L
+                        latestCfg.resolvedUiStyle() != "legacy" -> 1000L
                         else -> 600L
                     }
                 )
@@ -1543,8 +1536,8 @@ private fun AetherApp(
         buildAetherPalette(cfg.accentTheme, cfg.amoledBlack, dynScheme?.primary, dynScheme?.tertiary)
     }
     // Never read gyroTiltState.value in root AetherApp composition — pass State<GyroTilt> down so tilt only redraws graphicsLayer/Canvas!
-    // Only register accelerometer/gravity sensors when Legacy UI is active on the Home tab (default Horizon UI does not consume tilt).
-    val gyroTiltState = rememberGyroParallax(enabled = cfg.useLegacyUi && !cfg.reducedMotion && tab == 0)
+    // Only register accelerometer/gravity sensors when Legacy UI is active on the Home tab (Bloom and Horizon do not consume tilt).
+    val gyroTiltState = rememberGyroParallax(enabled = cfg.resolvedUiStyle() == "legacy" && !cfg.reducedMotion && tab == 0)
     var shockwaveTrigger by remember { mutableIntStateOf(0) }
     var wasRunningPrev by remember { mutableStateOf(false) }
     LaunchedEffect(telemetry.running) {
@@ -1706,38 +1699,10 @@ private fun AetherApp(
         }
     }
 
-    // Default experience: Aether Horizon 4-tab native Compose UI.
-    // Temporary rollback toggle (cfg.useLegacyUi) preserves Build 67 UI until device parity completes.
-    if (!cfg.useLegacyUi) {
-        val horizonIsDark = resolveHorizonDarkMode(cfg.themeMode)
-        val horizonColors = remember(horizonIsDark, cfg.accentTheme, cfg.amoledBlack, dynScheme) {
-            buildHorizonColors(
-                isDark = horizonIsDark,
-                accentKey = cfg.accentTheme,
-                amoledBlack = cfg.amoledBlack,
-                dynamicPrimary = dynScheme?.primary
-            )
-        }
-        val horizonCompatPalette = remember(horizonColors) {
-            AetherPalette(
-                bg = horizonColors.background,
-                card = horizonColors.surface,
-                elevated = horizonColors.surfaceElevated,
-                recessed = horizonColors.surfaceRecessed,
-                border = horizonColors.border,
-                specularTop = horizonColors.border,
-                accent = horizonColors.connectedAccent,
-                accentBright = horizonColors.connectedAccent,
-                onAccent = horizonColors.connectedOnAccent,
-                dialCoreTop = horizonColors.surfaceElevated,
-                dialCoreBottom = horizonColors.background,
-                textPrimary = horizonColors.textPrimary,
-                textSecondary = horizonColors.textSecondary,
-                textDim = horizonColors.textMuted,
-                signalAmber = horizonColors.workingAccent,
-                signalRose = horizonColors.errorAccent
-            )
-        }
+    // Device-local Interface selector: Bloom 2.0 (default), Horizon, or Legacy.
+    // All three share the single VPN state owner below with zero VPN restart on UI switch.
+    val activeUiStyle = cfg.resolvedUiStyle()
+    if (activeUiStyle != "legacy") {
         val displayState = remember(
             cfg,
             serviceSnapshot,
@@ -1786,6 +1751,478 @@ private fun AetherApp(
             )
         }
 
+        val toggleShadowProbeLive: (Boolean) -> Unit = { enabled ->
+            val nextCfg = latestCfg.copy(shadowProbe = enabled)
+            syncToRailway(nextCfg, reconnectIfNeeded = false)
+        }
+
+        val toggleH2CwndReuseLive: (Boolean) -> Unit = { enabled ->
+            val nextCfg = latestCfg.copy(h2CwndReuse = enabled)
+            syncToRailway(nextCfg, reconnectIfNeeded = false)
+        }
+
+        val handleTogglePinRoute: (String) -> Unit = { routeId ->
+            val cur = latestCfg
+            val curPins = cur.pinnedRouteSet().toMutableSet()
+            if (routeId in curPins) curPins.remove(routeId) else curPins.add(routeId)
+            val updated = cur.copy(pinnedRouteIds = curPins.joinToString(","))
+            cfg = updated
+            onSave(updated)
+        }
+
+        val handleDeleteRoute: (ServerNode) -> Unit = { node ->
+            val cur = latestCfg
+            val remaining = cur.savedNodes.filterNot {
+                (node.id.isNotBlank() && it.id == node.id) || routeUrlsEqual(it.url, node.url)
+            }
+            val fallbackCandidate = cur.fallbackUrl.trim().takeIf {
+                it.isNotBlank() && !routeUrlsEqual(it, node.url)
+            }
+            if (remaining.isEmpty() && fallbackCandidate.isNullOrBlank()) {
+                showBanner("At least one usable route is required", BannerTone.WARNING)
+            } else {
+                val deletingPrimary = routeUrlsEqual(cur.primaryUrl, node.url)
+                val deletingFallback = routeUrlsEqual(cur.fallbackUrl, node.url)
+                val nextPrimaryNode = if (deletingPrimary) remaining.firstOrNull() else null
+                val nextPrimaryUrl = when {
+                    deletingPrimary -> nextPrimaryNode?.url ?: fallbackCandidate.orEmpty()
+                    else -> cur.primaryUrl
+                }
+                val nextPrimaryId = when {
+                    deletingPrimary -> nextPrimaryNode?.id.orEmpty()
+                    else -> cur.primaryNodeId
+                }
+                val nextFallbackNode = remaining.firstOrNull { !routeUrlsEqual(it.url, nextPrimaryUrl) }
+                val nextFallbackUrl = when {
+                    deletingFallback || routeUrlsEqual(cur.fallbackUrl, nextPrimaryUrl) -> nextFallbackNode?.url.orEmpty()
+                    else -> cur.fallbackUrl
+                }
+                val nextFallbackId = when {
+                    nextFallbackUrl.isBlank() -> ""
+                    deletingFallback || routeUrlsEqual(cur.fallbackUrl, nextPrimaryUrl) -> nextFallbackNode?.id.orEmpty()
+                    else -> cur.fallbackNodeId
+                }
+                val nextPins = cur.pinnedRouteSet().filterNot { it == node.id }.joinToString(",")
+                val updated = cur.copy(
+                    savedNodes = remaining,
+                    primaryUrl = nextPrimaryUrl,
+                    primaryNodeId = nextPrimaryId,
+                    fallbackUrl = nextFallbackUrl,
+                    fallbackNodeId = nextFallbackId,
+                    pinnedRouteIds = nextPins
+                )
+                syncToRailway(updated, reconnectIfNeeded = deletingPrimary)
+                showBanner("Removed ${node.name}", BannerTone.INFO)
+            }
+        }
+
+        val handlePrimaryAction: () -> Unit = {
+            onClearPermissionDeclined()
+            when (displayState.phase) {
+                ConnectionPhase.CONNECTED,
+                ConnectionPhase.CONNECTING,
+                ConnectionPhase.RECONNECTING,
+                ConnectionPhase.OFFLINE -> onDisconnect()
+                ConnectionPhase.DISCONNECTED -> {
+                    pendingConfigBannerDismissed = false
+                    onConnect(latestCfg)
+                }
+                ConnectionPhase.FAILED -> {
+                    pendingConfigBannerDismissed = false
+                    if (telemetry.running || horizonTelemetry.running || serviceSnapshot.serviceRunning || serviceSnapshot.connecting) {
+                        reconnectTunnel(latestCfg)
+                    } else {
+                        onConnect(latestCfg)
+                    }
+                }
+                else -> Unit
+            }
+        }
+
+        val handleSwitchServerConfirmed: (ServerNode) -> Unit = { targetNode ->
+            val cur = latestCfg
+            val isActiveSession = displayState.phase in setOf(
+                ConnectionPhase.CONNECTED,
+                ConnectionPhase.CONNECTING,
+                ConnectionPhase.RECONNECTING
+            )
+            if (isActiveSession) {
+                val boundCmdId = AetherServiceStateStore.nextCommandId()
+                val (updated, pending) = beginRouteSwitch(
+                    cfg = cur,
+                    targetNode = targetNode,
+                    commandId = boundCmdId,
+                    networkGen = AetherServiceStateStore.currentNetworkGen(),
+                    existingPending = pendingRouteSwitch,
+                    confirmedPair = confirmedRoutePair
+                )
+                pendingRouteSwitch = pending
+                ConfigStore.savePendingRouteSwitch(context, pending)
+                cfg = updated
+                onSave(updated)
+                onReconnectWithCommandId(updated, boundCmdId)
+            } else {
+                if (ConfigStore.loadConfirmedRoutePair(context) == null) {
+                    val baseConf = confirmedRoutePair ?: confirmedRoutePairFromConfig(cur)
+                    confirmedRoutePair = baseConf
+                    ConfigStore.saveConfirmedRoutePair(context, baseConf)
+                }
+                val draft = applyDisconnectedRouteSelection(cur, targetNode, confirmedRoutePair)
+                cfg = draft
+                onSave(draft)
+            }
+        }
+
+        val handleReturnToPreviousServer: (ServerNode) -> Unit = { _ ->
+            val pend = pendingRouteSwitch
+            val cur = latestCfg
+            val restored = if (pend != null) rollbackRouteSwitch(cur, pend) else cur
+            pendingRouteSwitch = null
+            ConfigStore.savePendingRouteSwitch(context, null)
+            cfg = restored
+            onSave(restored)
+            if (telemetry.running || horizonTelemetry.running || serviceSnapshot.serviceRunning || serviceSnapshot.connecting) {
+                reconnectTunnel(restored)
+            } else {
+                onConnect(restored)
+            }
+        }
+
+        val previousServerNode = resolvePreviousConfirmedNode(cfg, pendingRouteSwitch)
+        val pendingSwitchTargetAlias = pendingRouteSwitch?.let { pend ->
+            cfg.savedNodes.firstOrNull {
+                (pend.targetId.isNotBlank() && it.id == pend.targetId) || routeUrlsEqual(it.url, pend.targetUrl)
+            }?.name
+        }
+
+        val handleImportUriConfirmed: (String) -> Unit = { rawUri ->
+            val imported = AetherConfig.fromShareUri(rawUri, latestCfg)
+            if (imported != null) {
+                val needsReconnect = imported.toCoreJson() != latestCfg.toCoreJson()
+                syncToRailway(imported, reconnectIfNeeded = needsReconnect)
+                showBanner("Imported connection profile", BannerTone.SUCCESS)
+            } else {
+                showBanner("Invalid aether:// link", BannerTone.WARNING)
+            }
+        }
+
+        val handleSaveKey: (AetherConfig) -> Unit = { updated ->
+            val pskChanged = updated.psk.trim() != latestCfg.psk.trim()
+            cfg = updated
+            onSave(updated)
+            showBanner("Access key saved", BannerTone.SUCCESS)
+            if (pskChanged && telemetry.running) {
+                reconnectTunnel(updated)
+            }
+        }
+
+        val handleUpdateAppearance: (AetherConfig) -> Unit = { updated ->
+            cfg = updated
+            onSave(updated)
+        }
+
+        val handleInstallVerifiedApk: (java.io.File) -> Unit = { apkFile ->
+            val launched = AetherUpdateManager.launchApkInstaller(context, apkFile)
+            if (!launched) {
+                Toast.makeText(context, "Allow 'Install unknown apps' for AetherVPN, then tap Install again", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        val handleSelectTransport: (String) -> Unit = { tr ->
+            val next = clearPrimaryNodeTransportOverride(latestCfg.copy(transport = tr))
+            val updated = next.copy(protocolProfile = inferProtocolProfile(next))
+            syncToRailway(updated, reconnectIfNeeded = true)
+        }
+
+        val sharedRoutesAdvancedContent: @Composable () -> Unit = {
+            val ap = LocalAetherPalette.current
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                DomainRoutingCard(
+                    cfg = cfg,
+                    pullGen = dnsPullGen,
+                    onApplyAndSync = { updated ->
+                        syncToRailway(updated, reconnectIfNeeded = true)
+                    }
+                )
+                NodesFleetScreen(
+                    cfg = cfg,
+                    pullGen = dnsPullGen,
+                    cardColor = ap.card,
+                    elevatedColor = ap.elevated,
+                    recessedColor = ap.recessed,
+                    borderColor = ap.border,
+                    specularTop = ap.specularTop,
+                    accent = ap.accent,
+                    accentBright = ap.accentBright,
+                    onAccent = ap.onAccent,
+                    onSaveAndSync = { updated ->
+                        val cur = latestCfg
+                        val reconnect = updated.copy(autoReturnPrimary = cur.autoReturnPrimary).toCoreJson() != cur.toCoreJson()
+                        syncToRailway(updated, reconnectIfNeeded = reconnect)
+                    },
+                    onFloatingChange = { lbl, _, act ->
+                        floatingSave = if (lbl != null && act != null) {
+                            FloatingSaveState(lbl, act)
+                        } else null
+                    }
+                )
+            }
+        }
+
+        val sharedProtocolSettingsContent: @Composable (Boolean, () -> Unit) -> Unit = { expandAdv, onOpenAppQuic ->
+            HorizonProtocolEditor(
+                cfg = cfg,
+                display = displayState,
+                pullGen = dnsPullGen,
+                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
+                onApplyAndSync = { updatedRaw ->
+                    val cur = latestCfg
+                    val updated = if (updatedRaw.transport != cur.transport || updatedRaw.protocolProfile != cur.protocolProfile) {
+                        clearPrimaryNodeTransportOverride(updatedRaw)
+                    } else updatedRaw
+                    val reconnect = updated.transport != cur.transport ||
+                        updated.outerPolicy != cur.outerPolicy ||
+                        updated.alpnMode != cur.alpnMode ||
+                        updated.savedNodes != cur.savedNodes ||
+                        updated.carriers != cur.carriers ||
+                        updated.cipher != cur.cipher ||
+                        updated.pqEnabled != cur.pqEnabled ||
+                        updated.pqLevel != cur.pqLevel ||
+                        updated.fingerprint != cur.fingerprint ||
+                        updated.fragmentMode != cur.fragmentMode ||
+                        updated.recordSplit != cur.recordSplit ||
+                        updated.wireMask != cur.wireMask ||
+                        updated.totpPaths != cur.totpPaths ||
+                        updated.zeroRtt != cur.zeroRtt ||
+                        updated.directZeroCopy != cur.directZeroCopy ||
+                        updated.customPath != cur.customPath
+                    syncToRailway(updated, reconnectIfNeeded = reconnect)
+                },
+                onToggleGamingMode = toggleGamingHorizon,
+                onOpenAppQuic = onOpenAppQuic,
+                onDirtySaveChange = { lbl, act ->
+                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
+                },
+                initialExpandAdvanced = expandAdv
+            )
+        }
+
+        val sharedAppsRoutingSettingsContent: @Composable () -> Unit = {
+            HorizonAppsRoutingEditor(
+                cfg = cfg,
+                display = displayState,
+                running = telemetry.running,
+                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
+                onUpdateBypass = { updated ->
+                    pendingConfigBannerDismissed = false
+                    cfg = updated
+                    onSave(updated)
+                },
+                onReconnectNow = { updated ->
+                    pendingConfigBannerDismissed = false
+                    reconnectTunnel(updated)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        val sharedDnsSettingsContent: @Composable (Boolean) -> Unit = { expandCustomLists ->
+            HorizonDnsAdblockEditor(
+                cfg = cfg,
+                display = displayState,
+                pullGen = dnsPullGen,
+                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
+                onSyncToRailway = { updated ->
+                    val cur = latestCfg
+                    val autoSyncChanged = updated.autoSync != cur.autoSync
+                    val onlyLocalChanged = updated.sameEffectiveSettings(cur)
+                    if (onlyLocalChanged) {
+                        cfg = updated
+                        onSave(updated)
+                        if (telemetry.running && autoSyncChanged) {
+                            scope.launch(Dispatchers.IO) {
+                                try { Aethermobile.pushConfigJSON("{\"auto_sync\":${updated.autoSync}}") } catch (_: Throwable) {}
+                            }
+                        }
+                        showBanner("Saved local preferences", BannerTone.INFO)
+                    } else {
+                        if (telemetry.running && autoSyncChanged) {
+                            scope.launch(Dispatchers.IO) {
+                                try { Aethermobile.pushConfigJSON("{\"auto_sync\":${updated.autoSync}}") } catch (_: Throwable) {}
+                            }
+                        }
+                        syncToRailway(updated, reconnectIfNeeded = false)
+                    }
+                },
+                onPullFromRailway = { onDone -> pullFromServer(onDone) },
+                onDirtySaveChange = { lbl, act ->
+                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
+                },
+                initialExpandCustomLists = expandCustomLists
+            )
+        }
+
+        val sharedEncryptionSettingsContent: @Composable (Boolean) -> Unit = { expandAdvHeaders ->
+            HorizonEncryptionEditor(
+                cfg = cfg,
+                display = displayState,
+                pullGen = dnsPullGen,
+                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
+                onApplyAndSync = { updated ->
+                    val reconnect = updated.cipher != cfg.cipher ||
+                        updated.pqEnabled != cfg.pqEnabled ||
+                        updated.pqLevel != cfg.pqLevel ||
+                        updated.echEnabled != cfg.echEnabled ||
+                        updated.echDomain != cfg.echDomain ||
+                        updated.fingerprint != cfg.fingerprint ||
+                        updated.fragmentMode != cfg.fragmentMode ||
+                        updated.recordSplit != cfg.recordSplit ||
+                        updated.wireMask != cfg.wireMask ||
+                        updated.fragDelayMs != cfg.fragDelayMs ||
+                        updated.uaProfile != cfg.uaProfile ||
+                        updated.customReferer != cfg.customReferer ||
+                        updated.customPath != cfg.customPath ||
+                        updated.sniHost != cfg.sniHost ||
+                        updated.hostHeader != cfg.hostHeader ||
+                        updated.rotatePaths != cfg.rotatePaths ||
+                        updated.totpPaths != cfg.totpPaths
+                    syncToRailway(updated, reconnectIfNeeded = reconnect)
+                },
+                onDirtySaveChange = { lbl, act ->
+                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
+                },
+                initialExpandAdvancedHeaders = expandAdvHeaders
+            )
+        }
+
+        if (activeUiStyle == "bloom") {
+            val bloomIsNight = resolveBloomDarkMode(cfg.themeMode, cfg.bloomScheduleTheme)
+            BloomTheme(
+                isNight = bloomIsNight,
+                amoledBlack = cfg.amoledBlack
+            ) {
+                val bc = LocalBloomColors.current
+                Box(modifier = Modifier.fillMaxSize()) {
+                    AetherBloomScaffold(
+                        cfg = cfg,
+                        display = displayState,
+                        telemetry = horizonTelemetry,
+                        sessionHistory = sessionHistory,
+                        timelineEvents = timelineEvents,
+                        liveCarriers = telemetry.carrierList,
+                        diagState = diagState,
+                        updateState = updateState,
+                        appVersionName = curAppVersion,
+                        appVersionCode = curAppVersionCode,
+                        isNight = bloomIsNight,
+                        onTogglePinRoute = handleTogglePinRoute,
+                        onDeleteRoute = handleDeleteRoute,
+                        hasDirtySettingsDraft = floatingSave != null,
+                        floatingSaveLabel = floatingSave?.label,
+                        onApplyFloatingSave = floatingSave?.onApply,
+                        onDiscardFloatingSave = {
+                            floatingSave = null
+                            dnsPullGen++
+                        },
+                        onPrimaryAction = handlePrimaryAction,
+                        onReconnectNow = {
+                            pendingConfigBannerDismissed = false
+                            reconnectTunnel(latestCfg)
+                        },
+                        onDismissPendingReconnect = { pendingConfigBannerDismissed = true },
+                        onRetryServerSync = { syncToRailway(latestCfg, reconnectIfNeeded = false) },
+                        onSwitchServerConfirmed = handleSwitchServerConfirmed,
+                        onReturnToPreviousServer = handleReturnToPreviousServer,
+                        previousServerNode = previousServerNode,
+                        pendingSwitchTargetAlias = pendingSwitchTargetAlias,
+                        onToggleGamingMode = toggleGamingHorizon,
+                        onToggleShadowProbeLive = toggleShadowProbeLive,
+                        onToggleH2CwndReuseLive = toggleH2CwndReuseLive,
+                        onImportUriConfirmed = handleImportUriConfirmed,
+                        onSaveKey = handleSaveKey,
+                        onUpdateAppearance = handleUpdateAppearance,
+                        onCheckUpdates = { triggerManualUpdateCheck(openDialogOnResult = false) },
+                        onStartUpdateDownload = { rel -> startUpdateDownload(rel) },
+                        onInstallVerifiedApk = handleInstallVerifiedApk,
+                        onRunSpeedTest = { runDiagnosticsSpeedTest() },
+                        onCancelSpeedTest = { cancelDiagnosticsSpeedTest() },
+                        onRunSecurityCheck = { runDiagnosticsSecurityCheck() },
+                        onRunBenchmark = { runDiagnosticsBenchmark() },
+                        onSelectTransport = handleSelectTransport,
+                        routesAdvancedContent = sharedRoutesAdvancedContent,
+                        protocolSettingsContent = sharedProtocolSettingsContent,
+                        appsRoutingSettingsContent = sharedAppsRoutingSettingsContent,
+                        dnsSettingsContent = sharedDnsSettingsContent,
+                        encryptionSettingsContent = sharedEncryptionSettingsContent
+                    )
+
+                    AetherFloatingBannerHost(
+                        message = bannerMessage,
+                        cardColor = bc.tile,
+                        borderColor = bc.line,
+                        accent = bc.connectedDot,
+                        accentBright = bc.btn,
+                        onDismiss = { bannerMessage = null },
+                        textColor = bc.fg,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 56.dp)
+                    )
+
+                    if (showUpdateDialog) {
+                        AetherUpdateDialog(
+                            state = updateState,
+                            currentVersion = curAppVersion,
+                            accent = bc.btn,
+                            accentBright = bc.connectedDot,
+                            onAccent = bc.btnText,
+                            cardBg = bc.tile,
+                            recessedBg = bc.base,
+                            borderColor = bc.line,
+                            onDismiss = { showUpdateDialog = false },
+                            onStartDownload = { rel -> startUpdateDownload(rel) },
+                            onInstallNow = handleInstallVerifiedApk,
+                            onRetryCheck = { triggerManualUpdateCheck(openDialogOnResult = true) },
+                            textPrimary = bc.fg,
+                            textSecondary = bc.sub
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        val horizonIsDark = resolveHorizonDarkMode(cfg.themeMode)
+        val horizonColors = remember(horizonIsDark, cfg.accentTheme, cfg.amoledBlack, dynScheme) {
+            buildHorizonColors(
+                isDark = horizonIsDark,
+                accentKey = cfg.accentTheme,
+                amoledBlack = cfg.amoledBlack,
+                dynamicPrimary = dynScheme?.primary
+            )
+        }
+        val horizonCompatPalette = remember(horizonColors) {
+            AetherPalette(
+                bg = horizonColors.background,
+                card = horizonColors.surface,
+                elevated = horizonColors.surfaceElevated,
+                recessed = horizonColors.surfaceRecessed,
+                border = horizonColors.border,
+                specularTop = horizonColors.border,
+                accent = horizonColors.connectedAccent,
+                accentBright = horizonColors.connectedAccent,
+                onAccent = horizonColors.connectedOnAccent,
+                dialCoreTop = horizonColors.surfaceElevated,
+                dialCoreBottom = horizonColors.background,
+                textPrimary = horizonColors.textPrimary,
+                textSecondary = horizonColors.textSecondary,
+                textDim = horizonColors.textMuted,
+                signalAmber = horizonColors.workingAccent,
+                signalRose = horizonColors.errorAccent
+            )
+        }
+
         HorizonTheme(
             themeMode = cfg.themeMode,
             accentTheme = cfg.accentTheme,
@@ -1805,59 +2242,8 @@ private fun AetherApp(
                         updateState = updateState,
                         appVersionName = curAppVersion,
                         appVersionCode = curAppVersionCode,
-                        onTogglePinRoute = { routeId ->
-                            val cur = latestCfg
-                            val curPins = cur.pinnedRouteSet().toMutableSet()
-                            if (routeId in curPins) curPins.remove(routeId) else curPins.add(routeId)
-                            val updated = cur.copy(pinnedRouteIds = curPins.joinToString(","))
-                            cfg = updated
-                            onSave(updated)
-                        },
-                        onDeleteRoute = { node ->
-                            val cur = latestCfg
-                            val remaining = cur.savedNodes.filterNot {
-                                (node.id.isNotBlank() && it.id == node.id) || routeUrlsEqual(it.url, node.url)
-                            }
-                            val fallbackCandidate = cur.fallbackUrl.trim().takeIf {
-                                it.isNotBlank() && !routeUrlsEqual(it, node.url)
-                            }
-                            if (remaining.isEmpty() && fallbackCandidate.isNullOrBlank()) {
-                                showBanner("At least one usable route is required", BannerTone.WARNING)
-                            } else {
-                                val deletingPrimary = routeUrlsEqual(cur.primaryUrl, node.url)
-                                val deletingFallback = routeUrlsEqual(cur.fallbackUrl, node.url)
-                                val nextPrimaryNode = if (deletingPrimary) remaining.firstOrNull() else null
-                                val nextPrimaryUrl = when {
-                                    deletingPrimary -> nextPrimaryNode?.url ?: fallbackCandidate.orEmpty()
-                                    else -> cur.primaryUrl
-                                }
-                                val nextPrimaryId = when {
-                                    deletingPrimary -> nextPrimaryNode?.id.orEmpty()
-                                    else -> cur.primaryNodeId
-                                }
-                                val nextFallbackNode = remaining.firstOrNull { !routeUrlsEqual(it.url, nextPrimaryUrl) }
-                                val nextFallbackUrl = when {
-                                    deletingFallback || routeUrlsEqual(cur.fallbackUrl, nextPrimaryUrl) -> nextFallbackNode?.url.orEmpty()
-                                    else -> cur.fallbackUrl
-                                }
-                                val nextFallbackId = when {
-                                    nextFallbackUrl.isBlank() -> ""
-                                    deletingFallback || routeUrlsEqual(cur.fallbackUrl, nextPrimaryUrl) -> nextFallbackNode?.id.orEmpty()
-                                    else -> cur.fallbackNodeId
-                                }
-                                val nextPins = cur.pinnedRouteSet().filterNot { it == node.id }.joinToString(",")
-                                val updated = cur.copy(
-                                    savedNodes = remaining,
-                                    primaryUrl = nextPrimaryUrl,
-                                    primaryNodeId = nextPrimaryId,
-                                    fallbackUrl = nextFallbackUrl,
-                                    fallbackNodeId = nextFallbackId,
-                                    pinnedRouteIds = nextPins
-                                )
-                                syncToRailway(updated, reconnectIfNeeded = deletingPrimary)
-                                showBanner("Removed ${node.name}", BannerTone.INFO)
-                            }
-                        },
+                        onTogglePinRoute = handleTogglePinRoute,
+                        onDeleteRoute = handleDeleteRoute,
                         hasDirtySettingsDraft = floatingSave != null,
                         floatingSaveLabel = floatingSave?.label,
                         onApplyFloatingSave = floatingSave?.onApply,
@@ -1865,28 +2251,7 @@ private fun AetherApp(
                             floatingSave = null
                             dnsPullGen++
                         },
-                        onPrimaryAction = {
-                            onClearPermissionDeclined()
-                            when (displayState.phase) {
-                                ConnectionPhase.CONNECTED,
-                                ConnectionPhase.CONNECTING,
-                                ConnectionPhase.RECONNECTING,
-                                ConnectionPhase.OFFLINE -> onDisconnect()
-                                ConnectionPhase.DISCONNECTED -> {
-                                    pendingConfigBannerDismissed = false
-                                    onConnect(latestCfg)
-                                }
-                                ConnectionPhase.FAILED -> {
-                                    pendingConfigBannerDismissed = false
-                                    if (telemetry.running || horizonTelemetry.running || serviceSnapshot.serviceRunning || serviceSnapshot.connecting) {
-                                        reconnectTunnel(latestCfg)
-                                    } else {
-                                        onConnect(latestCfg)
-                                    }
-                                }
-                                else -> Unit
-                            }
-                        },
+                        onPrimaryAction = handlePrimaryAction,
                         onReconnectNow = {
                             pendingConfigBannerDismissed = false
                             reconnectTunnel(latestCfg)
@@ -1897,254 +2262,33 @@ private fun AetherApp(
                         onRetryServerSync = {
                             syncToRailway(latestCfg, reconnectIfNeeded = false)
                         },
-                        onSwitchServerConfirmed = { targetNode ->
-                            val cur = latestCfg
-                            val isActiveSession = displayState.phase in setOf(
-                                ConnectionPhase.CONNECTED,
-                                ConnectionPhase.CONNECTING,
-                                ConnectionPhase.RECONNECTING
-                            )
-                            if (isActiveSession) {
-                                val boundCmdId = AetherServiceStateStore.nextCommandId()
-                                val (updated, pending) = beginRouteSwitch(
-                                    cfg = cur,
-                                    targetNode = targetNode,
-                                    commandId = boundCmdId,
-                                    networkGen = AetherServiceStateStore.currentNetworkGen(),
-                                    existingPending = pendingRouteSwitch,
-                                    confirmedPair = confirmedRoutePair
-                                )
-                                pendingRouteSwitch = pending
-                                ConfigStore.savePendingRouteSwitch(context, pending)
-                                cfg = updated
-                                onSave(updated)
-                                onReconnectWithCommandId(updated, boundCmdId)
-                            } else {
-                                // Disconnected draft choice: ensure last confirmed pair is persisted before drafting C,
-                                // never save a zero-token PendingRouteSwitch, and bind only when Start actually runs!
-                                if (ConfigStore.loadConfirmedRoutePair(context) == null) {
-                                    val baseConf = confirmedRoutePair ?: confirmedRoutePairFromConfig(cur)
-                                    confirmedRoutePair = baseConf
-                                    ConfigStore.saveConfirmedRoutePair(context, baseConf)
-                                }
-                                val draft = applyDisconnectedRouteSelection(cur, targetNode, confirmedRoutePair)
-                                cfg = draft
-                                onSave(draft)
-                            }
-                        },
-                        onReturnToPreviousServer = { _ ->
-                            val pend = pendingRouteSwitch
-                            val cur = latestCfg
-                            val restored = if (pend != null) rollbackRouteSwitch(cur, pend) else cur
-                            pendingRouteSwitch = null
-                            ConfigStore.savePendingRouteSwitch(context, null)
-                            cfg = restored
-                            onSave(restored)
-                            if (telemetry.running || horizonTelemetry.running || serviceSnapshot.serviceRunning || serviceSnapshot.connecting) {
-                                reconnectTunnel(restored)
-                            } else {
-                                onConnect(restored)
-                            }
-                        },
-                        previousServerNode = resolvePreviousConfirmedNode(cfg, pendingRouteSwitch),
-                        pendingSwitchTargetAlias = pendingRouteSwitch?.let { pend ->
-                            cfg.savedNodes.firstOrNull {
-                                (pend.targetId.isNotBlank() && it.id == pend.targetId) || routeUrlsEqual(it.url, pend.targetUrl)
-                            }?.name
-                        },
+                        onSwitchServerConfirmed = handleSwitchServerConfirmed,
+                        onReturnToPreviousServer = handleReturnToPreviousServer,
+                        previousServerNode = previousServerNode,
+                        pendingSwitchTargetAlias = pendingSwitchTargetAlias,
                         onToggleGamingMode = toggleGamingHorizon,
-                        onImportUriConfirmed = { rawUri ->
-                            val imported = AetherConfig.fromShareUri(rawUri, latestCfg)
-                            if (imported != null) {
-                                val needsReconnect = imported.toCoreJson() != latestCfg.toCoreJson()
-                                syncToRailway(imported, reconnectIfNeeded = needsReconnect)
-                                showBanner("Imported connection profile", BannerTone.SUCCESS)
-                            } else {
-                                showBanner("Invalid aether:// link", BannerTone.WARNING)
-                            }
-                        },
-                        onSaveKey = { updated ->
-                            val pskChanged = updated.psk.trim() != latestCfg.psk.trim()
-                            cfg = updated
-                            onSave(updated)
-                            showBanner("Access key saved", BannerTone.SUCCESS)
-                            if (pskChanged && telemetry.running) {
-                                reconnectTunnel(updated)
-                            }
-                        },
-                        onUpdateAppearance = { updated ->
-                            cfg = updated
-                            onSave(updated)
-                        },
+                        onImportUriConfirmed = handleImportUriConfirmed,
+                        onSaveKey = handleSaveKey,
+                        onUpdateAppearance = handleUpdateAppearance,
                         onOpenUpdateDialog = { showUpdateDialog = true },
                         onCheckUpdates = { triggerManualUpdateCheck(openDialogOnResult = false) },
                         onStartUpdateDownload = { rel -> startUpdateDownload(rel) },
-                        onInstallVerifiedApk = { apkFile ->
-                            val launched = AetherUpdateManager.launchApkInstaller(context, apkFile)
-                            if (!launched) {
-                                Toast.makeText(context, "Allow 'Install unknown apps' for AetherVPN, then tap Install again", Toast.LENGTH_LONG).show()
-                            }
-                        },
+                        onInstallVerifiedApk = handleInstallVerifiedApk,
                         onRunSpeedTest = { runDiagnosticsSpeedTest() },
                         onCancelSpeedTest = { cancelDiagnosticsSpeedTest() },
                         onRunSecurityCheck = { runDiagnosticsSecurityCheck() },
                         onRunBenchmark = { runDiagnosticsBenchmark() },
-                        onSelectTransport = { tr ->
-                            val next = clearPrimaryNodeTransportOverride(latestCfg.copy(transport = tr))
-                            val updated = next.copy(protocolProfile = inferProtocolProfile(next))
-                            syncToRailway(updated, reconnectIfNeeded = true)
-                        },
-                        routesAdvancedContent = {
-                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                DomainRoutingCard(
-                                    cfg = cfg,
-                                    pullGen = dnsPullGen,
-                                    onApplyAndSync = { updated ->
-                                        syncToRailway(updated, reconnectIfNeeded = true)
-                                    }
-                                )
-                                NodesFleetScreen(
-                                    cfg = cfg,
-                                    pullGen = dnsPullGen,
-                                    cardColor = horizonCompatPalette.card,
-                                    elevatedColor = horizonCompatPalette.elevated,
-                                    recessedColor = horizonCompatPalette.recessed,
-                                    borderColor = horizonCompatPalette.border,
-                                    specularTop = horizonCompatPalette.specularTop,
-                                    accent = horizonCompatPalette.accent,
-                                    accentBright = horizonCompatPalette.accentBright,
-                                    onAccent = horizonCompatPalette.onAccent,
-                                    onSaveAndSync = { updated ->
-                                        val cur = latestCfg
-                                        val reconnect = updated.copy(autoReturnPrimary = cur.autoReturnPrimary).toCoreJson() != cur.toCoreJson()
-                                        syncToRailway(updated, reconnectIfNeeded = reconnect)
-                                    },
-                                    onFloatingChange = { lbl, _, act ->
-                                        floatingSave = if (lbl != null && act != null) {
-                                            FloatingSaveState(lbl, act)
-                                        } else null
-                                    }
-                                )
-                            }
-                        },
+                        onSelectTransport = handleSelectTransport,
+                        routesAdvancedContent = sharedRoutesAdvancedContent,
                         protocolSettingsContent = { onOpenAppQuic ->
-                            HorizonProtocolEditor(
-                                cfg = cfg,
-                                display = displayState,
-                                pullGen = dnsPullGen,
-                                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
-                                onApplyAndSync = { updatedRaw ->
-                                    val cur = latestCfg
-                                    val updated = if (updatedRaw.transport != cur.transport || updatedRaw.protocolProfile != cur.protocolProfile) {
-                                        clearPrimaryNodeTransportOverride(updatedRaw)
-                                    } else updatedRaw
-                                    val reconnect = updated.transport != cur.transport ||
-                                        updated.outerPolicy != cur.outerPolicy ||
-                                        updated.alpnMode != cur.alpnMode ||
-                                        updated.savedNodes != cur.savedNodes ||
-                                        updated.carriers != cur.carriers ||
-                                        updated.cipher != cur.cipher ||
-                                        updated.pqEnabled != cur.pqEnabled ||
-                                        updated.pqLevel != cur.pqLevel ||
-                                        updated.fingerprint != cur.fingerprint ||
-                                        updated.fragmentMode != cur.fragmentMode ||
-                                        updated.recordSplit != cur.recordSplit ||
-                                        updated.wireMask != cur.wireMask ||
-                                        updated.totpPaths != cur.totpPaths ||
-                                        updated.zeroRtt != cur.zeroRtt ||
-                                        updated.directZeroCopy != cur.directZeroCopy ||
-                                        updated.customPath != cur.customPath
-                                    syncToRailway(updated, reconnectIfNeeded = reconnect)
-                                },
-                                onToggleGamingMode = toggleGamingHorizon,
-                                onOpenAppQuic = onOpenAppQuic,
-                                onDirtySaveChange = { lbl, act ->
-                                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
-                                }
-                            )
+                            sharedProtocolSettingsContent(false, onOpenAppQuic)
                         },
-                        appsRoutingSettingsContent = {
-                            HorizonAppsRoutingEditor(
-                                cfg = cfg,
-                                display = displayState,
-                                running = telemetry.running,
-                                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
-                                onUpdateBypass = { updated ->
-                                    pendingConfigBannerDismissed = false
-                                    cfg = updated
-                                    onSave(updated)
-                                },
-                                onReconnectNow = { updated ->
-                                    pendingConfigBannerDismissed = false
-                                    reconnectTunnel(updated)
-                                },
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        },
+                        appsRoutingSettingsContent = sharedAppsRoutingSettingsContent,
                         dnsSettingsContent = {
-                            HorizonDnsAdblockEditor(
-                                cfg = cfg,
-                                display = displayState,
-                                pullGen = dnsPullGen,
-                                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
-                                onSyncToRailway = { updated ->
-                                    val cur = latestCfg
-                                    val autoSyncChanged = updated.autoSync != cur.autoSync
-                                    val onlyLocalChanged = updated.sameEffectiveSettings(cur)
-                                    if (onlyLocalChanged) {
-                                        cfg = updated
-                                        onSave(updated)
-                                        if (telemetry.running && autoSyncChanged) {
-                                            scope.launch(Dispatchers.IO) {
-                                                try { Aethermobile.pushConfigJSON("{\"auto_sync\":${updated.autoSync}}") } catch (_: Throwable) {}
-                                            }
-                                        }
-                                        showBanner("Saved local preferences", BannerTone.INFO)
-                                    } else {
-                                        if (telemetry.running && autoSyncChanged) {
-                                            scope.launch(Dispatchers.IO) {
-                                                try { Aethermobile.pushConfigJSON("{\"auto_sync\":${updated.autoSync}}") } catch (_: Throwable) {}
-                                            }
-                                        }
-                                        syncToRailway(updated, reconnectIfNeeded = false)
-                                    }
-                                },
-                                onPullFromRailway = { onDone -> pullFromServer(onDone) },
-                                onDirtySaveChange = { lbl, act ->
-                                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
-                                }
-                            )
+                            sharedDnsSettingsContent(false)
                         },
                         encryptionSettingsContent = {
-                            HorizonEncryptionEditor(
-                                cfg = cfg,
-                                display = displayState,
-                                pullGen = dnsPullGen,
-                                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
-                                onApplyAndSync = { updated ->
-                                    val reconnect = updated.cipher != cfg.cipher ||
-                                        updated.pqEnabled != cfg.pqEnabled ||
-                                        updated.pqLevel != cfg.pqLevel ||
-                                        updated.echEnabled != cfg.echEnabled ||
-                                        updated.echDomain != cfg.echDomain ||
-                                        updated.fingerprint != cfg.fingerprint ||
-                                        updated.fragmentMode != cfg.fragmentMode ||
-                                        updated.recordSplit != cfg.recordSplit ||
-                                        updated.wireMask != cfg.wireMask ||
-                                        updated.fragDelayMs != cfg.fragDelayMs ||
-                                        updated.uaProfile != cfg.uaProfile ||
-                                        updated.customReferer != cfg.customReferer ||
-                                        updated.customPath != cfg.customPath ||
-                                        updated.sniHost != cfg.sniHost ||
-                                        updated.hostHeader != cfg.hostHeader ||
-                                        updated.rotatePaths != cfg.rotatePaths ||
-                                        updated.totpPaths != cfg.totpPaths
-                                    syncToRailway(updated, reconnectIfNeeded = reconnect)
-                                },
-                                onDirtySaveChange = { lbl, act ->
-                                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
-                                }
-                            )
+                            sharedEncryptionSettingsContent(false)
                         }
                     )
 
@@ -2174,12 +2318,7 @@ private fun AetherApp(
                             borderColor = horizonColors.border,
                             onDismiss = { showUpdateDialog = false },
                             onStartDownload = { rel -> startUpdateDownload(rel) },
-                            onInstallNow = { apkFile ->
-                                val launched = AetherUpdateManager.launchApkInstaller(context, apkFile)
-                                if (!launched) {
-                                    Toast.makeText(context, "Allow 'Install unknown apps' for AetherVPN, then tap Install again", Toast.LENGTH_LONG).show()
-                                }
-                            },
+                            onInstallNow = handleInstallVerifiedApk,
                             onRetryCheck = { triggerManualUpdateCheck(openDialogOnResult = true) },
                             textPrimary = horizonColors.textPrimary,
                             textSecondary = horizonColors.textSecondary
@@ -6928,14 +7067,52 @@ private fun AccessKeySubScreen(
 
             HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f), thickness = 1.dp)
 
-            SwitchSettingRow(
-                title = "Use Aether Horizon UI",
-                subtitle = "Switch back to the 4-tab Aether Horizon interface",
-                checked = !cfg.useLegacyUi,
-                onCheckedChange = { horizonEnabled ->
-                    onUpdateAppearance(cfg.copy(useLegacyUi = !horizonEnabled))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Interface",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = TextPrimary
+                )
+                Text(
+                    text = "Switch between Bloom 2.0, Horizon, and Legacy on this phone without interrupting the VPN",
+                    fontSize = 11.5.sp,
+                    color = TextSecondary
+                )
+                val activeStyle = cfg.resolvedUiStyle()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("bloom" to "Bloom", "horizon" to "Horizon", "legacy" to "Legacy").forEach { (styleKey, styleLabel) ->
+                        val sel = activeStyle == styleKey
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (sel) SignalEmerald.copy(alpha = 0.18f) else SurfaceRecessed)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (sel) SignalEmerald else BorderHairline,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .tactileClickable(pressedScale = 0.96f) {
+                                    onUpdateAppearance(cfg.withUiStyle(styleKey))
+                                }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = styleLabel,
+                                fontSize = 12.sp,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                color = if (sel) TextPrimary else TextSecondary,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
-            )
+            }
         }
 
         SectionCard(

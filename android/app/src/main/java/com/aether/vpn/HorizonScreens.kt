@@ -2599,12 +2599,20 @@ private fun HorizonAppearancePanel(
             checked = cfg.reducedMotion,
             onCheckedChange = { onUpdateAppearance(cfg.copy(reducedMotion = it)) }
         )
-        HorizonInsetDivider()
-        HorizonSwitchRow(
-            title = "Use legacy interface",
-            subtitle = "Temporary rollback to the previous 2-tab dial layout.",
-            checked = cfg.useLegacyUi,
-            onCheckedChange = { onUpdateAppearance(cfg.copy(useLegacyUi = it)) }
+    }
+
+    HorizonSectionLabel("Interface")
+    HorizonPaddedSurface {
+        Text(
+            text = "Switch between Bloom, Horizon, and Legacy immediately on this device. Your VPN connection stays active.",
+            fontSize = 13.sp,
+            lineHeight = 19.sp,
+            color = hc.textSecondary
+        )
+        HorizonSegmentedPill(
+            options = listOf("bloom" to "Bloom", "horizon" to "Horizon", "legacy" to "Legacy"),
+            selectedKey = cfg.resolvedUiStyle(),
+            onSelect = { onUpdateAppearance(cfg.withUiStyle(it)) }
         )
     }
 }
