@@ -50,6 +50,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -101,8 +102,8 @@ fun AetherBloomScaffold(
     previousServerNode: ServerNode?,
     pendingSwitchTargetAlias: String?,
     onToggleGamingMode: () -> Unit,
-    onToggleShadowProbeLive: (Boolean) -> Unit,
-    onToggleH2CwndReuseLive: (Boolean) -> Unit,
+    onApplyPerformanceLive: (AetherConfig) -> Unit,
+    onApplyPerformanceReconnect: (AetherConfig) -> Unit,
     onImportUriConfirmed: (String) -> Unit,
     onSaveKey: (AetherConfig) -> Unit,
     onUpdateAppearance: (AetherConfig) -> Unit,
@@ -115,7 +116,7 @@ fun AetherBloomScaffold(
     onRunBenchmark: () -> Unit,
     onSelectTransport: (String) -> Unit,
     routesAdvancedContent: @Composable () -> Unit,
-    protocolSettingsContent: @Composable (expandAdvanced: Boolean, onOpenAppQuic: () -> Unit) -> Unit,
+    protocolSettingsContent: @Composable (expandAdvanced: Boolean, onOpenAppQuic: () -> Unit, onDone: () -> Unit) -> Unit,
     appsRoutingSettingsContent: @Composable () -> Unit,
     dnsSettingsContent: @Composable (expandCustomLists: Boolean) -> Unit,
     encryptionSettingsContent: @Composable (expandAdvancedHeaders: Boolean) -> Unit
@@ -128,6 +129,7 @@ fun AetherBloomScaffold(
     var activeTab by remember { mutableStateOf(HorizonTab.HOME) }
     var settingsDetail by remember { mutableStateOf<HorizonSettingsDestination?>(null) }
     var settingsExpandAdvanced by remember { mutableStateOf(false) }
+    var settingsExpandPerformanceSignal by remember { mutableIntStateOf(0) }
     var settingsReturnTab by remember { mutableStateOf<HorizonTab?>(null) }
     var settingsSearchQuery by remember { mutableStateOf("") }
     var activityDirectionIsDownload by remember { mutableStateOf(true) }
@@ -138,6 +140,7 @@ fun AetherBloomScaffold(
     var showDiscardDialog by remember { mutableStateOf(false) }
     var pendingBackAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var inspectedRouteNode by remember { mutableStateOf<ServerNode?>(null) }
+    var scenePickerNode by remember { mutableStateOf<ServerNode?>(null) }
     var showManageRoutesOnRoutesTab by remember { mutableStateOf(false) }
     var routeProbesByUrl by remember { mutableStateOf<Map<String, RouteProbeEntry>>(emptyMap()) }
     var detailBackProgress by remember { mutableFloatStateOf(0f) }
@@ -184,6 +187,7 @@ fun AetherBloomScaffold(
         !showQuickControlsSheet &&
         !showConnectionDetailsSheet &&
         inspectedRouteNode == null &&
+        scenePickerNode == null &&
         activeTab == HorizonTab.SETTINGS &&
         settingsDetail != null
 
@@ -204,11 +208,13 @@ fun AetherBloomScaffold(
             showQuickControlsSheet ||
             showConnectionDetailsSheet ||
             inspectedRouteNode != null ||
+            scenePickerNode != null ||
             (activeTab == HorizonTab.ROUTES && showManageRoutesOnRoutesTab) ||
             (!predictiveDetailBackEnabled && activeTab != HorizonTab.HOME)
     ) {
         when {
             showImportDialog -> showImportDialog = false
+            scenePickerNode != null -> scenePickerNode = null
             showQuickControlsSheet -> showQuickControlsSheet = false
             showConnectionDetailsSheet -> showConnectionDetailsSheet = false
             inspectedRouteNode != null -> inspectedRouteNode = null
@@ -261,7 +267,8 @@ fun AetherBloomScaffold(
                             isVisibleOnScreen = activeTab == HorizonTab.HOME &&
                                 !showQuickControlsSheet &&
                                 !showConnectionDetailsSheet &&
-                                !showImportDialog,
+                                !showImportDialog &&
+                                scenePickerNode == null,
                             scrollState = homeScroll,
                             onToggleDayNightQuick = {
                                 performSubtleConfirmHaptic(view)
@@ -269,6 +276,7 @@ fun AetherBloomScaffold(
                                 onUpdateAppearance(cfg.copy(themeMode = nextMode, bloomScheduleTheme = false))
                             },
                             onOpenQuickControls = { showQuickControlsSheet = true },
+                            onOpenScenePicker = { node -> scenePickerNode = node },
                             onPrimaryAction = {
                                 if (!tapGuard.allow()) return@BloomHomeScreen
                                 performSubtleConfirmHaptic(view)
@@ -326,6 +334,7 @@ fun AetherBloomScaffold(
                             showManageRoutes = showManageRoutesOnRoutesTab,
                             onToggleManageRoutes = { showManageRoutesOnRoutesTab = it },
                             onInspectRoute = { node -> inspectedRouteNode = node },
+                            onOpenScenePicker = { node -> scenePickerNode = node },
                             onTogglePinRoute = { id ->
                                 performSubtleConfirmHaptic(view)
                                 onTogglePinRoute(id)
@@ -398,6 +407,7 @@ fun AetherBloomScaffold(
                             predictiveBackProgress = detailBackProgress,
                             selectedDetail = settingsDetail,
                             expandDetailAdvanced = settingsExpandAdvanced,
+                            expandPerformanceSignal = settingsExpandPerformanceSignal,
                             searchQuery = settingsSearchQuery,
                             onSearchQueryChange = { settingsSearchQuery = it },
                             backParentLabel = settingsReturnTab?.label ?: "Settings",
@@ -414,8 +424,9 @@ fun AetherBloomScaffold(
                                 guardDirtyNavigation { exitSettingsDetail() }
                             },
                             onOpenQuickControls = { showQuickControlsSheet = true },
-                            onToggleQuickShadowProbe = onToggleShadowProbeLive,
-                            onToggleQuickCwndReuse = onToggleH2CwndReuseLive,
+                            onOpenScenePicker = { node -> scenePickerNode = node },
+                            onApplyPerformanceLive = onApplyPerformanceLive,
+                            onApplyPerformanceReconnect = onApplyPerformanceReconnect,
                             onToggleGamingMode = onToggleGamingMode,
                             onRetrySync = onRetryServerSync,
                             onOpenImport = { showImportDialog = true },
@@ -425,12 +436,18 @@ fun AetherBloomScaffold(
                             onStartUpdateDownload = onStartUpdateDownload,
                             onInstallVerifiedApk = onInstallVerifiedApk,
                             protocolContent = { expandAdv ->
-                                protocolSettingsContent(expandAdv) {
-                                    guardDirtyNavigation {
-                                        settingsExpandAdvanced = false
-                                        settingsDetail = HorizonSettingsDestination.DNS_ADBLOCK
+                                protocolSettingsContent(
+                                    expandAdv,
+                                    {
+                                        guardDirtyNavigation {
+                                            settingsExpandAdvanced = false
+                                            settingsDetail = HorizonSettingsDestination.DNS_ADBLOCK
+                                        }
+                                    },
+                                    {
+                                        guardDirtyNavigation { exitSettingsDetail() }
                                     }
-                                }
+                                )
                             },
                             appsRoutingContent = appsRoutingSettingsContent,
                             dnsContent = dnsSettingsContent,
@@ -446,8 +463,11 @@ fun AetherBloomScaffold(
                     display.compatibility.applyDisabledReason
                 } else null
 
+                val isInlineActionProtocol = activeTab == HorizonTab.SETTINGS &&
+                    settingsDetail == HorizonSettingsDestination.PROTOCOL
+
                 AnimatedVisibility(
-                    visible = hasDirtySettingsDraft && floatingSaveLabel != null && onApplyFloatingSave != null,
+                    visible = hasDirtySettingsDraft && !isInlineActionProtocol && floatingSaveLabel != null && onApplyFloatingSave != null,
                     enter = fadeIn(tween(if (reducedMotion) 0 else 180)),
                     exit = fadeOut(tween(if (reducedMotion) 0 else 140)),
                     modifier = Modifier
@@ -545,17 +565,25 @@ fun AetherBloomScaffold(
         }
     }
 
-    // Quick Controls sheet
+    // Quick Controls sheet — short single list matching HTML quick() with matching modal bar contrast
     if (showQuickControlsSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showQuickControlsSheet = false },
-            sheetState = sheetState,
-            shape = RoundedCornerShape(topStart = BloomSpacing.SheetRadius, topEnd = BloomSpacing.SheetRadius),
-            containerColor = bc.paper,
-            contentColor = bc.fg,
-            scrimColor = Color(0x88121311)
-        ) {
+        val savedRoutes = remember(cfg.savedNodes, cfg.primaryUrl, cfg.fallbackUrl, cfg.primaryNodeId, cfg.fallbackNodeId) {
+            dedupeBloomSavedRoutes(cfg)
+        }
+        val activeUrl = cfg.primaryUrl.trim().ifBlank { cfg.fallbackUrl.trim() }
+        val activeNode = remember(savedRoutes, activeUrl, cfg.primaryNodeId) {
+            findSavedNodeForRoute(savedRoutes, activeUrl, cfg.primaryNodeId) ?: savedRoutes.firstOrNull()
+        }
+        val activeCover = remember(activeNode, cfg.routeArtOverrides) {
+            resolveBloomSceneCover(activeNode, cfg.routeArtOverrideMap(), hasProfile = activeNode != null)
+        }
+        val themeSummary = when {
+            cfg.bloomScheduleTheme -> "6 pm–6 am"
+            isNight -> "Night"
+            else -> "Day"
+        }
+
+        BloomModalBottomSheet(onDismissRequest = { showQuickControlsSheet = false }) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -590,31 +618,8 @@ fun AetherBloomScaffold(
                 }
 
                 BloomCardSurface {
-                    BloomSwitchRow(
-                        title = "Adaptive shadow probe",
-                        subtitle = "Bounded background H3/H2 sampling (live)",
-                        checked = cfg.shadowProbe,
-                        onCheckedChange = onToggleShadowProbeLive
-                    )
-                    BloomHairline(Modifier.padding(horizontal = 16.dp))
-                    BloomSwitchRow(
-                        title = "HTTP/2 CWND lane reuse",
-                        subtitle = "Warm idle H2 lane reuse after clean downloads (live)",
-                        checked = cfg.h2CwndReuse,
-                        onCheckedChange = onToggleH2CwndReuseLive
-                    )
-                    BloomHairline(Modifier.padding(horizontal = 16.dp))
-                    BloomSwitchRow(
-                        title = "Gaming low-latency QoS",
-                        subtitle = "Interactive latency priority (live)",
-                        checked = cfg.gamingMode,
-                        onCheckedChange = { onToggleGamingMode() }
-                    )
-                }
-
-                BloomCardSurface {
                     BloomInlineLineRow(
-                        title = "Protocol & transport",
+                        title = "Protocol",
                         subtitle = "${humanTransportName(cfg.transport)} · ${display.policyCapability.policyShortLabel}",
                         leading = { HorizonIconTune(bc.btn, modifier = Modifier.size(20.dp)) },
                         onClick = {
@@ -625,9 +630,55 @@ fun AetherBloomScaffold(
                     )
                     BloomHairline(Modifier.padding(horizontal = 16.dp))
                     BloomInlineLineRow(
-                        title = "Appearance & interface",
-                        subtitle = "Theme, scenery motion, or switch to Horizon / Legacy",
-                        leading = { HorizonIconSun(bc.btn, modifier = Modifier.size(20.dp)) },
+                        title = "Performance",
+                        subtitle = "${formatBloomLaneCount(cfg.carriers)} · Shadow probe ${if (cfg.shadowProbe) "on" else "off"} · H2 reuse ${if (cfg.h2CwndReuse) "on" else "off"}",
+                        leading = { HorizonIconActivity(bc.btn, modifier = Modifier.size(20.dp)) },
+                        onClick = {
+                            showQuickControlsSheet = false
+                            guardDirtyNavigation {
+                                settingsDetail = null
+                                settingsExpandAdvanced = false
+                                settingsReturnTab = null
+                                settingsSearchQuery = ""
+                                settingsExpandPerformanceSignal++
+                                activeTab = HorizonTab.SETTINGS
+                            }
+                        },
+                        horizontalPadding = 16.dp
+                    )
+                    BloomHairline(Modifier.padding(horizontal = 16.dp))
+                    BloomInlineLineRow(
+                        title = "Appearance",
+                        subtitle = if (activeNode != null) {
+                            "$themeSummary · ${activeCover.city.label} cover"
+                        } else {
+                            "$themeSummary · Interface & scenery"
+                        },
+                        leading = { BloomIconPalette(bc.btn, modifier = Modifier.size(20.dp)) },
+                        trailing = if (activeNode != null) {
+                            {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Scene",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = bc.btn,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(bc.base)
+                                            .clickable(role = Role.Button) {
+                                                showQuickControlsSheet = false
+                                                scenePickerNode = activeNode
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                    HorizonIconChevronRight(color = bc.sub, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        } else null,
                         onClick = {
                             showQuickControlsSheet = false
                             openSettingsDestination(HorizonSettingsDestination.APPEARANCE, false, activeTab)
@@ -705,9 +756,8 @@ fun AetherBloomScaffold(
                 performSubtleConfirmHaptic(view)
                 onTogglePinRoute(routeNode.id)
             },
-            onSelectArtOverride = { cityKey ->
-                performSubtleConfirmHaptic(view)
-                onUpdateAppearance(cfg.withRouteArtOverride(routeKey, cityKey))
+            onOpenScenePicker = {
+                scenePickerNode = routeNode
             },
             onEditRoute = {
                 showManageRoutesOnRoutesTab = true
@@ -718,6 +768,23 @@ fun AetherBloomScaffold(
             },
             onOpenConnectionDetails = { showConnectionDetailsSheet = true },
             onDismiss = { inspectedRouteNode = null }
+        )
+    }
+
+    // Unified decorative Scene cover picker (live preview all 6 cities + Auto + Neutral, Cancel/Save, zero VPN action)
+    val pickerNode = scenePickerNode
+    if (pickerNode != null) {
+        val pickerRouteKey = stableBloomRouteKey(pickerNode)
+        BloomSceneCoverPickerSheet(
+            targetNode = pickerNode,
+            currentOverride = cfg.routeArtOverrideMap()[pickerRouteKey],
+            isNight = isNight,
+            reducedMotion = reducedMotion,
+            onSaveOverride = { chosenKey ->
+                performSubtleConfirmHaptic(view)
+                onUpdateAppearance(cfg.withRouteArtOverride(pickerRouteKey, chosenKey))
+            },
+            onDismiss = { scenePickerNode = null }
         )
     }
 

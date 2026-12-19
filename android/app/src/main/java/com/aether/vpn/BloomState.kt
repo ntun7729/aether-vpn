@@ -32,50 +32,205 @@ fun bloomCityArtByKey(raw: String?): BloomCityArt? {
     return BloomCityArt.entries.firstOrNull { it.key == norm }
 }
 
+enum class BloomSceneCoverSource {
+    EXPLICIT_OVERRIDE,
+    MATCHED_METADATA,
+    AUTO_DEFAULT_COVER,
+    NO_PROFILE_NEUTRAL
+}
+
+@Immutable
+data class BloomSceneCoverResolution(
+    val city: BloomCityArt,
+    val source: BloomSceneCoverSource
+) {
+    fun summaryLabel(): String = when (source) {
+        BloomSceneCoverSource.EXPLICIT_OVERRIDE -> "${city.label} · Custom"
+        BloomSceneCoverSource.MATCHED_METADATA -> "${city.label} · Auto"
+        BloomSceneCoverSource.AUTO_DEFAULT_COVER -> "${city.label} · Default cover"
+        BloomSceneCoverSource.NO_PROFILE_NEUTRAL -> city.label
+    }
+}
+
 /**
- * Resolves the illustration for a saved route:
- * 1. Explicit user-selected illustration override (`routeArtOverrides[routeKey]`) ALWAYS wins.
- * 2. Explicit verified city keyword in the user's own route label (e.g. "Singapore 01", "Tokyo",
- *    "Frankfurt", "Amsterdam", "New York", "London") maps to that city illustration.
- * 3. NEVER infers city from CDN/server IP, never substitutes a city name for the profile name,
- *    and falls back to [BloomCityArt.NEUTRAL] for unknown/generic routes.
+ * Separates decorative scene selection from location identity:
+ * 1. When no profile is configured (`!hasProfile` or `node == null`), keeps onboarding distinct as [BloomCityArt.NEUTRAL].
+ * 2. Explicit per-profile override (`overrides[routeKey]`) ALWAYS wins, including explicit `"neutral"` or any of the 6 cities.
+ * 3. Recognized city keyword in the user's own profile label maps to that city illustration.
+ * 4. An unmatched saved profile with Auto artwork (such as "Primary") defaults to [BloomCityArt.SINGAPORE]
+ *    purely as a decorative cover — never inferring exit country, renaming the route, or altering any endpoint.
  */
-fun resolveBloomCityArtForNode(
+fun resolveBloomSceneCover(
     node: ServerNode?,
     overrides: Map<String, String> = emptyMap(),
-    fallbackAlias: String = ""
-): BloomCityArt {
-    val routeKey = node?.id?.trim()?.takeIf { it.isNotEmpty() }
-        ?: node?.url?.trim()?.let { canonicalRouteUrl(it) }.orEmpty()
+    fallbackAlias: String = "",
+    hasProfile: Boolean = node != null
+): BloomSceneCoverResolution {
+    if (!hasProfile || node == null) {
+        return BloomSceneCoverResolution(BloomCityArt.NEUTRAL, BloomSceneCoverSource.NO_PROFILE_NEUTRAL)
+    }
 
+    val routeKey = stableBloomRouteKey(node)
     if (routeKey.isNotEmpty()) {
         val ov = overrides[routeKey]
         if (!ov.isNullOrBlank()) {
-            bloomCityArtByKey(ov)?.let { return it }
+            bloomCityArtByKey(ov)?.let {
+                return BloomSceneCoverResolution(it, BloomSceneCoverSource.EXPLICIT_OVERRIDE)
+            }
         }
     }
 
-    val label = (node?.name?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackAlias.trim()).lowercase(Locale.US)
-    if (label.isEmpty()) return BloomCityArt.NEUTRAL
+    val label = (node.name.trim().takeIf { it.isNotEmpty() } ?: fallbackAlias.trim()).lowercase(Locale.US)
+    if (label.isNotEmpty()) {
+        fun hasWord(token: String): Boolean {
+            val idx = label.indexOf(token)
+            if (idx < 0) return false
+            val beforeOk = idx == 0 || !label[idx - 1].isLetter()
+            val afterIdx = idx + token.length
+            val afterOk = afterIdx >= label.length || !label[afterIdx].isLetter()
+            return beforeOk && afterOk
+        }
 
-    fun hasWord(token: String): Boolean {
-        val idx = label.indexOf(token)
-        if (idx < 0) return false
-        val beforeOk = idx == 0 || !label[idx - 1].isLetter()
-        val afterIdx = idx + token.length
-        val afterOk = afterIdx >= label.length || !label[afterIdx].isLetter()
-        return beforeOk && afterOk
+        val matched = when {
+            hasWord("singapore") || hasWord("sgp") || hasWord("sin") -> BloomCityArt.SINGAPORE
+            hasWord("tokyo") || hasWord("nrt") || hasWord("hnd") -> BloomCityArt.TOKYO
+            hasWord("frankfurt") || hasWord("fra") -> BloomCityArt.FRANKFURT
+            hasWord("amsterdam") || hasWord("ams") -> BloomCityArt.AMSTERDAM
+            hasWord("new york") || hasWord("new-york") || hasWord("nyc") || hasWord("ewr") || hasWord("jfk") -> BloomCityArt.NEW_YORK
+            hasWord("london") || hasWord("lhr") || hasWord("ldn") -> BloomCityArt.LONDON
+            else -> null
+        }
+        if (matched != null) {
+            return BloomSceneCoverResolution(matched, BloomSceneCoverSource.MATCHED_METADATA)
+        }
     }
 
-    return when {
-        hasWord("singapore") || hasWord("sgp") || hasWord("sin") -> BloomCityArt.SINGAPORE
-        hasWord("tokyo") || hasWord("nrt") || hasWord("hnd") -> BloomCityArt.TOKYO
-        hasWord("frankfurt") || hasWord("fra") -> BloomCityArt.FRANKFURT
-        hasWord("amsterdam") || hasWord("ams") -> BloomCityArt.AMSTERDAM
-        hasWord("new york") || hasWord("new-york") || hasWord("nyc") || hasWord("ewr") || hasWord("jfk") -> BloomCityArt.NEW_YORK
-        hasWord("london") || hasWord("lhr") || hasWord("ldn") -> BloomCityArt.LONDON
-        else -> BloomCityArt.NEUTRAL
+    return BloomSceneCoverResolution(BloomCityArt.SINGAPORE, BloomSceneCoverSource.AUTO_DEFAULT_COVER)
+}
+
+fun resolveBloomCityArtForNode(
+    node: ServerNode?,
+    overrides: Map<String, String> = emptyMap(),
+    fallbackAlias: String = "",
+    hasProfile: Boolean = node != null
+): BloomCityArt = resolveBloomSceneCover(
+    node = node,
+    overrides = overrides,
+    fallbackAlias = fallbackAlias,
+    hasProfile = hasProfile
+).city
+
+/**
+ * Pure non-connecting state machine for the decorative Scene Cover Picker.
+ * Previewing any of the 6 cities, Auto, or Neutral never mutates config and never initiates a connection;
+ * Cancel discards the preview; Save returns an updated config modifying only device-local routeArtOverrides.
+ */
+@Immutable
+data class BloomScenePickerDraft(
+    val routeKey: String,
+    val initialOverride: String?,
+    val draftOverride: String? = initialOverride
+) {
+    fun preview(cityKey: String?): BloomScenePickerDraft = copy(draftOverride = cityKey)
+
+    fun resolvedPreviewCity(node: ServerNode): BloomCityArt {
+        val ovMap = if (!draftOverride.isNullOrBlank()) mapOf(routeKey to draftOverride) else emptyMap()
+        return resolveBloomCityArtForNode(node = node, overrides = ovMap, hasProfile = true)
     }
+
+    fun cancel(cfg: AetherConfig): AetherConfig = cfg
+
+    fun save(cfg: AetherConfig): AetherConfig = cfg.withRouteArtOverride(routeKey, draftOverride)
+}
+
+/**
+ * Quantity-aware configured lane label ("1 lane" vs "4 lanes").
+ * Describes configured target lanes only, never active runtime streams.
+ */
+fun formatBloomLaneCount(count: Int): String {
+    val safe = count.coerceAtLeast(0)
+    return if (safe == 1) "1 lane" else "$safe lanes"
+}
+
+/**
+ * Pure portrait Home layout geometry calculated from the measured lower paper panel
+ * and available viewport height after bottom navigation.
+ */
+@Immutable
+data class BloomPortraitHomeGeometry(
+    val needsScroll: Boolean,
+    val artHeightDp: Float,
+    val paperTopDp: Float
+)
+
+fun computeBloomPortraitHomeGeometry(
+    availableHeightDp: Float,
+    paperHeightDp: Float,
+    overlapDp: Float = 28f,
+    minVisibleArtDp: Float = 210f,
+    forceScroll: Boolean = false
+): BloomPortraitHomeGeometry {
+    val safeAvail = availableHeightDp.coerceAtLeast(1f)
+    val safePaper = paperHeightDp.coerceAtLeast(0f)
+    val naturalVisibleArt = safeAvail - safePaper
+    if (!forceScroll && naturalVisibleArt >= minVisibleArtDp) {
+        return BloomPortraitHomeGeometry(
+            needsScroll = false,
+            artHeightDp = (naturalVisibleArt + overlapDp).coerceAtMost(safeAvail),
+            paperTopDp = naturalVisibleArt
+        )
+    }
+    val scrollArt = (safeAvail * 0.48f).coerceIn(220f, 360f)
+    return BloomPortraitHomeGeometry(
+        needsScroll = true,
+        artHeightDp = scrollArt,
+        paperTopDp = (scrollArt - overlapDp).coerceAtLeast(0f)
+    )
+}
+
+/**
+ * Decides whether a horizontal segmented control should switch cleanly to stacked full-width
+ * single-select rows so no option label is ever truncated or font-shrunk.
+ */
+fun shouldStackSegmentedOptions(
+    containerWidthDp: Float,
+    optionLabelWidthsDp: List<Float>,
+    outerPaddingDp: Float = 8f,
+    spacingDp: Float = 4f,
+    cellHorizontalPaddingDp: Float = 16f,
+    safetyBufferDp: Float = 4f
+): Boolean {
+    val count = optionLabelWidthsDp.size
+    if (count <= 1) return false
+    val totalOverhead = outerPaddingDp + spacingDp * (count - 1)
+    val perSegmentWidth = (containerWidthDp - totalOverhead) / count.toFloat()
+    val usableTextWidth = perSegmentWidth - cellHorizontalPaddingDp - safetyBufferDp
+    if (usableTextWidth <= 0f) return true
+    return optionLabelWidthsDp.any { it > usableTextWidth }
+}
+
+/**
+ * Conservative typographic width estimate (in dp) for JVM unit tests verifying 320 / 360 / 393 dp
+ * containers at 1.0x and 1.3x text scale. Compose runtime uses exact TextMeasurer measurements.
+ */
+fun estimateOptionLabelWidthDp(
+    label: String,
+    fontSizeSp: Float = 14f,
+    fontScale: Float = 1f
+): Float {
+    var units = 0f
+    label.forEach { ch ->
+        units += when {
+            ch == ' ' -> 0.30f
+            ch in "ilI1|.,!:'" -> 0.34f
+            ch in "MW@#%&" -> 0.88f
+            ch == '-' || ch == '/' -> 0.42f
+            ch.isUpperCase() -> 0.70f
+            ch.isDigit() -> 0.60f
+            else -> 0.56f
+        }
+    }
+    return units * fontSizeSp * fontScale
 }
 
 /**

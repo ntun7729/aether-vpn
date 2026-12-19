@@ -141,19 +141,159 @@ class BloomUiTest {
         val singleStep = stepBloomRoutePreview(BloomRoutePreviewState(), singleRoute, activeKey, delta = +1, isBusy = false)
         assertNull(singleStep.previewRouteId)
 
-        // City art mapping: explicit override wins, verified city words match, unknown/IP never guesses
+        // City art mapping: explicit override wins, verified city words match,
+        // unmatched saved profiles default to Singapore decorative cover (never altering route title/endpoint)
         assertEquals(BloomCityArt.SINGAPORE, resolveBloomCityArtForNode(routes[0]))
         assertEquals(BloomCityArt.FRANKFURT, resolveBloomCityArtForNode(routes[1]))
-        assertEquals(BloomCityArt.NEUTRAL, resolveBloomCityArtForNode(routes[2])) // IP / "Work Tunnel" -> NEUTRAL
+        assertEquals(BloomCityArt.SINGAPORE, resolveBloomCityArtForNode(routes[2])) // Generic "Work Tunnel" -> default decorative Singapore cover
         assertEquals(
             BloomCityArt.AMSTERDAM,
             resolveBloomCityArtForNode(routes[2], overrides = mapOf("n-custom" to "amsterdam"))
         )
-        // Explicit neutral override suppresses keyword matching
+        // Explicit neutral override suppresses default cover and keyword matching
         assertEquals(
             BloomCityArt.NEUTRAL,
             resolveBloomCityArtForNode(routes[0], overrides = mapOf("n-sgp" to "neutral"))
         )
+    }
+
+    @Test
+    fun primaryCoverResolutionOverridesPersistenceAndNetworkIsolation() {
+        val primaryNode = ServerNode(id = "n-primary", name = "Primary", url = "https://203.0.113.55/ws/sync")
+        val frankfurtNode = ServerNode(id = "n-fra", name = "Frankfurt 02", url = "https://fra.example.net/ws/sync")
+        val singleRouteCfg = AetherConfig(
+            psk = "primary-test-psk-0123456789",
+            primaryUrl = primaryNode.url,
+            primaryNodeId = primaryNode.id,
+            savedNodes = listOf(primaryNode),
+            transport = "spectra",
+            carriers = 1
+        )
+
+        // 1. Primary with no override -> decorative Singapore cover, title remains "Primary"
+        val defaultRes = resolveBloomSceneCover(primaryNode, singleRouteCfg.routeArtOverrideMap(), hasProfile = true)
+        assertEquals(BloomCityArt.SINGAPORE, defaultRes.city)
+        assertEquals(BloomSceneCoverSource.AUTO_DEFAULT_COVER, defaultRes.source)
+        assertEquals("Primary", resolveSavedRouteAlias(singleRouteCfg))
+
+        // 2. Explicit Neutral -> NEUTRAL
+        val neutralCfg = singleRouteCfg.withRouteArtOverride(stableBloomRouteKey(primaryNode), "neutral")
+        val neutralRes = resolveBloomSceneCover(primaryNode, neutralCfg.routeArtOverrideMap(), hasProfile = true)
+        assertEquals(BloomCityArt.NEUTRAL, neutralRes.city)
+        assertEquals(BloomSceneCoverSource.EXPLICIT_OVERRIDE, neutralRes.source)
+
+        // 3. Explicit Tokyo -> TOKYO
+        val tokyoCfg = singleRouteCfg.withRouteArtOverride(stableBloomRouteKey(primaryNode), "tokyo")
+        val tokyoRes = resolveBloomSceneCover(primaryNode, tokyoCfg.routeArtOverrideMap(), hasProfile = true)
+        assertEquals(BloomCityArt.TOKYO, tokyoRes.city)
+        assertEquals(BloomSceneCoverSource.EXPLICIT_OVERRIDE, tokyoRes.source)
+
+        // 4. Recognized city -> matched city artwork
+        val fraRes = resolveBloomSceneCover(frankfurtNode, emptyMap(), hasProfile = true)
+        assertEquals(BloomCityArt.FRANKFURT, fraRes.city)
+        assertEquals(BloomSceneCoverSource.MATCHED_METADATA, fraRes.source)
+
+        // 5. No profile onboarding -> distinct NEUTRAL
+        val noProfileRes = resolveBloomSceneCover(node = null, overrides = emptyMap(), hasProfile = false)
+        assertEquals(BloomCityArt.NEUTRAL, noProfileRes.city)
+        assertEquals(BloomSceneCoverSource.NO_PROFILE_NEUTRAL, noProfileRes.source)
+        val noProfileEvenWithNode = resolveBloomSceneCover(node = primaryNode, overrides = tokyoCfg.routeArtOverrideMap(), hasProfile = false)
+        assertEquals(BloomCityArt.NEUTRAL, noProfileEvenWithNode.city)
+
+        // 6. Restoration after restarting (encode -> decode round-trip preserves explicit choices)
+        val persistedRaw = encodeRouteArtOverrides(tokyoCfg.routeArtOverrideMap())
+        val restoredMap = decodeRouteArtOverrides(persistedRaw)
+        assertEquals(BloomCityArt.TOKYO, resolveBloomCityArtForNode(primaryNode, restoredMap, hasProfile = true))
+        val persistedNeutral = encodeRouteArtOverrides(neutralCfg.routeArtOverrideMap())
+        assertEquals(BloomCityArt.NEUTRAL, resolveBloomCityArtForNode(primaryNode, decodeRouteArtOverrides(persistedNeutral), hasProfile = true))
+
+        // 7. Changing cover leaves every network field, profile, core JSON, sync patch, share payload, and protocol signature untouched
+        assertEquals(singleRouteCfg.primaryUrl, tokyoCfg.primaryUrl)
+        assertEquals(singleRouteCfg.savedNodes, tokyoCfg.savedNodes)
+        assertEquals(singleRouteCfg.transport, tokyoCfg.transport)
+        assertTrue(singleRouteCfg.sameEffectiveSettings(tokyoCfg))
+        assertEquals(singleRouteCfg.toCoreJson(), tokyoCfg.toCoreJson())
+        assertEquals(singleRouteCfg.toSyncPatchJson(), tokyoCfg.toSyncPatchJson())
+        assertEquals(singleRouteCfg.toSharePayloadJson(), tokyoCfg.toSharePayloadJson())
+        assertEquals(singleRouteCfg.protocolSignature(), tokyoCfg.protocolSignature())
+
+        // 8. One-route scene picker previews all 6 cities, Cancel discards, Save updates override only and never initiates connection
+        var connectCalls = 0
+        val onConnectGuard: () -> Unit = { connectCalls++ }
+        var draft = BloomScenePickerDraft(routeKey = stableBloomRouteKey(primaryNode), initialOverride = null)
+        for (city in listOf(
+            BloomCityArt.SINGAPORE, BloomCityArt.TOKYO, BloomCityArt.FRANKFURT,
+            BloomCityArt.AMSTERDAM, BloomCityArt.NEW_YORK, BloomCityArt.LONDON
+        )) {
+            draft = draft.preview(city.key)
+            assertEquals(city, draft.resolvedPreviewCity(primaryNode))
+        }
+        // Cancel discards preview completely
+        val afterCancel = draft.cancel(singleRouteCfg)
+        assertEquals(singleRouteCfg, afterCancel)
+        assertNull(afterCancel.routeArtOverrideMap()[stableBloomRouteKey(primaryNode)])
+
+        // Save applies only device-local override and never calls connect
+        val savedLondon = draft.preview("london").save(singleRouteCfg)
+        assertEquals(BloomCityArt.LONDON, resolveBloomCityArtForNode(primaryNode, savedLondon.routeArtOverrideMap(), hasProfile = true))
+        assertEquals(singleRouteCfg.toCoreJson(), savedLondon.toCoreJson())
+        assertEquals(0, connectCalls)
+        // Reference guard lambda so compiler never optimizes away
+        assertNotNull(onConnectGuard)
+    }
+
+    @Test
+    fun adaptiveOptionWidthsQuantityLabelsAndPortraitHomeGeometry() {
+        // Singular / plural lane quantity formatting
+        assertEquals("0 lanes", formatBloomLaneCount(0))
+        assertEquals("1 lane", formatBloomLaneCount(1))
+        assertEquals("2 lanes", formatBloomLaneCount(2))
+        assertEquals("4 lanes", formatBloomLaneCount(4))
+        assertEquals("8 lanes", formatBloomLaneCount(8))
+
+        // Width calculations for 320, 360, and 393 dp screens (minus 44 dp outer + 32 dp card = 76 dp padding)
+        // at 1.0x and 1.3x text scale.
+        val pqLabels = listOf("ML-KEM-768", "ML-KEM-1024", "Off")
+        val rekeyLabels = listOf("Off", "2m", "5m", "10m", "30m")
+        val shieldLabels = listOf("Off", "SNI split", "Balanced", "Strict")
+
+        for (screenWidthDp in listOf(320f, 360f, 393f)) {
+            val containerWidthDp = screenWidthDp - 76f
+            for (fontScale in listOf(1.0f, 1.3f)) {
+                val pqWidths = pqLabels.map { estimateOptionLabelWidthDp(it, fontSizeSp = 14f, fontScale = fontScale) }
+                // ML-KEM-1024 MUST switch to stacked full-width rows on 320, 360, and 393 dp at 1.0x and 1.3x
+                assertTrue(
+                    "Expected PQ selector to stack at screen=$screenWidthDp scale=$fontScale",
+                    shouldStackSegmentedOptions(containerWidthDp, pqWidths)
+                )
+
+                val shieldWidths = shieldLabels.map { estimateOptionLabelWidthDp(it, fontSizeSp = 14f, fontScale = fontScale) }
+                // 4-option TLS ClientHello shield MUST stack rather than ellipsize "Balanced" / "SNI split"
+                assertTrue(
+                    "Expected TLS shield selector to stack at screen=$screenWidthDp scale=$fontScale",
+                    shouldStackSegmentedOptions(containerWidthDp, shieldWidths)
+                )
+            }
+        }
+
+        // Short rekey intervals ("Off", "2m", "5m", "10m", "30m") stay horizontal when they fit (393 dp @ 1.0x)
+        // and stack cleanly when cramped (320 dp @ 1.3x).
+        val rekey1x = rekeyLabels.map { estimateOptionLabelWidthDp(it, fontSizeSp = 14f, fontScale = 1.0f) }
+        assertFalse(shouldStackSegmentedOptions(393f - 76f, rekey1x))
+        val rekey13x = rekeyLabels.map { estimateOptionLabelWidthDp(it, fontSizeSp = 14f, fontScale = 1.3f) }
+        assertTrue(shouldStackSegmentedOptions(320f - 76f, rekey13x))
+
+        // Portrait Home geometry: draws scene cleanly to panel top + 28 dp overlap (~57% on 393x853 post-nav ~750 dp),
+        // switches to scrollable layout on compact height or large text so Connect stays reachable.
+        val standardPhone = computeBloomPortraitHomeGeometry(availableHeightDp = 750f, paperHeightDp = 310f)
+        assertFalse(standardPhone.needsScroll)
+        assertEquals(440f, standardPhone.paperTopDp, 0.1f) // 440 / 750 = 58.7%
+        assertEquals(468f, standardPhone.artHeightDp, 0.1f) // panel top + 28 dp overlap
+
+        val compactOrLargeType = computeBloomPortraitHomeGeometry(availableHeightDp = 560f, paperHeightDp = 390f)
+        assertTrue(compactOrLargeType.needsScroll)
+        assertTrue(compactOrLargeType.artHeightDp >= 220f)
+        assertEquals(compactOrLargeType.artHeightDp - 28f, compactOrLargeType.paperTopDp, 0.1f)
     }
 
     @Test

@@ -77,6 +77,7 @@ fun BloomRoutesScreen(
     showManageRoutes: Boolean,
     onToggleManageRoutes: (Boolean) -> Unit,
     onInspectRoute: (ServerNode) -> Unit,
+    onOpenScenePicker: (ServerNode) -> Unit,
     onTogglePinRoute: (String) -> Unit,
     onReturnToPreviousServer: (ServerNode) -> Unit,
     onRetryCurrentRoute: () -> Unit,
@@ -92,6 +93,7 @@ fun BloomRoutesScreen(
     var probeToken by remember { mutableLongStateOf(0L) }
     var probeJob by remember { mutableStateOf<Job?>(null) }
     var lastTestMs by remember { mutableLongStateOf(0L) }
+    var showManageMenuSheet by remember { mutableStateOf(false) }
 
     val activeUrl = cfg.primaryUrl.trim()
     val isConnected = display.phase == ConnectionPhase.CONNECTED
@@ -184,19 +186,27 @@ fun BloomRoutesScreen(
             BloomEditorialTitle(
                 title = "Routes",
                 trailing = {
-                    Box(
+                    Row(
                         modifier = Modifier
-                            .size(46.dp)
-                            .clip(CircleShape)
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(22.dp))
                             .background(bc.base)
                             .semantics {
-                                contentDescription = "Add or manage routes"
+                                contentDescription = "Add route or manage servers"
                                 role = Role.Button
                             }
-                            .clickable { onToggleManageRoutes(!showManageRoutes) },
-                        contentAlignment = Alignment.Center
+                            .clickable { showManageMenuSheet = true }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        HorizonIconPlus(color = bc.fg, modifier = Modifier.size(21.dp))
+                        HorizonIconPlus(color = bc.fg, modifier = Modifier.size(17.dp))
+                        Text(
+                            text = "Add",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = bc.fg
+                        )
                     }
                 }
             )
@@ -324,7 +334,7 @@ fun BloomRoutesScreen(
                             val isPinned = node.id in pinnedIds
                             val sample = probesByUrl[node.url.trim()]
                             val cityArt = remember(node, artOverrides) {
-                                resolveBloomCityArtForNode(node = node, overrides = artOverrides)
+                                resolveBloomCityArtForNode(node = node, overrides = artOverrides, hasProfile = true)
                             }
                             val disambig = remember(node, allNodes) { resolveRouteDisambiguator(node, allNodes) }
                             val safeHost = remember(node.url) { resolveSafeRouteHostSummary(node.url) }
@@ -422,6 +432,39 @@ fun BloomRoutesScreen(
                                     )
                                 }
                             }
+                            if (isCurrent) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 88.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .heightIn(min = 38.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(bc.base)
+                                            .semantics {
+                                                contentDescription = "Choose scene illustration for ${node.name}"
+                                                role = Role.Button
+                                            }
+                                            .clickable { onOpenScenePicker(node) }
+                                            .padding(horizontal = 11.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        BloomIconPalette(color = bc.btn, modifier = Modifier.size(15.dp))
+                                        Text(
+                                            text = "Scene illustration · ${cityArt.label}",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = bc.fg,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
                             if (idx < filteredNodes.lastIndex) {
                                 BloomHairline()
                             }
@@ -430,33 +473,28 @@ fun BloomRoutesScreen(
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
-            BloomCardSurface {
-                BloomInlineLineRow(
-                    title = "Protocol & transport",
-                    value = humanTransportName(cfg.transport),
-                    leading = { HorizonIconTune(bc.btn, modifier = Modifier.size(20.dp)) },
-                    onClick = onOpenProtocol,
-                    horizontalPadding = 16.dp
+            Spacer(Modifier.height(4.dp))
+            BloomHairline()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(role = Role.Button) { showManageMenuSheet = true }
+                    .padding(vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (showManageRoutes) "Manage routes & domains (open)" else "Manage routes, import & split domains",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = bc.btn,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-                BloomHairline(Modifier.padding(horizontal = 16.dp))
-                BloomInlineLineRow(
-                    title = "Import connection",
-                    subtitle = "Inspect a redacted aether:// link before saving",
-                    leading = { HorizonIconPlus(bc.btn, modifier = Modifier.size(20.dp)) },
-                    onClick = onOpenImport,
-                    horizontalPadding = 16.dp
-                )
-                BloomHairline(Modifier.padding(horizontal = 16.dp))
-                BloomInlineLineRow(
-                    title = "Manage servers, split domains & clean IP",
-                    subtitle = if (showManageRoutes) "Hide fleet and domain editor" else "Add, edit, or scan Cloudflare clean IPs",
-                    value = if (showManageRoutes) "Hide" else null,
-                    valueColor = bc.btn,
-                    leading = { HorizonIconRoutes(bc.btn, modifier = Modifier.size(20.dp)) },
-                    onClick = { onToggleManageRoutes(!showManageRoutes) },
-                    horizontalPadding = 16.dp
-                )
+                HorizonIconChevronRight(color = bc.btn, modifier = Modifier.size(16.dp))
             }
         }
     }
@@ -466,8 +504,107 @@ fun BloomRoutesScreen(
             modifier = mod,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            BloomSectionHeading("Manage routes, split domains & clean IP")
+            BloomSectionHeading(
+                title = "Manage servers & domains",
+                trailing = if (!twoPane) {
+                    {
+                        Text(
+                            text = "Done",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = bc.btn,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button) { onToggleManageRoutes(false) }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+                } else null
+            )
             advancedFleetContent()
+        }
+    }
+
+    if (showManageMenuSheet) {
+        BloomModalBottomSheet(onDismissRequest = { showManageMenuSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = BloomSpacing.PaperHorizontalPadding)
+                    .padding(bottom = 28.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Manage routes",
+                        fontFamily = BloomFrauncesFontFamily,
+                        fontSize = 26.sp,
+                        color = bc.fg
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(bc.base)
+                            .semantics { contentDescription = "Close manage menu" }
+                            .clickable(role = Role.Button) { showManageMenuSheet = false },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        HorizonIconClose(color = bc.fg, modifier = Modifier.size(18.dp))
+                    }
+                }
+                BloomCardSurface {
+                    BloomInlineLineRow(
+                        title = "Import connection",
+                        subtitle = "Paste and inspect an aether:// link",
+                        leading = { HorizonIconPlus(bc.btn, modifier = Modifier.size(20.dp)) },
+                        onClick = {
+                            showManageMenuSheet = false
+                            onOpenImport()
+                        },
+                        horizontalPadding = 16.dp
+                    )
+                    BloomHairline(Modifier.padding(horizontal = 16.dp))
+                    BloomInlineLineRow(
+                        title = "Server management & Clean IP",
+                        subtitle = if (showManageRoutes) "Hide fleet editor" else "Add, edit, or scan edge IPs",
+                        leading = { HorizonIconRoutes(bc.btn, modifier = Modifier.size(20.dp)) },
+                        onClick = {
+                            showManageMenuSheet = false
+                            onToggleManageRoutes(!showManageRoutes)
+                        },
+                        horizontalPadding = 16.dp
+                    )
+                    BloomHairline(Modifier.padding(horizontal = 16.dp))
+                    BloomInlineLineRow(
+                        title = "Split domains & routing",
+                        subtitle = "Upload/download split domains and bypass rules",
+                        leading = { HorizonIconShield(bc.btn, modifier = Modifier.size(20.dp)) },
+                        onClick = {
+                            showManageMenuSheet = false
+                            onToggleManageRoutes(true)
+                        },
+                        horizontalPadding = 16.dp
+                    )
+                    BloomHairline(Modifier.padding(horizontal = 16.dp))
+                    BloomInlineLineRow(
+                        title = "Protocol & transport",
+                        subtitle = humanTransportName(cfg.transport),
+                        leading = { HorizonIconTune(bc.btn, modifier = Modifier.size(20.dp)) },
+                        onClick = {
+                            showManageMenuSheet = false
+                            onOpenProtocol()
+                        },
+                        horizontalPadding = 16.dp
+                    )
+                }
+            }
         }
     }
 
@@ -516,7 +653,6 @@ fun BloomRoutesScreen(
  * - Switch/Select route, Pin/Favorite, Edit, Safe Delete (protects last usable profile)
  * - Explicit Scene illustration picker (Auto / Neutral / 6 cities) — stored device-locally only
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BloomRouteDetailSheet(
     targetNode: ServerNode,
@@ -530,20 +666,19 @@ fun BloomRouteDetailSheet(
     reducedMotion: Boolean,
     onConfirmSwitchOrSelect: () -> Unit,
     onTogglePin: () -> Unit,
-    onSelectArtOverride: (String?) -> Unit,
+    onOpenScenePicker: () -> Unit,
     onEditRoute: () -> Unit,
     onDeleteRoute: () -> Unit,
     onOpenConnectionDetails: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val bc = LocalBloomColors.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val nowMs = System.currentTimeMillis()
     val safeHost = remember(targetNode.url) { resolveSafeRouteHostSummary(targetNode.url) }
-    val resolvedCity = remember(targetNode, currentArtOverride) {
+    val coverResolution = remember(targetNode, currentArtOverride) {
         val ovMap = if (!currentArtOverride.isNullOrBlank()) mapOf(stableBloomRouteKey(targetNode) to currentArtOverride) else emptyMap()
-        resolveBloomCityArtForNode(targetNode, ovMap)
+        resolveBloomSceneCover(targetNode, ovMap, hasProfile = true)
     }
     val testSummary = when {
         probeEntry == null -> "Not tested"
@@ -552,14 +687,7 @@ fun BloomRouteDetailSheet(
         else -> "Not tested"
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = BloomSpacing.SheetRadius, topEnd = BloomSpacing.SheetRadius),
-        containerColor = bc.paper,
-        contentColor = bc.fg,
-        scrimColor = Color(0x88121311)
-    ) {
+    BloomModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -575,7 +703,7 @@ fun BloomRouteDetailSheet(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 BloomRouteThumbnail(
-                    city = resolvedCity,
+                    city = coverResolution.city,
                     isNight = isNight,
                     modifier = Modifier
                         .size(width = 64.dp, height = 54.dp)
@@ -646,6 +774,17 @@ fun BloomRouteDetailSheet(
                 )
                 BloomHairline(Modifier.padding(horizontal = 16.dp))
                 BloomInlineLineRow(
+                    title = "Scene illustration",
+                    subtitle = "${coverResolution.summaryLabel()} · Artwork only",
+                    leading = { BloomIconPalette(bc.btn, modifier = Modifier.size(20.dp)) },
+                    onClick = {
+                        onDismiss()
+                        onOpenScenePicker()
+                    },
+                    horizontalPadding = 16.dp
+                )
+                BloomHairline(Modifier.padding(horizontal = 16.dp))
+                BloomInlineLineRow(
                     title = "Edit server settings",
                     subtitle = "URL, Clean IP, SNI, per-route transport",
                     leading = { HorizonIconTune(bc.btn, modifier = Modifier.size(20.dp)) },
@@ -663,47 +802,6 @@ fun BloomRouteDetailSheet(
                         onClick = { showDeleteConfirm = true },
                         horizontalPadding = 16.dp
                     )
-                }
-            }
-
-            // Explicit user-selected scenery illustration picker (device-local only, never synced)
-            BloomSectionHeading("Scene illustration")
-            Text(
-                text = "Optional local artwork for this profile. Never inferred from server IP.",
-                fontSize = 12.5.sp,
-                color = bc.sub
-            )
-            val artChoices = listOf(null to "Auto") + BloomCityArt.entries.map { it.key to it.label }
-            artChoices.chunked(2).forEach { pair ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    pair.forEach { (key, label) ->
-                        val sel = (key == null && currentArtOverride.isNullOrBlank()) ||
-                            (key != null && currentArtOverride.equals(key, ignoreCase = true))
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 44.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (sel) bc.btn else bc.tile)
-                                .border(1.dp, if (sel) bc.btn else bc.line, RoundedCornerShape(14.dp))
-                                .clickable(role = Role.RadioButton) { onSelectArtOverride(key) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            Text(
-                                text = label,
-                                fontSize = 13.sp,
-                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (sel) bc.btnText else bc.fg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    if (pair.size == 1) Spacer(Modifier.weight(1f))
                 }
             }
         }

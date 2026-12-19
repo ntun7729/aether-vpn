@@ -39,7 +39,9 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -80,6 +82,7 @@ fun BloomSettingsScreen(
     predictiveBackProgress: Float,
     selectedDetail: HorizonSettingsDestination?,
     expandDetailAdvanced: Boolean,
+    expandPerformanceSignal: Int,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     backParentLabel: String,
@@ -88,8 +91,9 @@ fun BloomSettingsScreen(
     onSelectDetail: (HorizonSettingsDestination, Boolean) -> Unit,
     onBackFromDetail: () -> Unit,
     onOpenQuickControls: () -> Unit,
-    onToggleQuickShadowProbe: (Boolean) -> Unit,
-    onToggleQuickCwndReuse: (Boolean) -> Unit,
+    onOpenScenePicker: (ServerNode) -> Unit,
+    onApplyPerformanceLive: (AetherConfig) -> Unit,
+    onApplyPerformanceReconnect: (AetherConfig) -> Unit,
     onToggleGamingMode: () -> Unit,
     onRetrySync: () -> Unit,
     onOpenImport: () -> Unit,
@@ -108,6 +112,26 @@ fun BloomSettingsScreen(
     val density = LocalDensity.current
 
     var expandQuickPerformance by remember { mutableStateOf(false) }
+    LaunchedEffect(expandPerformanceSignal) {
+        if (expandPerformanceSignal > 0) {
+            expandQuickPerformance = true
+        }
+    }
+    var perfDraftCarriers by remember(cfg.carriers, expandQuickPerformance) {
+        mutableIntStateOf(cfg.carriers.coerceIn(1, 8))
+    }
+    var perfDraftZeroRtt by remember(cfg.zeroRtt, expandQuickPerformance) {
+        mutableStateOf(cfg.zeroRtt)
+    }
+    var perfDraftDirectZeroCopy by remember(cfg.directZeroCopy, expandQuickPerformance) {
+        mutableStateOf(cfg.directZeroCopy)
+    }
+    val perfReconnectDirty = perfDraftCarriers != cfg.carriers.coerceIn(1, 8) ||
+        perfDraftZeroRtt != cfg.zeroRtt ||
+        perfDraftDirectZeroCopy != cfg.directZeroCopy
+    val isSessionActive = display.phase == ConnectionPhase.CONNECTED ||
+        display.phase == ConnectionPhase.CONNECTING ||
+        display.phase == ConnectionPhase.RECONNECTING
     val searchHits = remember(searchQuery) { searchBloomSettings(searchQuery) }
 
     fun summaryFor(dest: HorizonSettingsDestination): String? = when (dest) {
@@ -252,11 +276,11 @@ fun BloomSettingsScreen(
                 )
                 BloomHairline()
 
-                // Collapsible 250ms inline Performance quick-controls (real live knobs, zero demo fakes)
+                // Collapsible 250ms inline Performance controls matching HTML controls(0)
                 BloomExpandablePanel(reducedMotion = reducedMotion) {
                     BloomInlineLineRow(
                         title = "Performance & recovery",
-                        subtitle = "${cfg.carriers} lanes · Shadow probe ${if (cfg.shadowProbe) "on" else "off"} · H2 reuse ${if (cfg.h2CwndReuse) "on" else "off"}",
+                        subtitle = "${formatBloomLaneCount(cfg.carriers)} · ${bloomStripingShortLabel(cfg.stripedMode)}",
                         leading = { HorizonIconActivity(bc.btn, modifier = Modifier.size(20.dp)) },
                         trailing = {
                             if (expandQuickPerformance) {
@@ -268,39 +292,78 @@ fun BloomSettingsScreen(
                         onClick = { expandQuickPerformance = !expandQuickPerformance }
                     )
                     if (expandQuickPerformance) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 10.dp)
-                                .clip(RoundedCornerShape(19.dp))
-                                .background(bc.base)
-                        ) {
-                            BloomSwitchRow(
-                                title = "Adaptive shadow probe",
-                                subtitle = "Spectra & Quanta · Bounded background path test (live)",
-                                checked = cfg.shadowProbe,
-                                onCheckedChange = onToggleQuickShadowProbe
-                            )
-                            BloomHairline(Modifier.padding(horizontal = 16.dp))
-                            BloomSwitchRow(
-                                title = "HTTP/2 CWND lane reuse",
-                                subtitle = "Reuse warm idle HTTP/2 lane after clean downloads (live)",
-                                checked = cfg.h2CwndReuse,
-                                onCheckedChange = onToggleQuickCwndReuse
-                            )
-                            BloomHairline(Modifier.padding(horizontal = 16.dp))
-                            BloomSwitchRow(
-                                title = "Gaming low-latency QoS",
-                                subtitle = "Anti-bufferbloat pacing for interactive traffic (live)",
-                                checked = cfg.gamingMode,
-                                onCheckedChange = { onToggleGamingMode() }
-                            )
-                            BloomHairline(Modifier.padding(horizontal = 16.dp))
-                            BloomInlineLineRow(
-                                title = "All transport & tuning options",
-                                subtitle = "Carriers, striping, rotation, keepalive, FEC, 0-RTT",
-                                onClick = { onSelectDetail(HorizonSettingsDestination.PROTOCOL, true) },
-                                horizontalPadding = 16.dp
+                        val isSpectraEngine = normalizeTransport(cfg.transport) == "spectra"
+                        Box(modifier = Modifier.padding(bottom = 12.dp)) {
+                            BloomPerformanceControlsBody(
+                                carriers = perfDraftCarriers,
+                                stripedMode = cfg.stripedMode,
+                                connRotateSec = cfg.connRotateSec,
+                                pingIntervalSec = cfg.pingIntervalSec,
+                                windowProfile = cfg.windowProfile,
+                                gamingMode = cfg.gamingMode,
+                                fecMode = cfg.fecMode,
+                                idlePower = cfg.idlePower,
+                                zeroRtt = perfDraftZeroRtt,
+                                redundantCtrl = cfg.redundantCtrl,
+                                autoHealIp = cfg.autoHealIp,
+                                shadowProbe = cfg.shadowProbe,
+                                h2CwndReuse = cfg.h2CwndReuse,
+                                directZeroCopy = perfDraftDirectZeroCopy,
+                                showDirectZeroCopy = isSpectraEngine || cfg.directZeroCopy,
+                                directZeroCopyInactiveNote = if (!isSpectraEngine) {
+                                    "Inactive while ${humanTransportName(cfg.transport)} is selected; applies only to Spectra."
+                                } else null,
+                                onSelectCarriers = { perfDraftCarriers = it },
+                                onSelectStriped = { onApplyPerformanceLive(cfg.copy(stripedMode = it)) },
+                                onSelectConnRotate = { onApplyPerformanceLive(cfg.copy(connRotateSec = it)) },
+                                onSelectPingSec = { onApplyPerformanceLive(cfg.copy(pingIntervalSec = it)) },
+                                onSelectWindow = { onApplyPerformanceLive(cfg.copy(windowProfile = it)) },
+                                onToggleGaming = onToggleGamingMode,
+                                onSelectFec = { onApplyPerformanceLive(cfg.copy(fecMode = it)) },
+                                onToggleIdlePower = { onApplyPerformanceLive(cfg.copy(idlePower = it)) },
+                                onToggleZeroRtt = { perfDraftZeroRtt = it },
+                                onToggleRedundantCtrl = { onApplyPerformanceLive(cfg.copy(redundantCtrl = it)) },
+                                onToggleAutoHealIp = { onApplyPerformanceLive(cfg.copy(autoHealIp = it)) },
+                                onToggleShadowProbe = { onApplyPerformanceLive(cfg.copy(shadowProbe = it)) },
+                                onToggleH2CwndReuse = { onApplyPerformanceLive(cfg.copy(h2CwndReuse = it)) },
+                                onToggleDirectZeroCopy = { perfDraftDirectZeroCopy = it },
+                                reconnectActionsFooter = if (perfReconnectDirty) {
+                                    {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            BloomSecondaryPillButton(
+                                                label = "Cancel",
+                                                onClick = {
+                                                    perfDraftCarriers = cfg.carriers.coerceIn(1, 8)
+                                                    perfDraftZeroRtt = cfg.zeroRtt
+                                                    perfDraftDirectZeroCopy = cfg.directZeroCopy
+                                                },
+                                                reducedMotion = reducedMotion,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            BloomPrimaryPillButton(
+                                                label = resolveSaveBarActionLabel(
+                                                    isConnected = isSessionActive,
+                                                    requiresReconnect = true
+                                                ),
+                                                onClick = {
+                                                    val next = cfg.copy(
+                                                        carriers = perfDraftCarriers.coerceIn(1, 8),
+                                                        zeroRtt = perfDraftZeroRtt,
+                                                        directZeroCopy = perfDraftDirectZeroCopy
+                                                    )
+                                                    onApplyPerformanceReconnect(
+                                                        next.copy(protocolProfile = inferProtocolProfile(next))
+                                                    )
+                                                },
+                                                reducedMotion = reducedMotion,
+                                                modifier = Modifier.weight(1.35f)
+                                            )
+                                        }
+                                    }
+                                } else null
                             )
                         }
                     }
@@ -425,6 +488,7 @@ fun BloomSettingsScreen(
                         HorizonSettingsDestination.APPEARANCE -> BloomAppearancePanel(
                             cfg = cfg,
                             isNight = isNight,
+                            onOpenScenePicker = onOpenScenePicker,
                             onUpdateAppearance = onUpdateAppearance
                         )
                         HorizonSettingsDestination.UPDATES -> BloomUpdatesPanel(
@@ -516,27 +580,37 @@ fun BloomSettingsScreen(
 private fun BloomAppearancePanel(
     cfg: AetherConfig,
     isNight: Boolean,
+    onOpenScenePicker: (ServerNode) -> Unit,
     onUpdateAppearance: (AetherConfig) -> Unit
 ) {
     val bc = LocalBloomColors.current
-    val activeUrl = cfg.primaryUrl.trim().ifBlank { cfg.fallbackUrl.trim() }
-    val activeNode = remember(cfg.savedNodes, activeUrl, cfg.primaryNodeId) {
-        findSavedNodeForRoute(cfg.savedNodes, activeUrl, cfg.primaryNodeId)
+    val savedRoutes = remember(cfg.savedNodes, cfg.primaryUrl, cfg.fallbackUrl, cfg.primaryNodeId, cfg.fallbackNodeId) {
+        dedupeBloomSavedRoutes(cfg)
     }
-    val previewCity = remember(activeNode, cfg.routeArtOverrides) {
-        val resolved = resolveBloomCityArtForNode(activeNode, cfg.routeArtOverrideMap())
-        if (resolved == BloomCityArt.NEUTRAL) BloomCityArt.SINGAPORE else resolved
+    val activeUrl = cfg.primaryUrl.trim().ifBlank { cfg.fallbackUrl.trim() }
+    val activeNode = remember(savedRoutes, activeUrl, cfg.primaryNodeId) {
+        findSavedNodeForRoute(savedRoutes, activeUrl, cfg.primaryNodeId) ?: savedRoutes.firstOrNull()
+    }
+    val coverResolution = remember(activeNode, cfg.routeArtOverrides) {
+        resolveBloomSceneCover(
+            node = activeNode,
+            overrides = cfg.routeArtOverrideMap(),
+            hasProfile = activeNode != null
+        )
     }
 
-    // Static miniature Bloom scene preview (no continuous motion on Settings)
+    // Static miniature Bloom scene preview using the exact same resolver as Home & Routes
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(112.dp)
+            .height(126.dp)
             .clip(RoundedCornerShape(20.dp))
+            .let { m ->
+                if (activeNode != null) m.clickable(role = Role.Button) { onOpenScenePicker(activeNode) } else m
+            }
     ) {
         BloomRouteThumbnail(
-            city = previewCity,
+            city = coverResolution.city,
             isNight = isNight,
             modifier = Modifier.fillMaxSize()
         )
@@ -545,16 +619,36 @@ private fun BloomAppearancePanel(
                 .align(Alignment.BottomStart)
                 .padding(12.dp)
                 .clip(RoundedCornerShape(12.dp))
-                .background(bc.paper.copy(alpha = 0.90f))
+                .background(bc.paper.copy(alpha = 0.92f))
                 .padding(horizontal = 10.dp, vertical = 5.dp)
         ) {
+            val prefix = activeNode?.name?.ifBlank { "Primary" } ?: "No profile"
             Text(
-                text = if (isNight) "Bloom · Night" else "Bloom · Day",
+                text = "$prefix · ${coverResolution.summaryLabel()}",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = bc.fg
+                color = bc.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
+    }
+
+    BloomSectionHeading("Scenery")
+    BloomCardSurface {
+        BloomInlineLineRow(
+            title = "Home cover artwork",
+            subtitle = if (activeNode != null) {
+                "${coverResolution.summaryLabel()} · Artwork only. Your route stays the same."
+            } else {
+                "Add a route to choose a decorative city scene."
+            },
+            leading = { BloomIconPalette(bc.btn, modifier = Modifier.size(20.dp)) },
+            value = if (activeNode != null) "Choose" else null,
+            valueColor = bc.btn,
+            onClick = activeNode?.let { node -> { onOpenScenePicker(node) } },
+            horizontalPadding = 16.dp
+        )
     }
 
     BloomSectionHeading("Interface")

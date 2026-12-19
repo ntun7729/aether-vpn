@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -119,8 +120,10 @@ fun HorizonConnectionDetailsSheet(
         shape = RoundedCornerShape(topStart = HorizonSpacing.SheetRadius, topEnd = HorizonSpacing.SheetRadius),
         containerColor = hc.background,
         contentColor = hc.textPrimary,
-        scrimColor = Color(0x94030716)
+        scrimColor = Color(0x94030716),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) }
     ) {
+        SyncModalSystemBars(isDark = hc.isDark, navBarColor = hc.background)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -355,8 +358,10 @@ fun HorizonRouteDetailSheet(
         shape = RoundedCornerShape(topStart = HorizonSpacing.SheetRadius, topEnd = HorizonSpacing.SheetRadius),
         containerColor = hc.background,
         contentColor = hc.textPrimary,
-        scrimColor = Color(0x94030716)
+        scrimColor = Color(0x94030716),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) }
     ) {
+        SyncModalSystemBars(isDark = hc.isDark, navBarColor = hc.background)
         Column(
             modifier = Modifier
                 .fillMaxWidth()

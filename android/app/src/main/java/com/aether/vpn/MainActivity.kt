@@ -666,7 +666,7 @@ private fun normalizedPath(path: String): String {
     return if (trimmed.startsWith("/")) trimmed else "/$trimmed"
 }
 
-private fun inferProtocolProfile(c: AetherConfig): String = when {
+internal fun inferProtocolProfile(c: AetherConfig): String = when {
     c.cipher.equals("xchacha20-poly1305", ignoreCase = true) &&
         c.transport.equals("spectra", ignoreCase = true) &&
         c.pqLevel.equals("1024", ignoreCase = true) -> "spectra"
@@ -1751,16 +1751,6 @@ private fun AetherApp(
             )
         }
 
-        val toggleShadowProbeLive: (Boolean) -> Unit = { enabled ->
-            val nextCfg = latestCfg.copy(shadowProbe = enabled)
-            syncToRailway(nextCfg, reconnectIfNeeded = false)
-        }
-
-        val toggleH2CwndReuseLive: (Boolean) -> Unit = { enabled ->
-            val nextCfg = latestCfg.copy(h2CwndReuse = enabled)
-            syncToRailway(nextCfg, reconnectIfNeeded = false)
-        }
-
         val handleTogglePinRoute: (String) -> Unit = { routeId ->
             val cur = latestCfg
             val curPins = cur.pinnedRouteSet().toMutableSet()
@@ -1969,41 +1959,60 @@ private fun AetherApp(
             }
         }
 
+        val applyProtocolConfig: (AetherConfig) -> Unit = { updatedRaw ->
+            val cur = latestCfg
+            val updated = if (updatedRaw.transport != cur.transport || updatedRaw.protocolProfile != cur.protocolProfile) {
+                clearPrimaryNodeTransportOverride(updatedRaw)
+            } else updatedRaw
+            val reconnect = updated.transport != cur.transport ||
+                updated.outerPolicy != cur.outerPolicy ||
+                updated.alpnMode != cur.alpnMode ||
+                updated.savedNodes != cur.savedNodes ||
+                updated.carriers != cur.carriers ||
+                updated.cipher != cur.cipher ||
+                updated.pqEnabled != cur.pqEnabled ||
+                updated.pqLevel != cur.pqLevel ||
+                updated.fingerprint != cur.fingerprint ||
+                updated.fragmentMode != cur.fragmentMode ||
+                updated.recordSplit != cur.recordSplit ||
+                updated.wireMask != cur.wireMask ||
+                updated.totpPaths != cur.totpPaths ||
+                updated.zeroRtt != cur.zeroRtt ||
+                updated.directZeroCopy != cur.directZeroCopy ||
+                updated.customPath != cur.customPath
+            syncToRailway(updated, reconnectIfNeeded = reconnect)
+        }
+
         val sharedProtocolSettingsContent: @Composable (Boolean, () -> Unit) -> Unit = { expandAdv, onOpenAppQuic ->
             HorizonProtocolEditor(
                 cfg = cfg,
                 display = displayState,
                 pullGen = dnsPullGen,
                 reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
-                onApplyAndSync = { updatedRaw ->
-                    val cur = latestCfg
-                    val updated = if (updatedRaw.transport != cur.transport || updatedRaw.protocolProfile != cur.protocolProfile) {
-                        clearPrimaryNodeTransportOverride(updatedRaw)
-                    } else updatedRaw
-                    val reconnect = updated.transport != cur.transport ||
-                        updated.outerPolicy != cur.outerPolicy ||
-                        updated.alpnMode != cur.alpnMode ||
-                        updated.savedNodes != cur.savedNodes ||
-                        updated.carriers != cur.carriers ||
-                        updated.cipher != cur.cipher ||
-                        updated.pqEnabled != cur.pqEnabled ||
-                        updated.pqLevel != cur.pqLevel ||
-                        updated.fingerprint != cur.fingerprint ||
-                        updated.fragmentMode != cur.fragmentMode ||
-                        updated.recordSplit != cur.recordSplit ||
-                        updated.wireMask != cur.wireMask ||
-                        updated.totpPaths != cur.totpPaths ||
-                        updated.zeroRtt != cur.zeroRtt ||
-                        updated.directZeroCopy != cur.directZeroCopy ||
-                        updated.customPath != cur.customPath
-                    syncToRailway(updated, reconnectIfNeeded = reconnect)
-                },
+                onApplyAndSync = applyProtocolConfig,
                 onToggleGamingMode = toggleGamingHorizon,
                 onOpenAppQuic = onOpenAppQuic,
                 onDirtySaveChange = { lbl, act ->
                     floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
                 },
                 initialExpandAdvanced = expandAdv
+            )
+        }
+
+        val bloomProtocolSettingsContent: @Composable (Boolean, () -> Unit, () -> Unit) -> Unit = { expandAdv, onOpenAppQuic, onDone ->
+            BloomProtocolEditor(
+                cfg = cfg,
+                display = displayState,
+                pullGen = dnsPullGen,
+                reducedMotion = rememberEffectiveReducedMotion(cfg.reducedMotion),
+                initialExpandAdvanced = expandAdv,
+                onApplyAndSync = applyProtocolConfig,
+                onToggleGamingMode = toggleGamingHorizon,
+                onOpenAppQuic = onOpenAppQuic,
+                onDone = onDone,
+                onDirtySaveChange = { lbl, act ->
+                    floatingSave = if (lbl != null && act != null) FloatingSaveState(lbl, act) else null
+                }
             )
         }
 
@@ -2136,8 +2145,10 @@ private fun AetherApp(
                         previousServerNode = previousServerNode,
                         pendingSwitchTargetAlias = pendingSwitchTargetAlias,
                         onToggleGamingMode = toggleGamingHorizon,
-                        onToggleShadowProbeLive = toggleShadowProbeLive,
-                        onToggleH2CwndReuseLive = toggleH2CwndReuseLive,
+                        onApplyPerformanceLive = { updated ->
+                            syncToRailway(updated.copy(protocolProfile = inferProtocolProfile(updated)), reconnectIfNeeded = false)
+                        },
+                        onApplyPerformanceReconnect = applyProtocolConfig,
                         onImportUriConfirmed = handleImportUriConfirmed,
                         onSaveKey = handleSaveKey,
                         onUpdateAppearance = handleUpdateAppearance,
@@ -2150,7 +2161,7 @@ private fun AetherApp(
                         onRunBenchmark = { runDiagnosticsBenchmark() },
                         onSelectTransport = handleSelectTransport,
                         routesAdvancedContent = sharedRoutesAdvancedContent,
-                        protocolSettingsContent = sharedProtocolSettingsContent,
+                        protocolSettingsContent = bloomProtocolSettingsContent,
                         appsRoutingSettingsContent = sharedAppsRoutingSettingsContent,
                         dnsSettingsContent = sharedDnsSettingsContent,
                         encryptionSettingsContent = sharedEncryptionSettingsContent

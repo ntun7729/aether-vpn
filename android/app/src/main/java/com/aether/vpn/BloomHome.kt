@@ -39,13 +39,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -75,6 +78,7 @@ fun BloomHomeScreen(
     scrollState: androidx.compose.foundation.ScrollState,
     onToggleDayNightQuick: () -> Unit,
     onOpenQuickControls: () -> Unit,
+    onOpenScenePicker: (ServerNode) -> Unit,
     onPrimaryAction: () -> Unit,
     onOpenImport: () -> Unit,
     onOpenManualSetup: () -> Unit,
@@ -97,10 +101,6 @@ fun BloomHomeScreen(
     val isBusy = display.phase == ConnectionPhase.CONNECTING ||
         display.phase == ConnectionPhase.RECONNECTING ||
         display.phase == ConnectionPhase.DISCONNECTING
-    val isOfflineOrDisconnected = display.phase == ConnectionPhase.DISCONNECTED ||
-        display.phase == ConnectionPhase.OFFLINE ||
-        display.phase == ConnectionPhase.FAILED ||
-        display.phase == ConnectionPhase.NO_PROFILE
 
     val savedRoutes = remember(cfg.savedNodes, cfg.primaryUrl, cfg.fallbackUrl, cfg.primaryNodeId, cfg.fallbackNodeId) {
         dedupeBloomSavedRoutes(cfg)
@@ -135,15 +135,12 @@ fun BloomHomeScreen(
     } ?: 0
 
     val shownCityArt = remember(shownNode, artOverrides, display.routeAlias, isNoProfile) {
-        if (isNoProfile || shownNode == null) {
-            BloomCityArt.NEUTRAL
-        } else {
-            resolveBloomCityArtForNode(
-                node = shownNode,
-                overrides = artOverrides,
-                fallbackAlias = display.routeAlias
-            )
-        }
+        resolveBloomCityArtForNode(
+            node = shownNode,
+            overrides = artOverrides,
+            fallbackAlias = display.routeAlias,
+            hasProfile = !isNoProfile && shownNode != null
+        )
     }
 
     val shownTitle = when {
@@ -241,11 +238,28 @@ fun BloomHomeScreen(
             BloomHeroScene(
                 city = shownCityArt,
                 isNight = isNight,
-                isOfflineDimmed = isOfflineOrDisconnected,
+                isOfflineDimmed = false,
                 animateScenery = cfg.bloomSceneryMotion,
                 reducedMotion = reducedMotion,
                 isVisibleOnScreen = isVisibleOnScreen,
                 modifier = Modifier.fillMaxSize()
+            )
+
+            // Gentle top scrim preserves crisp contrast behind the header wordmark and buttons
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(104.dp)
+                    .align(Alignment.TopCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = if (isNight) {
+                                listOf(Color(0x520B1429), Color.Transparent)
+                            } else {
+                                listOf(Color(0x28FFF6EB), Color.Transparent)
+                            }
+                        )
+                    )
             )
 
             // Masthead directly over sky (respects real Android status bar insets)
@@ -387,6 +401,33 @@ fun BloomHomeScreen(
                         HorizonIconChevronRight(color = Color.White, modifier = Modifier.size(20.dp))
                     }
                 }
+            } else if (!isNoProfile && shownNode != null) {
+                // Single-route labeled palette shortcut over the open artwork edge (preview/save decorative cover only)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 38.dp)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(if (isNight) Color(0x9410211C) else Color(0xC8FFF8EE))
+                        .semantics {
+                            contentDescription = "Choose scene artwork"
+                            role = Role.Button
+                        }
+                        .clickable { onOpenScenePicker(shownNode) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    BloomIconPalette(color = bc.mastFg, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = "Scene",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = bc.mastFg,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }
@@ -397,8 +438,8 @@ fun BloomHomeScreen(
                 .clip(RoundedCornerShape(topStart = BloomSpacing.PaperTopRadius, topEnd = BloomSpacing.PaperTopRadius))
                 .background(bc.paper)
                 .padding(horizontal = BloomSpacing.PaperHorizontalPadding)
-                .padding(top = 18.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+                .padding(top = 15.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             // Top status / preview-cancel row + measured latency
             Row(
@@ -661,8 +702,8 @@ fun BloomHomeScreen(
         }
     }
 
-    // Responsive layout: fixed hero + paper on regular phones, smooth scroll on short or large-font screens,
-    // side-by-side split on wide landscape screens so the primary CTA is NEVER cropped!
+    // Responsive layout: measure the lower paper panel and available space after bottom navigation,
+    // drawing the scene cleanly to the panel top plus 28 dp overlap so landmarks stay visible.
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -670,7 +711,7 @@ fun BloomHomeScreen(
     ) {
         val viewportHeight = maxHeight
         val isWide = maxWidth >= 640.dp && maxWidth > viewportHeight
-        val needsScroll = viewportHeight < 680.dp || largeFont ||
+        val forceScroll = largeFont ||
             display.hasPendingConfigChanges ||
             display.serverSyncFailed ||
             (previousServerNode != null && (display.phase == ConnectionPhase.FAILED || display.usingFallbackLabel != null))
@@ -692,43 +733,60 @@ fun BloomHomeScreen(
                     paperPanel(Modifier.fillMaxWidth())
                 }
             }
-        } else if (needsScroll) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(scrollState)
-            ) {
-                val heroHeight = (viewportHeight * 0.44f).coerceIn(220.dp, 340.dp)
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    artPanel(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(heroHeight)
-                    )
-                    paperPanel(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(top = heroHeight - 28.dp)
-                    )
-                }
-            }
         } else {
-            // Exact Bloom 2.0 proportions at 393 x 853: flexible art above, overlapping 32 dp paper below
-            Column(modifier = Modifier.fillMaxSize()) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        artPanel(
-                            Modifier
-                                .fillMaxWidth()
-                                .weight(1f)
-                        )
-                        Spacer(Modifier.height(260.dp))
+            SubcomposeLayout(modifier = Modifier.fillMaxSize()) { constraints ->
+                val availH = constraints.maxHeight
+                val loose = constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+                val paperPlaceables = subcompose("bloomPaperMeasure") {
+                    paperPanel(Modifier.fillMaxWidth())
+                }.map { it.measure(loose) }
+                val paperHeightPx = paperPlaceables.maxOfOrNull { it.height } ?: 0
+
+                val geom = computeBloomPortraitHomeGeometry(
+                    availableHeightDp = availH.toDp().value,
+                    paperHeightDp = paperHeightPx.toDp().value,
+                    overlapDp = 28f,
+                    minVisibleArtDp = 210f,
+                    forceScroll = forceScroll
+                )
+
+                if (geom.needsScroll) {
+                    val scrollArtDp = geom.artHeightDp.dp
+                    val scrollPaperTopDp = geom.paperTopDp.dp
+                    val scrollPlaceables = subcompose("bloomHomeScroll") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(scrollState)
+                        ) {
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                artPanel(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(scrollArtDp)
+                                )
+                                paperPanel(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = scrollPaperTopDp)
+                                )
+                            }
+                        }
+                    }.map { it.measure(constraints) }
+                    layout(constraints.maxWidth, availH) {
+                        scrollPlaceables.forEach { it.placeRelative(0, 0) }
                     }
-                    paperPanel(
-                        Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.BottomCenter)
-                    )
+                } else {
+                    val artHeightPx = geom.artHeightDp.dp.roundToPx().coerceIn(1, availH)
+                    val paperTopPx = geom.paperTopDp.dp.roundToPx().coerceIn(0, availH)
+                    val artConstraints = constraints.copy(minHeight = artHeightPx, maxHeight = artHeightPx)
+                    val artPlaceables = subcompose("bloomHomeArt") {
+                        artPanel(Modifier.fillMaxSize())
+                    }.map { it.measure(artConstraints) }
+                    layout(constraints.maxWidth, availH) {
+                        artPlaceables.forEach { it.placeRelative(0, 0) }
+                        paperPlaceables.forEach { it.placeRelative(0, paperTopPx) }
+                    }
                 }
             }
         }

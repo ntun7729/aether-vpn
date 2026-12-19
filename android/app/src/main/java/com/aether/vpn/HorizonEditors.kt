@@ -687,8 +687,10 @@ fun HorizonProtocolEditor(
             shape = RoundedCornerShape(topStart = HorizonSpacing.SheetRadius, topEnd = HorizonSpacing.SheetRadius),
             containerColor = hc.background,
             contentColor = hc.textPrimary,
-            scrimColor = Color(0x94030716)
+            scrimColor = Color(0x94030716),
+            contentWindowInsets = { WindowInsets(0, 0, 0, 0) }
         ) {
+            SyncModalSystemBars(isDark = hc.isDark, navBarColor = hc.background)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1592,8 +1594,10 @@ fun HorizonDnsAdblockEditor(
             shape = RoundedCornerShape(topStart = HorizonSpacing.SheetRadius, topEnd = HorizonSpacing.SheetRadius),
             containerColor = hc.background,
             contentColor = hc.textPrimary,
-            scrimColor = Color(0x94030716)
+            scrimColor = Color(0x94030716),
+            contentWindowInsets = { WindowInsets(0, 0, 0, 0) }
         ) {
+            SyncModalSystemBars(isDark = hc.isDark, navBarColor = hc.background)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1630,8 +1634,10 @@ fun HorizonDnsAdblockEditor(
             shape = RoundedCornerShape(topStart = HorizonSpacing.SheetRadius, topEnd = HorizonSpacing.SheetRadius),
             containerColor = hc.background,
             contentColor = hc.textPrimary,
-            scrimColor = Color(0x94030716)
+            scrimColor = Color(0x94030716),
+            contentWindowInsets = { WindowInsets(0, 0, 0, 0) }
         ) {
+            SyncModalSystemBars(isDark = hc.isDark, navBarColor = hc.background)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1954,6 +1960,7 @@ fun HorizonEncryptionEditor(
                     "Authenticated encryption for tunnel frames."
                 },
                 value = horizonCipherLabel(selectedCipher),
+                valueBelowLabel = LocalBloomAdaptiveControls.current,
                 leading = { HorizonIconLock(hc.textSecondary, modifier = Modifier.size(20.dp)) },
                 onClick = { showCipherSheet = true }
             )
@@ -2250,8 +2257,10 @@ fun HorizonEncryptionEditor(
             shape = RoundedCornerShape(topStart = HorizonSpacing.SheetRadius, topEnd = HorizonSpacing.SheetRadius),
             containerColor = hc.background,
             contentColor = hc.textPrimary,
-            scrimColor = Color(0x94030716)
+            scrimColor = Color(0x94030716),
+            contentWindowInsets = { WindowInsets(0, 0, 0, 0) }
         ) {
+            SyncModalSystemBars(isDark = hc.isDark, navBarColor = hc.background)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

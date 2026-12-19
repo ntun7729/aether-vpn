@@ -541,15 +541,7 @@ fun BloomActivityScreen(
 
     // Bloom-styled Diagnostics modal sheet (no extra polling loop when closed!)
     if (showDiagnosticsSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showDiagnosticsSheet = false },
-            sheetState = sheetState,
-            shape = RoundedCornerShape(topStart = BloomSpacing.SheetRadius, topEnd = BloomSpacing.SheetRadius),
-            containerColor = bc.paper,
-            contentColor = bc.fg,
-            scrimColor = Color(0x88121311)
-        ) {
+        BloomModalBottomSheet(onDismissRequest = { showDiagnosticsSheet = false }) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

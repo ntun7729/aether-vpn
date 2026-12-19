@@ -211,7 +211,7 @@ private data class BloomSceneKey(
 fun BloomHeroScene(
     city: BloomCityArt,
     isNight: Boolean,
-    isOfflineDimmed: Boolean,
+    isOfflineDimmed: Boolean = false,
     animateScenery: Boolean,
     reducedMotion: Boolean,
     isVisibleOnScreen: Boolean,
@@ -231,11 +231,8 @@ fun BloomHeroScene(
 
     val shouldAnimate = animateScenery && !reducedMotion && isVisibleOnScreen && isStarted
     val skyColor = bloomSkyBaseColor(city, isNight)
-    val dimFilter = remember(isOfflineDimmed) {
-        if (isOfflineDimmed) {
-            ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.5f) })
-        } else null
-    }
+    // Keep full color when disconnected; state is communicated via status text, dot, and CTA.
+    val dimFilter: ColorFilter? = null
 
     BoxWithConstraints(
         modifier = modifier
@@ -387,7 +384,7 @@ private fun BloomAnimatedMotionOverlay(
         label = "bloomShineGlint"
     )
 
-    val dimFactor = if (isOfflineDimmed) 0.55f else 1f
+    val dimFactor = 1f
     Canvas(modifier = modifier.clipToBounds()) {
         drawBloomOverlayPrimitives(
             compiled = compiled,
@@ -407,7 +404,7 @@ private fun BloomStaticMotionOverlay(
     isOfflineDimmed: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val dimFactor = if (isOfflineDimmed) 0.55f else 1f
+    val dimFactor = 1f
     Canvas(modifier = modifier.clipToBounds()) {
         drawBloomOverlayPrimitives(
             compiled = compiled,
@@ -529,7 +526,7 @@ fun BloomNeutralHorizonScene(
         ).value
     } else 0f
 
-    val alphaScale = if (isOfflineDimmed) 0.55f else 1f
+    val alphaScale = 1f
     Canvas(modifier = modifier.clipToBounds()) {
         val w = size.width
         val h = size.height

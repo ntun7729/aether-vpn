@@ -3,6 +3,7 @@ package com.aether.vpn
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -14,6 +15,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -238,6 +240,7 @@ internal fun bloomAsAetherPalette(bc: BloomColors): AetherPalette = AetherPalett
 )
 
 val LocalBloomColors = compositionLocalOf { buildBloomColors(isNight = false) }
+val LocalBloomAdaptiveControls = compositionLocalOf { false }
 
 val BloomTypography = Typography(
     displayLarge = TextStyle(
@@ -314,6 +317,11 @@ fun BloomTheme(
     if (!view.isInEditMode) {
         SideEffect {
             val window = view.context.findBloomActivity()?.window ?: return@SideEffect
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = bc.paper.toArgb()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isNavigationBarContrastEnforced = false
+            }
             val ctrl = WindowCompat.getInsetsController(window, view)
             ctrl.isAppearanceLightStatusBars = !bc.isNight
             ctrl.isAppearanceLightNavigationBars = !bc.isNight
@@ -356,6 +364,7 @@ fun BloomTheme(
 
     CompositionLocalProvider(
         LocalBloomColors provides bc,
+        LocalBloomAdaptiveControls provides true,
         LocalHorizonColors provides hc,
         LocalAetherPalette provides ap
     ) {

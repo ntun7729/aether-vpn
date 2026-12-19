@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -32,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +48,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -390,12 +393,18 @@ fun HorizonListRow(
     showChevron: Boolean = true,
     selected: Boolean = false,
     enabled: Boolean = true,
+    valueBelowLabel: Boolean = false,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val hc = LocalHorizonColors.current
+    val adaptiveBloom = LocalBloomAdaptiveControls.current
     val fontScale = LocalDensity.current.fontScale
-    val stackValue = fontScale >= 1.45f && !value.isNullOrBlank()
+    val stackValue = !value.isNullOrBlank() && (
+        valueBelowLabel ||
+            fontScale >= 1.45f ||
+            (adaptiveBloom && (value.length >= 14 || fontScale >= 1.25f))
+        )
     val rowMod = modifier
         .fillMaxWidth()
         .heightIn(min = 56.dp)
@@ -428,21 +437,22 @@ fun HorizonListRow(
                     else -> hc.textPrimary
                 }
             )
+            if (stackValue && !value.isNullOrBlank()) {
+                Text(
+                    text = value,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = valueColor ?: hc.navAccent,
+                    style = TextStyle(fontFeatureSettings = "tnum")
+                )
+            }
             if (!subtitle.isNullOrBlank()) {
                 Text(
                     text = subtitle,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = hc.textSecondary
-                )
-            }
-            if (stackValue && !value.isNullOrBlank()) {
-                Text(
-                    text = value,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                    color = valueColor ?: hc.textSecondary,
-                    style = TextStyle(fontFeatureSettings = "tnum")
                 )
             }
         }
@@ -738,42 +748,158 @@ fun HorizonSegmentedPill(
     options: List<Pair<String, String>>,
     selectedKey: String,
     onSelect: (String) -> Unit,
+    adaptiveStack: Boolean = LocalBloomAdaptiveControls.current,
     modifier: Modifier = Modifier
 ) {
     val hc = LocalHorizonColors.current
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(hc.surface)
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        options.forEach { (key, label) ->
-            val isSel = selectedKey.equals(key, ignoreCase = true)
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 44.dp)
-                    .clip(RoundedCornerShape(13.dp))
-                    .background(if (isSel) hc.background else Color.Transparent)
-                    .semantics {
-                        selected = isSel
-                        role = Role.Tab
-                    }
-                    .clickable { onSelect(key) }
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = label,
-                    fontSize = 14.sp,
-                    lineHeight = 18.sp,
-                    fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (isSel) hc.textPrimary else hc.textSecondary,
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val measureStyle = TextStyle(fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold)
+
+    if (!adaptiveStack) {
+        Row(
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(hc.surface)
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            options.forEach { (key, label) ->
+                val isSel = selectedKey.equals(key, ignoreCase = true)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(if (isSel) hc.background else Color.Transparent)
+                        .semantics {
+                            selected = isSel
+                            role = Role.Tab
+                        }
+                        .clickable { onSelect(key) }
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (isSel) hc.textPrimary else hc.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val labelWidthsDp = remember(options, density.fontScale, density.density) {
+            options.map { (_, lbl) ->
+                val px = textMeasurer.measure(
+                    text = lbl,
+                    style = measureStyle,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                    softWrap = false
+                ).size.width
+                with(density) { px.toDp().value }
+            }
+        }
+        val stack = shouldStackSegmentedOptions(
+            containerWidthDp = maxWidth.value,
+            optionLabelWidthsDp = labelWidthsDp,
+            outerPaddingDp = 8f,
+            spacingDp = 4f,
+            cellHorizontalPaddingDp = 16f,
+            safetyBufferDp = 4f
+        )
+
+        if (stack) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(hc.surfaceRecessed)
+                    .padding(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                options.forEach { (key, label) ->
+                    val isSel = selectedKey.equals(key, ignoreCase = true)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isSel) hc.surface else Color.Transparent)
+                            .semantics {
+                                selected = isSel
+                                role = Role.RadioButton
+                            }
+                            .clickable { onSelect(key) }
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 14.sp,
+                            lineHeight = 19.sp,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSel) hc.textPrimary else hc.textSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .border(
+                                    width = if (isSel) 6.dp else 1.5.dp,
+                                    color = if (isSel) hc.navAccent else hc.textMuted,
+                                    shape = CircleShape
+                                )
+                        )
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(hc.surfaceRecessed)
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                options.forEach { (key, label) ->
+                    val isSel = selectedKey.equals(key, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(if (isSel) hc.surface else Color.Transparent)
+                            .semantics {
+                                selected = isSel
+                                role = Role.Tab
+                            }
+                            .clickable { onSelect(key) }
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 14.sp,
+                            lineHeight = 18.sp,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSel) hc.textPrimary else hc.textSecondary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 package com.aether.vpn
 
+import android.os.Build
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -8,27 +9,43 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,6 +59,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -49,10 +69,13 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 
 /**
  * Aether Bloom 2.0 native editorial UI primitives and vector iconography.
@@ -217,6 +240,81 @@ fun BloomIconMinus(color: Color, modifier: Modifier = Modifier.size(18.dp)) {
 }
 
 @Composable
+fun BloomIconPalette(color: Color, modifier: Modifier = Modifier.size(18.dp)) {
+    Canvas(modifier = modifier) {
+        val s = size.width / 24f
+        val st = Stroke(width = 1.9f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val outline = Path().apply {
+            moveTo(12f * s, 2.5f * s)
+            cubicTo(6.6f * s, 2.5f * s, 2.5f * s, 6.6f * s, 2.5f * s, 12f * s)
+            cubicTo(2.5f * s, 17.4f * s, 6.6f * s, 21.5f * s, 12f * s, 21.5f * s)
+            cubicTo(13.4f * s, 21.5f * s, 14.5f * s, 20.5f * s, 14.5f * s, 19.2f * s)
+            cubicTo(14.5f * s, 18.6f * s, 14.2f * s, 18.0f * s, 13.8f * s, 17.6f * s)
+            cubicTo(13.5f * s, 17.2f * s, 13.3f * s, 16.7f * s, 13.3f * s, 16.2f * s)
+            cubicTo(13.3f * s, 15.0f * s, 14.3f * s, 14.1f * s, 15.5f * s, 14.1f * s)
+            lineTo(17.2f * s, 14.1f * s)
+            cubicTo(19.9f * s, 14.1f * s, 21.5f * s, 12.1f * s, 21.5f * s, 9.8f * s)
+            cubicTo(21.5f * s, 5.7f * s, 17.3f * s, 2.5f * s, 12f * s, 2.5f * s)
+            close()
+        }
+        drawPath(outline, color, style = st)
+        drawCircle(color, radius = 1.25f * s, center = Offset(7.5f * s, 10.5f * s))
+        drawCircle(color, radius = 1.25f * s, center = Offset(10.5f * s, 7.2f * s))
+        drawCircle(color, radius = 1.25f * s, center = Offset(15.0f * s, 7.6f * s))
+        drawCircle(color, radius = 1.25f * s, center = Offset(17.4f * s, 10.6f * s))
+    }
+}
+
+/**
+ * Synchronizes a ModalBottomSheet's Dialog window navigation/status bar color and icon contrast
+ * with the active day/night palette so dark modals never show a stark white navigation bar strip.
+ */
+@Composable
+fun SyncModalSystemBars(
+    isDark: Boolean,
+    navBarColor: Color
+) {
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val win = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+            @Suppress("DEPRECATION")
+            win.navigationBarColor = navBarColor.toArgb()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                win.isNavigationBarContrastEnforced = false
+            }
+            val ctrl = WindowCompat.getInsetsController(win, view)
+            ctrl.isAppearanceLightNavigationBars = !isDark
+            ctrl.isAppearanceLightStatusBars = !isDark
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BloomModalBottomSheet(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val bc = LocalBloomColors.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismissRequest,
+        sheetState = sheetState,
+        modifier = modifier,
+        shape = RoundedCornerShape(topStart = BloomSpacing.SheetRadius, topEnd = BloomSpacing.SheetRadius),
+        containerColor = bc.paper,
+        contentColor = bc.fg,
+        scrimColor = Color(0x88121311),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) }
+    ) {
+        SyncModalSystemBars(isDark = bc.isNight, navBarColor = bc.paper)
+        content()
+    }
+}
+
+@Composable
 fun BloomEditorialTitle(
     title: String,
     trailing: (@Composable () -> Unit)? = null,
@@ -374,37 +472,360 @@ fun BloomSegmentedControl(
     unselectedTextColor: Color = LocalBloomColors.current.sub,
     modifier: Modifier = Modifier
 ) {
-    Row(
+    val bc = LocalBloomColors.current
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val measureStyle = TextStyle(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val labelWidthsDp = remember(options, density.fontScale, density.density) {
+            options.map { (_, lbl) ->
+                val measuredPx = textMeasurer.measure(
+                    text = lbl,
+                    style = measureStyle,
+                    maxLines = 1,
+                    softWrap = false
+                ).size.width
+                with(density) { measuredPx.toDp().value }
+            }
+        }
+        val stack = shouldStackSegmentedOptions(
+            containerWidthDp = maxWidth.value,
+            optionLabelWidthsDp = labelWidthsDp,
+            outerPaddingDp = 8f,
+            spacingDp = 4f,
+            cellHorizontalPaddingDp = 16f,
+            safetyBufferDp = 4f
+        )
+
+        if (stack) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(containerColor)
+                    .padding(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                options.forEach { (key, label) ->
+                    val isSel = key.equals(selectedKey, ignoreCase = true)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = BloomSpacing.MinTouchTarget)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isSel) selectedBgColor else Color.Transparent)
+                            .semantics {
+                                selected = isSel
+                                role = Role.RadioButton
+                            }
+                            .clickable { onSelect(key) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 14.sp,
+                            lineHeight = 19.sp,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSel) selectedTextColor else unselectedTextColor,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .border(
+                                    width = if (isSel) 6.dp else 1.5.dp,
+                                    color = if (isSel) bc.btn else unselectedTextColor.copy(alpha = 0.6f),
+                                    shape = CircleShape
+                                )
+                        )
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(containerColor)
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                options.forEach { (key, label) ->
+                    val isSel = key.equals(selectedKey, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isSel) selectedBgColor else Color.Transparent)
+                            .semantics {
+                                selected = isSel
+                                role = Role.Tab
+                            }
+                            .clickable { onSelect(key) }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 13.5.sp,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSel) selectedTextColor else unselectedTextColor,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun BloomInlineChipGroup(
+    title: String,
+    subtitle: String? = null,
+    options: List<Pair<String, String>>,
+    selectedKey: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bc = LocalBloomColors.current
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(containerColor)
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        options.forEach { (key, label) ->
-            val isSel = key == selectedKey
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                color = bc.fg
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    color = bc.sub
+                )
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            options.forEach { (key, label) ->
+                val isSel = key.equals(selectedKey, ignoreCase = true)
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(if (isSel) bc.btn else bc.tile)
+                        .border(1.dp, if (isSel) bc.btn else bc.line, RoundedCornerShape(11.dp))
+                        .semantics {
+                            selected = isSel
+                            role = Role.RadioButton
+                        }
+                        .clickable { onSelect(key) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isSel) bc.btnText else bc.fg,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Full-color decorative scene cover picker with live preview for all 6 cities, Auto, and Neutral.
+ * Cancel discards preview; Save stores only the device-local override and never connects or alters endpoints.
+ */
+@Composable
+fun BloomSceneCoverPickerSheet(
+    targetNode: ServerNode,
+    currentOverride: String?,
+    isNight: Boolean,
+    reducedMotion: Boolean,
+    onSaveOverride: (String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val bc = LocalBloomColors.current
+    val routeKey = remember(targetNode) { stableBloomRouteKey(targetNode) }
+    var draft by remember(targetNode, currentOverride) {
+        mutableStateOf(BloomScenePickerDraft(routeKey = routeKey, initialOverride = currentOverride))
+    }
+
+    val draftResolution = remember(targetNode, draft) {
+        val ovMap = if (!draft.draftOverride.isNullOrBlank()) mapOf(routeKey to draft.draftOverride!!) else emptyMap()
+        resolveBloomSceneCover(node = targetNode, overrides = ovMap, hasProfile = true)
+    }
+
+    val choices: List<Pair<String?, String>> = remember {
+        listOf(null to "Auto") + BloomCityArt.entries.map { it.key to it.label }
+    }
+
+    BloomModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = BloomSpacing.PaperHorizontalPadding)
+                .padding(bottom = 24.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Scene artwork",
+                        fontFamily = BloomFrauncesFontFamily,
+                        fontSize = 26.sp,
+                        color = bc.fg
+                    )
+                    Text(
+                        text = "Artwork only. Your route stays the same.",
+                        fontSize = 13.sp,
+                        color = bc.sub
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(bc.base)
+                        .semantics { contentDescription = "Close scene picker" }
+                        .clickable(role = Role.Button, onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    HorizonIconClose(color = bc.fg, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            // Full-color live preview card
             Box(
                 modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (isSel) selectedBgColor else Color.Transparent)
-                    .semantics {
-                        selected = isSel
-                        role = Role.Tab
-                    }
-                    .clickable { onSelect(key) }
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                contentAlignment = Alignment.Center
+                    .fillMaxWidth()
+                    .height(152.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .border(1.dp, bc.line, RoundedCornerShape(20.dp))
             ) {
-                Text(
-                    text = label,
-                    fontSize = 13.sp,
-                    fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (isSel) selectedTextColor else unselectedTextColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                BloomRouteThumbnail(
+                    city = draftResolution.city,
+                    isNight = isNight,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(12.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(bc.paper.copy(alpha = 0.92f))
+                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "${targetNode.name} · ${draftResolution.summaryLabel()}",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = bc.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // All 6 scenes + Auto + Neutral horizon
+            choices.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { (key, label) ->
+                        val isSel = (key == null && draft.draftOverride.isNullOrBlank()) ||
+                            (key != null && draft.draftOverride.equals(key, ignoreCase = true))
+                        val thumbCity = if (key == null) {
+                            resolveBloomCityArtForNode(targetNode, emptyMap(), hasProfile = true)
+                        } else {
+                            bloomCityArtByKey(key) ?: BloomCityArt.SINGAPORE
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 52.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isSel) bc.btn else bc.tile)
+                                .border(1.dp, if (isSel) bc.btn else bc.line, RoundedCornerShape(14.dp))
+                                .semantics {
+                                    selected = isSel
+                                    role = Role.RadioButton
+                                }
+                                .clickable { draft = draft.preview(key) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(9.dp)
+                        ) {
+                            BloomRouteThumbnail(
+                                city = thumbCity,
+                                isNight = isNight,
+                                modifier = Modifier
+                                    .size(width = 34.dp, height = 28.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                            )
+                            Text(
+                                text = label,
+                                fontSize = 13.5.sp,
+                                fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (isSel) bc.btnText else bc.fg,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                BloomSecondaryPillButton(
+                    label = "Cancel",
+                    onClick = onDismiss,
+                    reducedMotion = reducedMotion,
+                    modifier = Modifier.weight(1f)
+                )
+                BloomPrimaryPillButton(
+                    label = "Save",
+                    onClick = {
+                        onSaveOverride(draft.draftOverride)
+                        onDismiss()
+                    },
+                    reducedMotion = reducedMotion,
+                    modifier = Modifier.weight(1f)
                 )
             }
         }
