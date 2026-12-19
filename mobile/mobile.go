@@ -230,11 +230,20 @@ var (
 	starting    bool
 	startGen    uint64
 	startCancel context.CancelFunc
+	// Android session numbers increase across service restarts in this process.
+	dialSession     int64
+	canceledThrough int64
 )
 
 // StartVPN starts the Aether multi-path VPN tunnel over an Android VpnService TUN fd.
 // Never holds instMu across network dialing so IsRunning() / GetStatsJSON() NEVER block the UI thread!
 func StartVPN(tunFd int, mtu int, configJSON string) error {
+	return StartVPNForSession(tunFd, mtu, configJSON, 0)
+}
+
+// StartVPNForSession fences Android starts against cancellation before dial registration.
+// Session zero is reserved for the original StartVPN API.
+func StartVPNForSession(tunFd int, mtu int, configJSON string, sessionID int64) error {
 	if tunFd < 0 {
 		return errors.New("invalid TUN file descriptor")
 	}
@@ -253,10 +262,15 @@ func StartVPN(tunFd int, mtu int, configJSON string) error {
 	}
 
 	instMu.Lock()
+	if sessionID != 0 && sessionID <= canceledThrough {
+		instMu.Unlock()
+		return context.Canceled
+	}
 	if active != nil || starting {
 		instMu.Unlock()
 		return errors.New("aether vpn is already running or connecting")
 	}
+	dialSession = sessionID
 	starting = true
 	startGen++
 	myGen := startGen
@@ -1347,7 +1361,25 @@ func stopInstance(target *vpnInstance) {
 
 // CancelConnect immediately cancels an in-progress StartVPN dial without touching an already active tunnel.
 func CancelConnect() {
+	cancelConnect(0)
+}
+
+// CancelConnectThrough cancels a pending Android start without affecting a newer session.
+func CancelConnectThrough(sessionID int64) {
+	if sessionID > 0 {
+		cancelConnect(sessionID)
+	}
+}
+
+func cancelConnect(sessionID int64) {
 	instMu.Lock()
+	if sessionID > 0 {
+		canceledThrough = max(canceledThrough, sessionID)
+		if dialSession == 0 || dialSession > sessionID {
+			instMu.Unlock()
+			return
+		}
+	}
 	cancelDial := startCancel
 	if starting {
 		starting = false

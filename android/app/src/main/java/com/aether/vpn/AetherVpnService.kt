@@ -52,7 +52,7 @@ class AetherVpnService : VpnService() {
         private val vpnExecutor = Executors.newSingleThreadExecutor()
         private val notifScheduler = Executors.newSingleThreadScheduledExecutor()
         private val sessionGen = AtomicLong(0L)
-        private val dialingGen = AtomicLong(0L)
+        private val connectionPrefsLock = Any()
         private val stopPending = AtomicBoolean(false)
         private val configReloadGenAtomic = AtomicLong(0L)
         private const val PREF_WAS_CONNECTED = "was_connected_before_update"
@@ -234,7 +234,8 @@ class AetherVpnService : VpnService() {
     @Volatile
     private var lastNotifText = ""
 
-    private fun saveWasConnected(connected: Boolean) {
+    private fun saveWasConnected(connected: Boolean, gen: Long) = synchronized(connectionPrefsLock) {
+        if (sessionGen.get() != gen) return@synchronized
         try {
             getSharedPreferences("aether_vpn_prefs", Context.MODE_PRIVATE)
                 .edit()
@@ -262,15 +263,13 @@ class AetherVpnService : VpnService() {
         }
     }
 
-    // Cancel ONLY an in-progress dial belonging to an older generation (prevGen), never the new reconnect dial!
     private fun cancelOlderDialAsync(olderGen: Long) {
-        if (dialingGen.get() != olderGen || olderGen <= 0L) return
+        if (olderGen <= 0L) return
         Thread {
-            if (dialingGen.get() == olderGen) {
-                try {
-                    Aethermobile.cancelConnect()
-                } catch (_: Throwable) {
-                }
+            try {
+                Aethermobile.cancelConnectThrough(olderGen)
+            } catch (t: Throwable) {
+                Log.w("AetherVPN", "Could not cancel pending connection", t)
             }
         }.start()
     }
@@ -304,7 +303,7 @@ class AetherVpnService : VpnService() {
                     )
                 }
                 refreshQuickTile()
-                saveWasConnected(false)
+                saveWasConnected(false, gen)
                 stopLiveNotifLoop()
                 cancelOlderDialAsync(prevGen)
                 vpnExecutor.execute {
@@ -655,6 +654,8 @@ class AetherVpnService : VpnService() {
                 }
             }
 
+            val coreJson = cfg.toCoreJson()
+            if (sessionGen.get() != gen) return
             val pfd = builder.establish() ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
             tunInterface = pfd
             if (prePhysicalNet != null) {
@@ -664,16 +665,15 @@ class AetherVpnService : VpnService() {
                 }
             }
 
+            if (sessionGen.get() != gen) {
+                pfd.close()
+                tunInterface = null
+                return
+            }
             detachedFd = pfd.detachFd()
             tunInterface = null
-
-            dialingGen.set(gen)
-            try {
-                Aethermobile.startVPN(detachedFd.toLong(), effMtu.toLong(), cfg.toCoreJson())
-                detachedFd = -1
-            } finally {
-                dialingGen.compareAndSet(gen, 0L)
-            }
+            Aethermobile.startVPNForSession(detachedFd.toLong(), effMtu.toLong(), coreJson, gen)
+            detachedFd = -1
 
             val supersededByNewerGen = sessionGen.get() != gen
             val callbackAccepted = AetherServiceStateStore.shouldAcceptCallback(
@@ -697,7 +697,7 @@ class AetherVpnService : VpnService() {
 
             isConnecting = false
             connectedSinceElapsedMs = SystemClock.elapsedRealtime()
-            saveWasConnected(true)
+            saveWasConnected(true, gen)
             appliedBypassApps = cfg.bypassApps
             appliedSplitAppMode = cfg.splitAppMode
             appliedBypassLan = cfg.bypassLan
@@ -1286,7 +1286,7 @@ class AetherVpnService : VpnService() {
         isConnecting = false
         connectedSinceElapsedMs = 0L
         liveTileSubtitle = ""
-        saveWasConnected(false)
+        saveWasConnected(false, gen)
         stopLiveNotifLoop()
         unregisterRoamingCallback()
         cancelOlderDialAsync(prevGen)

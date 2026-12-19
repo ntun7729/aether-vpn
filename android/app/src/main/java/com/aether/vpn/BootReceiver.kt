@@ -6,6 +6,9 @@ import android.content.Intent
 import android.net.VpnService
 import android.util.Log
 
+internal fun shouldStartAfterBroadcast(isBoot: Boolean, autoConnectBoot: Boolean, wasConnected: Boolean): Boolean =
+    if (isBoot) autoConnectBoot else wasConnected
+
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
@@ -22,7 +25,7 @@ class BootReceiver : BroadcastReceiver() {
         } catch (_: Throwable) {
             false
         }
-        val shouldStart = if (isBoot) cfg.autoConnectBoot else (cfg.autoConnectBoot || wasConnected)
+        val shouldStart = shouldStartAfterBroadcast(isBoot, cfg.autoConnectBoot, wasConnected)
         if (!shouldStart || cfg.psk.isBlank() || (cfg.primaryUrl.isBlank() && cfg.fallbackUrl.isBlank())) {
             return
         }
